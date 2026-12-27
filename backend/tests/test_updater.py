@@ -1,4 +1,4 @@
-"""Security & functional tests for KanaRoll dual-channel GitHub auto-updater."""
+"""Security & functional tests for Utatan dual-channel GitHub auto-updater."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from app.core.security import SESSION_TOKEN
 from app.main import app
 
 client = TestClient(app)
-AUTH_HEADERS = {"X-KanaRoll-Token": SESSION_TOKEN}
+AUTH_HEADERS = {"X-Utatan-Token": SESSION_TOKEN}
 
 SAMPLE_SHA = "a" * 64
 
@@ -60,7 +60,7 @@ def test_select_release_filters_draft_prerelease_and_older_versions():
 
 def test_select_release_rejects_forged_url_and_missing_digest():
     bad = _make_release("1.2.0")
-    bad["assets"][0]["browser_download_url"] = "https://evil.example/KanaRoll.exe"
+    bad["assets"][0]["browser_download_url"] = "https://evil.example/Utatan.exe"
     with pytest.raises(ValueError):
         updater.select_release(bad, current="1.0.0", channel="installed")
 
@@ -161,9 +161,9 @@ def test_check_latest_supports_array_manifest_and_rejects_empty_manifest(monkeyp
 def test_validate_portable_zip_security_and_version_check(tmp_path: Path):
     good_zip = tmp_path / "good.zip"
     with zipfile.ZipFile(good_zip, "w") as zf:
-        zf.writestr("KanaRoll/KanaRoll.exe", b"MZ")
-        zf.writestr("KanaRoll/VERSION", b"1.2.0\n")
-        zf.writestr("KanaRoll/README.md", b"ok")
+        zf.writestr("Utatan/Utatan.exe", b"MZ")
+        zf.writestr("Utatan/VERSION", b"1.2.0\n")
+        zf.writestr("Utatan/README.md", b"ok")
     entries = updater.validate_portable_zip(good_zip, "1.2.0")
     assert len(entries) == 3
 
@@ -174,27 +174,27 @@ def test_validate_portable_zip_security_and_version_check(tmp_path: Path):
     # Path traversal rejected
     evil_zip = tmp_path / "evil.zip"
     with zipfile.ZipFile(evil_zip, "w") as zf:
-        zf.writestr("KanaRoll/KanaRoll.exe", b"MZ")
-        zf.writestr("KanaRoll/VERSION", b"1.2.0")
-        zf.writestr("KanaRoll/../escape.dll", b"boom")
+        zf.writestr("Utatan/Utatan.exe", b"MZ")
+        zf.writestr("Utatan/VERSION", b"1.2.0")
+        zf.writestr("Utatan/../escape.dll", b"boom")
     with pytest.raises(ValueError):
         updater.validate_portable_zip(evil_zip, "1.2.0")
 
     # Windows reserved device name rejected
     con_zip = tmp_path / "con.zip"
     with zipfile.ZipFile(con_zip, "w") as zf:
-        zf.writestr("KanaRoll/KanaRoll.exe", b"MZ")
-        zf.writestr("KanaRoll/VERSION", b"1.2.0")
-        zf.writestr("KanaRoll/CON.txt", b"boom")
+        zf.writestr("Utatan/Utatan.exe", b"MZ")
+        zf.writestr("Utatan/VERSION", b"1.2.0")
+        zf.writestr("Utatan/CON.txt", b"boom")
     with pytest.raises(ValueError):
         updater.validate_portable_zip(con_zip, "1.2.0")
 
     # Protected folders, installed marker, trailing space, and ADS colon rejected
-    for bad_name in ("KanaRoll/data/prefs.json", "KanaRoll/installed.json", "KanaRoll/foo /bar.txt", "KanaRoll/evil:ads.txt"):
+    for bad_name in ("Utatan/data/prefs.json", "Utatan/installed.json", "Utatan/foo /bar.txt", "Utatan/evil:ads.txt"):
         bad_zip = tmp_path / f"bad_{abs(hash(bad_name))}.zip"
         with zipfile.ZipFile(bad_zip, "w") as zf:
-            zf.writestr("KanaRoll/KanaRoll.exe", b"MZ")
-            zf.writestr("KanaRoll/VERSION", b"1.2.0")
+            zf.writestr("Utatan/Utatan.exe", b"MZ")
+            zf.writestr("Utatan/VERSION", b"1.2.0")
             zf.writestr(bad_name, b"nope")
         with pytest.raises(ValueError):
             updater.validate_portable_zip(bad_zip, "1.2.0")
@@ -221,7 +221,7 @@ def test_update_api_status_and_dev_mode_guard():
     assert r.status_code == 200
     body = r.json()
     assert body["current_version"] == "1.0.0"
-    assert body["repository"] == "met-tk/KanaRoll"
+    assert body["repository"] == "met-tk/Utatan"
     assert body["mode"] == "dev"
     assert body["can_auto_update"] is False
 

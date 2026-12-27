@@ -15,7 +15,7 @@ from typing import Literal
 from lxml import etree
 
 # Per-process cryptographic session token & instance identity
-SESSION_TOKEN: str = os.environ.get("KANAROLL_SESSION_TOKEN") or secrets.token_urlsafe(32)
+SESSION_TOKEN: str = os.environ.get("UTATAN_SESSION_TOKEN") or secrets.token_urlsafe(32)
 INSTANCE_ID: str = uuid.uuid4().hex
 
 MAX_UPLOAD_BYTES: int = 50 * 1024 * 1024      # 50 MiB upload / open limit

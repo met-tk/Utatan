@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "kanaroll-backend"
+name = "utatan-backend"
 version = "0.1.0"
-description = "KanaRoll multi-engine virtual singer Japanese lyric & melody workbench backend"
+description = "Utatan multi-engine virtual singer Japanese lyric & melody workbench backend"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",

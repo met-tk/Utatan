@@ -225,7 +225,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
       <div className="header-left pywebview-drag-region">
         <div
           className="brand-orb pywebview-drag-region"
-          data-tip="KanaRoll 跨引擎填词工作台（拖动标题栏空白处移动窗口，双击最大化）"
+          data-tip="Utatan 跨引擎填词工作台（拖动标题栏空白处移动窗口，双击最大化）"
         >
           <IconLogo size={20} />
         </div>
@@ -283,14 +283,14 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                 })}
                 <button
                   className="export-tile"
-                  style={{ "--tile-color": "#e2e8f0" } as React.CSSProperties}
+                  style={{ "--tile-color": "#14b8a6" } as React.CSSProperties}
                   onClick={() => {
                     setExportOpen(false);
                     onSaveKroll();
                   }}
                 >
-                  <span className="export-tile-badge">KR</span>
-                  <span className="export-tile-ext">.kroll</span>
+                  <span className="export-tile-badge">UTN</span>
+                  <span className="export-tile-ext">.utatan</span>
                 </button>
               </div>
             )}
@@ -299,7 +299,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
           <button
             className={`icon-btn ${flashClass("kroll")}`}
             aria-label="Save Draft"
-            data-tip="保存工作区草稿 (.kroll)"
+            data-tip="保存工作区草稿 (.utatan)"
             data-kbd="Ctrl+S"
             onClick={onSaveKroll}
           >

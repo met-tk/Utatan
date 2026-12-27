@@ -7,22 +7,22 @@
 #ifndef OutputPath
   #error OutputPath is required
 #endif
-#define AppGuid "{D4B7A8C1-6E2F-49A3-B8D5-3C1E9F4A2077}"
+#define AppGuid "{9A4E2F18-3B7D-4C6A-8F12-6D5C0E3B9A41}"
 #define UninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\" + AppGuid + "_is1"
 
 [Setup]
-AppId={{D4B7A8C1-6E2F-49A3-B8D5-3C1E9F4A2077}
-AppName=KanaRoll
+AppId={{9A4E2F18-3B7D-4C6A-8F12-6D5C0E3B9A41}
+AppName=Utatan
 AppVersion={#AppVersion}
-AppVerName=KanaRoll {#AppVersion}
-AppPublisher=KanaRoll
-AppPublisherURL=https://github.com/met-tk/KanaRoll
-AppSupportURL=https://github.com/met-tk/KanaRoll/releases
+AppVerName=Utatan {#AppVersion}
+AppPublisher=Utatan
+AppPublisherURL=https://github.com/met-tk/Utatan
+AppSupportURL=https://github.com/met-tk/Utatan/releases
 VersionInfoVersion={#AppVersion}.0
-VersionInfoDescription=KanaRoll 安装程序
-VersionInfoProductName=KanaRoll
-DefaultDirName={localappdata}\Programs\KanaRoll
-DefaultGroupName=KanaRoll
+VersionInfoDescription=Utatan 安装程序
+VersionInfoProductName=Utatan
+DefaultDirName={localappdata}\Programs\Utatan
+DefaultGroupName=Utatan
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -34,21 +34,21 @@ DisableReadyPage=no
 AllowNoIcons=no
 UsePreviousAppDir=no
 UsePreviousTasks=yes
-UninstallDisplayName=KanaRoll
-UninstallDisplayIcon={app}\KanaRoll.exe
+UninstallDisplayName=Utatan
+UninstallDisplayIcon={app}\Utatan.exe
 UninstallLogMode=append
 UninstallLogging=no
 SetupLogging=no
 CloseApplications=yes
 RestartApplications=no
-SetupMutex=KanaRollSetup
+SetupMutex=UtatanSetup
 WizardStyle=modern dark
 WizardSizePercent=115
 SetupIconFile=icon.ico
 WizardSmallImageFile=icon.png
 InfoBeforeFile=information.txt
 OutputDir={#OutputPath}
-OutputBaseFilename=KanaRoll-{#AppVersion}-setup-win-x64
+OutputBaseFilename=Utatan-{#AppVersion}-setup-win-x64
 Compression=lzma2/normal
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
@@ -59,9 +59,9 @@ LZMANumFastBytes=64
 Name: "zhcn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [Messages]
-ConfirmUninstall=确定要卸载 KanaRoll 吗？%n%n这将彻底删除 KanaRoll 程序文件、快捷方式、界面主题偏好、WebView2 缓存以及临时试听文件。%n您自己保存的 MIDI、Vocaloid、CeVIO AI、Synthesizer V、KanaRoll 工程及外部声库不会被删除。%n%n如需保留设置，请先退出 KanaRoll 并备份 %%LOCALAPPDATA%%\KanaRoll。
-FinishedHeadingLabel=KanaRoll 已准备就绪
-FinishedLabel=KanaRoll 已安装到你的电脑。现在可以启动程序并导入旋律或工程开始填词。
+ConfirmUninstall=确定要卸载 Utatan 吗？%n%n这将彻底删除 Utatan 程序文件、快捷方式、界面主题偏好、WebView2 缓存以及临时试听文件。%n您自己保存的 MIDI、Vocaloid、CeVIO AI、Synthesizer V、Utatan 工程及外部声库不会被删除。%n%n如需保留设置，请先退出 Utatan 并备份 %%LOCALAPPDATA%%\Utatan。
+FinishedHeadingLabel=Utatan 已准备就绪
+FinishedLabel=Utatan 已安装到你的电脑。现在可以启动程序并导入旋律或工程开始填词。
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "快捷方式："; Flags: unchecked
@@ -73,16 +73,16 @@ Source: "information.txt"; DestDir: "{app}"; DestName: "使用与卸载说明.tx
 Source: "..\.tools\innosetup\app\License.txt"; DestDir: "{app}\licenses"; DestName: "Inno-Setup.txt"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\KanaRoll"; Filename: "{app}\KanaRoll.exe"; AppUserModelID: "io.github.met-tk.KanaRoll"
-Name: "{autodesktop}\KanaRoll"; Filename: "{app}\KanaRoll.exe"; Tasks: desktopicon; AppUserModelID: "io.github.met-tk.KanaRoll"
+Name: "{autoprograms}\Utatan"; Filename: "{app}\Utatan.exe"; AppUserModelID: "io.github.met-tk.Utatan"
+Name: "{autodesktop}\Utatan"; Filename: "{app}\Utatan.exe"; Tasks: desktopicon; AppUserModelID: "io.github.met-tk.Utatan"
 
 [Run]
-Filename: "{app}\KanaRoll.exe"; Description: "启动 KanaRoll"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\KanaRoll.exe"; Flags: nowait postinstall; Check: ShouldAutoRelaunch
+Filename: "{app}\Utatan.exe"; Description: "启动 Utatan"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Utatan.exe"; Flags: nowait postinstall; Check: ShouldAutoRelaunch
 
 [Code]
 const
-  OwnedId = 'io.github.met-tk.KanaRoll';
+  OwnedId = 'io.github.met-tk.Utatan';
   InvalidHandle = $FFFFFFFF;
 var
   UninstallLock: THandle;
@@ -111,7 +111,7 @@ end;
 
 function DataPath: String;
 begin
-  Result := ExpandConstant('{localappdata}\KanaRoll');
+  Result := ExpandConstant('{localappdata}\Utatan');
 end;
 
 function HasParamFlag(Flag: String): Boolean;
@@ -139,7 +139,7 @@ end;
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo,
   MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
 begin
-  Result := 'KanaRoll {#AppVersion}' + NewLine + NewLine +
+  Result := 'Utatan {#AppVersion}' + NewLine + NewLine +
     '程序位置：' + NewLine + Space + ExpandConstant('{app}') + NewLine + NewLine +
     '应用数据：' + NewLine + Space + DataPath + NewLine + NewLine +
     '仅为当前 Windows 用户安装，并添加开始菜单快捷方式。' + NewLine +
@@ -151,10 +151,10 @@ end;
 function ValidData: Boolean;
 var Owner: AnsiString;
 begin
-  Result := PlainAncestors(DataPath) and PlainAncestors(DataPath + '\.kanaroll-owned');
+  Result := PlainAncestors(DataPath) and PlainAncestors(DataPath + '\.utatan-owned');
   if not Result then Exit;
   if not DirExists(DataPath) then Exit;
-  Result := LoadStringFromFile(DataPath + '\.kanaroll-owned', Owner) and (Trim(String(Owner)) = OwnedId);
+  Result := LoadStringFromFile(DataPath + '\.utatan-owned', Owner) and (Trim(String(Owner)) = OwnedId);
 end;
 
 function InstalledMarker: Boolean;
@@ -162,7 +162,7 @@ var Marker: AnsiString;
 begin
   Result := PlainAncestors(ExpandConstant('{app}\installed.json')) and
     LoadStringFromFile(ExpandConstant('{app}\installed.json'), Marker) and
-    (Trim(String(Marker)) = '{"appId":"io.github.met-tk.KanaRoll","installed":true}');
+    (Trim(String(Marker)) = '{"appId":"io.github.met-tk.Utatan","installed":true}');
 end;
 
 function HasEntries(Directory: String): Boolean;
@@ -208,11 +208,11 @@ function AppClosed: Boolean;
 var Locator, Service, Processes, Item: Variant; I: Integer; TargetExe: String;
 begin
   Result := False;
-  TargetExe := ExpandConstant('{app}\KanaRoll.exe');
+  TargetExe := ExpandConstant('{app}\Utatan.exe');
   try
     Locator := CreateOleObject('WbemScripting.SWbemLocator');
     Service := Locator.ConnectServer('', 'root\CIMV2');
-    Processes := Service.ExecQuery('SELECT ExecutablePath FROM Win32_Process WHERE Name = ''KanaRoll.exe''');
+    Processes := Service.ExecQuery('SELECT ExecutablePath FROM Win32_Process WHERE Name = ''Utatan.exe''');
     for I := 0 to Processes.Count - 1 do begin
       Item := Processes.ItemIndex(I);
       if VarIsNull(Item.ExecutablePath) or VarIsEmpty(Item.ExecutablePath) then Exit;
@@ -220,7 +220,7 @@ begin
     end;
     Result := True;
   except
-    Log('Cannot verify running KanaRoll processes: ' + GetExceptionMessage);
+    Log('Cannot verify running Utatan processes: ' + GetExceptionMessage);
     Result := ExeUnlocked(TargetExe);
   end;
 end;
@@ -236,7 +236,7 @@ begin
   try
     Locator := CreateOleObject('WbemScripting.SWbemLocator');
     Service := Locator.ConnectServer('', 'root\CIMV2');
-    Processes := Service.ExecQuery('SELECT ProcessId, ExecutablePath FROM Win32_Process WHERE Name = ''KanaRoll.exe''');
+    Processes := Service.ExecQuery('SELECT ProcessId, ExecutablePath FROM Win32_Process WHERE Name = ''Utatan.exe''');
     for I := 0 to Processes.Count - 1 do begin
       Item := Processes.ItemIndex(I);
       if VarIsNull(Item.ExecutablePath) or VarIsEmpty(Item.ExecutablePath) then Continue;
@@ -262,7 +262,7 @@ begin
   try
     Locator := CreateOleObject('WbemScripting.SWbemLocator');
     Service := Locator.ConnectServer('', 'root\CIMV2');
-    Processes := Service.ExecQuery('SELECT ProcessId, ExecutablePath FROM Win32_Process WHERE Name = ''KanaRoll.exe''');
+    Processes := Service.ExecQuery('SELECT ProcessId, ExecutablePath FROM Win32_Process WHERE Name = ''Utatan.exe''');
     for I := 0 to Processes.Count - 1 do begin
       Item := Processes.ItemIndex(I);
       if VarIsNull(Item.ExecutablePath) or VarIsEmpty(Item.ExecutablePath) then Continue;
@@ -286,7 +286,7 @@ end;
 function StopInstalledApp: Boolean;
 var TargetExe: String; I: Integer;
 begin
-  TargetExe := ExpandConstant('{app}\KanaRoll.exe');
+  TargetExe := ExpandConstant('{app}\Utatan.exe');
   if AppClosed and ExeUnlocked(TargetExe) then begin
     Result := True;
     Exit;
@@ -324,7 +324,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
-  if CompareText(RemoveBackslashUnlessRoot(ExpandConstant('{app}')), ExpandConstant('{localappdata}\Programs\KanaRoll')) <> 0 then begin
+  if CompareText(RemoveBackslashUnlessRoot(ExpandConstant('{app}')), ExpandConstant('{localappdata}\Programs\Utatan')) <> 0 then begin
     Result := '安装版使用固定的当前用户目录。请移除自定义 /DIR 参数后重试。';
     Exit;
   end;
@@ -347,8 +347,8 @@ begin
 
   if not NoCloseAppsRequested then StopInstalledApp;
 
-  if (not AppClosed) or (not ExeUnlocked(ExpandConstant('{app}\KanaRoll.exe'))) then begin
-    Result := '无法自动关闭正在运行的 KanaRoll 进程，或程序文件被其他软件占用。请手动退出 KanaRoll 后重试。';
+  if (not AppClosed) or (not ExeUnlocked(ExpandConstant('{app}\Utatan.exe'))) then begin
+    Result := '无法自动关闭正在运行的 Utatan 进程，或程序文件被其他软件占用。请手动退出 Utatan 后重试。';
     Exit;
   end;
 end;
@@ -356,16 +356,16 @@ end;
 function InitializeUninstall: Boolean;
 begin
   UninstallLock := InvalidHandle;
-  Result := (CompareText(RemoveBackslashUnlessRoot(ExpandConstant('{app}')), ExpandConstant('{localappdata}\Programs\KanaRoll')) = 0)
+  Result := (CompareText(RemoveBackslashUnlessRoot(ExpandConstant('{app}')), ExpandConstant('{localappdata}\Programs\Utatan')) = 0)
     and PlainAncestors(ExpandConstant('{app}')) and InstalledMarker and ValidData;
   if not Result then begin
     SuppressibleMsgBox('路径或数据归属校验未通过。为避免误删，卸载已停止。请先检查安装与数据目录。', mbError, MB_OK, IDOK);
     Exit;
   end;
   if NoCloseAppsRequested then begin
-    if (not AppClosed) or (not ExeUnlocked(ExpandConstant('{app}\KanaRoll.exe'))) then begin
+    if (not AppClosed) or (not ExeUnlocked(ExpandConstant('{app}\Utatan.exe'))) then begin
       Result := False;
-      SuppressibleMsgBox('KanaRoll 仍在运行或文件被占用，请先退出程序后重新卸载。', mbError, MB_OK, IDOK);
+      SuppressibleMsgBox('Utatan 仍在运行或文件被占用，请先退出程序后重新卸载。', mbError, MB_OK, IDOK);
       Exit;
     end;
   end;
@@ -377,7 +377,7 @@ begin
   TempRoot := Trim(GetEnv('TEMP'));
   if TempRoot = '' then TempRoot := Trim(GetEnv('TMP'));
   if (Length(TempRoot) < 3) or (TempRoot[2] <> ':') or (TempRoot[3] <> '\') then Exit;
-  PreviewDir := AddBackslash(TempRoot) + 'kanaroll_preview';
+  PreviewDir := AddBackslash(TempRoot) + 'utatan_preview';
   if DirExists(PreviewDir) and PlainAncestors(PreviewDir) then begin
     DelTree(PreviewDir, True, True, True);
   end;
@@ -389,18 +389,18 @@ begin
   if Step = usUninstall then begin
     if not NoCloseAppsRequested then begin
       if not StopInstalledApp then
-        RaiseException('无法自动结束正在运行的 KanaRoll 进程，请手动退出后重新卸载。');
+        RaiseException('无法自动结束正在运行的 Utatan 进程，请手动退出后重新卸载。');
     end;
-    if FileExists(ExpandConstant('{app}\KanaRoll.exe')) then begin
+    if FileExists(ExpandConstant('{app}\Utatan.exe')) then begin
       { Share DELETE allows uninstaller to remove exe while preventing a new launch. }
-      UninstallLock := CreateFileW(ExpandConstant('{app}\KanaRoll.exe'), $80000000, 4, 0, 3, 0, 0);
+      UninstallLock := CreateFileW(ExpandConstant('{app}\Utatan.exe'), $80000000, 4, 0, 3, 0, 0);
       if UninstallLock = InvalidHandle then
-        RaiseException('KanaRoll 程序文件仍被占用，请关闭占用程序后重试卸载。');
+        RaiseException('Utatan 程序文件仍被占用，请关闭占用程序后重试卸载。');
     end;
     if not ValidData then RaiseException('数据路径校验发生变化，已停止清理。');
     if DirExists(DataPath) and not DelTree(DataPath, True, True, True) then begin
-      SaveStringToFile(DataPath + '\.kanaroll-owned', OwnedId, False);
-      RaiseException('KanaRoll 应用数据未能全部清理，请关闭占用后重试卸载。');
+      SaveStringToFile(DataPath + '\.utatan-owned', OwnedId, False);
+      RaiseException('Utatan 应用数据未能全部清理，请关闭占用后重试卸载。');
     end;
     CleanTempPreviewDir;
   end;

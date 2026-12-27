@@ -2,7 +2,7 @@
 
 Features:
 - Detects installed (verified installed.json), portable, and dev modes cleanly.
-- 3-tier version check: GitHub Releases API -> official KanaRoll-updates.json -> opt-in
+- 3-tier version check: GitHub Releases API -> official Utatan-updates.json -> opt-in
   multi-mirror consensus (requiring >= 2 distinct apex-domain mirrors agreeing on identical
   version, size, and SHA-256, with global public-IP pinning to block LAN SSRF).
 - Strict HTTPS redirect whitelist (GitHub release CDNs / selected mirror only).
@@ -44,12 +44,12 @@ from app.core.runtime_paths import (
     is_frozen,
 )
 
-logger = logging.getLogger("kanaroll.updater")
+logger = logging.getLogger("utatan.updater")
 
-REPOSITORY = "met-tk/KanaRoll"
+REPOSITORY = "met-tk/Utatan"
 RELEASES_URL = f"https://github.com/{REPOSITORY}/releases"
 API_URL = f"https://api.github.com/repos/{REPOSITORY}/releases?per_page=30"
-MANIFEST_URL = f"{RELEASES_URL}/latest/download/KanaRoll-updates.json"
+MANIFEST_URL = f"{RELEASES_URL}/latest/download/Utatan-updates.json"
 
 # Reviewed mirror pool aligned with met-tk/CSPBrushManager & OnKyou (opt-in only)
 MIRRORS: tuple[str, ...] = (
@@ -92,7 +92,7 @@ MAX_UNZIPPED_BYTES = 1280 * 1024 * 1024
 MAX_METADATA_BYTES = 2 * 1024 * 1024
 NUMBER_RE = r"(?:0|[1-9][0-9]{0,5})"
 SEMVER_RE = rf"{NUMBER_RE}\.{NUMBER_RE}\.{NUMBER_RE}"
-EXPECTED_SETUP_DESCRIPTIONS = {"KanaRoll 安装程序", "KanaRoll Setup"}
+EXPECTED_SETUP_DESCRIPTIONS = {"Utatan 安装程序", "Utatan Setup"}
 
 _WINDOWS_RESERVED_RE = re.compile(r"(?i)^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\..*)?$")
 
@@ -136,7 +136,7 @@ def detect_distribution(root: Optional[Path] = None, frozen: Optional[bool] = No
         raise ValueError("无法定位系统本地应用目录")
 
     if app_root != install_dir.resolve():
-        raise ValueError("请从原安装目录启动，或重新运行安装程序修复 KanaRoll")
+        raise ValueError("请从原安装目录启动，或重新运行安装程序修复 Utatan")
 
     try:
         _assert_private_path(app_root, expect_dir=True)
@@ -147,7 +147,7 @@ def detect_distribution(root: Optional[Path] = None, frozen: Optional[bool] = No
         if not isinstance(meta, dict) or meta.get("appId") != APP_ID or meta.get("installed") is not True:
             raise ValueError("安装标记不匹配")
     except (OSError, ValueError) as exc:
-        raise ValueError("安装标记异常，请使用安装包修复 KanaRoll") from exc
+        raise ValueError("安装标记异常，请使用安装包修复 Utatan") from exc
 
     return "installed", user_data_dir, True
 
@@ -158,7 +158,7 @@ def package_name(version: str, channel: str) -> str:
         "portable": "portable-win-x64.zip",
         "dev": "setup-win-x64.exe",
     }[channel]
-    return f"KanaRoll-{version}-{suffix}"
+    return f"Utatan-{version}-{suffix}"
 
 
 def _asset_info(manifest: dict[str, Any], name: str, limit: int) -> tuple[str, int, Optional[str]]:
@@ -211,7 +211,7 @@ class _TrustedRedirect(urllib.request.HTTPRedirectHandler):
             req
             and req.full_url == MANIFEST_URL
             and re.fullmatch(
-                re.escape(RELEASES_URL) + rf"/download/v{SEMVER_RE}/KanaRoll-updates\.json",
+                re.escape(RELEASES_URL) + rf"/download/v{SEMVER_RE}/Utatan-updates\.json",
                 newurl,
             )
         )
@@ -255,7 +255,7 @@ def _open_url(url: str, version: Optional[str] = None):
     ver = version or get_version()
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": f"KanaRoll/{ver}", "Accept-Encoding": "identity"},
+        headers={"User-Agent": f"Utatan/{ver}", "Accept-Encoding": "identity"},
     )
     mirror = f"https://{urllib.parse.urlsplit(url).netloc}" in MIRRORS
     timeout = 6 if url in MIRROR_LISTS else 9 if mirror else 15
@@ -279,7 +279,7 @@ def _fetch_bytes(url: str, limit: int) -> bytes:
 
 
 def _official_checksum(manifest: dict[str, Any], version: str, name: str) -> str:
-    url, length, digest = _asset_info(manifest, f"KanaRoll-{version}-SHA256SUMS.txt", 256 * 1024)
+    url, length, digest = _asset_info(manifest, f"Utatan-{version}-SHA256SUMS.txt", 256 * 1024)
     try:
         data = _fetch_bytes(url, length)
     except (OSError, http.client.HTTPException) as exc:
@@ -299,7 +299,7 @@ def select_release(
     *,
     checksums: bool = False,
 ) -> Optional[dict[str, Any]]:
-    """Parse GitHub Releases list or single-release KanaRoll-updates.json manifest."""
+    """Parse GitHub Releases list or single-release Utatan-updates.json manifest."""
     cur_ver = current or get_version()
     if isinstance(manifest, list):
         if not manifest:
@@ -402,7 +402,7 @@ def _mirror_nodes(data: Any) -> list[str]:
 
 def _corroborate_mirror(host: str, channel: str, current: str) -> Optional[dict[str, Any]]:
     with contextlib.closing(_PublicHTTPSConnection(host, timeout=8)) as conn:
-        conn.request("GET", f"/{MANIFEST_URL}", headers={"User-Agent": f"KanaRoll/{current}"})
+        conn.request("GET", f"/{MANIFEST_URL}", headers={"User-Agent": f"Utatan/{current}"})
         with conn.getresponse() as resp:
             if resp.status != 200:
                 raise ValueError("镜像未返回有效版本清单")
@@ -558,7 +558,7 @@ def verify_setup_pe(path: Path, expected_version: str) -> None:
 
 def validate_portable_zip(zip_path: Path, expected_version: str) -> list[tuple[str, zipfile.ZipInfo]]:
     """Audit every member of a portable ZIP before extraction (path traversal, symlinks, version)."""
-    prefix = "KanaRoll/"
+    prefix = "Utatan/"
     seen: set[str] = set()
     entries: list[tuple[str, zipfile.ZipInfo]] = []
     total_size = 0
@@ -599,7 +599,7 @@ def validate_portable_zip(zip_path: Path, expected_version: str) -> list[tuple[s
             entries.append((rel, info))
 
         names = {rel for rel, _ in entries}
-        if "KanaRoll.exe" not in names or "VERSION" not in names:
+        if "Utatan.exe" not in names or "VERSION" not in names:
             raise ValueError("便携更新包缺少核心可执行文件或 VERSION")
         ver_info = zf.getinfo(prefix + "VERSION")
         if ver_info.file_size > 32:
@@ -737,7 +737,7 @@ class UpdateManager:
         t = threading.Thread(
             target=self._download_verify_and_handoff,
             args=(release, mode, storage, use_mirrors, job_id, cancel_ev),
-            name=f"kanaroll-updater-{job_id}",
+            name=f"utatan-updater-{job_id}",
             daemon=True,
         )
         t.start()
@@ -933,7 +933,7 @@ class UpdateManager:
                         "-TargetDir",
                         str(get_app_root()),
                         "-ExeName",
-                        "KanaRoll.exe",
+                        "Utatan.exe",
                     ],
                     creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
                     | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),

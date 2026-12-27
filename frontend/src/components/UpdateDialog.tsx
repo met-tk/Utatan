@@ -43,7 +43,7 @@ function sanitizeReleaseNotes(notes: string, version: string): string[] {
         .trim()
     )
     .filter(Boolean);
-  return lines.length > 0 ? lines : [`GitHub 已发布 KanaRoll v${version} 正式版本。`];
+  return lines.length > 0 ? lines : [`GitHub 已发布 Utatan v${version} 正式版本。`];
 }
 
 export const UpdateDialog: React.FC<UpdateDialogProps> = ({

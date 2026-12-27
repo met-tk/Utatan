@@ -1,1 +1,1 @@
-"""KanaRoll backend package."""
+"""Utatan backend package."""

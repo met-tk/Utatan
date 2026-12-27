@@ -43,9 +43,9 @@ async function getSessionToken(): Promise<string> {
       // Fallback to meta tag
     }
   }
-  const meta = document.querySelector('meta[name="kanaroll-token"]');
+  const meta = document.querySelector('meta[name="utatan-token"]');
   const content = meta?.getAttribute("content") ?? "";
-  if (content && content !== "__KANAROLL_SESSION_TOKEN__") {
+  if (content && content !== "__UTATAN_SESSION_TOKEN__") {
     cachedToken = content;
     return content;
   }
@@ -55,7 +55,7 @@ async function getSessionToken(): Promise<string> {
 async function authHeaders(extra?: Record<string, string>): Promise<Record<string, string>> {
   const token = await getSessionToken();
   return {
-    ...(token ? { "X-KanaRoll-Token": token } : {}),
+    ...(token ? { "X-Utatan-Token": token } : {}),
     ...(extra ?? {}),
   };
 }
@@ -177,7 +177,7 @@ export async function exportProjectApi(
     const json = (await res.json()) as { saved: boolean; path: string };
     return { filename: outputPath, savedPath: json.path };
   }
-  const encoded = res.headers.get("X-KanaRoll-Filename");
+  const encoded = res.headers.get("X-Utatan-Filename");
   const filename = encoded ? decodeURIComponent(encoded) : `${project.name}.${targetEngine}`;
   const blob = await res.blob();
   return { blob, filename };
@@ -202,7 +202,7 @@ export async function saveInPlaceApi(
 }
 
 export async function saveKrollApi(project: KanaProject): Promise<Blob> {
-  const res = await fetch("/api/project/save-kroll", {
+  const res = await fetch("/api/project/save-draft", {
     method: "POST",
     headers: await authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(project),

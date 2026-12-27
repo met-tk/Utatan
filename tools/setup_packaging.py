@@ -25,7 +25,7 @@ def ensure_portable_innosetup(root: Path) -> Path:
 
     if not archive_path.is_file() or hashlib.sha256(archive_path.read_bytes()).hexdigest() != INNO_SHA256:
         print(f"Downloading portable Inno Setup from {INNO_URL} ...")
-        req = urllib.request.Request(INNO_URL, headers={"User-Agent": "KanaRoll-Packager/1.0"})
+        req = urllib.request.Request(INNO_URL, headers={"User-Agent": "Utatan-Packager/1.0"})
         with urllib.request.urlopen(req, timeout=180) as resp:
             data = resp.read()
         digest = hashlib.sha256(data).hexdigest()

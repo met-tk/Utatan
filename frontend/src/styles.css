@@ -1912,10 +1912,10 @@ body,
 }
 
 .spinning {
-  animation: kanaroll-spin 900ms linear infinite;
+  animation: utatan-spin 900ms linear infinite;
 }
 
-@keyframes kanaroll-spin {
+@keyframes utatan-spin {
   from {
     transform: rotate(0deg);
   }

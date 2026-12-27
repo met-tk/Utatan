@@ -17,7 +17,7 @@ from app.japanese.aligner import align_lyrics_to_notes
 from app.main import app
 
 client = TestClient(app)
-AUTH_HEADERS = {"X-KanaRoll-Token": SESSION_TOKEN}
+AUTH_HEADERS = {"X-Utatan-Token": SESSION_TOKEN}
 
 
 def test_health_formats_demo_align_export_and_kroll_roundtrip():
@@ -77,15 +77,23 @@ def test_health_formats_demo_align_export_and_kroll_roundtrip():
     assert r_exp.status_code == 200
     assert len(r_exp.content) > 500
 
-    r_kroll = client.post("/api/project/save-kroll", headers=AUTH_HEADERS, json=proj)
-    assert r_kroll.status_code == 200
+    r_draft = client.post("/api/project/save-draft", headers=AUTH_HEADERS, json=proj)
+    assert r_draft.status_code == 200
     r_reimp = client.post(
         "/api/project/import",
         headers=AUTH_HEADERS,
-        files={"file": ("demo.kroll", r_kroll.content, "application/json")},
+        files={"file": ("demo.utatan", r_draft.content, "application/json")},
     )
     assert r_reimp.status_code == 200
     assert r_reimp.json()["name"] == "Demo_Melody"
+
+    # Backward compatibility: legacy .kroll import still loads cleanly
+    r_legacy = client.post(
+        "/api/project/import",
+        headers=AUTH_HEADERS,
+        files={"file": ("demo.kroll", r_draft.content, "application/json")},
+    )
+    assert r_legacy.status_code == 200
 
 
 def test_security_guardrails_auth_origin_host_paths_xml_zip_and_backup(tmp_path: Path):
@@ -93,7 +101,7 @@ def test_security_guardrails_auth_origin_host_paths_xml_zip_and_backup(tmp_path:
 
     # 1. Missing or wrong session token is rejected
     assert client.get("/api/formats").status_code == 403
-    assert client.get("/api/formats", headers={"X-KanaRoll-Token": "bad"}).status_code == 403
+    assert client.get("/api/formats", headers={"X-Utatan-Token": "bad"}).status_code == 403
 
     # 2. Untrusted Origin & DNS Rebinding Host are blocked
     assert (

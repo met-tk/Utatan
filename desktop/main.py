@@ -1,4 +1,4 @@
-"""KanaRoll frameless native desktop launcher powered by pywebview (Windows WebView2) + local FastAPI engine."""
+"""Utatan frameless native desktop launcher powered by pywebview (Windows WebView2) + local FastAPI engine."""
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ def _bind_ephemeral_socket() -> tuple[socket.socket, int]:
 
 
 def _wait_for_verified_server(url: str, expected_instance_id: str, timeout: float = 12.0) -> bool:
-    """Wait until our exact KanaRoll backend instance responds with its matching instance_id."""
+    """Wait until our exact Utatan backend instance responds with its matching instance_id."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -112,7 +112,7 @@ class DesktopBridge:
         if self._window is None:
             return None
         file_types = (
-            "Vocal Projects (*.mid;*.midi;*.vsqx;*.vpr;*.vprx;*.ccs;*.svp;*.tssln;*.ustx;*.ust;*.acep;*.ds;*.musicxml;*.kroll)",
+            "Vocal Projects (*.mid;*.midi;*.vsqx;*.vpr;*.vprx;*.ccs;*.svp;*.tssln;*.ustx;*.ust;*.acep;*.ds;*.musicxml;*.utatan;*.kroll)",
             "All Files (*.*)",
         )
         result = self._window.create_file_dialog(
@@ -169,7 +169,7 @@ class DesktopBridge:
 
 
 def main() -> None:
-    # Support clean CLI self-check smoke test for packaged builds: KanaRoll.exe --self-check
+    # Support clean CLI self-check smoke test for packaged builds: Utatan.exe --self-check
     if "--self-check" in sys.argv:
         out_path: Optional[Path] = None
         if "--self-check-out" in sys.argv:
@@ -197,7 +197,7 @@ def main() -> None:
             if not status.get("ready"):
                 raise RuntimeError(f"Self-check failed: embedded AI singer not ready: {status}")
             singers_count = len(status.get("singers", []))
-            msg = f"KanaRoll {get_version()} self-check OK (morae={len(analyzed.morae)}, singers={singers_count})"
+            msg = f"Utatan {get_version()} self-check OK (morae={len(analyzed.morae)}, singers={singers_count})"
             if out_path is not None:
                 out_path.write_text(msg, encoding="utf-8")
             if sys.stdout is not None:
@@ -241,7 +241,7 @@ def main() -> None:
                             & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
                         )
                         if stat.S_ISDIR(u_info.st_mode) and not stat.S_ISLNK(u_info.st_mode) and not u_reparse:
-                            for leftover in updates_dir.glob("KanaRoll-*-setup-win-x64.exe"):
+                            for leftover in updates_dir.glob("Utatan-*-setup-win-x64.exe"):
                                 l_info = leftover.lstat()
                                 if stat.S_ISREG(l_info.st_mode) and not stat.S_ISLNK(l_info.st_mode):
                                     leftover.unlink(missing_ok=True)
@@ -279,14 +279,14 @@ def main() -> None:
     if not ready:
         server.should_exit = True
         sock.close()
-        raise RuntimeError("KanaRoll local backend failed identity verification during startup")
+        raise RuntimeError("Utatan local backend failed identity verification during startup")
 
     # Only direct clicks on .pywebview-drag-region blank header elements initiate window drag
     webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True
 
     bridge = DesktopBridge()
     window = webview.create_window(
-        title="KanaRoll",
+        title="Utatan",
         url=base_url,
         width=1440,
         height=880,

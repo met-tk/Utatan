@@ -2,12 +2,12 @@ param(
     [Parameter(Mandatory = $true)][int]$WaitPid,
     [Parameter(Mandatory = $true)][string]$StageDir,
     [Parameter(Mandatory = $true)][string]$TargetDir,
-    [string]$ExeName = "KanaRoll.exe"
+    [string]$ExeName = "Utatan.exe"
 )
 
 $ErrorActionPreference = "Stop"
 
-if ($ExeName -ne "KanaRoll.exe") {
+if ($ExeName -ne "Utatan.exe") {
     exit 2
 }
 
@@ -63,13 +63,13 @@ if (-not (Test-NoReparseAncestors $fullStage) -or -not (Test-NoReparseAncestors 
     exit 4
 }
 
-# Verify portable distribution invariants (must contain KanaRoll.exe and must NOT contain installed.json)
-if (-not (Test-Path -LiteralPath (Join-Path $fullTarget "KanaRoll.exe")) -or
+# Verify portable distribution invariants (must contain Utatan.exe and must NOT contain installed.json)
+if (-not (Test-Path -LiteralPath (Join-Path $fullTarget "Utatan.exe")) -or
     (Test-Path -LiteralPath (Join-Path $fullTarget "installed.json"))) {
     exit 5
 }
 
-# Wait up to 25 seconds for KanaRoll to exit and release file locks cleanly
+# Wait up to 25 seconds for Utatan to exit and release file locks cleanly
 for ($i = 0; $i -lt 100; $i++) {
     if (-not (Get-Process -Id $WaitPid -ErrorAction SilentlyContinue)) { break }
     Start-Sleep -Milliseconds 250
@@ -97,7 +97,7 @@ foreach ($item in $items) {
     }
 }
 
-$backupSuffix = ".kanaroll-old-" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
+$backupSuffix = ".utatan-old-" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
 $swapped = New-Object System.Collections.ArrayList
 
 try {
@@ -140,11 +140,11 @@ try {
 Remove-Item -LiteralPath $fullStage -Recurse -Force -ErrorAction SilentlyContinue
 $updatesRoot = Join-Path $fullTarget ".updates"
 if (Test-Path -LiteralPath $updatesRoot) {
-    Get-ChildItem -LiteralPath $updatesRoot -Filter "KanaRoll-*.zip" -File -ErrorAction SilentlyContinue |
+    Get-ChildItem -LiteralPath $updatesRoot -Filter "Utatan-*.zip" -File -ErrorAction SilentlyContinue |
         Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
-# Relaunch updated KanaRoll
+# Relaunch updated Utatan
 $exePath = Join-Path $fullTarget $ExeName
 if (Test-Path -LiteralPath $exePath) {
     Start-Process -FilePath $exePath -WorkingDirectory $fullTarget

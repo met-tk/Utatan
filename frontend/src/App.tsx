@@ -69,7 +69,7 @@ import {
 const GRID_STEPS = [480, 240, 120, 60, 0];
 const MAX_HISTORY = 60;
 const ROMAN = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"];
-const SETTINGS_STORAGE_KEY = "kanaroll_settings_v1";
+const SETTINGS_STORAGE_KEY = "utatan_settings_v1";
 
 function loadPersistedSettings(): StudioSettings {
   try {
@@ -1231,7 +1231,7 @@ export const App: React.FC = () => {
     if (!project) return;
     try {
       const blob = await saveKrollApi(project);
-      triggerDownload(blob, `${project.name || "Untitled"}.kroll`);
+      triggerDownload(blob, `${project.name || "Untitled"}.utatan`);
       triggerFlash("kroll", true);
     } catch {
       triggerFlash("kroll", false);
@@ -1459,7 +1459,7 @@ export const App: React.FC = () => {
       <input
         ref={fileInputRef}
         type="file"
-        accept=".mid,.midi,.vsqx,.vpr,.vprx,.ccs,.svp,.s5p,.tssln,.ustx,.ust,.acep,.ds,.musicxml,.xml,.kroll"
+        accept=".mid,.midi,.vsqx,.vpr,.vprx,.ccs,.svp,.s5p,.tssln,.ustx,.ust,.acep,.ds,.musicxml,.xml,.utatan,.kroll"
         style={{ display: "none" }}
         onChange={(e) => {
           const f = e.target.files?.[0];
@@ -1469,7 +1469,7 @@ export const App: React.FC = () => {
       />
 
       <MicroHeader
-        projectName={project?.name ?? "KanaRoll"}
+        projectName={project?.name ?? "Utatan"}
         rules={
           project?.rules ?? {
             target_engine: "v4",

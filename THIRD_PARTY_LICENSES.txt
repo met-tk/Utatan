@@ -1,7 +1,7 @@
-KanaRoll Third-Party Open-Source License Notices
+Utatan Third-Party Open-Source License Notices
 ================================================
 
-All runtime dependencies bundled with KanaRoll are governed by permissive
+All runtime dependencies bundled with Utatan are governed by permissive
 commercial-friendly licenses (MIT, Apache-2.0, BSD-3-Clause). No GPL, AGPL,
 or LGPL GUI toolkits are linked into the application runtime.
 

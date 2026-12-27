@@ -353,7 +353,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
               </div>
               <div className="settings-hint">
-                VOCALOID / SynthV / CeVIO 声库受 DRM 保护无法直读；点击“一键外发”将当前乐句立即导出并唤起本机正版软件试听，同时刷新 scripts/KanaRoll_Sync.lua 热同步数据。
+                VOCALOID / SynthV / CeVIO 声库受 DRM 保护无法直读；点击“一键外发”将当前乐句立即导出并唤起本机正版软件试听，同时刷新 scripts/Utatan_Sync.lua 热同步数据。
               </div>
             </div>
           </div>
@@ -373,7 +373,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         ? `发现正式新版 v${updateState.update.version}`
                         : updateState?.phase === "up-to-date"
                           ? "当前已是最新版本"
-                          : `更新源：${updateState?.repository ?? "met-tk/KanaRoll"}`}
+                          : `更新源：${updateState?.repository ?? "met-tk/Utatan"}`}
                   </span>
                 </div>
 
@@ -441,7 +441,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
               </div>
               <div className="settings-hint">
-                仓库：{updateState?.repository ?? "met-tk/KanaRoll"}（支持安装版 setup-win-x64.exe 与便携版 portable-win-x64.zip 双通道更新）
+                仓库：{updateState?.repository ?? "met-tk/Utatan"}（支持安装版 setup-win-x64.exe 与便携版 portable-win-x64.zip 双通道更新）
               </div>
             </div>
           </div>

@@ -1,13 +1,13 @@
--- KanaRoll_Sync.lua
+-- Utatan_Sync.lua
 -- Place this script into your Synthesizer V Studio Pro `scripts` directory.
--- It pulls the latest Japanese lyrics & notes exported by KanaRoll's Quick Sync bridge
+-- It pulls the latest Japanese lyrics & notes exported by Utatan's Quick Sync bridge
 -- directly into your active Synthesizer V track without reopening the project.
 
 function getClientInfo()
   return {
-    name = "KanaRoll Live Sync",
-    category = "KanaRoll",
-    author = "KanaRoll Workbench",
+    name = "Utatan Live Sync",
+    category = "Utatan",
+    author = "Utatan Workbench",
     versionNumber = 1,
     minEditorVersion = 65540
   }
@@ -24,10 +24,10 @@ end
 function main()
   local sep = package.config:sub(1, 1)
   local tempDir = os.getenv("TEMP") or os.getenv("TMP") or "/tmp"
-  local syncFile = tempDir .. sep .. "kanaroll_preview" .. sep .. "kanaroll_sync_notes.tsv"
+  local syncFile = tempDir .. sep .. "utatan_preview" .. sep .. "utatan_sync_notes.tsv"
   local content = readAll(syncFile)
   if not content then
-    SV:showMessageBox("KanaRoll", "Sync payload not found. Click external audition in KanaRoll first.")
+    SV:showMessageBox("Utatan", "Sync payload not found. Click external audition in Utatan first.")
     SV:finish()
     return
   end
@@ -37,7 +37,7 @@ function main()
   local groupRef = track and track:getGroupReference(1) or nil
   local group = groupRef and groupRef:getTarget() or nil
   if not group then
-    SV:showMessageBox("KanaRoll", "No active vocal track group found.")
+    SV:showMessageBox("Utatan", "No active vocal track group found.")
     SV:finish()
     return
   end
@@ -64,7 +64,7 @@ function main()
 
   -- Safety guard: never wipe user's active track when sync payload has zero valid notes
   if #rows == 0 then
-    SV:showMessageBox("KanaRoll", "Sync payload contains no valid notes; track left unchanged.")
+    SV:showMessageBox("Utatan", "Sync payload contains no valid notes; track left unchanged.")
     SV:finish()
     return
   end

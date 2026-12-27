@@ -15,7 +15,7 @@ from app.core.security import SESSION_TOKEN, authorize_voicebank_dir, clear_auth
 from app.main import app
 
 client = TestClient(app)
-AUTH_HEADERS = {"X-KanaRoll-Token": SESSION_TOKEN}
+AUTH_HEADERS = {"X-Utatan-Token": SESSION_TOKEN}
 
 
 def _write_sine_wav(path: Path, freq: float = 261.63, dur_sec: float = 0.45, sr: int = 44100) -> None:

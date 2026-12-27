@@ -1,4 +1,4 @@
-"""Core domain models for KanaRoll: structured sections, phrase slots, notes, and vocal rules."""
+"""Core domain models for Utatan: structured sections, phrase slots, notes, and vocal rules."""
 
 from __future__ import annotations
 

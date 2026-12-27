@@ -1,4 +1,4 @@
-"""Generate crisp multi-resolution KanaRoll B-3 Open-Arc Vocaloid icon (PNG + Windows ICO).
+"""Generate crisp multi-resolution Utatan B-3 Open-Arc Vocaloid icon (PNG + Windows ICO).
 
 Uses built-in Windows WPF vector rendering (PresentationCore) + HighQualityBicubic downsampling
 from a 1024px supersampled master to produce razor-sharp transparent multi-frame ICO/PNG assets
@@ -186,7 +186,7 @@ def build_icons(installer_dir: Path) -> tuple[Path, Path]:
     if not ps_exe.is_file():
         raise RuntimeError("Windows PowerShell is required to render WPF vector icons on Windows")
 
-    with tempfile.TemporaryDirectory(prefix="kanaroll_icon_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="utatan_icon_") as tmp:
         tmp_dir = Path(tmp)
         script_path = tmp_dir / "render_b3.ps1"
         script_path.write_text(_WPF_RENDER_PS1, encoding="utf-8")

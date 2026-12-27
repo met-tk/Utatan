@@ -43,7 +43,7 @@ from app.japanese.phonemes import resolve_vocaloid_phoneme, slur_symbol_for_engi
 
 STANDARD_TPB = 480
 
-# Map KanaRoll EngineType -> (libresvip plugin id, file extension, display tag)
+# Map Utatan EngineType -> (libresvip plugin id, file extension, display tag)
 ENGINE_FORMAT_MAP: dict[EngineType, dict[str, str]] = {
     EngineType.V4: {"plugin": "vsqx", "ext": ".vsqx", "tag": "V4"},
     EngineType.V6: {"plugin": "vpr", "ext": ".vpr", "tag": "V6"},
@@ -274,7 +274,7 @@ def import_project_from_bytes(
     content: bytes,
     source_path: Optional[str] = None,
 ) -> KanaProject:
-    """Import any supported project file (.mid, .vsqx, .vpr, .ccs, .svp, .kroll, etc.) into KanaProject."""
+    """Import any supported project file (.mid, .vsqx, .vpr, .ccs, .svp, .utatan, .kroll, etc.) into KanaProject."""
     if len(content) > MAX_UPLOAD_BYTES:
         raise ValueError("Project file exceeds maximum allowed size")
 
@@ -282,10 +282,10 @@ def import_project_from_bytes(
     ext = p.suffix.lower()
     stem = sanitize_filename_stem(p.stem, fallback="Untitled")
 
-    if ext == ".kroll":
+    if ext in (".utatan", ".kroll"):
         data = json.loads(content.decode("utf-8"))
         proj = KanaProject.model_validate(data)
-        # Never trust embedded local filesystem paths from an imported .kroll draft
+        # Never trust embedded local filesystem paths from an imported draft
         proj.source_path = None
         proj.can_in_place_patch = False
         return proj

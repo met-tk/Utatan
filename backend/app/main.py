@@ -1,4 +1,4 @@
-"""FastAPI application entrypoint for KanaRoll with Host/Origin/Session-Token security."""
+"""FastAPI application entrypoint for Utatan with Host/Origin/Session-Token security."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from app.core.runtime_paths import ensure_owned_user_data_dir, get_frontend_dist
 from app.core.security import SESSION_TOKEN
 
 FRONTEND_DIST = get_frontend_dist()
-IS_DEV_MODE = os.environ.get("KANAROLL_DEV", "").strip() in ("1", "true", "yes")
+IS_DEV_MODE = os.environ.get("UTATAN_DEV", "").strip() in ("1", "true", "yes")
 
 
 def _is_allowed_origin(origin: str) -> bool:
@@ -42,13 +42,13 @@ def _is_allowed_origin(origin: str) -> bool:
 async def _lifespan(_app: FastAPI):
     if is_frozen():
         ensure_owned_user_data_dir()
-    if os.environ.get("KANAROLL_SKIP_SINGER_WARMUP", "").strip() != "1":
+    if os.environ.get("UTATAN_SKIP_SINGER_WARMUP", "").strip() != "1":
         embedded_singer.warmup_async()
     yield
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="KanaRoll Workbench API", version=get_version(), lifespan=_lifespan)
+    app = FastAPI(title="Utatan Workbench API", version=get_version(), lifespan=_lifespan)
 
     # Defend against DNS Rebinding attacks targeting 127.0.0.1
     allowed_hosts = ["127.0.0.1", "localhost"]
@@ -65,7 +65,7 @@ def create_app() -> FastAPI:
             allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
             allow_credentials=False,
             allow_methods=["GET", "POST"],
-            allow_headers=["Content-Type", "X-KanaRoll-Token"],
+            allow_headers=["Content-Type", "X-Utatan-Token"],
         )
 
     @app.middleware("http")
@@ -81,7 +81,7 @@ def create_app() -> FastAPI:
             if sec_fetch_site and sec_fetch_site not in ("same-origin", "same-site", "none"):
                 return JSONResponse(status_code=403, content={"detail": "Cross-site request blocked"})
 
-            provided = request.headers.get("x-kanaroll-token", "")
+            provided = request.headers.get("x-utatan-token", "")
             if not provided or not secrets.compare_digest(provided, SESSION_TOKEN):
                 return JSONResponse(status_code=403, content={"detail": "Missing or invalid session token"})
 
@@ -97,7 +97,7 @@ def create_app() -> FastAPI:
         @app.get("/", include_in_schema=False)
         def serve_index() -> HTMLResponse:
             html = (FRONTEND_DIST / "index.html").read_text(encoding="utf-8")
-            html = html.replace("__KANAROLL_SESSION_TOKEN__", SESSION_TOKEN)
+            html = html.replace("__UTATAN_SESSION_TOKEN__", SESSION_TOKEN)
             return HTMLResponse(
                 content=html,
                 headers={"Cache-Control": "no-store, max-age=0"},

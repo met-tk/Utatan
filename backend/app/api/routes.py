@@ -1,4 +1,4 @@
-"""FastAPI routes for KanaRoll workbench with strict file-I/O authorization and sanitization."""
+"""FastAPI routes for Utatan workbench with strict file-I/O authorization and sanitization."""
 
 from __future__ import annotations
 
@@ -58,11 +58,11 @@ from app.japanese.aligner import (
 )
 from app.japanese.analyzer import analyze_japanese_lyrics
 
-logger = logging.getLogger("kanaroll.api")
+logger = logging.getLogger("utatan.api")
 router = APIRouter(prefix="/api")
 
-ALLOWED_OPEN_EXTS = set(EXT_TO_PLUGIN.keys()) | {".kroll"}
-ALLOWED_EXPORT_EXTS = {meta["ext"] for meta in ENGINE_FORMAT_MAP.values()} | {".kroll"}
+ALLOWED_OPEN_EXTS = set(EXT_TO_PLUGIN.keys()) | {".utatan", ".kroll"}
+ALLOWED_EXPORT_EXTS = {meta["ext"] for meta in ENGINE_FORMAT_MAP.values()} | {".utatan", ".kroll"}
 
 # In-memory cache of the currently mounted UTAU / OpenUtau voicebank
 _VOICEBANK_LOCK = threading.Lock()
@@ -183,7 +183,7 @@ async def _read_upload_limited(file: UploadFile, max_bytes: int = MAX_UPLOAD_BYT
 
 @router.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "service": "kanaroll-backend", "instance_id": INSTANCE_ID}
+    return {"status": "ok", "service": "utatan-backend", "instance_id": INSTANCE_ID}
 
 
 @router.get("/formats")
@@ -348,7 +348,7 @@ def export_project(req: ExportRequest) -> Response:
         media_type="application/octet-stream",
         headers={
             "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}",
-            "X-KanaRoll-Filename": encoded_name,
+            "X-Utatan-Filename": encoded_name,
         },
     )
 
@@ -394,15 +394,16 @@ def save_in_place(req: InPlaceSaveRequest) -> dict[str, object]:
     }
 
 
+@router.post("/project/save-draft")
 @router.post("/project/save-kroll")
-def save_kroll(project: KanaProject) -> Response:
-    # Strip machine-local paths from exported portable .kroll drafts
+def save_draft(project: KanaProject) -> Response:
+    # Strip machine-local paths from exported portable .utatan drafts
     portable = project.model_copy(deep=True)
     portable.source_path = None
     portable.can_in_place_patch = False
     payload = portable.model_dump_json(indent=2).encode("utf-8")
     safe_stem = sanitize_filename_stem(project.name, fallback="Untitled")
-    safe_name = quote(f"{safe_stem}.kroll")
+    safe_name = quote(f"{safe_stem}.utatan")
     return Response(
         content=payload,
         media_type="application/json",
@@ -553,9 +554,9 @@ def external_engine_handoff(req: ExternalHandoffRequest) -> dict[str, object]:
     """
     Export active slot or track to a safe temporary preview project file and optionally
     open it with the OS-registered vocal synthesizer (Vocaloid 4/6, CeVIO AI, SynthV).
-    Also writes the Synthesizer V live sync TSV payload for KanaRoll_Sync.lua.
+    Also writes the Synthesizer V live sync TSV payload for Utatan_Sync.lua.
     """
-    preview_dir = Path(tempfile.gettempdir()) / "kanaroll_preview"
+    preview_dir = Path(tempfile.gettempdir()) / "utatan_preview"
     if preview_dir.is_symlink():
         raise HTTPException(status_code=400, detail="Unsafe preview directory symlink")
     preview_dir.mkdir(parents=True, exist_ok=True)
@@ -580,7 +581,7 @@ def external_engine_handoff(req: ExternalHandoffRequest) -> dict[str, object]:
             ]
 
     meta = ENGINE_FORMAT_MAP[req.target_engine]
-    proj_copy.name = f"KanaRoll_Preview_{meta['tag']}"
+    proj_copy.name = f"Utatan_Preview_{meta['tag']}"
     try:
         data, _ = export_project_to_bytes(proj_copy, req.target_engine)
     except ValueError as exc:
@@ -589,12 +590,12 @@ def external_engine_handoff(req: ExternalHandoffRequest) -> dict[str, object]:
         logger.exception("External handoff export failed")
         raise HTTPException(status_code=500, detail="Failed to build preview project") from exc
 
-    out_path = preview_dir / f"kanaroll_preview_{req.target_engine.value}{meta['ext']}"
-    tsv_path = preview_dir / "kanaroll_sync_notes.tsv"
+    out_path = preview_dir / f"utatan_preview_{req.target_engine.value}{meta['ext']}"
+    tsv_path = preview_dir / "utatan_sync_notes.tsv"
     if out_path.is_symlink() or tsv_path.is_symlink():
         raise HTTPException(status_code=400, detail="Unsafe preview target symlink")
 
-    # Also refresh SynthV TSV bridge file for KanaRoll_Sync.lua
+    # Also refresh SynthV TSV bridge file for Utatan_Sync.lua
     tsv_lines = []
     for n in sorted(trk.notes, key=lambda x: (x.start_pos, x.key_number)):
         start_pos = max(0, int(n.start_pos))

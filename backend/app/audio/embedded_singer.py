@@ -22,7 +22,7 @@ from app.japanese.phonemes import (
     trailing_vowel_hiragana,
 )
 
-logger = logging.getLogger("kanaroll.embedded_singer")
+logger = logging.getLogger("utatan.embedded_singer")
 
 VOICEVOX_FRAME_RATE = 93.75  # Standard VOICEVOX singing frame rate (Hz)
 LEAD_IN_FRAMES = 15  # 0.16s silent lead-in required by VOICEVOX singing score
@@ -119,7 +119,7 @@ def _is_katakana_char(ch: str) -> bool:
 
 def normalize_singing_mora(raw_lyric: str, is_slur: bool, last_hiragana: str) -> tuple[str, str]:
     """
-    Convert any KanaRoll note lyric (hiragana, katakana, romaji, slur, custom text)
+    Convert any Utatan note lyric (hiragana, katakana, romaji, slur, custom text)
     into a single katakana mora guaranteed accepted by VOICEVOX Core Score().
     Returns (katakana_mora, updated_last_hiragana).
     """
@@ -336,7 +336,7 @@ class EmbeddedVoicevoxEngine:
             if self._loaded or self._warmup_started:
                 return
             self._warmup_started = True
-        t = threading.Thread(target=self.ensure_loaded, name="kanaroll-voicevox-warmup", daemon=True)
+        t = threading.Thread(target=self.ensure_loaded, name="utatan-voicevox-warmup", daemon=True)
         t.start()
 
     def get_status(self, block_if_unloaded: bool = True) -> dict[str, Any]:
@@ -368,7 +368,7 @@ class EmbeddedVoicevoxEngine:
         singer_id: Optional[int] = None,
         ticks_per_beat: int = 480,
     ) -> bytes:
-        """Synthesize KanaRoll notes directly into a 24kHz PCM16 WAV via in-process VOICEVOX Core."""
+        """Synthesize Utatan notes directly into a 24kHz PCM16 WAV via in-process VOICEVOX Core."""
         if not self.ensure_loaded():
             raise RuntimeError(self._load_error or "Embedded AI singing engine is not available")
 

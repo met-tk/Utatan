@@ -31,7 +31,7 @@ CCS_TICK_RATIO = 2               # CeVIO uses 960 ticks per beat vs standard 480
 def atomic_write_bytes(target: Path, data: bytes) -> None:
     """Atomically write bytes to target via same-directory temp file + fsync + os.replace."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".kanaroll_tmp_")
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".utatan_tmp_")
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as f:

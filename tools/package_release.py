@@ -1,10 +1,10 @@
-"""End-to-end commercial release packager for KanaRoll (Windows x64).
+"""End-to-end commercial release packager for Utatan (Windows x64).
 
 Produces inside ./dist/:
-- KanaRoll-<ver>-setup-win-x64.exe     (per-user Inno Setup installer with verified clean uninstaller)
-- KanaRoll-<ver>-portable-win-x64.zip  (self-contained portable archive)
-- KanaRoll-<ver>-SHA256SUMS.txt        (official SHA-256 manifest)
-- KanaRoll-updates.json                (GitHub Releases compatible update metadata manifest)
+- Utatan-<ver>-setup-win-x64.exe     (per-user Inno Setup installer with verified clean uninstaller)
+- Utatan-<ver>-portable-win-x64.zip  (self-contained portable archive)
+- Utatan-<ver>-SHA256SUMS.txt        (official SHA-256 manifest)
+- Utatan-updates.json                (GitHub Releases compatible update metadata manifest)
 """
 
 from __future__ import annotations
@@ -63,12 +63,12 @@ def _write_version_info(path: Path, version: str) -> None:
       StringTable(
         '080404B0',
         [
-          StringStruct('CompanyName', 'KanaRoll'),
-          StringStruct('FileDescription', 'KanaRoll 日语虚拟歌姬跨引擎填词工作台'),
+          StringStruct('CompanyName', 'Utatan'),
+          StringStruct('FileDescription', 'Utatan 日语虚拟歌姬跨引擎填词工作台'),
           StringStruct('FileVersion', '{version}.0'),
-          StringStruct('InternalName', 'KanaRoll'),
-          StringStruct('OriginalFilename', 'KanaRoll.exe'),
-          StringStruct('ProductName', 'KanaRoll'),
+          StringStruct('InternalName', 'Utatan'),
+          StringStruct('OriginalFilename', 'Utatan.exe'),
+          StringStruct('ProductName', 'Utatan'),
           StringStruct('ProductVersion', '{version}.0')
         ]
       )
@@ -114,7 +114,7 @@ def _run_pyinstaller(version: str) -> Path:
         "--windowed",
         "--disable-windowed-traceback",
         "--name",
-        "KanaRoll",
+        "Utatan",
         "--distpath",
         str(pyi_dist),
         "--workpath",
@@ -176,7 +176,7 @@ def _run_pyinstaller(version: str) -> Path:
         "--add-data",
         f"{ROOT / 'THIRD_PARTY_LICENSES.txt'}{sep}.",
         "--add-data",
-        f"{ROOT / 'scripts' / 'KanaRoll_Sync.lua'}{sep}scripts",
+        f"{ROOT / 'scripts' / 'Utatan_Sync.lua'}{sep}scripts",
         str(ROOT / "desktop" / "main.py"),
     ]
     print("Running PyInstaller ...")
@@ -184,9 +184,9 @@ def _run_pyinstaller(version: str) -> Path:
     pyi_env["PYINSTALLER_CONFIG_DIR"] = str(ROOT / ".cache" / "pyinstaller")
     subprocess.run(cmd, cwd=str(ROOT), env=pyi_env, check=True)
 
-    app_dir = pyi_dist / "KanaRoll"
-    if not (app_dir / "KanaRoll.exe").is_file():
-        raise RuntimeError("PyInstaller output missing KanaRoll.exe")
+    app_dir = pyi_dist / "Utatan"
+    if not (app_dir / "Utatan.exe").is_file():
+        raise RuntimeError("PyInstaller output missing Utatan.exe")
 
     # Stage root-level files required by portable updater & runtime discovery
     shutil.copy2(ROOT / "VERSION", app_dir / "VERSION")
@@ -195,7 +195,7 @@ def _run_pyinstaller(version: str) -> Path:
 
     scripts_dest = app_dir / "scripts"
     scripts_dest.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(ROOT / "scripts" / "KanaRoll_Sync.lua", scripts_dest / "KanaRoll_Sync.lua")
+    shutil.copy2(ROOT / "scripts" / "Utatan_Sync.lua", scripts_dest / "Utatan_Sync.lua")
 
     vv_src = ROOT / "backend" / "runtime" / "voicevox"
     if not (vv_src / "models" / "s0.vvm").is_file():
@@ -210,7 +210,7 @@ def _run_pyinstaller(version: str) -> Path:
     smoke_out = build_root / "self_check.txt"
     smoke_out.unlink(missing_ok=True)
     smoke = subprocess.run(
-        [str(app_dir / "KanaRoll.exe"), "--self-check", "--self-check-out", str(smoke_out)],
+        [str(app_dir / "Utatan.exe"), "--self-check", "--self-check-out", str(smoke_out)],
         cwd=str(app_dir),
         capture_output=True,
         text=True,
@@ -228,7 +228,7 @@ def _run_pyinstaller(version: str) -> Path:
 
 
 def _build_portable_zip(app_dir: Path, dist_dir: Path, version: str) -> Path:
-    zip_name = f"KanaRoll-{version}-portable-win-x64.zip"
+    zip_name = f"Utatan-{version}-portable-win-x64.zip"
     zip_path = dist_dir / zip_name
     if zip_path.exists():
         zip_path.unlink()
@@ -242,7 +242,7 @@ def _build_portable_zip(app_dir: Path, dist_dir: Path, version: str) -> Path:
             rel = file_path.relative_to(app_dir)
             if rel.parts[0].lower() in excluded_top:
                 continue
-            arcname = "KanaRoll/" + rel.as_posix()
+            arcname = "Utatan/" + rel.as_posix()
             zf.write(file_path, arcname=arcname)
 
     entries = validate_portable_zip(zip_path, version)
@@ -255,7 +255,7 @@ def _build_installer(app_dir: Path, dist_dir: Path, version: str) -> Path:
     if not iscc.is_file():
         raise RuntimeError(f"Portable Inno Setup compiler missing at {iscc}. Run tools/setup_packaging.py first.")
 
-    iss_file = ROOT / "installer" / "kanaroll.iss"
+    iss_file = ROOT / "installer" / "utatan.iss"
     info_file = ROOT / "installer" / "information.txt"
     _ensure_utf8_bom(iss_file)
     _ensure_utf8_bom(info_file)
@@ -271,7 +271,7 @@ def _build_installer(app_dir: Path, dist_dir: Path, version: str) -> Path:
     ]
     subprocess.run(cmd, cwd=str(ROOT), check=True)
 
-    setup_path = dist_dir / f"KanaRoll-{version}-setup-win-x64.exe"
+    setup_path = dist_dir / f"Utatan-{version}-setup-win-x64.exe"
     if not setup_path.is_file():
         raise RuntimeError(f"Expected installer not created: {setup_path}")
 
@@ -284,7 +284,7 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
     setup_sha = _sha256_file(setup_path)
     zip_sha = _sha256_file(zip_path)
 
-    sums_path = dist_dir / f"KanaRoll-{version}-SHA256SUMS.txt"
+    sums_path = dist_dir / f"Utatan-{version}-SHA256SUMS.txt"
     sums_text = f"{zip_sha}  {zip_path.name}\n{setup_sha}  {setup_path.name}\n"
     sums_path.write_text(sums_text, encoding="ascii")
 
@@ -292,7 +292,7 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
     dl_base = f"https://github.com/{REPOSITORY}/releases/download/{tag}"
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     notes = (
-        f"KanaRoll {version} 正式发行版\n\n"
+        f"Utatan {version} 正式发行版\n\n"
         "- 支持 Cubase MIDI、Vocaloid 4/6、CeVIO AI、Synthesizer V、VoiSona、OpenUtau、ACE Studio、DiffSinger 跨引擎导入与无损导出\n"
         "- 内置离线 VOICEVOX AI 歌唱试听引擎与外部 UTAU 声库兼容\n"
         "- 支持真实钢琴键盘排布、点击音符/琴键直接演唱发音、中键画布平移与扩展双轴缩放\n"
@@ -300,7 +300,7 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
     )
     manifest = {
         "tag_name": tag,
-        "name": f"KanaRoll {version}",
+        "name": f"Utatan {version}",
         "draft": False,
         "prerelease": False,
         "published_at": now_iso,
@@ -331,7 +331,7 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
         ],
     }
     updates_payload = [manifest]
-    updates_path = dist_dir / "KanaRoll-updates.json"
+    updates_path = dist_dir / "Utatan-updates.json"
     updates_path.write_text(json.dumps(updates_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     # Cross-verify manifest against updater.select_release for both distribution channels
@@ -345,13 +345,13 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build KanaRoll Windows release packages.")
+    parser = argparse.ArgumentParser(description="Build Utatan Windows release packages.")
     parser.add_argument("--rebuild-frontend", action="store_true", help="Force rebuilding frontend/dist.")
     args = parser.parse_args()
 
     version = (ROOT / "VERSION").read_text(encoding="ascii").strip()
     version_key(version)
-    print(f"=== Packaging KanaRoll {version} ===")
+    print(f"=== Packaging Utatan {version} ===")
 
     # 1. Ensure icons exist
     if not (ROOT / "installer" / "icon.ico").is_file() or not (ROOT / "installer" / "icon.png").is_file():
@@ -371,7 +371,7 @@ def main() -> None:
     zip_path = _build_portable_zip(app_dir, dist_dir, version)
     setup_path = _build_installer(app_dir, dist_dir, version)
     _write_manifests(dist_dir, version, setup_path, zip_path)
-    print(f"=== KanaRoll {version} packaging complete ===")
+    print(f"=== Utatan {version} packaging complete ===")
 
 
 if __name__ == "__main__":

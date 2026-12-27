@@ -8,9 +8,9 @@ import stat
 import sys
 from pathlib import Path
 
-APP_ID = "io.github.met-tk.KanaRoll"
-APP_NAME = "KanaRoll"
-OWNED_MARKER = ".kanaroll-owned"
+APP_ID = "io.github.met-tk.Utatan"
+APP_NAME = "Utatan"
+OWNED_MARKER = ".utatan-owned"
 
 
 def is_frozen() -> bool:
@@ -18,7 +18,7 @@ def is_frozen() -> bool:
 
 
 def get_app_root() -> Path:
-    """Return directory containing KanaRoll.exe (frozen) or repository root (development)."""
+    """Return directory containing Utatan.exe (frozen) or repository root (development)."""
     if is_frozen():
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parents[3]
@@ -101,7 +101,7 @@ def _is_reparse_or_symlink(path: Path) -> bool:
 
 
 def ensure_owned_user_data_dir() -> Path | None:
-    """Create %LOCALAPPDATA%\\KanaRoll with ownership marker for clean verified uninstallation."""
+    """Create %LOCALAPPDATA%\\Utatan with ownership marker for clean verified uninstallation."""
     _, data_dir = get_install_paths()
     if data_dir is None:
         return None

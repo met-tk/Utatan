@@ -1,0 +1,452 @@
+import React, { useRef, useState } from "react";
+import { isDesktopShell } from "../api";
+import {
+  SECTION_COLORS,
+  THEME_PALETTES,
+  type AuditionMode,
+  type BuiltinSingerStatus,
+  type LoadedVoicebankInfo,
+  type StudioSettings,
+  type ThemePresetId,
+  type UpdateState,
+} from "../types";
+import {
+  IconAudioTrack,
+  IconExternalLaunch,
+  IconFolder,
+  IconRefresh,
+  IconTrash,
+  IconVoiceWave,
+  IconWinClose,
+} from "./Icons";
+import { isUpdateBusy, modeLabel } from "./UpdateDialog";
+
+interface SettingsModalProps {
+  settings: StudioSettings;
+  builtinStatus: BuiltinSingerStatus | null;
+  updateState: UpdateState | null;
+  loadedUtau: LoadedVoicebankInfo | null;
+  backingName: string | null;
+  onChange: (next: StudioSettings) => void;
+  onPickUtauFolder: () => void;
+  onLoadBackingFile: (file: File) => void;
+  onClearBacking: () => void;
+  onExternalHandoff: () => void;
+  onCheckUpdates: () => void;
+  onOpenUpdateDialog: () => void;
+  onOpenReleasePage: () => void;
+  onClose: () => void;
+}
+
+const AUDITION_OPTIONS: Array<{ id: AuditionMode; label: string }> = [
+  { id: "ai", label: "内置 AI 歌姬" },
+  { id: "hybrid", label: "人声+电钢" },
+  { id: "vocal", label: "日语共振峰" },
+  { id: "piano", label: "纯净电钢" },
+  { id: "utau", label: "UTAU 声库" },
+];
+
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  settings,
+  builtinStatus,
+  updateState,
+  loadedUtau,
+  backingName,
+  onChange,
+  onPickUtauFolder,
+  onLoadBackingFile,
+  onClearBacking,
+  onExternalHandoff,
+  onCheckUpdates,
+  onOpenUpdateDialog,
+  onOpenReleasePage,
+  onClose,
+}) => {
+  const [tab, setTab] = useState<"appearance" | "audio" | "update">("appearance");
+  const audioFileRef = useRef<HTMLInputElement | null>(null);
+  const desktop = isDesktopShell();
+  const selectedAiSinger =
+    builtinStatus?.singers.find((s) => s.id === settings.aiSingerId) ??
+    builtinStatus?.singers[0] ??
+    null;
+  const checking = updateState?.phase === "checking";
+  const updating = isUpdateBusy(updateState?.phase);
+
+  return (
+    <div className="modal-backdrop" onMouseDown={onClose}>
+      <div className="settings-modal" onMouseDown={(e) => e.stopPropagation()}>
+        <div className="settings-header">
+          <div className="settings-tabs">
+            <button
+              className={`settings-tab ${tab === "appearance" ? "active" : ""}`}
+              onClick={() => setTab("appearance")}
+            >
+              外观与配色
+            </button>
+            <button
+              className={`settings-tab ${tab === "audio" ? "active" : ""}`}
+              onClick={() => setTab("audio")}
+            >
+              声库与试听
+            </button>
+            <button
+              className={`settings-tab ${tab === "update" ? "active" : ""}`}
+              onClick={() => setTab("update")}
+            >
+              应用更新
+            </button>
+          </div>
+          <button
+            className="icon-btn"
+            aria-label="Close Settings"
+            data-tip="关闭设置"
+            onClick={onClose}
+          >
+            <IconWinClose size={14} />
+          </button>
+        </div>
+
+        {tab === "appearance" ? (
+          <div className="settings-body">
+            <div className="settings-section">
+              <div className="settings-label">整体配色主题（暗黑 / 亮色）</div>
+              <div className="theme-grid">
+                {(Object.keys(THEME_PALETTES) as ThemePresetId[]).map((tid) => {
+                  const pal = THEME_PALETTES[tid];
+                  const active = settings.theme === tid;
+                  return (
+                    <button
+                      key={tid}
+                      className={`theme-card ${active ? "active" : ""}`}
+                      onClick={() => onChange({ ...settings, theme: tid })}
+                    >
+                      <div className="theme-swatches">
+                        {pal.previewSwatches.map((hex, i) => (
+                          <span key={i} className="theme-swatch" style={{ background: hex }} />
+                        ))}
+                      </div>
+                      <span className="theme-card-name">{pal.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="settings-section">
+              <div className="settings-row-head">
+                <span className="settings-label">主题强调色</span>
+                <div className="rule-seg" style={{ flex: "0 0 auto", width: 170 }}>
+                  <button
+                    className={`rule-seg-btn ${settings.accentMode === "engine" ? "active" : ""}`}
+                    onClick={() => onChange({ ...settings, accentMode: "engine" })}
+                  >
+                    跟随歌姬
+                  </button>
+                  <button
+                    className={`rule-seg-btn ${settings.accentMode === "custom" ? "active" : ""}`}
+                    onClick={() => onChange({ ...settings, accentMode: "custom" })}
+                  >
+                    固定主色
+                  </button>
+                </div>
+              </div>
+              {settings.accentMode === "custom" && (
+                <div className="accent-swatches">
+                  {SECTION_COLORS.map((hex) => (
+                    <button
+                      key={hex}
+                      className={`accent-dot-btn ${settings.customAccent === hex ? "active" : ""}`}
+                      style={{ "--swatch": hex } as React.CSSProperties}
+                      onClick={() => onChange({ ...settings, customAccent: hex })}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="settings-section">
+              <div className="slider-row">
+                <span className="settings-label">卷帘网格明度</span>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={1.8}
+                  step={0.1}
+                  value={settings.gridOpacity}
+                  onChange={(e) => onChange({ ...settings, gridOpacity: Number(e.target.value) })}
+                />
+                <span className="slider-val">{Math.round(settings.gridOpacity * 100)}%</span>
+              </div>
+
+              <div className="slider-row">
+                <span className="settings-label">聚光灯非聚焦亮度</span>
+                <input
+                  type="range"
+                  min={0.18}
+                  max={0.78}
+                  step={0.04}
+                  value={settings.spotlightDim}
+                  onChange={(e) => onChange({ ...settings, spotlightDim: Number(e.target.value) })}
+                />
+                <span className="slider-val">{Math.round(settings.spotlightDim * 100)}%</span>
+              </div>
+
+              <div className="slider-row">
+                <span className="settings-label">音符圆角弧度</span>
+                <input
+                  type="range"
+                  min={2}
+                  max={8}
+                  step={0.5}
+                  value={settings.noteRadius}
+                  onChange={(e) => onChange({ ...settings, noteRadius: Number(e.target.value) })}
+                />
+                <span className="slider-val">{settings.noteRadius}px</span>
+              </div>
+
+              <div className="settings-row-head" style={{ marginTop: 4 }}>
+                <span className="settings-label">工具栏悬浮微提示</span>
+                <button
+                  className={`toggle-pill ${settings.showTooltips ? "on" : ""}`}
+                  onClick={() => onChange({ ...settings, showTooltips: !settings.showTooltips })}
+                >
+                  <span className="toggle-knob" />
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : tab === "audio" ? (
+          <div className="settings-body">
+            <div className="settings-section">
+              <div className="settings-label">当前试听声源</div>
+              <div className="audition-mode-grid">
+                {AUDITION_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    className={`mode-chip ${settings.auditionMode === opt.id ? "active" : ""}`}
+                    onClick={() => onChange({ ...settings, auditionMode: opt.id })}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="settings-section">
+              <div className="settings-row-head">
+                <span className="settings-label">内置 AI 日语歌声引擎（离线免外接）</span>
+                <span className={`builtin-badge ${builtinStatus?.ready ? "ready" : ""}`}>
+                  {builtinStatus?.ready
+                    ? `已就绪 · ${builtinStatus.singers.length} 音色`
+                    : builtinStatus?.error
+                      ? "未检测到模型"
+                      : "模型加载中"}
+                </span>
+              </div>
+
+              {builtinStatus?.ready && builtinStatus.singers.length > 0 ? (
+                <>
+                  <select
+                    className="settings-select"
+                    aria-label="Builtin AI Singer"
+                    value={settings.aiSingerId}
+                    onChange={(e) =>
+                      onChange({
+                        ...settings,
+                        auditionMode: "ai",
+                        aiSingerId: Number(e.target.value),
+                      })
+                    }
+                  >
+                    {builtinStatus.singers.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="settings-hint">
+                    已集成 VOICEVOX Core 与 s0.vvm 离线歌唱模型，无需安装外部软件；公开发布所生成音频请按条款署名：{selectedAiSinger?.credit ?? "VOICEVOX"}。
+                  </div>
+                </>
+              ) : (
+                <div className="settings-hint">
+                  {builtinStatus?.error
+                    ? `内置模型不可用（${builtinStatus.error}），试听将自动回退至内置共振峰人声。`
+                    : "正在后台预热离线 ONNX 歌声模型，稍候即可使用真实 AI 日语歌姬试听。"}
+                </div>
+              )}
+            </div>
+
+            <div className="settings-section">
+              <div className="settings-row-head">
+                <span className="settings-label">UTAU / OpenUtau 第三方声库（oto.ini）</span>
+                <button
+                  className="action-pill"
+                  disabled={!desktop}
+                  onClick={onPickUtauFolder}
+                  data-tip={desktop ? "选择本地 UTAU 日语声库目录" : "请在桌面客户端中使用本地声库目录选择"}
+                >
+                  <IconFolder size={13} />
+                  <span>导入声库目录</span>
+                </button>
+              </div>
+              <div className="settings-status-line">
+                <IconVoiceWave size={13} />
+                <span>
+                  {loadedUtau
+                    ? `已加载：${loadedUtau.name}（${loadedUtau.entry_count} 条音素采样）`
+                    : "支持任意日语 CV / VCV 开源声库（如重音テト、波音リツ等）"}
+                </span>
+              </div>
+            </div>
+
+            <div className="settings-section">
+              <div className="settings-row-head">
+                <span className="settings-label">伴奏 / 参考干声音轨同步</span>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    ref={audioFileRef}
+                    type="file"
+                    accept=".wav,.mp3,.ogg,.flac,.m4a"
+                    style={{ display: "none" }}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) onLoadBackingFile(f);
+                      e.target.value = "";
+                    }}
+                  />
+                  <button className="action-pill" onClick={() => audioFileRef.current?.click()}>
+                    <IconAudioTrack size={13} />
+                    <span>载入音频</span>
+                  </button>
+                  {backingName && (
+                    <button className="icon-btn" onClick={onClearBacking} data-tip="移除伴奏轨">
+                      <IconTrash size={13} />
+                    </button>
+                  )}
+                </div>
+              </div>
+              {backingName && (
+                <div className="slider-row">
+                  <span className="settings-hint" style={{ maxWidth: 160, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {backingName}
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={settings.backingVolume}
+                    onChange={(e) => onChange({ ...settings, backingVolume: Number(e.target.value) })}
+                  />
+                  <span className="slider-val">{Math.round(settings.backingVolume * 100)}%</span>
+                </div>
+              )}
+            </div>
+
+            <div className="settings-section">
+              <div className="settings-row-head">
+                <span className="settings-label">本机正版 V4 / V6 / CeVIO / SynthV 声库试听</span>
+                <button className="action-pill accent" onClick={onExternalHandoff}>
+                  <IconExternalLaunch size={13} />
+                  <span>一键外发试听</span>
+                </button>
+              </div>
+              <div className="settings-hint">
+                VOCALOID / SynthV / CeVIO 声库受 DRM 保护无法直读；点击“一键外发”将当前乐句立即导出并唤起本机正版软件试听，同时刷新 scripts/KanaRoll_Sync.lua 热同步数据。
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="settings-body">
+            <div className="settings-section">
+              <div className="settings-row-head">
+                <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                  <span className="settings-label">
+                    当前版本 v{updateState?.current_version ?? "1.0.0"}
+                    {updateState ? ` · ${modeLabel(updateState.mode)}` : ""}
+                  </span>
+                  <span className="settings-hint">
+                    {checking
+                      ? "正在向 GitHub Releases 检查更新..."
+                      : updateState?.update
+                        ? `发现正式新版 v${updateState.update.version}`
+                        : updateState?.phase === "up-to-date"
+                          ? "当前已是最新版本"
+                          : `更新源：${updateState?.repository ?? "met-tk/KanaRoll"}`}
+                  </span>
+                </div>
+
+                <div style={{ display: "flex", gap: 6 }}>
+                  {updateState?.update && (
+                    <button className="action-pill accent" onClick={onOpenUpdateDialog}>
+                      查看新版
+                    </button>
+                  )}
+                  <button
+                    className="action-pill"
+                    disabled={checking || updating}
+                    onClick={onCheckUpdates}
+                  >
+                    <IconRefresh size={13} className={checking ? "spinning" : ""} />
+                    <span>检查更新</span>
+                  </button>
+                </div>
+              </div>
+              {updateState?.error && (
+                <div className="settings-hint warn">{updateState.error}</div>
+              )}
+            </div>
+
+            <div className="settings-section">
+              <div className="settings-row-head">
+                <span className="settings-label">自动检查更新</span>
+                <button
+                  className={`toggle-pill ${settings.autoCheckUpdates ? "on" : ""}`}
+                  onClick={() =>
+                    onChange({ ...settings, autoCheckUpdates: !settings.autoCheckUpdates })
+                  }
+                >
+                  <span className="toggle-knob" />
+                </button>
+              </div>
+              <div className="settings-hint">
+                启动时及运行期间每 6 小时静默检查一次 GitHub Releases 正式版本。
+              </div>
+            </div>
+
+            <div className="settings-section">
+              <div className="settings-row-head">
+                <span className="settings-label">直连受阻时启用多源镜像交叉校验</span>
+                <button
+                  className={`toggle-pill ${settings.useUpdateMirrors ? "on" : ""}`}
+                  onClick={() =>
+                    onChange({ ...settings, useUpdateMirrors: !settings.useUpdateMirrors })
+                  }
+                >
+                  <span className="toggle-knob" />
+                </button>
+              </div>
+              <div className="settings-hint">
+                默认仅直连 GitHub 官方源；开启后直连失败时才回退至镜像池，强制要求至少 2 个独立域名交叉一致且仅放行公网地址，并严格校验 SHA-256 与安装包版本签名。
+              </div>
+            </div>
+
+            <div className="settings-section">
+              <div className="settings-row-head">
+                <span className="settings-label">GitHub 发布页与校验清单</span>
+                <button className="action-pill" onClick={onOpenReleasePage}>
+                  <IconExternalLaunch size={13} />
+                  <span>打开 Releases</span>
+                </button>
+              </div>
+              <div className="settings-hint">
+                仓库：{updateState?.repository ?? "met-tk/KanaRoll"}（支持安装版 setup-win-x64.exe 与便携版 portable-win-x64.zip 双通道更新）
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

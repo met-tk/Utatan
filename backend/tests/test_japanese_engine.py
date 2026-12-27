@@ -1,0 +1,177 @@
+"""Tests for Japanese morphological vocal analyzer, mora splitting, phoneme mapping, and alignment."""
+
+from app.core.models import (
+    ChoonStrategy,
+    EngineType,
+    KanaOutputMode,
+    NoteItem,
+    ParticleRules,
+    SokuonStrategy,
+    VocalRulesConfig,
+)
+from app.japanese.aligner import (
+    align_lyrics_to_notes,
+    align_slots_to_notes,
+    auto_detect_structure,
+    format_clipboard_text,
+)
+from app.japanese.analyzer import analyze_japanese_lyrics, split_hiragana_to_morae
+from app.japanese.phonemes import resolve_vocaloid_phoneme, trailing_vowel_hiragana
+
+
+def _make_notes(count: int, step: int = 480, length: int = 480, gap_at: dict[int, int] | None = None) -> list[NoteItem]:
+    notes: list[NoteItem] = []
+    pos = 480
+    for i in range(count):
+        if gap_at and i in gap_at:
+            pos += gap_at[i]
+        notes.append(
+            NoteItem(
+                id=f"n_{i}",
+                start_pos=pos,
+                length=length,
+                original_length=length,
+                key_number=60 + (i % 7),
+            )
+        )
+        pos += step
+    return notes
+
+
+def test_mora_splitting_combines_yoon_and_modern_kana():
+    assert split_hiragana_to_morae("きょうふぁんたじー") == ["きょ", "う", "ふぁ", "ん", "た", "じ", "ー"]
+    assert split_hiragana_to_morae("てぃーたいむずっと") == ["てぃ", "ー", "た", "い", "む", "ず", "っ", "と"]
+    assert split_hiragana_to_morae("ゔぁいおりん") == ["ゔぁ", "い", "お", "り", "ん"]
+
+
+def test_particle_rules_and_ateji_ruby():
+    rules = VocalRulesConfig(
+        target_engine=EngineType.V4,
+        particles=ParticleRules(ha_to_wa=True, he_to_e=True, wo_to_o=True),
+    )
+    res = analyze_japanese_lyrics("今日は空へ運命(さだめ)を行く", rules)
+    mora_kanas = [m.kana for m in res.morae if m.kind != "newline"]
+    # 今日(きょう) は(わ) 空(そら) へ(え) 運命(さだめ) を(お) 行く(いく)
+    assert mora_kanas == ["きょ", "う", "わ", "そ", "ら", "え", "さ", "だ", "め", "お", "い", "く"]
+    # Check multi-reading candidates exist on 今日 and 行く
+    kyou_tokens = [t for t in res.tokens if t.surface == "今日"]
+    assert kyou_tokens and "きょう" in kyou_tokens[0].candidates
+    iku_tokens = [t for t in res.tokens if t.surface == "行く"]
+    assert iku_tokens and "ゆく" in iku_tokens[0].candidates
+
+
+def test_reading_override_and_kana_modes():
+    rules = VocalRulesConfig(target_engine=EngineType.V4, kana_mode=KanaOutputMode.ROMAJI)
+    first = analyze_japanese_lyrics("明日行く", rules)
+    asu_tok = next(t for t in first.tokens if t.surface == "明日")
+    iku_tok = next(t for t in first.tokens if t.surface == "行く")
+
+    overridden = analyze_japanese_lyrics(
+        "明日行く",
+        rules,
+        reading_overrides={asu_tok.id: "あす", iku_tok.id: "ゆく"},
+    )
+    displays = [m.display for m in overridden.morae]
+    assert displays == ["a", "su", "yu", "ku"]
+
+
+def test_sokuon_strategies_for_v4_and_cevio():
+    notes = _make_notes(6)
+
+    # V4 shorten_prev: っ trims previous note tail without consuming a note
+    v4_rules = VocalRulesConfig(
+        target_engine=EngineType.V4,
+        sokuon_strategy=SokuonStrategy.SHORTEN_PREV,
+        shorten_sokuon_ticks=80,
+    )
+    rep_v4 = align_lyrics_to_notes(notes, "ずっとまって", v4_rules)
+    assert [n.lyric for n in rep_v4.notes[:4]] == ["ず", "と", "ま", "て"]
+    assert rep_v4.notes[0].length == 400
+    assert rep_v4.notes[0].is_sokuon_trimmed is True
+    assert rep_v4.notes[2].length == 400
+
+    # CeVIO native: っ occupies its own note
+    cevio_rules = VocalRulesConfig(
+        target_engine=EngineType.CEVIO,
+        sokuon_strategy=SokuonStrategy.NATIVE,
+    )
+    rep_cevio = align_lyrics_to_notes(notes, "ずっとまって", cevio_rules)
+    assert [n.lyric for n in rep_cevio.notes] == ["ず", "っ", "と", "ま", "っ", "て"]
+
+
+def test_choon_expand_vowel_and_slur_span_reflow():
+    notes = _make_notes(7)
+    # Expand ー into trailing vowel
+    rules_expand = VocalRulesConfig(
+        target_engine=EngineType.V4,
+        choon_strategy=ChoonStrategy.EXPAND_VOWEL,
+    )
+    rep = align_lyrics_to_notes(notes, "らーりーるー", rules_expand)
+    assert [n.lyric for n in rep.notes[:6]] == ["ら", "あ", "り", "い", "る", "う"]
+    assert trailing_vowel_hiragana("きゃ") == "あ"
+    assert trailing_vowel_hiragana("しゅ") == "う"
+
+    # Dragged slur_spans on first mora extends across 2 extra notes and shifts subsequent lyrics
+    rules_cevio = VocalRulesConfig(target_engine=EngineType.CEVIO)
+    base_analysis = analyze_japanese_lyrics("そら", rules_cevio)
+    first_mora_id = base_analysis.morae[0].id
+    rep_slur = align_lyrics_to_notes(notes, "そら", rules_cevio, slur_spans={first_mora_id: 2})
+    assert [n.lyric for n in rep_slur.notes[:4]] == ["そ", "ー", "ー", "ら"]
+    assert rep_slur.notes[1].is_slur is True
+    assert rep_slur.notes[2].is_slur is True
+    assert format_clipboard_text(rep_slur.notes, EngineType.CEVIO) == "そ ー ー ら"
+    assert format_clipboard_text(rep_slur.notes, EngineType.V4) == "そ - - ら"
+
+
+def test_newline_rest_alignment():
+    # Phrase 1: 4 notes, then a 480-tick rest before note index 4
+    notes = _make_notes(8, step=480, length=480, gap_at={4: 480})
+    rules = VocalRulesConfig(
+        target_engine=EngineType.V4,
+        newline_align_rest=True,
+        rest_threshold_ticks=240,
+    )
+    # Line 1 has only 2 morae, line 2 should jump straight to note index 4
+    rep = align_lyrics_to_notes(notes, "そら\nうみかぜ", rules)
+    assert rep.notes[0].lyric == "そ"
+    assert rep.notes[1].lyric == "ら"
+    assert rep.notes[2].lyric == ""
+    assert rep.notes[3].lyric == ""
+    assert [n.lyric for n in rep.notes[4:8]] == ["う", "み", "か", "ぜ"]
+
+
+def test_vocaloid_xsampa_phoneme_resolution():
+    assert resolve_vocaloid_phoneme("あ") == "a"
+    assert resolve_vocaloid_phoneme("う") == "M"
+    assert resolve_vocaloid_phoneme("きゃ") == "k' a"
+    assert resolve_vocaloid_phoneme("ふぁ") == "p\\ a"
+    assert resolve_vocaloid_phoneme("ん") == "N\\"
+    assert resolve_vocaloid_phoneme("っ") == "cl"
+    assert resolve_vocaloid_phoneme("-") == "-"
+
+
+def test_structured_sections_slots_isolation_and_custom_inline_override():
+    # 2 phrases in Section I (480 gap), then 1440 gap -> Section II with 1 phrase
+    notes = _make_notes(9, step=480, length=480, gap_at={3: 480, 6: 1440})
+    sections, slots = auto_detect_structure(notes, phrase_gap_ticks=360, section_gap_ticks=1200, preserve_lyrics=False)
+    assert len(sections) == 2
+    assert len(slots) == 3
+
+    # Slot 0 has 3 notes, intentionally overflow with 5 morae -> must NEVER bleed into Slot 1 or 2!
+    slots[0].lyric_text = "あいうえお"
+    slots[1].lyric_text = ""  # Pre-allocated blank slot stays empty!
+    slots[2].lyric_text = "さしす"
+
+    # Manually inline-override note[7] inside slot 2
+    notes[7].custom_lyric = "にゃ"
+    notes[7].custom_phoneme = "J a"
+
+    rep = align_slots_to_notes(notes, sections, slots, VocalRulesConfig(target_engine=EngineType.V4))
+    assert len(rep.slot_reports[slots[0].id].overflow_morae) == 2
+    assert [n.lyric for n in rep.notes[0:3]] == ["あ", "い", "う"]
+    assert [n.lyric for n in rep.notes[3:6]] == ["", "", ""]  # Zero bleed!
+    assert rep.notes[6].lyric == "さ"
+    assert rep.notes[7].lyric == "にゃ"  # Inline custom override preserved!
+    assert rep.notes[7].phoneme == "J a"
+    assert rep.notes[8].lyric == "し"
+

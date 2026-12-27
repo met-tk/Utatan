@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kanaroll-backend"
+version = "0.1.0"
+description = "KanaRoll multi-engine virtual singer Japanese lyric & melody workbench backend"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "python-multipart>=0.0.12",
+    "libresvip>=2.9.0",
+    "sudachipy>=0.6.8",
+    "sudachidict-core>=20240716",
+    "lxml>=5.3.0",
+    "mido>=1.3.2",
+    "pywebview>=5.3.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "httpx>=0.27.0",
+]
+
+[tool.setuptools]
+packages = ["app"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

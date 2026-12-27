@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <!-- Front hair clip negative-space moat -->
+    <rect id="kr-clip-front-moat" x="260" y="180" width="144" height="144" rx="20" transform="rotate(-36 332 252)" />
+    <!-- Crown & iconic Miku bangs -->
+    <path id="kr-crown-bangs" d="M 368,236 C 424,186 520,174 606,204 C 676,228 724,296 724,384 C 724,414 714,442 702,462 C 706,422 706,374 690,330 C 694,378 678,426 636,456 C 652,410 652,356 636,308 C 624,358 600,398 568,424 C 584,382 590,336 582,298 C 562,348 548,408 544,462 C 542,494 550,518 558,536 C 534,514 516,482 508,442 C 504,492 514,544 532,598 C 494,568 476,522 472,466 C 454,484 426,530 400,564 C 392,532 372,508 352,466 C 322,404 316,328 346,268 Z" />
+    <!-- Left sweeping twin-tail crescent -->
+    <path id="kr-twintail-left" d="M 362,250 C 312,218 248,246 212,312 C 154,418 124,548 152,654 C 182,764 286,826 398,858 C 450,872 478,898 478,934 C 522,884 526,808 478,746 C 428,680 342,646 286,568 C 242,504 246,410 296,334 C 318,300 344,284 366,274 Z" />
+    <!-- Sculptural negative-space ribbon cutout inside twin-tail -->
+    <path id="kr-twintail-cutout" d="M 276,304 C 216,392 182,520 216,624 C 250,726 346,774 446,818 C 374,764 290,708 256,616 C 222,526 242,412 292,322 Z" />
+    <!-- Headband negative-space moat -->
+    <path id="kr-headband-moat" d="M 606,188 C 546,158 472,188 440,258 C 424,292 416,334 412,378 L 488,386 C 494,340 504,302 522,274 C 544,238 576,222 614,222 Z" />
+    <!-- Boom microphone path -->
+    <path id="kr-mic-line" d="M 476,494 C 508,532 548,554 592,566" />
+
+    <!-- Mask for back hair clip (separated cleanly from front clip and crown) -->
+    <mask id="kr-clip-back-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect x="0" y="0" width="1024" height="1024" fill="#ffffff" />
+      <rect x="388" y="170" width="42" height="42" rx="5" transform="rotate(-36 409 191)" fill="#000000" />
+      <use href="#kr-clip-front-moat" fill="#000000" />
+      <use href="#kr-crown-bangs" fill="#000000" />
+    </mask>
+
+    <!-- Mask for front hollow diamond hair clip -->
+    <mask id="kr-clip-front-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect x="0" y="0" width="1024" height="1024" fill="#ffffff" />
+      <rect x="300" y="220" width="64" height="64" rx="6" transform="rotate(-36 332 252)" fill="#000000" />
+    </mask>
+
+    <!-- Mask for hair (twin-tail ribbon cutout + headband/earcup/front-clip breathing moats) -->
+    <mask id="kr-hair-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect x="0" y="0" width="1024" height="1024" fill="#ffffff" />
+      <use href="#kr-twintail-cutout" fill="#000000" />
+      <use href="#kr-headband-moat" fill="#000000" />
+      <circle cx="438" cy="446" r="92" fill="#000000" />
+      <use href="#kr-clip-front-moat" fill="#000000" />
+    </mask>
+
+    <!-- Mask for face silhouette (carved cleanly behind bangs, earcup, and mic channel) -->
+    <mask id="kr-face-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect x="0" y="0" width="1024" height="1024" fill="#ffffff" />
+      <use href="#kr-crown-bangs" fill="#000000" />
+      <use href="#kr-twintail-left" fill="#000000" />
+      <circle cx="438" cy="446" r="92" fill="#000000" />
+      <use href="#kr-mic-line" stroke="#000000" stroke-width="30" stroke-linecap="round" fill="none" />
+      <rect x="574" y="546" width="54" height="38" rx="18" transform="rotate(15 601 565)" fill="#000000" />
+    </mask>
+
+    <!-- Mask for earcup magenta ring -->
+    <mask id="kr-ear-ring-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect x="0" y="0" width="1024" height="1024" fill="#ffffff" />
+      <circle cx="438" cy="446" r="37" fill="#000000" />
+    </mask>
+  </defs>
+
+  <!-- Architectural open C-arcs with smooth rounded caps -->
+  <path d="M 480,74 A 438,438 0 0 1 924,412" stroke="#39C5BB" stroke-width="24" stroke-linecap="round" />
+  <path d="M 548,948 A 438,438 0 0 1 132,292" stroke="#39C5BB" stroke-width="24" stroke-linecap="round" />
+
+  <!-- Centered virtual diva silhouette & Vocaloid piano-roll notes -->
+  <g transform="translate(512 512) scale(0.9) translate(-500 -534)">
+    <!-- Back square hair clip -->
+    <rect x="368" y="150" width="82" height="82" rx="11" transform="rotate(-36 409 191)" fill="#E12885" mask="url(#kr-clip-back-mask)" />
+
+    <!-- Face profile silhouette -->
+    <path d="M 636,318 C 658,366 664,412 660,444 C 668,464 686,484 694,494 C 696,498 692,504 684,508 C 674,513 672,516 674,524 C 676,530 668,534 668,538 C 672,544 670,552 660,558 C 656,574 648,596 628,604 C 606,612 580,602 560,602 C 540,602 528,626 526,658 C 524,686 534,710 554,728 C 514,722 480,694 468,650 C 456,606 460,554 474,496 L 488,434 L 544,334 Z" fill="#2C3B57" mask="url(#kr-face-mask)" />
+
+    <!-- Pure flat Miku teal hair & twin-tails -->
+    <g fill="#39C5BB" mask="url(#kr-hair-mask)">
+      <use href="#kr-crown-bangs" />
+      <use href="#kr-twintail-left" />
+    </g>
+    <path d="M 718,292 C 796,336 854,394 850,466 C 848,504 828,538 798,562 C 810,518 814,474 798,428 C 782,384 748,350 716,326 Z" fill="#39C5BB" />
+
+    <!-- Front iconic Miku hollow diamond hair clip -->
+    <rect x="276" y="196" width="112" height="112" rx="14" transform="rotate(-36 332 252)" fill="#E12885" mask="url(#kr-clip-front-mask)" />
+
+    <!-- Studio headphones -->
+    <path d="M 594,198 C 544,174 484,198 454,264 C 440,294 432,334 428,370 L 474,376 C 480,334 490,296 508,266 C 530,228 564,212 598,214 Z" fill="#2C3B57" />
+    <circle cx="438" cy="446" r="76" fill="#2C3B57" />
+    <circle cx="438" cy="446" r="53" fill="#E12885" mask="url(#kr-ear-ring-mask)" />
+    <circle cx="438" cy="446" r="27" fill="#6CE5DC" />
+
+    <!-- Boom microphone -->
+    <use href="#kr-mic-line" stroke="#39C5BB" stroke-width="13" stroke-linecap="round" />
+    <rect x="582" y="554" width="38" height="22" rx="11" transform="rotate(15 601 565)" fill="#E12885" />
+
+    <!-- Ascending Vocaloid piano-roll MIDI note bars & vocal pitch curve -->
+    <rect x="566" y="756" width="84" height="36" rx="14" fill="#39C5BB" />
+    <rect x="638" y="686" width="100" height="36" rx="14" fill="#6CE5DC" />
+    <rect x="722" y="616" width="90" height="36" rx="14" fill="#39C5BB" />
+    <path d="M 584,774 C 638,774 636,704 688,704 C 736,704 734,634 794,634" stroke="#E12885" stroke-width="15" stroke-linecap="round" />
+  </g>
+</svg>

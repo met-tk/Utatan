@@ -1,0 +1,587 @@
+"""Alignment engine: phrase-slot auto-detection, per-slot Japanese lyric alignment, and clipboard export."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Optional
+
+from app.core.models import (
+    AlignmentReport,
+    ChoonStrategy,
+    EngineType,
+    KanaOutputMode,
+    MoraUnit,
+    NoteItem,
+    PhraseSlot,
+    SectionItem,
+    SlotAlignmentDetail,
+    SokuonStrategy,
+    StructuredAlignmentReport,
+    VocalRulesConfig,
+)
+from app.japanese.analyzer import analyze_japanese_lyrics
+from app.japanese.phonemes import (
+    hiragana_to_katakana,
+    kana_to_romaji,
+    resolve_engine_phoneme,
+    slur_symbol_for_engine,
+    trailing_vowel_hiragana,
+)
+
+SECTION_PALETTE = [
+    "#2DD4BF",  # Teal
+    "#38BDF8",  # Ice Blue
+    "#A78BFA",  # Violet
+    "#F59E0B",  # Amber
+    "#FB7185",  # Rose
+    "#34D399",  # Emerald
+]
+
+ROMAN_LABELS = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"]
+
+
+def _roman(idx: int) -> str:
+    return ROMAN_LABELS[idx] if idx < len(ROMAN_LABELS) else f"S{idx + 1}"
+
+
+def _format_lyric(kana: str, mode: KanaOutputMode, engine: EngineType) -> str:
+    if kana in ("-", "ー", "br", ""):
+        return kana
+    if mode == KanaOutputMode.KATAKANA:
+        return hiragana_to_katakana(kana)
+    if mode == KanaOutputMode.ROMAJI:
+        return kana_to_romaji(kana)
+    return kana
+
+
+def auto_detect_structure(
+    notes: list[NoteItem],
+    phrase_gap_ticks: int = 360,
+    section_gap_ticks: int = 1200,
+    max_phrases_per_section: int = 4,
+    preserve_lyrics: bool = True,
+) -> tuple[list[SectionItem], list[PhraseSlot]]:
+    """
+    Automatically segment a melody MIDI into structured Sections (I, II, III...)
+    and PhraseSlots (01, 02, 03...) based on musical rest boundaries.
+    """
+    if not notes:
+        sec_id = f"sec_{uuid.uuid4().hex[:8]}"
+        slot_id = f"slot_{uuid.uuid4().hex[:8]}"
+        return (
+            [SectionItem(id=sec_id, index=0, label="I", color=SECTION_PALETTE[0], start_tick=0, end_tick=1920)],
+            [PhraseSlot(id=slot_id, section_id=sec_id, index=0, start_tick=0, end_tick=1920, lyric_text="")],
+        )
+
+    sorted_notes = sorted(notes, key=lambda n: (n.start_pos, n.key_number))
+
+    # 1. Group consecutive notes into phrases whenever a rest >= phrase_gap_ticks occurs
+    phrase_groups: list[list[NoteItem]] = [[sorted_notes[0]]]
+    gap_before_phrase: list[int] = [0]
+
+    for i in range(1, len(sorted_notes)):
+        prev = sorted_notes[i - 1]
+        curr = sorted_notes[i]
+        gap = curr.start_pos - (prev.start_pos + prev.length)
+        if gap >= phrase_gap_ticks:
+            phrase_groups.append([curr])
+            gap_before_phrase.append(gap)
+        else:
+            phrase_groups[-1].append(curr)
+
+    # 2. Group phrases into musical sections by large rest gaps or phrase-count cadence
+    section_groups: list[list[list[NoteItem]]] = [[phrase_groups[0]]]
+    for p_idx in range(1, len(phrase_groups)):
+        gap = gap_before_phrase[p_idx]
+        if gap >= section_gap_ticks or len(section_groups[-1]) >= max_phrases_per_section:
+            section_groups.append([phrase_groups[p_idx]])
+        else:
+            section_groups[-1].append(phrase_groups[p_idx])
+
+    sections: list[SectionItem] = []
+    slots: list[PhraseSlot] = []
+    global_slot_idx = 0
+
+    for s_idx, sec_phrases in enumerate(section_groups):
+        sec_id = f"sec_{uuid.uuid4().hex[:8]}"
+        sec_start = sec_phrases[0][0].start_pos
+        sec_end = max(n.start_pos + n.length for grp in sec_phrases for n in grp)
+        sections.append(
+            SectionItem(
+                id=sec_id,
+                index=s_idx,
+                label=_roman(s_idx),
+                color=SECTION_PALETTE[s_idx % len(SECTION_PALETTE)],
+                start_tick=sec_start,
+                end_tick=sec_end,
+            )
+        )
+        for grp in sec_phrases:
+            slot_start = grp[0].start_pos
+            slot_end = max(n.start_pos + n.length for n in grp)
+            lyric_guess = ""
+            if preserve_lyrics:
+                pieces = [
+                    (n.custom_lyric or n.lyric)
+                    for n in grp
+                    if (n.custom_lyric or n.lyric) and not n.is_skipped
+                ]
+                lyric_guess = "".join(pieces)
+            slots.append(
+                PhraseSlot(
+                    id=f"slot_{uuid.uuid4().hex[:8]}",
+                    section_id=sec_id,
+                    index=global_slot_idx,
+                    start_tick=slot_start,
+                    end_tick=slot_end,
+                    lyric_text=lyric_guess,
+                )
+            )
+            global_slot_idx += 1
+
+    return sections, slots
+
+
+def align_lyrics_to_notes(
+    notes: list[NoteItem],
+    raw_lyric_text: str,
+    rules: VocalRulesConfig,
+    anchor_note_index: int = 0,
+    slur_spans: Optional[dict[str, int]] = None,
+    reading_overrides: Optional[dict[str, str]] = None,
+    id_prefix: str = "",
+) -> AlignmentReport:
+    """
+    Flow analyzed Japanese morae onto sorted melody notes.
+    Honors locked notes and user inline custom_lyric / custom_phoneme overrides.
+    """
+    spans = slur_spans or {}
+    analysis = analyze_japanese_lyrics(raw_lyric_text, rules, reading_overrides=reading_overrides)
+
+    # Optionally namespace token/mora IDs per slot so IDs are globally unique across all slots
+    if id_prefix:
+        for t in analysis.tokens:
+            t.id = f"{id_prefix}_{t.id}"
+            t.mora_ids = [f"{id_prefix}_{mid}" for mid in t.mora_ids]
+        for m in analysis.morae:
+            m.id = f"{id_prefix}_{m.id}"
+            if m.token_id:
+                m.token_id = f"{id_prefix}_{m.token_id}"
+
+    sorted_notes = sorted(
+        [n.model_copy(deep=True) for n in notes],
+        key=lambda x: (x.start_pos, x.key_number),
+    )
+
+    for n in sorted_notes:
+        if n.original_length is None:
+            n.original_length = n.length
+        elif n.is_sokuon_trimmed:
+            n.length = n.original_length
+            n.is_sokuon_trimmed = False
+
+    engine = rules.target_engine
+    slur_sym = slur_symbol_for_engine(engine)
+
+    # Helper to apply inline custom overrides cleanly
+    def apply_custom_if_present(n: NoteItem, prev_kana: Optional[str]) -> bool:
+        if n.custom_lyric is not None:
+            n.lyric = n.custom_lyric
+            n.is_slur = n.custom_lyric in ("-", "ー")
+            n.phoneme = (
+                n.custom_phoneme
+                if n.custom_phoneme is not None
+                else resolve_engine_phoneme(
+                    engine=engine,
+                    lyric=n.custom_lyric,
+                    prev_lyric=prev_kana,
+                    auto_fill=rules.auto_fill_phonemes,
+                )
+            )
+            return True
+        return False
+
+    anchor = max(0, min(anchor_note_index, len(sorted_notes)))
+    if not raw_lyric_text.strip():
+        # Clear non-locked / non-custom notes cleanly when slot text is emptied
+        prev_k: Optional[str] = None
+        assigned = 0
+        for idx in range(anchor, len(sorted_notes)):
+            n = sorted_notes[idx]
+            if apply_custom_if_present(n, prev_k):
+                assigned += 1
+                prev_k = n.lyric
+                continue
+            if not n.locked:
+                n.lyric = ""
+                n.phoneme = None
+                n.is_slur = False
+                n.is_skipped = False
+                n.token_id = None
+                n.mora_id = None
+                n.surface = None
+                n.reading_candidates = []
+            elif n.lyric:
+                assigned += 1
+                prev_k = n.lyric
+        return AlignmentReport(
+            notes=sorted_notes,
+            tokens=analysis.tokens,
+            morae=analysis.morae,
+            assigned_count=assigned,
+            overflow_morae=[],
+            unfilled_note_ids=[n.id for n in sorted_notes if not n.lyric],
+            mora_to_note_ids={},
+        )
+
+    for idx in range(anchor, len(sorted_notes)):
+        n = sorted_notes[idx]
+        if not n.locked and n.custom_lyric is None:
+            n.lyric = ""
+            n.phoneme = None
+            n.is_slur = False
+            n.is_skipped = False
+            n.token_id = None
+            n.mora_id = None
+            n.surface = None
+            n.reading_candidates = []
+
+    note_cursor = anchor
+    last_assigned_idx: Optional[int] = None
+    last_sung_kana: Optional[str] = None
+    overflow: list[MoraUnit] = []
+    mora_to_note_ids: dict[str, list[str]] = {}
+    assigned_count = 0
+
+    def advance_to_next_editable(start_idx: int) -> int:
+        idx = start_idx
+        while idx < len(sorted_notes) and (
+            sorted_notes[idx].locked or sorted_notes[idx].custom_lyric is not None
+        ):
+            apply_custom_if_present(sorted_notes[idx], last_sung_kana)
+            idx += 1
+        return idx
+
+    def find_next_phrase_start(curr_idx: int) -> int:
+        if last_assigned_idx is None or curr_idx >= len(sorted_notes):
+            return curr_idx
+        prev_end = sorted_notes[last_assigned_idx].start_pos + sorted_notes[last_assigned_idx].length
+        if sorted_notes[curr_idx].start_pos - prev_end >= rules.rest_threshold_ticks:
+            return curr_idx
+        scan = curr_idx
+        while scan < len(sorted_notes):
+            prev_n = sorted_notes[scan - 1] if scan > 0 else None
+            if prev_n is not None:
+                gap = sorted_notes[scan].start_pos - (prev_n.start_pos + prev_n.length)
+                if gap >= rules.rest_threshold_ticks:
+                    return scan
+            scan += 1
+        return curr_idx
+
+    for mora in analysis.morae:
+        if mora.kind == "newline":
+            if rules.newline_align_rest and last_assigned_idx is not None:
+                note_cursor = find_next_phrase_start(note_cursor)
+            continue
+
+        if mora.kind == "sokuon":
+            if rules.sokuon_strategy == SokuonStrategy.DROP:
+                continue
+            if rules.sokuon_strategy == SokuonStrategy.SHORTEN_PREV:
+                if last_assigned_idx is not None:
+                    prev_note = sorted_notes[last_assigned_idx]
+                    trim = min(rules.shorten_sokuon_ticks, max(0, prev_note.length - 60))
+                    if trim > 0:
+                        prev_note.length -= trim
+                        prev_note.is_sokuon_trimmed = True
+                    mora_to_note_ids[mora.id] = [prev_note.id]
+                continue
+
+        note_cursor = advance_to_next_editable(note_cursor)
+        if note_cursor >= len(sorted_notes):
+            overflow.append(mora)
+            continue
+
+        target_note = sorted_notes[note_cursor]
+
+        if mora.kind == "skip":
+            target_note.is_skipped = True
+            target_note.lyric = ""
+            target_note.phoneme = None
+            target_note.mora_id = mora.id
+            target_note.token_id = mora.token_id
+            mora_to_note_ids[mora.id] = [target_note.id]
+            note_cursor += 1
+            continue
+
+        is_slur_note = False
+        explicit_phoneme: Optional[str] = None
+        if mora.kind == "slur":
+            resolved_kana = slur_sym
+            is_slur_note = True
+        elif mora.kind == "choon":
+            if rules.choon_strategy == ChoonStrategy.SLUR:
+                resolved_kana = slur_sym
+                is_slur_note = True
+            elif rules.choon_strategy == ChoonStrategy.EXPAND_VOWEL:
+                resolved_kana = trailing_vowel_hiragana(last_sung_kana or "あ")
+            else:
+                resolved_kana = "ー"
+        elif mora.kind == "sokuon":
+            resolved_kana = "っ"
+            if rules.sokuon_strategy == SokuonStrategy.PHONEME_CL:
+                explicit_phoneme = "cl"
+        elif mora.kind == "breath":
+            resolved_kana = "br"
+        else:
+            resolved_kana = mora.kana
+
+        display_lyric = (
+            resolved_kana
+            if is_slur_note or resolved_kana in ("っ", "ー", "-", "br")
+            else _format_lyric(resolved_kana, rules.kana_mode, engine)
+        )
+
+        target_note.lyric = display_lyric
+        target_note.is_slur = is_slur_note
+        target_note.phoneme = (
+            target_note.custom_phoneme
+            if target_note.custom_phoneme is not None
+            else (
+                explicit_phoneme
+                if explicit_phoneme is not None
+                else resolve_engine_phoneme(
+                    engine=engine,
+                    lyric=resolved_kana,
+                    prev_lyric=last_sung_kana,
+                    auto_fill=rules.auto_fill_phonemes,
+                )
+            )
+        )
+        target_note.token_id = mora.token_id
+        target_note.mora_id = mora.id
+        target_note.surface = mora.surface
+        target_note.reading_candidates = mora.reading_candidates
+
+        assigned_note_ids = [target_note.id]
+        last_assigned_idx = note_cursor
+        if not is_slur_note and resolved_kana not in ("っ", "br"):
+            last_sung_kana = resolved_kana
+        assigned_count += 1
+        note_cursor += 1
+
+        # Match slur_spans either by full namespaced mora.id or unprefixed base id
+        base_mora_id = mora.id[len(id_prefix) + 1 :] if id_prefix and mora.id.startswith(id_prefix + "_") else mora.id
+        extra_slurs = max(0, spans.get(mora.id, spans.get(base_mora_id, 0)))
+        for _ in range(extra_slurs):
+            note_cursor = advance_to_next_editable(note_cursor)
+            if note_cursor >= len(sorted_notes):
+                break
+            slur_note = sorted_notes[note_cursor]
+            slur_note.lyric = slur_sym
+            slur_note.is_slur = True
+            slur_note.phoneme = (
+                slur_note.custom_phoneme
+                if slur_note.custom_phoneme is not None
+                else resolve_engine_phoneme(
+                    engine=engine,
+                    lyric=slur_sym,
+                    prev_lyric=last_sung_kana,
+                    auto_fill=rules.auto_fill_phonemes,
+                )
+            )
+            slur_note.token_id = mora.token_id
+            slur_note.mora_id = mora.id
+            slur_note.surface = mora.surface
+            assigned_note_ids.append(slur_note.id)
+            last_assigned_idx = note_cursor
+            assigned_count += 1
+            note_cursor += 1
+
+        mora_to_note_ids[mora.id] = assigned_note_ids
+
+    # Ensure any remaining trailing custom notes keep their explicit lyric & phoneme
+    for idx in range(note_cursor, len(sorted_notes)):
+        if apply_custom_if_present(sorted_notes[idx], last_sung_kana):
+            assigned_count += 1
+
+    unfilled = [n.id for n in sorted_notes[anchor:] if not n.lyric and not n.is_skipped]
+    return AlignmentReport(
+        notes=sorted_notes,
+        tokens=analysis.tokens,
+        morae=analysis.morae,
+        assigned_count=assigned_count,
+        overflow_morae=overflow,
+        unfilled_note_ids=unfilled,
+        mora_to_note_ids=mora_to_note_ids,
+    )
+
+
+def align_slots_to_notes(
+    notes: list[NoteItem],
+    sections: list[SectionItem],
+    slots: list[PhraseSlot],
+    rules: VocalRulesConfig,
+) -> StructuredAlignmentReport:
+    """
+    Align each PhraseSlot independently onto the notes inside its [start_tick, end_tick] span.
+    Guarantees zero lyric bleed across phrase boundaries while preserving custom inline edits.
+    """
+    sorted_notes = sorted(
+        [n.model_copy(deep=True) for n in notes],
+        key=lambda x: (x.start_pos, x.key_number),
+    )
+    sorted_sections = sorted(
+        [s.model_copy(deep=True) for s in sections],
+        key=lambda s: (s.start_tick, s.index),
+    )
+    for idx, sec in enumerate(sorted_sections):
+        sec.index = idx
+
+    sorted_slots = sorted(
+        [sl.model_copy(deep=True) for sl in slots],
+        key=lambda sl: (sl.start_tick, sl.index),
+    )
+    for idx, sl in enumerate(sorted_slots):
+        sl.index = idx
+        # Re-associate each slot cleanly to its containing section if present
+        matched_sec = None
+        for sec in sorted_sections:
+            if sec.start_tick <= sl.start_tick <= sec.end_tick:
+                matched_sec = sec.id
+                break
+        if matched_sec is not None:
+            sl.section_id = matched_sec
+        elif sorted_sections and not sl.section_id:
+            # Attach to nearest preceding section
+            nearest = sorted_sections[0]
+            for sec in sorted_sections:
+                if sec.start_tick <= sl.start_tick:
+                    nearest = sec
+            sl.section_id = nearest.id
+
+    # Partition notes uniquely into slots by note start_pos (note belongs to first matching slot)
+    slot_note_buckets: dict[str, list[NoteItem]] = {sl.id: [] for sl in sorted_slots}
+    orphan_notes: list[NoteItem] = []
+
+    for n in sorted_notes:
+        assigned_slot: Optional[str] = None
+        for sl in sorted_slots:
+            if sl.start_tick <= n.start_pos < sl.end_tick or (
+                sl.start_tick == sl.end_tick and n.start_pos == sl.start_tick
+            ):
+                assigned_slot = sl.id
+                break
+        # Include notes sitting cleanly on the exact end boundary if inside last note start
+        if assigned_slot is None:
+            for sl in sorted_slots:
+                if sl.start_tick <= n.start_pos <= sl.end_tick:
+                    assigned_slot = sl.id
+                    break
+        n.slot_id = assigned_slot
+        if assigned_slot is not None:
+            slot_note_buckets[assigned_slot].append(n)
+        else:
+            # Clear unassigned orphan notes unless manually locked/customized
+            if n.custom_lyric is not None:
+                n.lyric = n.custom_lyric
+                n.phoneme = (
+                    n.custom_phoneme
+                    if n.custom_phoneme is not None
+                    else resolve_engine_phoneme(rules.target_engine, n.custom_lyric, auto_fill=rules.auto_fill_phonemes)
+                )
+            elif not n.locked:
+                n.lyric = ""
+                n.phoneme = None
+                n.is_slur = False
+                n.token_id = None
+                n.mora_id = None
+            orphan_notes.append(n)
+
+    merged_notes: list[NoteItem] = list(orphan_notes)
+    slot_reports: dict[str, SlotAlignmentDetail] = {}
+    total_assigned = sum(1 for n in orphan_notes if n.lyric)
+    total_overflow = 0
+
+    for sl in sorted_slots:
+        bucket = slot_note_buckets[sl.id]
+        # Translate reading_overrides keys if stored with slot prefix
+        local_overrides: dict[str, str] = {}
+        prefix = f"{sl.id}_"
+        for k, v in sl.reading_overrides.items():
+            local_overrides[k[len(prefix) :] if k.startswith(prefix) else k] = v
+
+        rep = align_lyrics_to_notes(
+            notes=bucket,
+            raw_lyric_text=sl.lyric_text,
+            rules=rules,
+            anchor_note_index=0,
+            slur_spans=sl.slur_spans,
+            reading_overrides=local_overrides,
+            id_prefix=sl.id,
+        )
+        for aligned_note in rep.notes:
+            aligned_note.slot_id = sl.id
+            merged_notes.append(aligned_note)
+
+        # Compute normalized note rhythm weights (0.25 .. 2.0) for slot beat-dot visualization
+        if rep.notes:
+            avg_len = sum(n.length for n in rep.notes) / len(rep.notes)
+            weights = [round(max(0.45, min(2.4, n.length / max(60.0, avg_len))), 2) for n in rep.notes]
+        else:
+            weights = []
+
+        slot_reports[sl.id] = SlotAlignmentDetail(
+            slot_id=sl.id,
+            note_ids=[n.id for n in rep.notes],
+            note_count=len(rep.notes),
+            assigned_count=rep.assigned_count,
+            tokens=rep.tokens,
+            morae=rep.morae,
+            overflow_morae=rep.overflow_morae,
+            unfilled_note_ids=rep.unfilled_note_ids,
+            mora_to_note_ids=rep.mora_to_note_ids,
+            rhythm_weights=weights,
+        )
+        total_assigned += rep.assigned_count
+        total_overflow += len(rep.overflow_morae)
+
+    merged_notes.sort(key=lambda x: (x.start_pos, x.key_number))
+    return StructuredAlignmentReport(
+        notes=merged_notes,
+        sections=sorted_sections,
+        slots=sorted_slots,
+        slot_reports=slot_reports,
+        total_notes=len(merged_notes),
+        total_assigned=total_assigned,
+        total_overflow=total_overflow,
+    )
+
+
+def distribute_bulk_lyrics_to_slots(
+    slots: list[PhraseSlot],
+    bulk_text: str,
+) -> list[PhraseSlot]:
+    """
+    Fill pre-allocated phrase slots sequentially from multi-line lyrics (1 non-empty line -> 1 slot).
+    """
+    lines = [line.strip() for line in bulk_text.splitlines() if line.strip()]
+    updated = [sl.model_copy(deep=True) for sl in sorted(slots, key=lambda s: (s.start_tick, s.index))]
+    for idx, sl in enumerate(updated):
+        if idx < len(lines):
+            sl.lyric_text = lines[idx]
+    return updated
+
+
+def format_clipboard_text(notes: list[NoteItem], engine: EngineType, separator: str = " ") -> str:
+    """Format aligned note lyrics for one-click batch pasting into target vocal editors."""
+    slur_sym = slur_symbol_for_engine(engine)
+    items: list[str] = []
+    for n in sorted(notes, key=lambda x: (x.start_pos, x.key_number)):
+        if n.is_skipped or not n.lyric:
+            continue
+        if n.is_slur:
+            items.append(slur_sym)
+        else:
+            items.append(n.lyric)
+    return separator.join(items)

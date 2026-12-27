@@ -1,0 +1,546 @@
+export type EngineType =
+  | "v4"
+  | "v6"
+  | "cevio"
+  | "synthv"
+  | "voisona"
+  | "openutau"
+  | "utau"
+  | "ace"
+  | "diffsinger"
+  | "midi"
+  | "musicxml";
+
+export type SokuonStrategy = "native" | "shorten_prev" | "phoneme_cl" | "drop";
+export type ChoonStrategy = "slur" | "expand_vowel" | "keep";
+export type KanaOutputMode = "hiragana" | "katakana" | "romaji";
+export type EditTool = "select" | "split" | "merge" | "draw" | "slot_slice";
+
+export interface ParticleRules {
+  ha_to_wa: boolean;
+  he_to_e: boolean;
+  wo_to_o: boolean;
+}
+
+export interface VocalRulesConfig {
+  target_engine: EngineType;
+  kana_mode: KanaOutputMode;
+  particles: ParticleRules;
+  sokuon_strategy: SokuonStrategy;
+  choon_strategy: ChoonStrategy;
+  newline_align_rest: boolean;
+  rest_threshold_ticks: number;
+  auto_fill_phonemes: boolean;
+  shorten_sokuon_ticks: number;
+}
+
+export interface TempoPoint {
+  position: number;
+  bpm: number;
+}
+
+export interface TimeSignaturePoint {
+  bar_index: number;
+  numerator: number;
+  denominator: number;
+}
+
+export interface SectionItem {
+  id: string;
+  index: number;
+  label: string;
+  color: string;
+  start_tick: number;
+  end_tick: number;
+}
+
+export interface PhraseSlot {
+  id: string;
+  section_id: string | null;
+  index: number;
+  start_tick: number;
+  end_tick: number;
+  lyric_text: string;
+  slur_spans: Record<string, number>;
+  reading_overrides: Record<string, string>;
+}
+
+export interface NoteItem {
+  id: string;
+  start_pos: number;
+  length: number;
+  key_number: number;
+  velocity: number;
+  lyric: string;
+  phoneme: string | null;
+  custom_lyric: string | null;
+  custom_phoneme: string | null;
+  is_slur: boolean;
+  is_sokuon_trimmed: boolean;
+  is_skipped: boolean;
+  locked: boolean;
+  slot_id: string | null;
+  token_id: string | null;
+  mora_id: string | null;
+  surface: string | null;
+  reading_candidates: string[];
+  source_track_index: number | null;
+  source_part_index: number | null;
+  source_note_index: number | null;
+  original_length: number | null;
+}
+
+export interface TrackItem {
+  id: string;
+  index: number;
+  name: string;
+  track_type: "singing" | "instrumental";
+  muted: boolean;
+  solo: boolean;
+  notes: NoteItem[];
+  sections: SectionItem[];
+  slots: PhraseSlot[];
+  raw_lyric_text: string;
+  anchor_note_index: number;
+  slur_spans: Record<string, number>;
+  reading_overrides: Record<string, string>;
+}
+
+export interface KanaProject {
+  schema_version: string;
+  project_id: string;
+  name: string;
+  source_format: string;
+  source_path: string | null;
+  can_in_place_patch: boolean;
+  ticks_per_beat: number;
+  tempos: TempoPoint[];
+  time_signatures: TimeSignaturePoint[];
+  tracks: TrackItem[];
+  active_track_index: number;
+  rules: VocalRulesConfig;
+  metadata: Record<string, unknown>;
+}
+
+export interface MoraUnit {
+  id: string;
+  token_id: string;
+  kana: string;
+  display: string;
+  kind: "normal" | "sokuon" | "choon" | "slur" | "skip" | "breath" | "newline";
+  surface: string;
+  reading_candidates: string[];
+  line_index: number;
+  char_start: number;
+  char_end: number;
+}
+
+export interface LyricToken {
+  id: string;
+  surface: string;
+  reading: string;
+  candidates: string[];
+  pos: string;
+  is_particle: boolean;
+  char_start: number;
+  char_end: number;
+  line_index: number;
+  mora_ids: string[];
+}
+
+export interface SlotAlignmentDetail {
+  slot_id: string;
+  note_ids: string[];
+  note_count: number;
+  assigned_count: number;
+  tokens: LyricToken[];
+  morae: MoraUnit[];
+  overflow_morae: MoraUnit[];
+  unfilled_note_ids: string[];
+  mora_to_note_ids: Record<string, string[]>;
+  rhythm_weights: number[];
+}
+
+export interface StructuredAlignmentReport {
+  notes: NoteItem[];
+  sections: SectionItem[];
+  slots: PhraseSlot[];
+  slot_reports: Record<string, SlotAlignmentDetail>;
+  total_notes: number;
+  total_assigned: number;
+  total_overflow: number;
+}
+
+export interface EngineMeta {
+  id: EngineType;
+  badge: string;
+  ext: string;
+  accent: string;
+  accentSoft: string;
+  glow: string;
+  primary?: boolean;
+}
+
+export const ENGINE_META: Record<EngineType, EngineMeta> = {
+  v4: {
+    id: "v4",
+    badge: "V4",
+    ext: ".vsqx",
+    accent: "#2DD4BF",
+    accentSoft: "rgba(45, 212, 191, 0.14)",
+    glow: "rgba(45, 212, 191, 0.42)",
+    primary: true,
+  },
+  v6: {
+    id: "v6",
+    badge: "V6",
+    ext: ".vpr",
+    accent: "#38BDF8",
+    accentSoft: "rgba(56, 189, 248, 0.14)",
+    glow: "rgba(56, 189, 248, 0.42)",
+    primary: true,
+  },
+  cevio: {
+    id: "cevio",
+    badge: "CeV",
+    ext: ".ccs",
+    accent: "#A78BFA",
+    accentSoft: "rgba(167, 139, 250, 0.14)",
+    glow: "rgba(167, 139, 250, 0.42)",
+    primary: true,
+  },
+  synthv: {
+    id: "synthv",
+    badge: "SV",
+    ext: ".svp",
+    accent: "#34D399",
+    accentSoft: "rgba(52, 211, 153, 0.14)",
+    glow: "rgba(52, 211, 153, 0.42)",
+    primary: true,
+  },
+  voisona: {
+    id: "voisona",
+    badge: "VSn",
+    ext: ".tssln",
+    accent: "#C084FC",
+    accentSoft: "rgba(192, 132, 252, 0.14)",
+    glow: "rgba(192, 132, 252, 0.42)",
+  },
+  openutau: {
+    id: "openutau",
+    badge: "OU",
+    ext: ".ustx",
+    accent: "#60A5FA",
+    accentSoft: "rgba(96, 165, 250, 0.14)",
+    glow: "rgba(96, 165, 250, 0.42)",
+  },
+  utau: {
+    id: "utau",
+    badge: "UT",
+    ext: ".ust",
+    accent: "#818CF8",
+    accentSoft: "rgba(129, 140, 248, 0.14)",
+    glow: "rgba(129, 140, 248, 0.42)",
+  },
+  ace: {
+    id: "ace",
+    badge: "ACE",
+    ext: ".acep",
+    accent: "#FB7185",
+    accentSoft: "rgba(251, 113, 133, 0.14)",
+    glow: "rgba(251, 113, 133, 0.42)",
+  },
+  diffsinger: {
+    id: "diffsinger",
+    badge: "DS",
+    ext: ".ds",
+    accent: "#F472B6",
+    accentSoft: "rgba(244, 114, 182, 0.14)",
+    glow: "rgba(244, 114, 182, 0.42)",
+  },
+  midi: {
+    id: "midi",
+    badge: "MID",
+    ext: ".mid",
+    accent: "#FBBF24",
+    accentSoft: "rgba(251, 191, 36, 0.14)",
+    glow: "rgba(251, 191, 36, 0.42)",
+  },
+  musicxml: {
+    id: "musicxml",
+    badge: "XML",
+    ext: ".musicxml",
+    accent: "#94A3B8",
+    accentSoft: "rgba(148, 163, 184, 0.14)",
+    glow: "rgba(148, 163, 184, 0.42)",
+  },
+};
+
+export const PRIMARY_ENGINES: EngineType[] = ["v4", "v6", "cevio", "synthv"];
+export const ALL_EXPORT_ENGINES: EngineType[] = [
+  "v4",
+  "v6",
+  "cevio",
+  "synthv",
+  "voisona",
+  "openutau",
+  "ace",
+  "diffsinger",
+  "midi",
+  "musicxml",
+  "utau",
+];
+
+export const SECTION_COLORS = [
+  "#2DD4BF",
+  "#38BDF8",
+  "#A78BFA",
+  "#F59E0B",
+  "#FB7185",
+  "#34D399",
+];
+
+export type ThemePresetId =
+  | "obsidian"
+  | "midnight"
+  | "warm"
+  | "platinum"
+  | "daylight"
+  | "paper"
+  | "mist"
+  | "sakura";
+export type AuditionMode = "ai" | "hybrid" | "vocal" | "piano" | "utau";
+
+export interface StudioSettings {
+  theme: ThemePresetId;
+  accentMode: "engine" | "custom";
+  customAccent: string;
+  gridOpacity: number; // 0.6 .. 1.6 multiplier
+  spotlightDim: number; // 0.2 .. 0.75
+  noteRadius: number; // 2 .. 7 px
+  showTooltips: boolean;
+  auditionMode: AuditionMode;
+  backingVolume: number; // 0 .. 1
+  aiSingerId: number;
+  autoCheckUpdates: boolean;
+  useUpdateMirrors: boolean;
+  ignoredUpdateVersion: string | null;
+}
+
+export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
+  theme: "obsidian",
+  accentMode: "engine",
+  customAccent: "#2DD4BF",
+  gridOpacity: 1.0,
+  spotlightDim: 0.34,
+  noteRadius: 5.5,
+  showTooltips: true,
+  auditionMode: "ai",
+  backingVolume: 0.45,
+  aiSingerId: 6000,
+  autoCheckUpdates: true,
+  useUpdateMirrors: true,
+  ignoredUpdateVersion: null,
+};
+
+export interface ThemePalette {
+  id: ThemePresetId;
+  name: string;
+  isLight: boolean;
+  voidBg: string;
+  canvasBg: string;
+  railBg: string;
+  deckBg: string;
+  laneWhite: string;
+  laneBlack: string;
+  keyWhite: string;
+  keyBlack: string;
+  headerBg: string;
+  previewSwatches: [string, string, string];
+}
+
+export const THEME_PALETTES: Record<ThemePresetId, ThemePalette> = {
+  obsidian: {
+    id: "obsidian",
+    name: "曜石炭黑",
+    isLight: false,
+    voidBg: "#09090b",
+    canvasBg: "#0d0e11",
+    railBg: "#0b0c0f",
+    deckBg: "#0b0c0f",
+    laneWhite: "#111216",
+    laneBlack: "#0c0d10",
+    keyWhite: "#23262e",
+    keyBlack: "#0b0c0f",
+    headerBg: "#0d0e12",
+    previewSwatches: ["#09090b", "#111216", "#23262e"],
+  },
+  midnight: {
+    id: "midnight",
+    name: "午夜声学",
+    isLight: false,
+    voidBg: "#070a10",
+    canvasBg: "#0b1019",
+    railBg: "#090d15",
+    deckBg: "#090d15",
+    laneWhite: "#101724",
+    laneBlack: "#0b101a",
+    keyWhite: "#1f2a3d",
+    keyBlack: "#090d15",
+    headerBg: "#0c121d",
+    previewSwatches: ["#070a10", "#101724", "#1f2a3d"],
+  },
+  warm: {
+    id: "warm",
+    name: "暖黑模拟",
+    isLight: false,
+    voidBg: "#0c0b0a",
+    canvasBg: "#12100e",
+    railBg: "#0f0d0c",
+    deckBg: "#0f0d0c",
+    laneWhite: "#181512",
+    laneBlack: "#110f0d",
+    keyWhite: "#2b2621",
+    keyBlack: "#0e0c0b",
+    headerBg: "#13110f",
+    previewSwatches: ["#0c0b0a", "#181512", "#2b2621"],
+  },
+  platinum: {
+    id: "platinum",
+    name: "冷银工作室",
+    isLight: false,
+    voidBg: "#15171c",
+    canvasBg: "#1b1e25",
+    railBg: "#181b21",
+    deckBg: "#181b21",
+    laneWhite: "#232730",
+    laneBlack: "#1c1f27",
+    keyWhite: "#383e4b",
+    keyBlack: "#17191f",
+    headerBg: "#1d2028",
+    previewSwatches: ["#15171c", "#232730", "#383e4b"],
+  },
+  daylight: {
+    id: "daylight",
+    name: "日光陶白",
+    isLight: true,
+    voidBg: "#eef0f4",
+    canvasBg: "#f6f7fa",
+    railBg: "#f1f3f7",
+    deckBg: "#f7f8fb",
+    laneWhite: "#fcfcfd",
+    laneBlack: "#eff1f6",
+    keyWhite: "#ffffff",
+    keyBlack: "#2a2f3b",
+    headerBg: "#eceff4",
+    previewSwatches: ["#ffffff", "#eef0f4", "#cbd5e1"],
+  },
+  paper: {
+    id: "paper",
+    name: "暖纸手稿",
+    isLight: true,
+    voidBg: "#efeae0",
+    canvasBg: "#f7f4ec",
+    railBg: "#f2eee5",
+    deckBg: "#f8f5ee",
+    laneWhite: "#fcfaf5",
+    laneBlack: "#f0ebe0",
+    keyWhite: "#fdfbf7",
+    keyBlack: "#332e29",
+    headerBg: "#ede8dd",
+    previewSwatches: ["#fcfaf5", "#efeae0", "#d4cab8"],
+  },
+  mist: {
+    id: "mist",
+    name: "清岚雾灰",
+    isLight: true,
+    voidBg: "#dde3ec",
+    canvasBg: "#e8edf4",
+    railBg: "#e2e7f0",
+    deckBg: "#ebf0f6",
+    laneWhite: "#f2f5fa",
+    laneBlack: "#e3e8f0",
+    keyWhite: "#f8fafc",
+    keyBlack: "#242c3a",
+    headerBg: "#dce3ed",
+    previewSwatches: ["#f2f5fa", "#dde3ec", "#94a3b8"],
+  },
+  sakura: {
+    id: "sakura",
+    name: "浅樱晴空",
+    isLight: true,
+    voidBg: "#f4ecef",
+    canvasBg: "#faf5f7",
+    railBg: "#f6eff2",
+    deckBg: "#fbf7f9",
+    laneWhite: "#fffcfd",
+    laneBlack: "#f4eaee",
+    keyWhite: "#ffffff",
+    keyBlack: "#362b33",
+    headerBg: "#f2e8ec",
+    previewSwatches: ["#fffcfd", "#f4ecef", "#e2c6d1"],
+  },
+};
+
+export interface LoadedVoicebankInfo {
+  voicebank_id: string;
+  name: string;
+  entry_count: number;
+}
+
+export interface BuiltinSingerInfo {
+  id: number;
+  character: string;
+  style: string;
+  name: string;
+  kind: "sing" | "frame_decode";
+  credit: string;
+}
+
+export interface BuiltinSingerStatus {
+  ready: boolean;
+  default_singer_id: number;
+  lead_in_frames: number;
+  frame_rate: number;
+  error: string | null;
+  singers: BuiltinSingerInfo[];
+}
+
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "available"
+  | "up-to-date"
+  | "downloading"
+  | "verifying"
+  | "extracting"
+  | "installing"
+  | "error";
+
+export interface UpdateReleaseInfo {
+  version: string;
+  tag: string;
+  notes: string;
+  url: string;
+  release_url: string;
+  asset_name: string;
+  size: number;
+  sha256: string;
+  channel: string;
+  source?: string;
+}
+
+export interface UpdateState {
+  current_version: string;
+  repository: string;
+  releases_url: string;
+  mode: "installed" | "portable" | "dev";
+  can_auto_update: boolean;
+  phase: UpdatePhase;
+  error: string | null;
+  received_bytes: number;
+  total_bytes: number;
+  percent: number | null;
+  ready_to_apply: boolean;
+  update: UpdateReleaseInfo | null;
+}

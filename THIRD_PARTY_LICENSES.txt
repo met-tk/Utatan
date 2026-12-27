@@ -1,0 +1,48 @@
+KanaRoll Third-Party Open-Source License Notices
+================================================
+
+All runtime dependencies bundled with KanaRoll are governed by permissive
+commercial-friendly licenses (MIT, Apache-2.0, BSD-3-Clause). No GPL, AGPL,
+or LGPL GUI toolkits are linked into the application runtime.
+
+1. LibreSVIP (Core library, without [desktop] PySide6 extra)
+   - License: MIT License
+   - Project: https://github.com/SoulMelody/LibreSVIP
+
+2. SudachiPy & SudachiDict-core
+   - License: Apache License 2.0
+   - Project: https://github.com/WorksApplications/sudachi.rs
+
+3. FastAPI / Starlette / Pydantic / Uvicorn
+   - License: MIT / BSD-3-Clause
+
+4. lxml / mido
+   - License: BSD-3-Clause / MIT
+
+5. pywebview
+   - License: BSD-3-Clause
+   - Project: https://github.com/r0x0r/pywebview
+
+6. React / Vite / TypeScript
+   - License: MIT License
+
+7. VOICEVOX Core (0.17.2) & VOICEVOX ONNX Runtime (1.17.3)
+   - License: MIT License
+   - Project: https://github.com/VOICEVOX/voicevox_core
+
+8. Open JTalk UTF-8 Japanese Dictionary (1.11)
+   - License: Modified BSD License
+   - Project: https://open-jtalk.sourceforge.net/
+
+9. VOICEVOX Voice Model (s0.vvm, 0.17.1)
+   - Terms: Commercial use & in-app embedding/redistribution permitted under
+     VOICEVOX Voice Model Terms of Use (see backend/runtime/voicevox/models/TERMS.txt).
+   - Required User Attribution: Any publicly released audio synthesized with
+     embedded VOICEVOX models must credit "VOICEVOX:<Character Name>" and comply
+     with the respective character voice library guidelines.
+   - Project: https://github.com/VOICEVOX/voicevox_vvm
+
+10. Inno Setup (Windows Installer Packaging Runtime)
+   - License: Inno Setup License (commercial redistribution permitted; see
+     licenses/Inno-Setup.txt in installed distributions)
+   - Project: https://jrsoftware.org/isinfo.php

@@ -1,0 +1,209 @@
+"""Tests for Cubase MIDI import, multi-engine export round-trips, and lossless in-place patching."""
+
+from __future__ import annotations
+
+import json
+import zipfile
+from pathlib import Path
+
+import mido
+from lxml import etree
+
+from app.adapters.format_hub import (
+    create_demo_project,
+    export_project_to_bytes,
+    import_project_from_bytes,
+)
+from app.adapters.in_place_patcher import apply_in_place_patch
+from app.core.models import EngineType, SokuonStrategy, VocalRulesConfig
+from app.japanese.aligner import align_lyrics_to_notes
+
+
+def _create_cubase_style_midi(path: Path) -> None:
+    """Create a realistic Type-1 multi-track Cubase MIDI file with tempo changes and overlapping tails."""
+    mid = mido.MidiFile(type=1, ticks_per_beat=480)
+
+    # Track 0: Conductor track (Tempo + TimeSig)
+    t0 = mido.MidiTrack()
+    t0.append(mido.MetaMessage("track_name", name="Tempo", time=0))
+    t0.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0))
+    t0.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(136), time=0))
+    t0.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(142), time=1920))
+    t0.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(t0)
+
+    # Track 1: Lead vocal melody with slight Cubase legato overlap
+    t1 = mido.MidiTrack()
+    t1.append(mido.MetaMessage("track_name", name="Lead_Melody", time=0))
+    pitches = [64, 67, 69, 71, 72, 71, 69, 67]
+    # Write notes sequentially
+    for i, pitch in enumerate(pitches):
+        delta = 480 if i == 0 else 0
+        t1.append(mido.Message("note_on", note=pitch, velocity=90, time=delta))
+        t1.append(mido.Message("note_off", note=pitch, velocity=0, time=480))
+    t1.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(t1)
+
+    # Track 2: Harmony vocal track
+    t2 = mido.MidiTrack()
+    t2.append(mido.MetaMessage("track_name", name="Harmony", time=0))
+    for i, pitch in enumerate([60, 64, 67, 67]):
+        t2.append(mido.Message("note_on", note=pitch, velocity=70, time=480 if i == 0 else 0))
+        t2.append(mido.Message("note_off", note=pitch, velocity=0, time=960))
+    t2.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(t2)
+
+    mid.save(str(path))
+
+
+def test_cubase_midi_import_and_multi_engine_export_roundtrip(tmp_path: Path):
+    midi_path = tmp_path / "cubase_song.mid"
+    _create_cubase_style_midi(midi_path)
+
+    proj = import_project_from_bytes(midi_path.name, midi_path.read_bytes(), source_path=str(midi_path))
+    assert proj.source_format == "mid"
+    assert len(proj.tempos) == 2
+    assert abs(proj.tempos[0].bpm - 136.0) < 0.2
+    assert len(proj.tracks) == 2
+    assert proj.tracks[0].name == "Lead_Melody"
+    assert len(proj.tracks[0].notes) == 8
+
+    # Align 8-mora Japanese lyrics with a slur (きょ う わ そ ら い く -)
+    proj.tracks[0].raw_lyric_text = "今日は空行くー"
+    for engine in [
+        EngineType.V4,
+        EngineType.V6,
+        EngineType.CEVIO,
+        EngineType.SYNTHV,
+        EngineType.VOISONA,
+        EngineType.OPENUTAU,
+        EngineType.MIDI,
+        EngineType.MUSICXML,
+    ]:
+        proj.rules = VocalRulesConfig(target_engine=engine, sokuon_strategy=SokuonStrategy.NATIVE)
+        rep = align_lyrics_to_notes(proj.tracks[0].notes, proj.tracks[0].raw_lyric_text, proj.rules)
+        proj.tracks[0].notes = rep.notes
+
+        raw_bytes, filename = export_project_to_bytes(proj, engine)
+        assert len(raw_bytes) > 100
+
+        # Verify engine-specific format integrity directly on raw output
+        if engine == EngineType.V4:
+            xml_text = raw_bytes.decode("utf-8")
+            assert "<bs>0</bs>" in xml_text
+            assert "<y><![CDATA[きょ]]></y>" in xml_text
+            assert "<p><![CDATA[k' o]]></p>" in xml_text
+            assert "<p><![CDATA[l a]]></p>" not in xml_text
+            assert "<y><![CDATA[-]]></y>" in xml_text
+        elif engine == EngineType.V6:
+            vpr_file = tmp_path / filename
+            vpr_file.write_bytes(raw_bytes)
+            with zipfile.ZipFile(vpr_file) as zf:
+                seq = json.loads(zf.read("Project/sequence.json").decode("utf-8"))
+            vpr_notes = seq["tracks"][0]["parts"][0]["notes"]
+            assert vpr_notes[0]["langID"] == 0
+            assert vpr_notes[0]["lyric"] == "きょ"
+            assert vpr_notes[0]["phoneme"] == "k' o"
+            assert vpr_notes[0]["isProtected"] is False
+            assert vpr_notes[-1]["lyric"] == "-"
+        elif engine == EngineType.CEVIO:
+            ccs_text = raw_bytes.decode("utf-8")
+            assert 'Lyric="きょ"' in ccs_text
+            assert 'Lyric="ー"' in ccs_text
+            assert 'SlurStart="true"' in ccs_text
+            assert 'SlurStop="true"' in ccs_text
+            assert "Phonetic=" not in ccs_text
+        elif engine == EngineType.SYNTHV:
+            assert raw_bytes.endswith(b"\x00")
+            svp = json.loads(raw_bytes.rstrip(b"\x00").decode("utf-8"))
+            svp_notes = svp["tracks"][0]["mainGroup"]["notes"]
+            assert svp_notes[0]["lyrics"] == "きょ"
+            assert svp_notes[-1]["lyrics"] == "-"
+
+        # Round-trip re-import check for all engines
+        reimported = import_project_from_bytes(filename, raw_bytes)
+        assert len(reimported.tracks) >= 1
+        assert len(reimported.tracks[0].notes) == 8
+
+
+def test_lossless_in_place_patch_preserves_custom_tuning_data(tmp_path: Path):
+    base_proj = create_demo_project()
+    trk = base_proj.tracks[0]
+    trk.notes = trk.notes[:4]
+
+    # 1. VSQX lossless patch preserves custom <cc> pitch curve & custom <nStyle>
+    vsqx_bytes, _ = export_project_to_bytes(base_proj, EngineType.V4)
+    root = etree.fromstring(vsqx_bytes)
+    vs_part = root.xpath(".//*[local-name()='vsPart']")[0]
+    custom_cc = etree.SubElement(vs_part, "{http://www.yamaha.co.jp/vocaloid/schema/vsq4/}cc")
+    etree.SubElement(custom_cc, "{http://www.yamaha.co.jp/vocaloid/schema/vsq4/}t").text = "600"
+    v_el = etree.SubElement(custom_cc, "{http://www.yamaha.co.jp/vocaloid/schema/vsq4/}v", id="P")
+    v_el.text = "2048"
+    vsqx_path = tmp_path / "tuned.vsqx"
+    vsqx_path.write_bytes(etree.tostring(root, encoding="UTF-8", xml_declaration=True))
+
+    # Re-open and align new lyrics
+    opened_v4 = import_project_from_bytes(vsqx_path.name, vsqx_path.read_bytes(), source_path=str(vsqx_path))
+    assert opened_v4.can_in_place_patch is True
+    rep_v4 = align_lyrics_to_notes(opened_v4.tracks[0].notes, "しゃららー", VocalRulesConfig(target_engine=EngineType.V4))
+    patched_path, bak_path = apply_in_place_patch(vsqx_path, rep_v4.notes, track_index=0)
+    assert bak_path is not None and bak_path.exists()
+    patched_xml = patched_path.read_text(encoding="utf-8")
+    assert ">2048<" in patched_xml  # Custom PIT curve preserved!
+    assert "<![CDATA[しゃ]]>" in patched_xml
+    assert "<![CDATA[S a]]>" in patched_xml
+
+    # 2. VPR lossless patch preserves custom AI controller & extra audio blob in ZIP
+    vpr_bytes, _ = export_project_to_bytes(base_proj, EngineType.V6)
+    vpr_path = tmp_path / "tuned.vpr"
+    # Inject a sentinel audio asset and custom AI controller into VPR
+    import io
+    out_buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(vpr_bytes), "r") as zin, zipfile.ZipFile(out_buf, "w") as zout:
+        seq = json.loads(zin.read("Project/sequence.json").decode("utf-8"))
+        seq["tracks"][0]["parts"][0]["aiCustomSentinel"] = {"air": 0.77, "breath": 0.42}
+        zout.writestr("Project/sequence.json", json.dumps(seq).encode("utf-8"))
+        zout.writestr("Project/Audio/guide.wav", b"RIFF_DUMMY_AUDIO")
+    vpr_path.write_bytes(out_buf.getvalue())
+
+    rep_v6 = align_lyrics_to_notes(opened_v4.tracks[0].notes, "ふぁいんー", VocalRulesConfig(target_engine=EngineType.V6))
+    apply_in_place_patch(vpr_path, rep_v6.notes, track_index=0)
+    with zipfile.ZipFile(vpr_path, "r") as zcheck:
+        assert zcheck.read("Project/Audio/guide.wav") == b"RIFF_DUMMY_AUDIO"
+        seq_after = json.loads(zcheck.read("Project/sequence.json").decode("utf-8"))
+        assert seq_after["tracks"][0]["parts"][0]["aiCustomSentinel"]["air"] == 0.77
+        assert seq_after["tracks"][0]["parts"][0]["notes"][0]["lyric"] == "ふぁ"
+        assert seq_after["tracks"][0]["parts"][0]["notes"][0]["phoneme"] == "p\\ a"
+
+    # 3. CCS lossless patch preserves custom CeVIO <Parameter> pitch points
+    ccs_bytes, _ = export_project_to_bytes(base_proj, EngineType.CEVIO)
+    ccs_root = etree.fromstring(ccs_bytes)
+    param_node = ccs_root.xpath(".//*[local-name()='Parameter']")[0]
+    log_f0 = etree.SubElement(param_node, "LogF0")
+    etree.SubElement(log_f0, "Data", Index="100", Value="5.4321")
+    ccs_path = tmp_path / "tuned.ccs"
+    ccs_path.write_bytes(etree.tostring(ccs_root, encoding="UTF-8", xml_declaration=True))
+
+    rep_ccs = align_lyrics_to_notes(opened_v4.tracks[0].notes, "空へー", VocalRulesConfig(target_engine=EngineType.CEVIO))
+    apply_in_place_patch(ccs_path, rep_ccs.notes, track_index=0)
+    ccs_after = ccs_path.read_text(encoding="utf-8")
+    assert 'Value="5.4321"' in ccs_after
+    assert 'Lyric="え"' in ccs_after
+    assert 'Lyric="ー"' in ccs_after
+
+    # 4. SVP lossless patch preserves SV2 vocalModes, retakes, and trailing NUL byte
+    svp_bytes, _ = export_project_to_bytes(base_proj, EngineType.SYNTHV)
+    svp_obj = json.loads(svp_bytes.rstrip(b"\x00").decode("utf-8"))
+    svp_obj["tracks"][0]["mainGroup"]["vocalModes"] = {"Power": 0.85, "Soft": 0.2}
+    svp_obj["tracks"][0]["mainGroup"]["notes"][0]["systemAttributes"] = {"retakeId": 3}
+    svp_path = tmp_path / "tuned.svp"
+    svp_path.write_bytes(json.dumps(svp_obj).encode("utf-8") + b"\x00")
+
+    rep_sv = align_lyrics_to_notes(opened_v4.tracks[0].notes, "ほしぞら", VocalRulesConfig(target_engine=EngineType.SYNTHV))
+    apply_in_place_patch(svp_path, rep_sv.notes, track_index=0)
+    svp_raw_after = svp_path.read_bytes()
+    assert svp_raw_after.endswith(b"\x00")
+    svp_after = json.loads(svp_raw_after.rstrip(b"\x00").decode("utf-8"))
+    assert svp_after["tracks"][0]["mainGroup"]["vocalModes"]["Power"] == 0.85
+    assert svp_after["tracks"][0]["mainGroup"]["notes"][0]["systemAttributes"]["retakeId"] == 3
+    assert svp_after["tracks"][0]["mainGroup"]["notes"][0]["lyrics"] == "ほ"

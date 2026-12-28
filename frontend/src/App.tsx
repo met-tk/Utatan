@@ -15,6 +15,7 @@ import {
   getBuiltinSingerStatusApi,
   getPreferencesApi,
   getUpdateStatusApi,
+  hasNativeNotepadWindow,
   importProjectFile,
   isDesktopShell,
   loadUtauVoicebankApi,
@@ -24,10 +25,13 @@ import {
   renderUtauWavApi,
   saveAutosaveApi,
   saveInPlaceApi,
+  saveNotepadSyncStateApi,
   savePreferencesApi,
   saveUtatanApi,
   triggerDownload,
+  type NotepadSyncState,
 } from "./api";
+import { openNotepadSyncChannel, type NotepadSyncMessage } from "./notepadSync";
 import {
   TempoTimeline,
   audioEngine,
@@ -171,6 +175,7 @@ function normalizeStickyNotePrefs(raw: unknown): StickyNotePrefs | null {
     height: Math.round(r.height),
     collapsed: typeof r.collapsed === "boolean" ? r.collapsed : false,
     translucent: typeof r.translucent === "boolean" ? r.translucent : false,
+    onTop: typeof r.onTop === "boolean" ? r.onTop : true,
   };
 }
 
@@ -375,6 +380,7 @@ export const App: React.FC = () => {
   const backingName = backingMeta?.name ?? null;
   const [windowMaximized, setWindowMaximized] = useState<boolean>(false);
   const [desktopShellReady, setDesktopShellReady] = useState<boolean>(() => isDesktopShell());
+  const [nativeNotepadReady, setNativeNotepadReady] = useState<boolean>(() => hasNativeNotepadWindow());
 
   const [undoStack, setUndoStack] = useState<HistoryEntry[]>([]);
   const [redoStack, setRedoStack] = useState<HistoryEntry[]>([]);
@@ -396,6 +402,16 @@ export const App: React.FC = () => {
   settingsRef.current = settings;
   const backingOffsetMsRef = useRef<number>(backingOffsetMs);
   backingOffsetMsRef.current = backingOffsetMs;
+  const notepadSenderIdRef = useRef<string>(
+    `main_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+  );
+  const notepadChannelRef = useRef<BroadcastChannel | null>(null);
+  const notepadRevisionRef = useRef<number>(1);
+  const notepadLastSyncKeyRef = useRef<string>("");
+  const notepadMirrorTimerRef = useRef<number | null>(null);
+  const notepadStateRef = useRef<NotepadSyncState | null>(null);
+  const notepadSaveActionRef = useRef<() => void>(() => {});
+  const notepadToggleInFlightRef = useRef<boolean>(false);
 
   const showToast = useCallback((text: string, kind: "error" | "ok" | "info" = "info") => {
     if (toastTimerRef.current !== null) {
@@ -510,7 +526,19 @@ export const App: React.FC = () => {
     let cancelled = false;
     const syncWindowState = async () => {
       const desktopNow = isDesktopShell();
-      if (!cancelled) setDesktopShellReady(desktopNow);
+      const nativeNpNow = hasNativeNotepadWindow();
+      if (!cancelled) {
+        setDesktopShellReady(desktopNow);
+        setNativeNotepadReady(nativeNpNow);
+      }
+      if (nativeNpNow && typeof window.pywebview?.api?.is_notepad_open === "function") {
+        try {
+          const npOpen = await window.pywebview.api.is_notepad_open();
+          if (!cancelled) setNotepadOpen(Boolean(npOpen));
+        } catch {
+          // Ignore transient query errors
+        }
+      }
       if (!desktopNow) {
         if (!cancelled) setWindowMaximized(false);
         return;
@@ -1991,13 +2019,236 @@ export const App: React.FC = () => {
         cur.width === next.width &&
         cur.height === next.height &&
         cur.collapsed === next.collapsed &&
-        cur.translucent === next.translucent
+        cur.translucent === next.translucent &&
+        (cur.onTop ?? true) === (next.onTop ?? true)
       ) {
         return prev;
       }
       return { ...prev, stickyNote: next };
     });
   }, []);
+
+  const buildCurrentNotepadSyncState = useCallback(
+    (revision: number): NotepadSyncState => ({
+      project_id: project?.project_id ?? "",
+      project_name: project?.name ?? "",
+      pages: notepadPages,
+      active_page_id: activeNotepadPageId,
+      theme: settings.theme,
+      accent: engineMeta.accent,
+      accent_soft: engineMeta.accentSoft,
+      accent_glow: engineMeta.glow,
+      is_light: themePalette.isLight,
+      show_tooltips: settings.showTooltips,
+      sticky_prefs: settings.stickyNote ?? null,
+      revision,
+    }),
+    [
+      project?.project_id,
+      project?.name,
+      notepadPages,
+      activeNotepadPageId,
+      settings.theme,
+      settings.showTooltips,
+      settings.stickyNote,
+      engineMeta.accent,
+      engineMeta.accentSoft,
+      engineMeta.glow,
+      themePalette.isLight,
+    ]
+  );
+
+  notepadStateRef.current = buildCurrentNotepadSyncState(notepadRevisionRef.current);
+
+  // Sync notepad pages, active tab, and theme/accent bidirectionally with the standalone OS Notepad window
+  useEffect(() => {
+    const ch = openNotepadSyncChannel();
+    notepadChannelRef.current = ch;
+
+    if (ch) {
+      ch.onmessage = (ev: MessageEvent<NotepadSyncMessage>) => {
+        const msg = ev.data;
+        if (!msg || msg.senderId === notepadSenderIdRef.current) return;
+        if (msg.type === "request_state") {
+          const cur = notepadStateRef.current;
+          if (cur) {
+            ch.postMessage({
+              type: "state_push",
+              senderId: notepadSenderIdRef.current,
+              state: cur,
+            } satisfies NotepadSyncMessage);
+          }
+        } else if (msg.type === "state_push" && msg.state) {
+          const incoming = msg.state;
+          const curState = notepadStateRef.current;
+          // Reject unhydrated or cross-project state pushes and immediately resync the active project
+          if (
+            !curState?.project_id ||
+            !incoming.project_id ||
+            incoming.project_id !== curState.project_id
+          ) {
+            if (curState?.project_id) {
+              ch.postMessage({
+                type: "state_push",
+                senderId: notepadSenderIdRef.current,
+                state: curState,
+              } satisfies NotepadSyncMessage);
+            }
+            return;
+          }
+          const incomingRev = Number(incoming.revision) || 0;
+          if (incomingRev < notepadRevisionRef.current) {
+            return;
+          }
+          const incomingPages =
+            Array.isArray(incoming.pages) && incoming.pages.length > 0
+              ? incoming.pages
+              : [{ id: "np_1", title: "01", content: "" }];
+          const incomingActive = incomingPages.some((p) => p.id === incoming.active_page_id)
+            ? incoming.active_page_id
+            : incomingPages[0].id;
+          notepadRevisionRef.current = Math.max(notepadRevisionRef.current, incomingRev);
+          notepadLastSyncKeyRef.current = JSON.stringify({
+            project_id: curState.project_id,
+            pages: incomingPages,
+            active_page_id: incomingActive,
+            theme: curState.theme,
+            accent: curState.accent,
+            is_light: curState.is_light,
+            show_tooltips: curState.show_tooltips,
+          });
+          setProject((prev) =>
+            prev && prev.project_id === curState.project_id
+              ? { ...prev, notepad_pages: incomingPages }
+              : prev
+          );
+          setActiveNotepadPageId(incomingActive);
+        } else if (msg.type === "prefs_update" && msg.prefs) {
+          const normalized = normalizeStickyNotePrefs(msg.prefs);
+          if (normalized) {
+            handleStickyPrefsChange(normalized);
+          }
+        } else if (msg.type === "visibility") {
+          setNotepadOpen(Boolean(msg.open));
+        } else if (msg.type === "request_save") {
+          notepadSaveActionRef.current();
+        }
+      };
+    }
+
+    const onNativeNotepadVis = (ev: Event) => {
+      const detail = (ev as CustomEvent<boolean>).detail;
+      if (typeof detail === "boolean") {
+        setNotepadOpen(detail);
+      }
+    };
+    window.addEventListener("utatan:notepad-visibility", onNativeNotepadVis);
+
+    return () => {
+      window.removeEventListener("utatan:notepad-visibility", onNativeNotepadVis);
+      if (notepadMirrorTimerRef.current !== null) {
+        window.clearTimeout(notepadMirrorTimerRef.current);
+      }
+      if (ch) ch.close();
+      notepadChannelRef.current = null;
+    };
+  }, [handleStickyPrefsChange]);
+
+  // Publish main-window notepad & theme updates to standalone Notepad window + backend memory mirror
+  useEffect(() => {
+    if (!project) return;
+    const syncKey = JSON.stringify({
+      project_id: project.project_id,
+      pages: notepadPages,
+      active_page_id: activeNotepadPageId,
+      theme: settings.theme,
+      accent: engineMeta.accent,
+      is_light: themePalette.isLight,
+      show_tooltips: settings.showTooltips,
+    });
+    if (syncKey === notepadLastSyncKeyRef.current) return;
+    notepadLastSyncKeyRef.current = syncKey;
+
+    const nextRev = notepadRevisionRef.current + 1;
+    notepadRevisionRef.current = nextRev;
+    const payload = buildCurrentNotepadSyncState(nextRev);
+    notepadStateRef.current = payload;
+
+    notepadChannelRef.current?.postMessage({
+      type: "state_push",
+      senderId: notepadSenderIdRef.current,
+      state: payload,
+    } satisfies NotepadSyncMessage);
+
+    if (notepadMirrorTimerRef.current !== null) {
+      window.clearTimeout(notepadMirrorTimerRef.current);
+    }
+    notepadMirrorTimerRef.current = window.setTimeout(() => {
+      void saveNotepadSyncStateApi(payload).catch(() => {});
+    }, 140);
+  }, [
+    project,
+    notepadPages,
+    activeNotepadPageId,
+    settings.theme,
+    settings.showTooltips,
+    engineMeta.accent,
+    themePalette.isLight,
+    buildCurrentNotepadSyncState,
+  ]);
+
+  const handleToggleNotepad = useCallback(() => {
+    const toggleNative = window.pywebview?.api?.toggle_notepad_window;
+    if (typeof toggleNative === "function" && nativeNotepadReady) {
+      if (notepadToggleInFlightRef.current) return;
+      notepadToggleInFlightRef.current = true;
+      void (async () => {
+        try {
+          const curOpen = notepadOpen;
+          if (!curOpen) {
+            const nextRev = notepadRevisionRef.current + 1;
+            notepadRevisionRef.current = nextRev;
+            const payload = buildCurrentNotepadSyncState(nextRev);
+            notepadStateRef.current = payload;
+            notepadChannelRef.current?.postMessage({
+              type: "state_push",
+              senderId: notepadSenderIdRef.current,
+              state: payload,
+            } satisfies NotepadSyncMessage);
+            try {
+              await saveNotepadSyncStateApi(payload);
+            } catch {
+              // Standalone window will still sync via BroadcastChannel
+            }
+          }
+          const savedSticky = settingsRef.current.stickyNote;
+          const isNowOpen = await toggleNative({
+            ...(savedSticky
+              ? {
+                  x: savedSticky.x,
+                  y: savedSticky.y,
+                  width: savedSticky.width,
+                  height: savedSticky.height,
+                  collapsed: savedSticky.collapsed,
+                  translucent: savedSticky.translucent,
+                  onTop: savedSticky.onTop ?? true,
+                }
+              : { onTop: true }),
+            backgroundColor: themePalette.deckBg,
+          });
+          setNotepadOpen(Boolean(isNowOpen));
+        } catch {
+          // Graceful fallback to in-app overlay if native window creation fails
+          setNativeNotepadReady(false);
+          setNotepadOpen((v) => !v);
+        } finally {
+          notepadToggleInFlightRef.current = false;
+        }
+      })();
+      return;
+    }
+    setNotepadOpen((v) => !v);
+  }, [notepadOpen, nativeNotepadReady, buildCurrentNotepadSyncState, themePalette.deckBg]);
 
   const handleToggleBackingMute = useCallback(() => {
     setBackingMuted((v) => !v);
@@ -2494,6 +2745,11 @@ export const App: React.FC = () => {
     [settings.shortcutOverrides]
   );
 
+  notepadSaveActionRef.current = () => {
+    if (project?.can_in_place_patch) void handleSaveInPlace();
+    else void handleSaveKroll();
+  };
+
   // Extensible registry-driven DAW keyboard shortcut engine (IME-safe, user-customizable)
   useEffect(() => {
     const handlers: Record<ShortcutActionId, () => void> = {
@@ -2517,7 +2773,7 @@ export const App: React.FC = () => {
 
       "view.toggleTrackDock": () => setTrackDockOpen((v) => !v),
       "view.toggleDeck": () => setDeckOpen((v) => !v),
-      "view.toggleNotepad": () => setNotepadOpen((v) => !v),
+      "view.toggleNotepad": () => handleToggleNotepad(),
       "view.toggleVelocity": () => setShowVelocity((v) => !v),
       "view.toggleSpotlight": () => setSpotlight((v) => !v),
       "view.togglePhonemes": () => setShowPhonemes((v) => !v),
@@ -2840,6 +3096,7 @@ export const App: React.FC = () => {
     handleSaveKroll,
     handleTogglePlay,
     handleToggleRange,
+    handleToggleNotepad,
     handlePreviewNote,
     mutateTrack,
     showToast,
@@ -3022,7 +3279,7 @@ export const App: React.FC = () => {
         onRulesChange={handleRulesChange}
         onTogglePhonemes={() => setShowPhonemes((v) => !v)}
         onToggleDeck={() => setDeckOpen((v) => !v)}
-        onToggleNotepad={() => setNotepadOpen((v) => !v)}
+        onToggleNotepad={handleToggleNotepad}
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
@@ -3379,7 +3636,7 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {notepadOpen && (
+      {notepadOpen && !nativeNotepadReady && (
         <NotepadDeck
           pages={notepadPages}
           activePageId={activeNotepadPageId}

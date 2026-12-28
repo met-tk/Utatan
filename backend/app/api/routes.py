@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import stat
 import threading
 from pathlib import Path
@@ -40,6 +41,7 @@ from app.core.models import (
     KanaProject,
     LyricAnalysisResult,
     NoteItem,
+    NotepadPage,
     PhraseSlot,
     SectionItem,
     StructuredAlignmentReport,
@@ -72,8 +74,13 @@ ALLOWED_OPEN_EXTS = get_allowed_open_exts()
 ALLOWED_EXPORT_EXTS = get_allowed_export_exts()
 NATIVE_PROJECT_EXTS = {".utatan", ".kroll"}
 MAX_PREFERENCES_BYTES = 256 * 1024
+MAX_NOTEPAD_SYNC_BYTES = 512 * 1024
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_RGBA_COLOR_RE = re.compile(r"^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$")
 _AUTOSAVE_LOCK = threading.Lock()
 _PREFERENCES_LOCK = threading.Lock()
+_NOTEPAD_STATE_LOCK = threading.Lock()
+_NOTEPAD_LIVE_STATE: Optional[dict[str, Any]] = None
 
 
 def _is_reparse_point(info: os.stat_result) -> bool:
@@ -706,6 +713,110 @@ async def save_preferences(request: Request) -> dict[str, Any]:
             logger.warning("Could not write preferences file: %s", exc)
             raise HTTPException(status_code=500, detail="保存偏好设置失败") from exc
     return {"saved": True, "bytes": len(raw)}
+
+
+class NotepadSyncStateRequest(BaseModel):
+    project_id: str = Field(default="", max_length=128)
+    project_name: str = Field(default="", max_length=256)
+    pages: list[NotepadPage] = Field(default_factory=list, max_length=64)
+    active_page_id: str = Field(default="np_1", max_length=128)
+    theme: str = Field(default="obsidian", max_length=32)
+    accent: str = Field(default="#2DD4BF", max_length=64)
+    accent_soft: str = Field(default="rgba(45, 212, 191, 0.14)", max_length=64)
+    accent_glow: str = Field(default="rgba(45, 212, 191, 0.42)", max_length=64)
+    is_light: bool = False
+    show_tooltips: bool = True
+    sticky_prefs: Optional[dict[str, Any]] = None
+    revision: int = Field(default=0, ge=0)
+
+
+@router.get("/notepad/state")
+def get_notepad_live_state() -> dict[str, Any]:
+    """Return the live in-memory notepad state mirror shared across desktop windows."""
+    with _NOTEPAD_STATE_LOCK:
+        if _NOTEPAD_LIVE_STATE is None:
+            return {"has_state": False, "state": None}
+        return {"has_state": True, "state": json.loads(json.dumps(_NOTEPAD_LIVE_STATE))}
+
+
+@router.post("/notepad/state")
+async def save_notepad_live_state(request: Request) -> dict[str, Any]:
+    """Update the in-memory notepad state mirror for standalone desktop window synchronization."""
+    global _NOTEPAD_LIVE_STATE
+    preparse_limit = MAX_NOTEPAD_SYNC_BYTES + 4096
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > preparse_limit:
+            raise HTTPException(status_code=400, detail="歌词本同步数据超过 512 KiB 上限")
+    try:
+        parsed_body = json.loads(buf.decode("utf-8"), parse_constant=_reject_json_constant)
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=422, detail="歌词本同步请求编码无效") from exc
+    except ValueError as exc:
+        msg = str(exc)
+        if "Unsupported JSON constant" in msg or "Invalid JSON constant" in msg:
+            raise HTTPException(status_code=400, detail="歌词本同步数据包含不支持的数值常量") from exc
+        raise HTTPException(status_code=422, detail="歌词本同步请求 JSON 格式无效") from exc
+    try:
+        req = NotepadSyncStateRequest.model_validate(parsed_body)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="歌词本同步数据结构无效") from exc
+
+    accent = req.accent.strip()
+    if not _HEX_COLOR_RE.match(accent):
+        accent = "#2DD4BF"
+    accent_soft = req.accent_soft.strip()
+    if not _RGBA_COLOR_RE.match(accent_soft):
+        accent_soft = "rgba(45, 212, 191, 0.14)"
+    accent_glow = req.accent_glow.strip()
+    if not _RGBA_COLOR_RE.match(accent_glow):
+        accent_glow = "rgba(45, 212, 191, 0.42)"
+
+    pages_payload = [p.model_dump() for p in req.pages]
+    if not pages_payload:
+        pages_payload = [{"id": "np_1", "title": "01", "content": "", "updated_at": None}]
+    active_id = req.active_page_id
+    if not any(p["id"] == active_id for p in pages_payload):
+        active_id = pages_payload[0]["id"]
+
+    next_state: dict[str, Any] = {
+        "project_id": req.project_id,
+        "project_name": req.project_name,
+        "pages": pages_payload,
+        "active_page_id": active_id,
+        "theme": req.theme,
+        "accent": accent,
+        "accent_soft": accent_soft,
+        "accent_glow": accent_glow,
+        "is_light": bool(req.is_light),
+        "show_tooltips": bool(req.show_tooltips),
+        "sticky_prefs": req.sticky_prefs if isinstance(req.sticky_prefs, dict) else None,
+        "revision": int(req.revision),
+    }
+    try:
+        encoded = json.dumps(next_state, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="歌词本同步数据包含不支持的格式") from exc
+    if len(encoded) > MAX_NOTEPAD_SYNC_BYTES:
+        raise HTTPException(status_code=400, detail="歌词本同步数据超过 512 KiB 上限")
+
+    with _NOTEPAD_STATE_LOCK:
+        cur = _NOTEPAD_LIVE_STATE
+        cur_pid = str(cur.get("project_id", "")) if cur is not None else ""
+        # Never allow an unhydrated empty project_id to overwrite a live project's mirror
+        if cur is not None and cur_pid and not req.project_id:
+            return {"saved": False, "revision": int(cur.get("revision", 0)), "stale": True}
+        if (
+            cur is None
+            or (req.project_id and req.project_id != cur_pid)
+            or req.revision >= int(cur.get("revision", 0))
+        ):
+            _NOTEPAD_LIVE_STATE = next_state
+            return {"saved": True, "revision": next_state["revision"], "stale": False}
+        return {"saved": False, "revision": int(cur.get("revision", 0)), "stale": True}
 
 
 @router.get("/voicebank/builtin/status")

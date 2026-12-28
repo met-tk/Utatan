@@ -366,6 +366,7 @@ export interface StickyNotePrefs {
   height: number;
   collapsed: boolean;
   translucent: boolean;
+  onTop?: boolean;
 }
 
 export interface StudioSettings {

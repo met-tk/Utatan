@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
+import re
+import secrets
 import socket
 import sys
 import threading
@@ -12,7 +15,7 @@ import time
 import traceback
 import urllib.request
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 import uvicorn
 
@@ -105,6 +108,19 @@ ABE_BOTTOM = 3
 
 AUTO_HIDE_TASKBAR_INSET_PX = 2
 DEFAULT_MIN_SIZE = (1024, 660)
+NOTEPAD_MIN_WIDTH = 240
+NOTEPAD_MAX_WIDTH = 960
+NOTEPAD_MIN_HEIGHT = 180
+NOTEPAD_MAX_HEIGHT = 960
+NOTEPAD_DEFAULT_WIDTH = 340
+NOTEPAD_DEFAULT_HEIGHT = 420
+NOTEPAD_COLLAPSED_HEIGHT = 40
+NOTEPAD_MIN_OPACITY = 0.35
+NOTEPAD_MAX_OPACITY = 1.0
+_HEX_BG_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_LOOPBACK_BASE_URL_RE = re.compile(r"^http://127\.0\.0\.1:\d{1,5}$")
+_NOTEPAD_CLOSE_HANDLERS_LOCK = threading.Lock()
+_NOTEPAD_CLOSE_HANDLERS: dict[str, Callable[[], bool]] = {}
 
 
 class _POINT(ctypes.Structure):
@@ -587,18 +603,466 @@ def _get_winforms_workarea_hook_cls():
         return _WINFORMS_WORKAREA_HOOK_CLS
 
 
-class DesktopBridge:
-    """JS <-> Python native file dialog & frameless window control bridge."""
+def clamp_notepad_bounds(
+    x: Optional[int],
+    y: Optional[int],
+    width: Optional[int],
+    height: Optional[int],
+    work_areas: Sequence[tuple[int, int, int, int]],
+    *,
+    collapsed: bool = False,
+    anchor_rect: Optional[tuple[int, int, int, int]] = None,
+) -> dict[str, int]:
+    """Clamp standalone notepad window bounds into visible desktop monitor work areas (logical px)."""
+    areas = [a for a in work_areas if len(a) == 4 and a[2] > a[0] and a[3] > a[1]]
+    if not areas:
+        areas = [(0, 0, 1920, 1040)]
 
-    def __init__(self) -> None:
+    primary = areas[0]
+    p_left, p_top, p_right, p_bottom = primary
+    p_w = max(NOTEPAD_MIN_WIDTH, p_right - p_left)
+    p_h = max(NOTEPAD_MIN_HEIGHT, p_bottom - p_top)
+
+    max_w = max(NOTEPAD_MIN_WIDTH, min(NOTEPAD_MAX_WIDTH, p_w - 24))
+    max_h = max(NOTEPAD_MIN_HEIGHT, min(NOTEPAD_MAX_HEIGHT, p_h - 24))
+
+    raw_w = NOTEPAD_DEFAULT_WIDTH if width is None else int(width)
+    raw_h = NOTEPAD_DEFAULT_HEIGHT if height is None else int(height)
+    clamped_w = max(NOTEPAD_MIN_WIDTH, min(max_w, raw_w))
+    clamped_h = max(NOTEPAD_MIN_HEIGHT, min(max_h, raw_h))
+    visible_h = NOTEPAD_COLLAPSED_HEIGHT if collapsed else clamped_h
+
+    if x is None or y is None:
+        if anchor_rect is not None and len(anchor_rect) == 4:
+            ax, ay, aw, ah = anchor_rect
+            cx = ax + aw // 2
+            cy = ay + ah // 2
+            host = primary
+            for area in areas:
+                if area[0] <= cx < area[2] and area[1] <= cy < area[3]:
+                    host = area
+                    break
+            cand_x = ax + aw - clamped_w - 36
+            cand_y = ay + ah - visible_h - 44
+            h_left, h_top, h_right, h_bottom = host
+            out_x = max(h_left + 12, min(h_right - clamped_w - 12, cand_x))
+            out_y = max(h_top + 12, min(h_bottom - visible_h - 12, cand_y))
+        else:
+            out_x = max(p_left + 12, p_right - clamped_w - 40)
+            out_y = max(p_top + 12, p_bottom - visible_h - 48)
+    else:
+        out_x = int(x)
+        out_y = int(y)
+        grab_h = min(NOTEPAD_COLLAPSED_HEIGHT, visible_h)
+        reachable = False
+        for a_left, a_top, a_right, a_bottom in areas:
+            inter_w = min(out_x + clamped_w, a_right) - max(out_x, a_left)
+            inter_h = min(out_y + grab_h, a_bottom) - max(out_y, a_top)
+            if inter_w >= 80 and inter_h >= 24:
+                reachable = True
+                break
+        if not reachable:
+            out_x = max(p_left + 12, min(p_right - clamped_w - 12, out_x))
+            out_y = max(p_top + 12, min(p_bottom - visible_h - 12, out_y))
+
+    return {
+        "x": int(out_x),
+        "y": int(out_y),
+        "width": int(clamped_w),
+        "height": int(clamped_h),
+        "visible_height": int(visible_h),
+    }
+
+
+def _get_logical_work_areas(dpi_scale: float = 1.0) -> list[tuple[int, int, int, int]]:
+    """Query all connected monitor working areas converted to pywebview logical pixels."""
+    if os.name != "nt":
+        return [(0, 0, 1920, 1040)]
+    scale = float(dpi_scale) if dpi_scale and dpi_scale > 0 else 1.0
+    try:
+        import clr
+
+        clr.AddReference("System.Windows.Forms")
+        import System.Windows.Forms as WinForms
+
+        primary_areas: list[tuple[int, int, int, int]] = []
+        other_areas: list[tuple[int, int, int, int]] = []
+        for scr in WinForms.Screen.AllScreens:
+            wa = scr.WorkingArea
+            rect = (
+                int(round(wa.Left / scale)),
+                int(round(wa.Top / scale)),
+                int(round(wa.Right / scale)),
+                int(round(wa.Bottom / scale)),
+            )
+            if getattr(scr, "Primary", False):
+                primary_areas.append(rect)
+            else:
+                other_areas.append(rect)
+        return primary_areas + other_areas or [(0, 0, 1920, 1040)]
+    except Exception:
+        return [(0, 0, 1920, 1040)]
+
+
+def _invoke_on_native_ui(native: Any, fn: Callable[[], None], *, sync: bool = False) -> bool:
+    """Safely run a WinForms mutation on the owning UI thread without deadlocking or throwing."""
+    if native is None or getattr(native, "IsDisposed", False):
+        return False
+    try:
+        if getattr(native, "InvokeRequired", False):
+            if hasattr(native, "IsHandleCreated") and not native.IsHandleCreated:
+                return False
+            action = _make_winforms_action(fn)
+            if sync:
+                inv = getattr(native, "Invoke", None)
+                if callable(inv):
+                    inv(action)
+                    return True
+            else:
+                begin_inv = getattr(native, "BeginInvoke", None)
+                if callable(begin_inv):
+                    begin_inv(action)
+                    return True
+                inv = getattr(native, "Invoke", None)
+                if callable(inv):
+                    inv(action)
+                    return True
+            return False
+        fn()
+        return True
+    except Exception:
+        return False
+
+
+def _sanitize_int_opt(val: Any) -> Optional[int]:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)) and math.isfinite(float(val)):
+        return int(round(float(val)))
+    return None
+
+
+def _sanitize_opacity(val: Any) -> Optional[float]:
+    if isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return max(NOTEPAD_MIN_OPACITY, min(NOTEPAD_MAX_OPACITY, num))
+
+
+def _register_notepad_close_handler(callback: Callable[[], bool]) -> str:
+    token = secrets.token_hex(16)
+    with _NOTEPAD_CLOSE_HANDLERS_LOCK:
+        _NOTEPAD_CLOSE_HANDLERS[token] = callback
+    return token
+
+
+def _unregister_notepad_close_handler(token: Optional[str]) -> None:
+    if not token:
+        return
+    with _NOTEPAD_CLOSE_HANDLERS_LOCK:
+        _NOTEPAD_CLOSE_HANDLERS.pop(token, None)
+
+
+def _invoke_notepad_close_handler(token: Optional[str]) -> bool:
+    if not token:
+        return False
+    with _NOTEPAD_CLOSE_HANDLERS_LOCK:
+        cb = _NOTEPAD_CLOSE_HANDLERS.get(token)
+    if cb is None:
+        return False
+    return bool(cb())
+
+
+class NotepadWindowBridge:
+    """Isolated JS <-> Python bridge for the standalone native OS floating Notepad window."""
+
+    def __init__(self, close_handler_id: Optional[str] = None) -> None:
         self._window = None
+        self._close_handler_id: Optional[str] = close_handler_id
+        self._lock = threading.Lock()
+        self._on_top: bool = True
+        self._collapsed: bool = False
+        self._opacity: float = 1.0
+        self._expanded_height: int = NOTEPAD_DEFAULT_HEIGHT
+        self._bounds: dict[str, int] = {
+            "x": 120,
+            "y": 120,
+            "width": NOTEPAD_DEFAULT_WIDTH,
+            "height": NOTEPAD_DEFAULT_HEIGHT,
+        }
+
+    def attach(
+        self,
+        window: Any,
+        *,
+        initial_bounds: Optional[dict[str, int]] = None,
+        on_top: bool = True,
+        collapsed: bool = False,
+        expanded_height: int = NOTEPAD_DEFAULT_HEIGHT,
+    ) -> None:
+        if window is None or not hasattr(window, "events"):
+            raise RuntimeError("Invalid pywebview window instance")
+        with self._lock:
+            if self._window is not None:
+                raise RuntimeError("NotepadWindowBridge is already attached")
+            self._window = window
+            self._on_top = bool(on_top)
+            self._collapsed = bool(collapsed)
+            self._expanded_height = max(
+                NOTEPAD_MIN_HEIGHT, min(NOTEPAD_MAX_HEIGHT, int(expanded_height))
+            )
+            if initial_bounds:
+                self._bounds = {
+                    "x": int(initial_bounds["x"]),
+                    "y": int(initial_bounds["y"]),
+                    "width": int(initial_bounds["width"]),
+                    "height": int(initial_bounds.get("visible_height", initial_bounds["height"])),
+                }
+
+        events = getattr(window, "events", None)
+        if events is not None:
+            for ev_name, handler in (("moved", self._on_moved), ("resized", self._on_resized)):
+                ev = getattr(events, ev_name, None)
+                if ev is not None:
+                    try:
+                        ev += handler
+                    except Exception:
+                        pass
+
+    attach._serializable = False  # type: ignore[attr-defined]
+
+    def _on_moved(self, x: int, y: int) -> None:
+        try:
+            ix, iy = int(x), int(y)
+        except Exception:
+            return
+        with self._lock:
+            self._bounds["x"] = ix
+            self._bounds["y"] = iy
+
+    def _on_resized(self, width: int, height: int) -> None:
+        try:
+            iw, ih = int(width), int(height)
+        except Exception:
+            return
+        with self._lock:
+            if iw >= NOTEPAD_MIN_WIDTH:
+                self._bounds["width"] = iw
+            if ih > 0:
+                self._bounds["height"] = ih
+                if not self._collapsed and ih >= NOTEPAD_MIN_HEIGHT:
+                    self._expanded_height = min(NOTEPAD_MAX_HEIGHT, ih)
+
+    def get_session_token(self) -> str:
+        return SESSION_TOKEN
+
+    def start_resize(self, edge: str) -> bool:
+        """Start an OS-level Win32 edge/corner resize on the standalone Notepad window."""
+        if not isinstance(edge, str) or edge not in RESIZE_EDGE_TO_HT:
+            return False
+        with self._lock:
+            win = self._window
+            collapsed = self._collapsed
+        if win is None:
+            return False
+        if collapsed and edge not in ("left", "right"):
+            return False
+        native = getattr(win, "native", None)
+        if native is None or getattr(native, "IsDisposed", False):
+            return False
+        if hasattr(native, "IsHandleCreated") and not native.IsHandleCreated:
+            return False
+        hwnd = _extract_hwnd(native)
+        if hwnd <= 0 and not (
+            getattr(native, "InvokeRequired", False) and getattr(native, "IsHandleCreated", False)
+        ):
+            return False
+        begin_invoke = getattr(native, "BeginInvoke", None)
+        if not callable(begin_invoke):
+            return False
+
+        def _do_resize() -> None:
+            try:
+                if getattr(native, "IsDisposed", False):
+                    return
+                live_hwnd = _extract_hwnd(native)
+                if live_hwnd <= 0:
+                    return
+                start_native_window_resize(live_hwnd, edge)
+            except Exception:
+                pass
+
+        try:
+            begin_invoke(_make_winforms_action(_do_resize))
+            return True
+        except Exception:
+            return False
+
+    def set_on_top(self, enabled: bool) -> bool:
+        """Toggle native OS always-on-top (TopMost) for the standalone Notepad window."""
+        flag = bool(enabled)
+        with self._lock:
+            self._on_top = flag
+            win = self._window
+        if win is None:
+            return False
+        native = getattr(win, "native", None)
+        if native is not None:
+            def _apply() -> None:
+                if not getattr(native, "IsDisposed", False):
+                    native.TopMost = flag
+
+            return _invoke_on_native_ui(native, _apply, sync=False)
+        try:
+            win.on_top = flag
+            return True
+        except Exception:
+            return False
+
+    def set_opacity(self, opacity: float) -> bool:
+        """Set native OS window alpha opacity in [0.35, 1.0] for true desktop translucency."""
+        clamped = _sanitize_opacity(opacity)
+        if clamped is None:
+            return False
+        with self._lock:
+            self._opacity = clamped
+            win = self._window
+        if win is None:
+            return False
+        native = getattr(win, "native", None)
+        if native is None:
+            return False
+
+        def _apply() -> None:
+            if not getattr(native, "IsDisposed", False):
+                native.Opacity = clamped
+
+        return _invoke_on_native_ui(native, _apply, sync=False)
+
+    def set_collapsed(self, collapsed: bool, expanded_height: Optional[int] = None) -> bool:
+        """Roll the native OS Notepad window up to its 38px header bar or restore expanded height."""
+        flag = bool(collapsed)
+        explicit_h = _sanitize_int_opt(expanded_height)
+        with self._lock:
+            if explicit_h is not None:
+                self._expanded_height = max(NOTEPAD_MIN_HEIGHT, min(NOTEPAD_MAX_HEIGHT, explicit_h))
+            elif flag and not self._collapsed and self._bounds["height"] >= NOTEPAD_MIN_HEIGHT:
+                self._expanded_height = min(NOTEPAD_MAX_HEIGHT, self._bounds["height"])
+            self._collapsed = flag
+            target_h = NOTEPAD_COLLAPSED_HEIGHT if flag else self._expanded_height
+            min_h = NOTEPAD_COLLAPSED_HEIGHT if flag else NOTEPAD_MIN_HEIGHT
+            self._bounds["height"] = target_h
+            win = self._window
+
+        if win is None:
+            return False
+        native = getattr(win, "native", None)
+        if native is None:
+            return True
+
+        def _apply() -> None:
+            if getattr(native, "IsDisposed", False):
+                return
+            scale = float(getattr(native, "_scale", 1.0) or 1.0)
+            phys_min_w = int(round(NOTEPAD_MIN_WIDTH * scale))
+            phys_min_h = int(round(min_h * scale))
+            phys_h = int(round(target_h * scale))
+            try:
+                from System.Drawing import Size as DrawingSize
+
+                native.MinimumSize = DrawingSize(phys_min_w, phys_min_h)
+            except Exception:
+                if hasattr(native, "MinimumSize"):
+                    native.MinimumSize = (phys_min_w, phys_min_h)
+            if hasattr(native, "Height"):
+                native.Height = phys_h
+
+        return _invoke_on_native_ui(native, _apply, sync=False)
+
+    def get_bounds(self) -> dict[str, Any]:
+        """Return current logical screen bounds & state of the standalone Notepad window."""
+        with self._lock:
+            win = self._window
+            snap = dict(self._bounds)
+            expanded_h = self._expanded_height
+            on_top = self._on_top
+            collapsed = self._collapsed
+
+        native = getattr(win, "native", None) if win is not None else None
+        if native is not None and not getattr(native, "IsDisposed", False):
+            live: dict[str, int] = {}
+
+            def _read() -> None:
+                if getattr(native, "IsDisposed", False):
+                    return
+                scale = float(getattr(native, "_scale", 1.0) or 1.0)
+                if scale <= 0:
+                    scale = 1.0
+                if hasattr(native, "Left") and hasattr(native, "Top"):
+                    live["x"] = int(round(native.Left / scale))
+                    live["y"] = int(round(native.Top / scale))
+                if hasattr(native, "Width") and hasattr(native, "Height"):
+                    live["width"] = int(round(native.Width / scale))
+                    live["height"] = int(round(native.Height / scale))
+
+            if _invoke_on_native_ui(native, _read, sync=True) and live:
+                snap.update(live)
+                with self._lock:
+                    self._bounds.update(live)
+                    if not self._collapsed and live.get("height", 0) >= NOTEPAD_MIN_HEIGHT:
+                        self._expanded_height = min(NOTEPAD_MAX_HEIGHT, live["height"])
+                        expanded_h = self._expanded_height
+
+        return {
+            "x": snap["x"],
+            "y": snap["y"],
+            "width": snap["width"],
+            "height": expanded_h,
+            "visible_height": snap["height"],
+            "on_top": on_top,
+            "collapsed": collapsed,
+        }
+
+    def close_window(self) -> bool:
+        """Hide the standalone Notepad window without terminating the main Utatan workbench."""
+        return _invoke_notepad_close_handler(self._close_handler_id)
+
+
+class DesktopBridge:
+    """JS <-> Python native file dialog, frameless window & standalone Notepad window control bridge."""
+
+    def __init__(self, *, window_factory: Optional[Callable[..., Any]] = None) -> None:
+        self._window = None
+        self._base_url: str = ""
         self._is_maximized = False
         self._min_logical_size: tuple[int, int] = DEFAULT_MIN_SIZE
         self._native_hook = None
         self._hook_lock = threading.Lock()
+        self._notepad_lock = threading.Lock()
+        self._notepad_window = None
+        self._notepad_bridge: Optional[NotepadWindowBridge] = None
+        self._notepad_close_handler_id: Optional[str] = None
+        self._notepad_visible = False
+        self._notepad_creating = False
+        self._shutting_down = False
+        self._window_factory = window_factory
 
-    def attach(self, window) -> None:
+    def attach(self, window, base_url: str = "") -> None:
+        if window is None or not hasattr(window, "events"):
+            raise RuntimeError("Invalid pywebview window instance")
+        if self._window is not None:
+            raise RuntimeError("DesktopBridge is already attached")
+        clean_base = base_url.rstrip("/") if isinstance(base_url, str) else ""
+        if clean_base and not _LOOPBACK_BASE_URL_RE.match(clean_base):
+            raise ValueError("Invalid loopback base_url")
         self._window = window
+        if clean_base:
+            self._base_url = clean_base
         min_size = getattr(window, "min_size", None)
         if isinstance(min_size, (tuple, list)) and len(min_size) == 2:
             try:
@@ -615,6 +1079,7 @@ class DesktopBridge:
                 ("shown", self._on_shown),
                 ("maximized", self._on_maximized),
                 ("restored", self._on_restored),
+                ("closing", self._on_main_closing),
                 ("closed", self._on_closed),
             ):
                 ev = getattr(events, ev_name, None)
@@ -626,6 +1091,8 @@ class DesktopBridge:
 
         if getattr(window, "native", None) is not None:
             self._ensure_native_workarea_hook()
+
+    attach._serializable = False  # type: ignore[attr-defined]
 
     def _on_before_show(self, *_args) -> None:
         self._ensure_native_workarea_hook()
@@ -639,7 +1106,11 @@ class DesktopBridge:
     def _on_restored(self, *_args) -> None:
         self._is_maximized = False
 
+    def _on_main_closing(self, *_args) -> None:
+        self._destroy_notepad_for_shutdown()
+
     def _on_closed(self, *_args) -> None:
+        self._destroy_notepad_for_shutdown()
         with self._hook_lock:
             hook = self._native_hook
             self._native_hook = None
@@ -650,6 +1121,358 @@ class DesktopBridge:
                     hook.detach()
             except Exception:
                 pass
+
+    def _destroy_notepad_for_shutdown(self) -> None:
+        with self._notepad_lock:
+            self._shutting_down = True
+            self._notepad_visible = False
+            np_win = self._notepad_window
+            close_handler_id = self._notepad_close_handler_id
+            self._notepad_window = None
+            self._notepad_bridge = None
+            self._notepad_close_handler_id = None
+        _unregister_notepad_close_handler(close_handler_id)
+        if np_win is None:
+            return
+        native = getattr(np_win, "native", None)
+        if native is not None and not getattr(native, "IsDisposed", False):
+            def _close_native() -> None:
+                try:
+                    if not getattr(native, "IsDisposed", False):
+                        native.Close()
+                except Exception:
+                    pass
+
+            if _invoke_on_native_ui(native, _close_native, sync=False):
+                return
+        try:
+            np_win.destroy()
+        except Exception:
+            pass
+
+    def _notify_main_notepad_visibility(self, is_open: bool) -> None:
+        win = self._window
+        if win is None or self._shutting_down:
+            return
+        eval_js = getattr(win, "evaluate_js", None)
+        if not callable(eval_js):
+            return
+        flag_js = "true" if is_open else "false"
+        script = (
+            f"window.dispatchEvent(new CustomEvent('utatan:notepad-visibility', {{ detail: {flag_js} }}));"
+        )
+
+        def _dispatch() -> None:
+            try:
+                eval_js(script)
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_dispatch, daemon=True)
+        t.start()
+
+    def _on_notepad_closing(self, *_args) -> bool:
+        with self._notepad_lock:
+            if self._shutting_down:
+                return True
+            self._notepad_visible = False
+            np_win = self._notepad_window
+        if np_win is not None:
+            self._hide_notepad_native(np_win)
+        self._notify_main_notepad_visibility(False)
+        # Returning False cancels WinForms FormClosing so closing hides the standalone Notepad cleanly
+        return False
+
+    def _on_notepad_closed(self, *_args) -> None:
+        with self._notepad_lock:
+            close_handler_id = self._notepad_close_handler_id
+            self._notepad_window = None
+            self._notepad_bridge = None
+            self._notepad_close_handler_id = None
+            self._notepad_visible = False
+        _unregister_notepad_close_handler(close_handler_id)
+        self._notify_main_notepad_visibility(False)
+
+    def _hide_notepad_native(self, np_win: Any) -> bool:
+        native = getattr(np_win, "native", None)
+        if native is not None:
+            def _do_hide() -> None:
+                if not getattr(native, "IsDisposed", False):
+                    native.Hide()
+
+            return _invoke_on_native_ui(native, _do_hide, sync=False)
+        hide_fn = getattr(np_win, "hide", None)
+        if callable(hide_fn):
+            try:
+                hide_fn()
+                return True
+            except Exception:
+                return False
+        return False
+
+    def _show_notepad_native(
+        self,
+        np_win: Any,
+        *,
+        on_top: Optional[bool] = None,
+        opacity: Optional[float] = None,
+    ) -> bool:
+        native = getattr(np_win, "native", None)
+        if native is not None:
+            def _do_show() -> None:
+                if getattr(native, "IsDisposed", False):
+                    return
+                cur_ws = getattr(native, "WindowState", None)
+                if str(cur_ws).lower() == "minimized":
+                    if isinstance(cur_ws, str):
+                        native.WindowState = "Normal"
+                    else:
+                        try:
+                            import System.Windows.Forms as WinForms
+
+                            native.WindowState = WinForms.FormWindowState.Normal
+                        except Exception:
+                            native.WindowState = "Normal"
+                if on_top is not None and hasattr(native, "TopMost"):
+                    native.TopMost = bool(on_top)
+                if opacity is not None and hasattr(native, "Opacity"):
+                    native.Opacity = opacity
+                if hasattr(native, "Show"):
+                    native.Show()
+                if hasattr(native, "Activate"):
+                    native.Activate()
+
+            return _invoke_on_native_ui(native, _do_show, sync=False)
+        show_fn = getattr(np_win, "show", None)
+        if callable(show_fn):
+            try:
+                show_fn()
+                return True
+            except Exception:
+                return False
+        return False
+
+    def _read_main_anchor_and_scale(self) -> tuple[Optional[tuple[int, int, int, int]], float]:
+        win = self._window
+        if win is None:
+            return None, 1.0
+        native = getattr(win, "native", None)
+        if native is None or getattr(native, "IsDisposed", False):
+            return None, 1.0
+        result: dict[str, Any] = {"rect": None, "scale": 1.0}
+
+        def _read() -> None:
+            if getattr(native, "IsDisposed", False):
+                return
+            scale = float(getattr(native, "_scale", 1.0) or 1.0)
+            if scale <= 0:
+                scale = 1.0
+            result["scale"] = scale
+            if (
+                hasattr(native, "Left")
+                and hasattr(native, "Top")
+                and hasattr(native, "Width")
+                and hasattr(native, "Height")
+            ):
+                result["rect"] = (
+                    int(round(native.Left / scale)),
+                    int(round(native.Top / scale)),
+                    int(round(native.Width / scale)),
+                    int(round(native.Height / scale)),
+                )
+
+        _invoke_on_native_ui(native, _read, sync=True)
+        return result["rect"], float(result["scale"])
+
+    def is_notepad_open(self) -> bool:
+        """Return whether the standalone native OS Notepad window is currently visible."""
+        with self._notepad_lock:
+            np_win = self._notepad_window
+            visible = self._notepad_visible
+        if np_win is None or not visible:
+            return False
+        native = getattr(np_win, "native", None)
+        if native is not None and getattr(native, "IsDisposed", False):
+            with self._notepad_lock:
+                self._notepad_window = None
+                self._notepad_bridge = None
+                self._notepad_visible = False
+            return False
+        return True
+
+    def open_notepad_window(self, opts: Optional[dict[str, Any]] = None) -> bool:
+        """Open (or reveal & focus) the independent native OS floating Notepad window."""
+        safe_opts = opts if isinstance(opts, dict) else {}
+        has_on_top = "on_top" in safe_opts or "onTop" in safe_opts
+        has_translucent = "translucent" in safe_opts
+        on_top = bool(safe_opts.get("on_top", safe_opts.get("onTop", True)))
+        collapsed = bool(safe_opts.get("collapsed", False))
+        translucent = bool(safe_opts.get("translucent", False))
+        initial_opacity = 0.68 if translucent else 1.0
+        raw_bg = safe_opts.get("background_color", safe_opts.get("backgroundColor", "#0d0e11"))
+        bg_color = str(raw_bg).strip() if isinstance(raw_bg, str) and _HEX_BG_RE.match(raw_bg.strip()) else "#0d0e11"
+
+        with self._notepad_lock:
+            if self._shutting_down:
+                return False
+            existing = self._notepad_window
+            existing_bridge = self._notepad_bridge
+            if existing is None:
+                if self._notepad_creating:
+                    return True
+                self._notepad_creating = True
+
+        if existing is not None:
+            native = getattr(existing, "native", None)
+            if native is None or not getattr(native, "IsDisposed", False):
+                eff_on_top = on_top if has_on_top else None
+                eff_opacity = initial_opacity if has_translucent else None
+                if existing_bridge is not None:
+                    if eff_on_top is not None:
+                        existing_bridge.set_on_top(eff_on_top)
+                    if eff_opacity is not None:
+                        existing_bridge.set_opacity(eff_opacity)
+                shown = self._show_notepad_native(existing, on_top=eff_on_top, opacity=eff_opacity)
+                if shown:
+                    with self._notepad_lock:
+                        self._notepad_visible = True
+                    self._notify_main_notepad_visibility(True)
+                    return True
+                return False
+            with self._notepad_lock:
+                if self._notepad_window is existing:
+                    self._notepad_window = None
+                    self._notepad_bridge = None
+                    self._notepad_visible = False
+                if self._notepad_creating:
+                    return True
+                self._notepad_creating = True
+
+        try:
+            if not self._base_url and self._window_factory is None:
+                return False
+            if self._base_url and not _LOOPBACK_BASE_URL_RE.match(self._base_url):
+                return False
+
+            anchor_rect, dpi_scale = self._read_main_anchor_and_scale()
+            work_areas = _get_logical_work_areas(dpi_scale)
+            bounds = clamp_notepad_bounds(
+                _sanitize_int_opt(safe_opts.get("x")),
+                _sanitize_int_opt(safe_opts.get("y")),
+                _sanitize_int_opt(safe_opts.get("width")),
+                _sanitize_int_opt(safe_opts.get("height")),
+                work_areas,
+                collapsed=collapsed,
+                anchor_rect=anchor_rect,
+            )
+
+            close_handler_id = _register_notepad_close_handler(self.close_notepad_window)
+            notepad_bridge = NotepadWindowBridge(close_handler_id=close_handler_id)
+            notepad_url = (
+                f"{self._base_url}/?window=notepad"
+                if self._base_url
+                else "http://127.0.0.1/?window=notepad"
+            )
+            min_h = NOTEPAD_COLLAPSED_HEIGHT if collapsed else NOTEPAD_MIN_HEIGHT
+
+            if self._window_factory is not None:
+                factory = self._window_factory
+            else:
+                import webview
+
+                factory = webview.create_window
+
+            try:
+                np_win = factory(
+                    title="Utatan 歌词本",
+                    url=notepad_url,
+                    width=bounds["width"],
+                    height=bounds["visible_height"],
+                    x=bounds["x"],
+                    y=bounds["y"],
+                    min_size=(NOTEPAD_MIN_WIDTH, min_h),
+                    background_color=bg_color,
+                    frameless=True,
+                    easy_drag=False,
+                    resizable=True,
+                    shadow=True,
+                    on_top=on_top,
+                    focus=True,
+                    js_api=notepad_bridge,
+                )
+            except Exception:
+                _unregister_notepad_close_handler(close_handler_id)
+                return False
+
+            if np_win is None:
+                _unregister_notepad_close_handler(close_handler_id)
+                return False
+
+            notepad_bridge.attach(
+                np_win,
+                initial_bounds=bounds,
+                on_top=on_top,
+                collapsed=collapsed,
+                expanded_height=bounds["height"],
+            )
+
+            events = getattr(np_win, "events", None)
+            if events is not None:
+                for ev_name, handler in (
+                    ("closing", self._on_notepad_closing),
+                    ("closed", self._on_notepad_closed),
+                ):
+                    ev = getattr(events, ev_name, None)
+                    if ev is not None:
+                        try:
+                            ev += handler
+                        except Exception:
+                            pass
+
+            if translucent:
+                notepad_bridge.set_opacity(initial_opacity)
+
+            with self._notepad_lock:
+                if self._shutting_down:
+                    should_discard = True
+                else:
+                    should_discard = False
+                    old_handler_id = self._notepad_close_handler_id
+                    self._notepad_window = np_win
+                    self._notepad_bridge = notepad_bridge
+                    self._notepad_close_handler_id = close_handler_id
+                    self._notepad_visible = True
+            if should_discard:
+                _unregister_notepad_close_handler(close_handler_id)
+                try:
+                    np_win.destroy()
+                except Exception:
+                    pass
+                return False
+            if old_handler_id and old_handler_id != close_handler_id:
+                _unregister_notepad_close_handler(old_handler_id)
+            self._notify_main_notepad_visibility(True)
+            return True
+        finally:
+            with self._notepad_lock:
+                self._notepad_creating = False
+
+    def close_notepad_window(self) -> bool:
+        """Hide the standalone native OS Notepad window without closing the main window."""
+        with self._notepad_lock:
+            np_win = self._notepad_window
+            self._notepad_visible = False
+        if np_win is not None:
+            self._hide_notepad_native(np_win)
+        self._notify_main_notepad_visibility(False)
+        return True
+
+    def toggle_notepad_window(self, opts: Optional[dict[str, Any]] = None) -> bool:
+        """Toggle standalone Notepad window visibility; returns True when now open, False when hidden."""
+        if self.is_notepad_open():
+            self.close_notepad_window()
+            return False
+        return self.open_notepad_window(opts)
 
     def _ensure_native_workarea_hook(self) -> bool:
         """Attach the WinForms NativeWindow WM_GETMINMAXINFO hook to window.native.Handle once."""
@@ -804,6 +1627,7 @@ class DesktopBridge:
         return self._is_maximized
 
     def close_window(self) -> None:
+        self._destroy_notepad_for_shutdown()
         if self._window is not None:
             self._window.destroy()
 
@@ -1035,7 +1859,7 @@ def main() -> None:
         resizable=True,
         js_api=bridge,
     )
-    bridge.attach(window)
+    bridge.attach(window, base_url=base_url)
 
     def _shutdown_for_update() -> None:
         # Arm process-exit watchdog FIRST so a blocked cross-thread WinForms/WebView2 destroy can never stall the update

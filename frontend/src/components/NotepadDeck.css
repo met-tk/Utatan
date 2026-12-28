@@ -459,3 +459,54 @@
 [data-theme-mode="light"] .sticky-note-stat {
   background: rgba(15, 23, 42, 0.045);
 }
+
+/* Independent Native OS Floating Notepad Window Shell */
+.standalone-notepad-shell {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background:
+    radial-gradient(65% 24% at 50% 0%, color-mix(in srgb, var(--accent) 6%, transparent), transparent 76%),
+    var(--bg-deck);
+  color: var(--text-primary);
+  border: 1px solid color-mix(in srgb, var(--border-strong) 82%, color-mix(in srgb, var(--accent) 24%, transparent));
+  transition: opacity 160ms ease, background-color 180ms ease, border-color 150ms ease;
+}
+
+.standalone-notepad-shell:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border-strong));
+}
+
+.standalone-notepad-shell.is-translucent-web {
+  opacity: 0.62;
+}
+
+.standalone-notepad-shell.is-translucent-web:hover {
+  opacity: 0.96;
+}
+
+.standalone-notepad-shell.is-collapsed .sticky-note-topbar {
+  border-bottom: none;
+}
+
+.standalone-notepad-topbar {
+  cursor: move;
+}
+
+.standalone-drag-zone > * {
+  pointer-events: none;
+}
+
+.standalone-corner-grip {
+  z-index: 241;
+}
+
+[data-theme-mode="light"] .standalone-notepad-shell {
+  background:
+    radial-gradient(65% 24% at 50% 0%, color-mix(in srgb, var(--accent) 5%, transparent), transparent 76%),
+    var(--bg-deck);
+  border-color: color-mix(in srgb, var(--border-strong) 78%, color-mix(in srgb, var(--accent) 22%, transparent));
+}

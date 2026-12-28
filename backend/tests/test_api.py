@@ -559,3 +559,97 @@ def test_preferences_persistence_roundtrip_and_guards(tmp_path: Path, monkeypatc
         ).status_code
         == 400
     )
+
+
+def test_notepad_live_sync_state_roundtrip_and_guards():
+    from app.api import routes as api_routes
+
+    with api_routes._NOTEPAD_STATE_LOCK:
+        api_routes._NOTEPAD_LIVE_STATE = None
+
+    # 1. Auth required
+    assert client.get("/api/notepad/state").status_code == 403
+    assert client.post("/api/notepad/state", json={"pages": []}).status_code == 403
+
+    # 2. Empty initially
+    r0 = client.get("/api/notepad/state", headers=AUTH_HEADERS)
+    assert r0.status_code == 200
+    assert r0.json() == {"has_state": False, "state": None}
+
+    # 3. Save valid sync payload with invalid accent sanitized to default teal
+    payload_v1 = {
+        "project_id": "proj_a",
+        "project_name": "Starlight",
+        "pages": [
+            {"id": "np_1", "title": "A段", "content": "星が降る夜"},
+            {"id": "np_2", "title": "副歌", "content": "歌い続けよう"},
+        ],
+        "active_page_id": "np_2",
+        "theme": "paper",
+        "accent": "javascript:alert(1)",
+        "is_light": True,
+        "sticky_prefs": {"x": 200, "y": 140, "width": 360, "height": 420, "collapsed": False, "translucent": True, "onTop": True},
+        "revision": 5,
+    }
+    r1 = client.post("/api/notepad/state", headers=AUTH_HEADERS, json=payload_v1)
+    assert r1.status_code == 200
+    assert r1.json() == {"saved": True, "revision": 5, "stale": False}
+
+    r_get = client.get("/api/notepad/state", headers=AUTH_HEADERS)
+    assert r_get.status_code == 200
+    st = r_get.json()["state"]
+    assert st["project_id"] == "proj_a"
+    assert st["active_page_id"] == "np_2"
+    assert st["accent"] == "#2DD4BF"
+    assert st["theme"] == "paper"
+    assert st["is_light"] is True
+    assert len(st["pages"]) == 2
+    assert st["pages"][1]["content"] == "歌い続けよう"
+
+    # 4. Stale older revision for same project does not clobber newer text
+    stale = dict(payload_v1)
+    stale["revision"] = 3
+    stale["pages"] = [{"id": "np_1", "title": "old", "content": "stale"}]
+    r_stale = client.post("/api/notepad/state", headers=AUTH_HEADERS, json=stale)
+    assert r_stale.status_code == 200
+    assert r_stale.json()["saved"] is False
+    assert r_stale.json()["stale"] is True
+    assert client.get("/api/notepad/state", headers=AUTH_HEADERS).json()["state"]["pages"][1]["content"] == "歌い続けよう"
+
+    # 5. Switching to a different project_id resets revision cleanly even if revision is smaller
+    proj_b = dict(payload_v1)
+    proj_b["project_id"] = "proj_b"
+    proj_b["accent"] = "#38BDF8"
+    proj_b["revision"] = 1
+    proj_b["pages"] = [{"id": "np_b1", "title": "01", "content": "新曲"}]
+    proj_b["active_page_id"] = "np_b1"
+    r_b = client.post("/api/notepad/state", headers=AUTH_HEADERS, json=proj_b)
+    assert r_b.status_code == 200
+    assert r_b.json()["saved"] is True
+    st_b = client.get("/api/notepad/state", headers=AUTH_HEADERS).json()["state"]
+    assert st_b["project_id"] == "proj_b"
+    assert st_b["accent"] == "#38BDF8"
+    assert st_b["pages"][0]["content"] == "新曲"
+
+    # 5b. Unhydrated empty project_id must NOT overwrite active non-empty project_id
+    empty_pid = dict(proj_b)
+    empty_pid["project_id"] = ""
+    empty_pid["revision"] = 999
+    empty_pid["pages"] = [{"id": "np_1", "title": "01", "content": ""}]
+    r_empty_pid = client.post("/api/notepad/state", headers=AUTH_HEADERS, json=empty_pid)
+    assert r_empty_pid.status_code == 200
+    assert r_empty_pid.json()["saved"] is False
+    assert r_empty_pid.json()["stale"] is True
+    assert client.get("/api/notepad/state", headers=AUTH_HEADERS).json()["state"]["pages"][0]["content"] == "新曲"
+
+    # 6. NaN constant and oversized > 512 KiB payloads rejected with 400
+    r_nan = client.post(
+        "/api/notepad/state",
+        headers={**AUTH_HEADERS, "Content-Type": "application/json"},
+        content=b'{"revision": NaN}',
+    )
+    assert r_nan.status_code == 400
+
+    huge = {"project_id": "proj_b", "revision": 99, "pages": [{"id": "np_1", "title": "01", "content": "a" * (520 * 1024)}]}
+    assert client.post("/api/notepad/state", headers=AUTH_HEADERS, json=huge).status_code == 400
+

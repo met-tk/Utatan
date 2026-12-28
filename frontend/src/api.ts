@@ -5,14 +5,53 @@ import type {
   KanaProject,
   LoadedVoicebankInfo,
   NoteItem,
+  NotepadPage,
   PhraseSlot,
   SectionItem,
+  StickyNotePrefs,
   StructuredAlignmentReport,
   StudioSettings,
   TempoPoint,
+  ThemePresetId,
   UpdateState,
   VocalRulesConfig,
 } from "./types";
+
+export interface NotepadWindowOpenOpts {
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  collapsed?: boolean;
+  translucent?: boolean;
+  onTop?: boolean;
+  backgroundColor?: string;
+}
+
+export interface NotepadWindowBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  visible_height: number;
+  on_top: boolean;
+  collapsed: boolean;
+}
+
+export interface NotepadSyncState {
+  project_id: string;
+  project_name: string;
+  pages: NotepadPage[];
+  active_page_id: string;
+  theme: ThemePresetId | string;
+  accent: string;
+  accent_soft: string;
+  accent_glow: string;
+  is_light: boolean;
+  show_tooltips: boolean;
+  sticky_prefs?: StickyNotePrefs | null;
+  revision: number;
+}
 
 declare global {
   interface Window {
@@ -21,12 +60,20 @@ declare global {
         get_session_token?: () => Promise<string>;
         minimize_window?: () => Promise<void>;
         toggle_maximize?: () => Promise<boolean>;
-        close_window?: () => Promise<void>;
+        close_window?: () => Promise<boolean | void>;
         start_resize?: (edge: string) => Promise<boolean>;
         is_maximized?: () => Promise<boolean>;
         pick_open_file?: () => Promise<string | null>;
         pick_save_file?: (defaultName: string, ext: string) => Promise<string | null>;
         pick_voicebank_dir?: () => Promise<string | null>;
+        open_notepad_window?: (opts?: NotepadWindowOpenOpts) => Promise<boolean>;
+        close_notepad_window?: () => Promise<boolean>;
+        toggle_notepad_window?: (opts?: NotepadWindowOpenOpts) => Promise<boolean>;
+        is_notepad_open?: () => Promise<boolean>;
+        set_on_top?: (enabled: boolean) => Promise<boolean>;
+        set_opacity?: (opacity: number) => Promise<boolean>;
+        set_collapsed?: (collapsed: boolean, expandedHeight?: number) => Promise<boolean>;
+        get_bounds?: () => Promise<NotepadWindowBounds | null>;
       };
     };
   }
@@ -66,6 +113,14 @@ async function authHeaders(extra?: Record<string, string>): Promise<Record<strin
 
 export function isDesktopShell(): boolean {
   return Boolean(window.pywebview?.api?.pick_open_file);
+}
+
+export function hasNativeNotepadWindow(): boolean {
+  return Boolean(window.pywebview?.api?.toggle_notepad_window);
+}
+
+export function isStandaloneNotepadShell(): boolean {
+  return Boolean(window.pywebview?.api?.set_on_top);
 }
 
 async function extractErrorMessage(res: Response): Promise<string> {
@@ -326,6 +381,28 @@ export async function savePreferencesApi(
     method: "POST",
     headers: await authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ preferences }),
+  });
+  return handleJson(res);
+}
+
+export async function getNotepadSyncStateApi(): Promise<{
+  has_state: boolean;
+  state: NotepadSyncState | null;
+}> {
+  const res = await fetch("/api/notepad/state", {
+    method: "GET",
+    headers: await authHeaders(),
+  });
+  return handleJson(res);
+}
+
+export async function saveNotepadSyncStateApi(
+  state: NotepadSyncState
+): Promise<{ saved: boolean; revision: number; stale?: boolean }> {
+  const res = await fetch("/api/notepad/state", {
+    method: "POST",
+    headers: await authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(state),
   });
   return handleJson(res);
 }

@@ -1,0 +1,924 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  getNotepadSyncStateApi,
+  isStandaloneNotepadShell,
+  saveNotepadSyncStateApi,
+  triggerDownload,
+  type NotepadSyncState,
+} from "../api";
+import {
+  applyNotepadThemeToDocument,
+  openNotepadSyncChannel,
+  type NotepadSyncMessage,
+} from "../notepadSync";
+import type { NotepadPage, StickyNotePrefs } from "../types";
+import {
+  IconCheck,
+  IconClipboard,
+  IconExport,
+  IconGrip,
+  IconNotebook,
+  IconPlus,
+  IconTrash,
+  IconWinClose,
+} from "./Icons";
+import { StudioTooltip } from "./StudioTooltip";
+import "./NotepadDeck.css";
+
+const ALL_RESIZE_EDGES = [
+  "top",
+  "bottom",
+  "left",
+  "right",
+  "top-left",
+  "top-right",
+  "bottom-left",
+  "bottom-right",
+] as const;
+
+const COLLAPSED_RESIZE_EDGES = ["left", "right"] as const;
+
+const DEFAULT_EXPANDED_HEIGHT = 420;
+const OPACITY_TRANSLUCENT_IDLE = 0.62;
+const OPACITY_TRANSLUCENT_FOCUSED = 0.8;
+const OPACITY_TRANSLUCENT_HOVER = 0.96;
+
+function isProjectSaveCombo(e: React.KeyboardEvent | KeyboardEvent): boolean {
+  return (
+    (e.ctrlKey || e.metaKey) &&
+    !e.altKey &&
+    !e.shiftKey &&
+    (e.code === "KeyS" || e.key.toLowerCase() === "s")
+  );
+}
+
+const IconPin: React.FC<{ size?: number; active?: boolean }> = ({
+  size = 13.5,
+  active = false,
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill={active ? "currentColor" : "none"}
+    fillOpacity={active ? 0.2 : 0}
+    stroke="currentColor"
+    strokeWidth={1.65}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <path d="M9.5 4.5h5l-1 5.5 3 2.5v1.5h-9v-1.5l3-2.5-1-5.5Z" />
+    <path d="M12 14v6" />
+  </svg>
+);
+
+const IconTranslucent: React.FC<{ size?: number; active?: boolean }> = ({
+  size = 13.5,
+  active = false,
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={1.65}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <rect
+      x="3.8"
+      y="3.8"
+      width="11.2"
+      height="11.2"
+      rx="2.2"
+      strokeDasharray={active ? undefined : "2.4 2.2"}
+      opacity={active ? 0.52 : 0.72}
+    />
+    <rect
+      x="9"
+      y="9"
+      width="11.2"
+      height="11.2"
+      rx="2.2"
+      fill={active ? "currentColor" : "none"}
+      fillOpacity={active ? 0.22 : 0}
+    />
+  </svg>
+);
+
+const IconRollToggle: React.FC<{ size?: number; collapsed?: boolean }> = ({
+  size = 13.5,
+  collapsed = false,
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={1.65}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <path d="M5 6.5h14" />
+    <path
+      d="m8 16 4-4.2L16 16"
+      style={{
+        transformOrigin: "12px 14px",
+        transform: collapsed ? "rotate(180deg)" : "rotate(0deg)",
+        transition: "transform 160ms ease",
+      }}
+    />
+  </svg>
+);
+
+const IconCornerGrip: React.FC = () => (
+  <svg
+    width={10}
+    height={10}
+    viewBox="0 0 10 10"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={1.35}
+    strokeLinecap="round"
+  >
+    <path d="M8.8 3.2 3.2 8.8" />
+    <path d="M8.8 6.8 6.8 8.8" />
+  </svg>
+);
+
+const INITIAL_SYNC_STATE: NotepadSyncState = {
+  project_id: "",
+  project_name: "",
+  pages: [{ id: "np_1", title: "01", content: "" }],
+  active_page_id: "np_1",
+  theme: "obsidian",
+  accent: "#2DD4BF",
+  accent_soft: "rgba(45, 212, 191, 0.14)",
+  accent_glow: "rgba(45, 212, 191, 0.42)",
+  is_light: false,
+  show_tooltips: true,
+  sticky_prefs: null,
+  revision: 0,
+};
+
+export const StandaloneNotepadApp: React.FC = () => {
+  const senderIdRef = useRef<string>(
+    `np_win_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+  );
+  const channelRef = useRef<BroadcastChannel | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
+  const lastPrefsJsonRef = useRef<string>("");
+
+  const [syncState, setSyncState] = useState<NotepadSyncState>(INITIAL_SYNC_STATE);
+  const syncStateRef = useRef<NotepadSyncState>(syncState);
+  syncStateRef.current = syncState;
+
+  const [onTop, setOnTop] = useState<boolean>(true);
+  const [translucent, setTranslucent] = useState<boolean>(false);
+  const [collapsed, setCollapsed] = useState<boolean>(false);
+  const [isHovered, setIsHovered] = useState<boolean>(false);
+  const [isFocused, setIsFocused] = useState<boolean>(true);
+  const [nativeShell, setNativeShell] = useState<boolean>(() => isStandaloneNotepadShell());
+
+  const [editingTabId, setEditingTabId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState<string>("");
+  const [copied, setCopied] = useState<boolean>(false);
+
+  const expandedHeightRef = useRef<number>(DEFAULT_EXPANDED_HEIGHT);
+  const hydratedFlagsRef = useRef<boolean>(false);
+  const [isStateHydrated, setIsStateHydrated] = useState<boolean>(false);
+  const isStateHydratedRef = useRef<boolean>(false);
+  isStateHydratedRef.current = isStateHydrated;
+  const onTopRef = useRef<boolean>(onTop);
+  onTopRef.current = onTop;
+  const translucentRef = useRef<boolean>(translucent);
+  translucentRef.current = translucent;
+  const collapsedRef = useRef<boolean>(collapsed);
+  collapsedRef.current = collapsed;
+
+  const tabsRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const pages = syncState.pages.length > 0 ? syncState.pages : INITIAL_SYNC_STATE.pages;
+  const activePage = useMemo(() => {
+    return pages.find((p) => p.id === syncState.active_page_id) ?? pages[0];
+  }, [pages, syncState.active_page_id]);
+
+  const stats = useMemo(() => {
+    const text = activePage?.content ?? "";
+    const chars = text.replace(/\r?\n/g, "").length;
+    const lines = text.length === 0 ? 0 : text.split(/\r?\n/).length;
+    return { lines, chars };
+  }, [activePage?.content]);
+
+  // Apply studio theme variables onto root html element
+  useEffect(() => {
+    applyNotepadThemeToDocument(syncState);
+  }, [
+    syncState.theme,
+    syncState.accent,
+    syncState.accent_soft,
+    syncState.accent_glow,
+    syncState.is_light,
+  ]);
+
+  // Detect pywebview ready event
+  useEffect(() => {
+    const refreshShell = () => setNativeShell(isStandaloneNotepadShell());
+    refreshShell();
+    window.addEventListener("pywebviewready", refreshShell);
+    return () => window.removeEventListener("pywebviewready", refreshShell);
+  }, []);
+
+  // Drive true native OS window opacity via WinForms Form.Opacity when translucent mode is active
+  useEffect(() => {
+    const api = window.pywebview?.api;
+    if (!api?.set_opacity) return;
+    if (!translucent) {
+      void api.set_opacity(1.0);
+      return;
+    }
+    const target = isHovered
+      ? OPACITY_TRANSLUCENT_HOVER
+      : isFocused
+        ? OPACITY_TRANSLUCENT_FOCUSED
+        : OPACITY_TRANSLUCENT_IDLE;
+    void api.set_opacity(target);
+  }, [translucent, isHovered, isFocused, nativeShell]);
+
+  const emitPrefsToMain = useCallback(async (override?: Partial<StickyNotePrefs>) => {
+    if (!hydratedFlagsRef.current && !override) return;
+    let x = override?.x ?? 120;
+    let y = override?.y ?? 120;
+    let width = override?.width ?? Math.max(240, window.innerWidth || 340);
+    let height = override?.height ?? expandedHeightRef.current;
+
+    const getBounds = window.pywebview?.api?.get_bounds;
+    if (typeof getBounds === "function") {
+      try {
+        const b = await getBounds();
+        if (b) {
+          x = b.x;
+          y = b.y;
+          width = b.width;
+          if (b.height >= 180) {
+            expandedHeightRef.current = b.height;
+            height = b.height;
+          }
+        }
+      } catch {
+        // Fallback to cached values
+      }
+    } else if (!collapsedRef.current && window.innerHeight >= 180) {
+      expandedHeightRef.current = window.innerHeight;
+      height = window.innerHeight;
+    }
+
+    const nextPrefs: StickyNotePrefs = {
+      x: Math.round(override?.x ?? x),
+      y: Math.round(override?.y ?? y),
+      width: Math.round(override?.width ?? width),
+      height: Math.round(override?.height ?? height),
+      collapsed: override?.collapsed ?? collapsedRef.current,
+      translucent: override?.translucent ?? translucentRef.current,
+      onTop: override?.onTop ?? onTopRef.current,
+    };
+
+    const json = JSON.stringify(nextPrefs);
+    if (json === lastPrefsJsonRef.current) return;
+    lastPrefsJsonRef.current = json;
+
+    channelRef.current?.postMessage({
+      type: "prefs_update",
+      senderId: senderIdRef.current,
+      prefs: nextPrefs,
+    } satisfies NotepadSyncMessage);
+  }, []);
+
+  const applyIncomingState = useCallback((incoming: NotepadSyncState) => {
+    const normalizedPages: NotepadPage[] =
+      Array.isArray(incoming.pages) && incoming.pages.length > 0
+        ? incoming.pages
+        : [{ id: "np_1", title: "01", content: "" }];
+    const activeId = normalizedPages.some((p) => p.id === incoming.active_page_id)
+      ? incoming.active_page_id
+      : normalizedPages[0].id;
+
+    const prevState = syncStateRef.current;
+    const projectChanged = Boolean(incoming.project_id) && prevState.project_id !== incoming.project_id;
+    if (projectChanged) {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      setEditingTabId(null);
+    }
+
+    setSyncState((prev) => {
+      if (
+        prev.project_id &&
+        incoming.project_id &&
+        prev.project_id === incoming.project_id &&
+        prev.revision > incoming.revision
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        ...incoming,
+        pages: normalizedPages,
+        active_page_id: activeId,
+      };
+    });
+
+    if (incoming.project_id) {
+      isStateHydratedRef.current = true;
+      setIsStateHydrated(true);
+    }
+
+    if (!hydratedFlagsRef.current && incoming.sticky_prefs) {
+      hydratedFlagsRef.current = true;
+      const sp = incoming.sticky_prefs;
+      if (typeof sp.height === "number" && sp.height >= 180) {
+        expandedHeightRef.current = Math.round(sp.height);
+      }
+      if (typeof sp.onTop === "boolean") {
+        setOnTop(sp.onTop);
+      }
+      if (typeof sp.translucent === "boolean") {
+        setTranslucent(sp.translucent);
+      }
+      if (typeof sp.collapsed === "boolean") {
+        setCollapsed(sp.collapsed);
+      }
+    }
+  }, []);
+
+  const pushLocalState = useCallback((next: NotepadSyncState) => {
+    setSyncState(next);
+    // Never publish unhydrated empty project_id state to main window or backend mirror
+    if (!next.project_id) return;
+
+    channelRef.current?.postMessage({
+      type: "state_push",
+      senderId: senderIdRef.current,
+      state: next,
+    } satisfies NotepadSyncMessage);
+
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+    const snapshot = next;
+    saveTimerRef.current = window.setTimeout(() => {
+      if (syncStateRef.current.project_id !== snapshot.project_id) return;
+      void saveNotepadSyncStateApi(syncStateRef.current).catch(() => {});
+    }, 180);
+  }, []);
+
+  const mutateLocalPages = useCallback(
+    (
+      updater: (pages: NotepadPage[]) => NotepadPage[],
+      nextActivePageId?: string
+    ) => {
+      const cur = syncStateRef.current;
+      const base = cur.pages.length > 0 ? cur.pages : [{ id: "np_1", title: "01", content: "" }];
+      const updated = updater(base);
+      const safePages =
+        updated.length > 0 ? updated : [{ id: "np_1", title: "01", content: "" }];
+      const nextActive =
+        nextActivePageId && safePages.some((p) => p.id === nextActivePageId)
+          ? nextActivePageId
+          : safePages.some((p) => p.id === cur.active_page_id)
+            ? cur.active_page_id
+            : safePages[0].id;
+      const nextState: NotepadSyncState = {
+        ...cur,
+        pages: safePages,
+        active_page_id: nextActive,
+        revision: (cur.revision || 0) + 1,
+      };
+      pushLocalState(nextState);
+    },
+    [pushLocalState]
+  );
+
+  // Hydrate initial state from backend mirror + open BroadcastChannel for real-time two-way sync
+  useEffect(() => {
+    let cancelled = false;
+    const ch = openNotepadSyncChannel();
+    channelRef.current = ch;
+
+    if (ch) {
+      ch.onmessage = (ev: MessageEvent<NotepadSyncMessage>) => {
+        const msg = ev.data;
+        if (!msg || msg.senderId === senderIdRef.current) return;
+        if (msg.type === "state_push" && msg.state) {
+          applyIncomingState(msg.state);
+        }
+      };
+      ch.postMessage({
+        type: "request_state",
+        senderId: senderIdRef.current,
+      } satisfies NotepadSyncMessage);
+    }
+
+    void getNotepadSyncStateApi()
+      .then((res) => {
+        if (cancelled) return;
+        if (res.has_state && res.state) {
+          applyIncomingState(res.state);
+        }
+        hydratedFlagsRef.current = true;
+        isStateHydratedRef.current = true;
+        setIsStateHydrated(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        hydratedFlagsRef.current = true;
+        isStateHydratedRef.current = true;
+        setIsStateHydrated(true);
+      });
+
+    return () => {
+      cancelled = true;
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+      if (ch) {
+        ch.close();
+      }
+      channelRef.current = null;
+    };
+  }, [applyIncomingState]);
+
+  // Track window focus/blur and persist OS window position & size on move/resize
+  useEffect(() => {
+    const onFocus = () => {
+      setIsFocused(true);
+      channelRef.current?.postMessage({
+        type: "request_state",
+        senderId: senderIdRef.current,
+      } satisfies NotepadSyncMessage);
+    };
+    const onBlur = () => {
+      setIsFocused(false);
+      void emitPrefsToMain();
+    };
+    const onResize = () => {
+      if (!collapsedRef.current && window.innerHeight >= 180) {
+        expandedHeightRef.current = window.innerHeight;
+      }
+      void emitPrefsToMain();
+    };
+    const onPointerUp = () => {
+      void emitPrefsToMain();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isProjectSaveCombo(e)) {
+        e.preventDefault();
+        channelRef.current?.postMessage({
+          type: "request_save",
+          senderId: senderIdRef.current,
+        } satisfies NotepadSyncMessage);
+      }
+    };
+
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("mouseup", onPointerUp);
+    window.addEventListener("keydown", onKeyDown);
+
+    // Gentle periodic sync of OS window coordinates after native OS drag moves
+    const boundsTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible" && isStandaloneNotepadShell()) {
+        void emitPrefsToMain();
+      }
+    }, 1500);
+
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("mouseup", onPointerUp);
+      window.removeEventListener("keydown", onKeyDown);
+      window.clearInterval(boundsTimer);
+    };
+  }, [emitPrefsToMain]);
+
+  const handleSelectPage = useCallback(
+    (id: string) => {
+      const cur = syncStateRef.current;
+      if (cur.active_page_id === id) return;
+      pushLocalState({
+        ...cur,
+        active_page_id: id,
+        revision: (cur.revision || 0) + 1,
+      });
+    },
+    [pushLocalState]
+  );
+
+  const handleAddPage = useCallback(() => {
+    const id = `np_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+    const nextNum = String(syncStateRef.current.pages.length + 1).padStart(2, "0");
+    mutateLocalPages(
+      (list) => [...list, { id, title: nextNum, content: "", updated_at: new Date().toISOString() }],
+      id
+    );
+  }, [mutateLocalPages]);
+
+  const handleRenamePage = useCallback(
+    (pageId: string, title: string) => {
+      mutateLocalPages((list) =>
+        list.map((p) => (p.id === pageId ? { ...p, title, updated_at: new Date().toISOString() } : p))
+      );
+    },
+    [mutateLocalPages]
+  );
+
+  const handleChangeContent = useCallback(
+    (pageId: string, content: string) => {
+      mutateLocalPages((list) =>
+        list.map((p) =>
+          p.id === pageId ? { ...p, content, updated_at: new Date().toISOString() } : p
+        )
+      );
+    },
+    [mutateLocalPages]
+  );
+
+  const handleDeleteOrClearPage = useCallback(
+    (pageId: string) => {
+      const curPages = syncStateRef.current.pages;
+      if (curPages.length <= 1) {
+        mutateLocalPages((list) =>
+          list.map((p) =>
+            p.id === pageId ? { ...p, content: "", updated_at: new Date().toISOString() } : p
+          )
+        );
+        return;
+      }
+      const idx = curPages.findIndex((p) => p.id === pageId);
+      const remaining = curPages.filter((p) => p.id !== pageId);
+      const nextActive = remaining[Math.max(0, idx - 1)] ?? remaining[0];
+      mutateLocalPages(() => remaining, nextActive?.id);
+    },
+    [mutateLocalPages]
+  );
+
+  const commitRename = (pageId: string) => {
+    const trimmed = editingTitle.trim();
+    if (trimmed) {
+      handleRenamePage(pageId, trimmed);
+    }
+    setEditingTabId(null);
+  };
+
+  const handleCopy = useCallback(async () => {
+    if (!activePage) return;
+    try {
+      await navigator.clipboard.writeText(activePage.content);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1100);
+    } catch {
+      // Clipboard unavailable
+    }
+  }, [activePage]);
+
+  const handleExportTxt = useCallback(() => {
+    if (!activePage) return;
+    const rawName = (activePage.title || "lyrics")
+      .replace(/[\\/:*?"<>|]/g, "_")
+      .trim();
+    const filename = `${rawName || "lyrics"}.txt`;
+    const blob = new Blob([activePage.content], { type: "text/plain;charset=utf-8" });
+    triggerDownload(blob, filename);
+  }, [activePage]);
+
+  const handleToggleOnTop = useCallback(() => {
+    const next = !onTopRef.current;
+    setOnTop(next);
+    void window.pywebview?.api?.set_on_top?.(next);
+    void emitPrefsToMain({ onTop: next });
+  }, [emitPrefsToMain]);
+
+  const handleToggleTranslucent = useCallback(() => {
+    const next = !translucentRef.current;
+    setTranslucent(next);
+    void emitPrefsToMain({ translucent: next });
+  }, [emitPrefsToMain]);
+
+  const handleToggleCollapsed = useCallback(() => {
+    const next = !collapsedRef.current;
+    if (next && window.innerHeight >= 180) {
+      expandedHeightRef.current = window.innerHeight;
+    }
+    setCollapsed(next);
+    void window.pywebview?.api?.set_collapsed?.(next, expandedHeightRef.current);
+    void emitPrefsToMain({ collapsed: next, height: expandedHeightRef.current });
+  }, [emitPrefsToMain]);
+
+  const handleClose = useCallback(() => {
+    void emitPrefsToMain();
+    channelRef.current?.postMessage({
+      type: "visibility",
+      senderId: senderIdRef.current,
+      open: false,
+    } satisfies NotepadSyncMessage);
+    if (window.pywebview?.api?.close_window) {
+      void window.pywebview.api.close_window();
+    } else {
+      window.close();
+    }
+  }, [emitPrefsToMain]);
+
+  const handleTabsWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
+    if (!tabsRef.current) return;
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      tabsRef.current.scrollLeft += e.deltaY;
+    }
+  }, []);
+
+  const handleTextareaKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (isProjectSaveCombo(e)) {
+        e.preventDefault();
+        channelRef.current?.postMessage({
+          type: "request_save",
+          senderId: senderIdRef.current,
+        } satisfies NotepadSyncMessage);
+        return;
+      }
+      if (e.nativeEvent.isComposing) return;
+      if (e.key === "Tab" && activePage) {
+        e.preventDefault();
+        const el = e.currentTarget;
+        const start = el.selectionStart;
+        const end = el.selectionEnd;
+        const val = activePage.content;
+        if (e.shiftKey) {
+          const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+          if (val.slice(lineStart, lineStart + 2) === "  ") {
+            const next = val.slice(0, lineStart) + val.slice(lineStart + 2);
+            handleChangeContent(activePage.id, next);
+            window.requestAnimationFrame(() => {
+              el.selectionStart = Math.max(lineStart, start - 2);
+              el.selectionEnd = Math.max(lineStart, end - 2);
+            });
+          }
+        } else {
+          const next = val.slice(0, start) + "  " + val.slice(end);
+          handleChangeContent(activePage.id, next);
+          window.requestAnimationFrame(() => {
+            el.selectionStart = el.selectionEnd = start + 2;
+          });
+        }
+      }
+    },
+    [activePage, handleChangeContent]
+  );
+
+  const resizeEdges = collapsed ? COLLAPSED_RESIZE_EDGES : ALL_RESIZE_EDGES;
+
+  return (
+    <div
+      className={[
+        "standalone-notepad-shell",
+        collapsed ? "is-collapsed" : "",
+        translucent && !nativeShell ? "is-translucent-web" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+      aria-label="Standalone Lyrics Notepad Window"
+      onMouseEnter={() => setIsHovered(true)}
+      onMouseLeave={() => setIsHovered(false)}
+    >
+      <div className="sticky-note-ribbon pywebview-drag-region" aria-hidden="true" />
+
+      <div
+        className="sticky-note-topbar standalone-notepad-topbar pywebview-drag-region"
+        onDoubleClick={(e) => {
+          if ((e.target as HTMLElement).closest("button")) return;
+          handleToggleCollapsed();
+        }}
+      >
+        <div
+          className="sticky-note-drag-zone standalone-drag-zone pywebview-drag-region"
+          data-tip="拖动至桌面任意位置（双击卷起/展开）"
+        >
+          <span className="sticky-note-grip" aria-hidden="true">
+            <IconGrip size={11} />
+          </span>
+          <span className="sticky-note-brand" aria-hidden="true">
+            <IconNotebook size={12.5} />
+          </span>
+          {collapsed && activePage && (
+            <span className="sticky-note-collapsed-crumb">
+              {activePage.title || "01"}
+            </span>
+          )}
+        </div>
+
+        <div className="sticky-note-actions">
+          <button
+            type="button"
+            className="sticky-note-btn"
+            aria-label="Add Page"
+            data-tip="新建页签"
+            disabled={!isStateHydrated}
+            onClick={handleAddPage}
+          >
+            <IconPlus size={13} />
+          </button>
+          <button
+            type="button"
+            className={`sticky-note-btn ${copied ? "flash-ok" : ""}`}
+            aria-label="Copy All Text"
+            data-tip="复制当前页全部文本"
+            onClick={() => void handleCopy()}
+          >
+            {copied ? <IconCheck size={13} /> : <IconClipboard size={13} />}
+          </button>
+          <button
+            type="button"
+            className="sticky-note-btn"
+            aria-label="Export Text File"
+            data-tip="导出当前页为 .txt 文本"
+            onClick={handleExportTxt}
+          >
+            <IconExport size={13} />
+          </button>
+          <button
+            type="button"
+            className="sticky-note-btn"
+            aria-label={pages.length > 1 ? "Delete Page" : "Clear Page"}
+            data-tip={pages.length > 1 ? "删除当前页" : "清空当前页内容"}
+            disabled={!isStateHydrated}
+            onClick={() => activePage && handleDeleteOrClearPage(activePage.id)}
+          >
+            <IconTrash size={12.5} />
+          </button>
+
+          <span className="sticky-note-sep" aria-hidden="true" />
+
+          <button
+            type="button"
+            className={`sticky-note-btn ${onTop ? "active" : ""}`}
+            aria-label={onTop ? "Unpin Always On Top" : "Pin Always On Top"}
+            aria-pressed={onTop}
+            data-tip={onTop ? "取消窗口置顶" : "窗口始终置顶于桌面最前"}
+            onClick={handleToggleOnTop}
+          >
+            <IconPin size={13.5} active={onTop} />
+          </button>
+          <button
+            type="button"
+            className={`sticky-note-btn ${translucent ? "active" : ""}`}
+            aria-label={translucent ? "Disable Translucent Mode" : "Enable Translucent Mode"}
+            aria-pressed={translucent}
+            data-tip={
+              translucent
+                ? "关闭窗口半透明模式"
+                : "开启窗口半透明模式（鼠标移入自动提亮）"
+            }
+            onClick={handleToggleTranslucent}
+          >
+            <IconTranslucent size={13.5} active={translucent} />
+          </button>
+          <button
+            type="button"
+            className={`sticky-note-btn ${collapsed ? "active" : ""}`}
+            aria-label={collapsed ? "Expand Notepad Window" : "Collapse Notepad Window"}
+            aria-pressed={collapsed}
+            data-tip={collapsed ? "展开歌词本窗口" : "卷起为标题栏"}
+            onClick={handleToggleCollapsed}
+          >
+            <IconRollToggle size={13.5} collapsed={collapsed} />
+          </button>
+          <button
+            type="button"
+            className="sticky-note-btn close"
+            aria-label="Close Notepad Window"
+            data-tip="隐藏独立歌词本窗口"
+            onClick={handleClose}
+          >
+            <IconWinClose size={12.5} />
+          </button>
+        </div>
+      </div>
+
+      {!collapsed && (
+        <>
+          <div className="sticky-note-tabstrip">
+            <div ref={tabsRef} className="sticky-note-tabs" onWheel={handleTabsWheel}>
+              {pages.map((page, idx) => {
+                const isActive = activePage?.id === page.id;
+                const isEditing = editingTabId === page.id;
+                return (
+                  <div
+                    key={page.id}
+                    className={`sticky-note-tab ${isActive ? "active" : ""}`}
+                    data-tip="单击切换，双击重命名"
+                    onClick={() => handleSelectPage(page.id)}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      setEditingTabId(page.id);
+                      setEditingTitle(page.title || String(idx + 1).padStart(2, "0"));
+                    }}
+                  >
+                    {isEditing ? (
+                      <input
+                        className="sticky-note-tab-input"
+                        autoFocus
+                        value={editingTitle}
+                        onClick={(e) => e.stopPropagation()}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onChange={(e) => setEditingTitle(e.target.value)}
+                        onBlur={() => commitRename(page.id)}
+                        onKeyDown={(e) => {
+                          if (!isProjectSaveCombo(e)) {
+                            e.stopPropagation();
+                            e.nativeEvent.stopPropagation();
+                          }
+                          if (e.nativeEvent.isComposing) return;
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            commitRename(page.id);
+                          } else if (e.key === "Escape") {
+                            e.preventDefault();
+                            setEditingTabId(null);
+                          }
+                        }}
+                      />
+                    ) : (
+                      <span className="sticky-note-tab-label">
+                        {page.title || String(idx + 1).padStart(2, "0")}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <span
+              className="sticky-note-stat"
+              data-tip={`行数 ${stats.lines} · 字数 ${stats.chars}`}
+            >
+              {stats.lines}:{stats.chars}
+            </span>
+          </div>
+
+          <div className="sticky-note-body">
+            {activePage && (
+              <textarea
+                ref={textareaRef}
+                className="sticky-note-textarea"
+                spellCheck={false}
+                readOnly={!isStateHydrated}
+                value={activePage.content}
+                placeholder="..."
+                onChange={(e) => {
+                  if (!isStateHydratedRef.current) return;
+                  handleChangeContent(activePage.id, e.target.value);
+                }}
+                onKeyDown={handleTextareaKeyDown}
+              />
+            )}
+          </div>
+
+          <div
+            className="sticky-note-resize-se standalone-corner-grip"
+            aria-label="Resize Notepad Window"
+            data-tip="拖动调整窗口大小"
+            onMouseDown={(e) => {
+              if (e.button !== 0) return;
+              e.preventDefault();
+              void window.pywebview?.api?.start_resize?.("bottom-right");
+            }}
+          >
+            <IconCornerGrip />
+          </div>
+        </>
+      )}
+
+      {resizeEdges.map((edge) => (
+        <div
+          key={edge}
+          className={`win-resize-edge win-resize-${edge}`}
+          data-resize-edge={edge}
+          aria-hidden="true"
+          onMouseDown={(e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            void window.pywebview?.api?.start_resize?.(edge);
+          }}
+        />
+      ))}
+
+      <StudioTooltip enabled={syncState.show_tooltips !== false} />
+    </div>
+  );
+};

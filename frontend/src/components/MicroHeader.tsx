@@ -749,7 +749,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
           <button
             className={`icon-btn ${notepadOpen ? "active" : ""}`}
             aria-label="Lyrics Notepad"
-            data-tip="展开 / 收起歌词本 / 笔记本"
+            data-tip="打开 / 隐藏独立歌词本悬浮窗"
             data-kbd={keymap["view.toggleNotepad"] ? formatShortcutLabel(keymap["view.toggleNotepad"]) : undefined}
             onClick={onToggleNotepad}
           >

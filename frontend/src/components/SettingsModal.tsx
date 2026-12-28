@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { isDesktopShell } from "../api";
 import {
   SHORTCUT_ACTIONS,
@@ -24,11 +24,9 @@ import {
   type UpdateState,
 } from "../types";
 import {
-  IconAudioTrack,
   IconExternalLaunch,
   IconFolder,
   IconRefresh,
-  IconTrash,
   IconVoiceWave,
   IconWinClose,
 } from "./Icons";
@@ -39,15 +37,8 @@ interface SettingsModalProps {
   builtinStatus: BuiltinSingerStatus | null;
   updateState: UpdateState | null;
   loadedUtau: LoadedVoicebankInfo | null;
-  backingName: string | null;
-  backingOffsetMs?: number;
-  backingMuted?: boolean;
   onChange: (next: StudioSettings) => void;
   onPickUtauFolder: () => void;
-  onLoadBackingFile: (file: File) => void;
-  onClearBacking: () => void;
-  onToggleBackingMute?: () => void;
-  onChangeBackingOffsetMs?: (nextMs: number) => void;
   onCheckUpdates: () => void;
   onOpenUpdateDialog: () => void;
   onOpenReleasePage: () => void;
@@ -67,15 +58,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   builtinStatus,
   updateState,
   loadedUtau,
-  backingName,
-  backingOffsetMs = 0,
-  backingMuted = false,
   onChange,
   onPickUtauFolder,
-  onLoadBackingFile,
-  onClearBacking,
-  onToggleBackingMute,
-  onChangeBackingOffsetMs,
   onCheckUpdates,
   onOpenUpdateDialog,
   onOpenReleasePage,
@@ -84,7 +68,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [tab, setTab] = useState<"appearance" | "audio" | "shortcuts" | "update">("appearance");
   const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null);
   const [shortcutFilter, setShortcutFilter] = useState<string>("");
-  const audioFileRef = useRef<HTMLInputElement | null>(null);
 
   const keymap = useMemo(() => resolveKeymap(settings.shortcutOverrides), [settings.shortcutOverrides]);
   const conflicts = useMemo(() => findShortcutConflicts(keymap), [keymap]);
@@ -368,79 +351,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </span>
               </div>
             </div>
-
-            <div className="settings-section">
-              <div className="settings-row-head">
-                <span className="settings-label">伴奏 / 参考干声音轨同步</span>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <input
-                    ref={audioFileRef}
-                    type="file"
-                    accept=".wav,.mp3,.ogg,.flac,.m4a"
-                    style={{ display: "none" }}
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) onLoadBackingFile(f);
-                      e.target.value = "";
-                    }}
-                  />
-                  <button className="action-pill" onClick={() => audioFileRef.current?.click()}>
-                    <IconAudioTrack size={13} />
-                    <span>载入音频</span>
-                  </button>
-                  {backingName && (
-                    <button className="icon-btn" onClick={onClearBacking} data-tip="移除伴奏轨">
-                      <IconTrash size={13} />
-                    </button>
-                  )}
-                </div>
-              </div>
-              {backingName && (
-                <>
-                  <div className="slider-row">
-                    <span className="settings-hint" style={{ maxWidth: 160, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {backingName}
-                    </span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={settings.backingVolume}
-                      onChange={(e) => onChange({ ...settings, backingVolume: Number(e.target.value) })}
-                    />
-                    <span className="slider-val">{Math.round(settings.backingVolume * 100)}%</span>
-                  </div>
-                  <div className="settings-row-head">
-                    <span className="settings-hint">
-                      时间轴偏移：{backingOffsetMs >= 0 ? `+${Math.round(backingOffsetMs)}` : Math.round(backingOffsetMs)}ms
-                    </span>
-                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                      {onToggleBackingMute && (
-                        <button
-                          className={`ms-btn mute ${backingMuted ? "on" : ""}`}
-                          aria-label="Mute Backing"
-                          data-tip={backingMuted ? "取消伴奏静音" : "静音伴奏轨"}
-                          onClick={onToggleBackingMute}
-                        >
-                          M
-                        </button>
-                      )}
-                      {onChangeBackingOffsetMs && Math.round(backingOffsetMs) !== 0 && (
-                        <button
-                          className="icon-btn"
-                          aria-label="Reset Backing Offset"
-                          data-tip="归零伴奏时间偏移 (0ms)"
-                          onClick={() => onChangeBackingOffsetMs(0)}
-                        >
-                          <IconRefresh size={12} />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
           </div>
         ) : tab === "shortcuts" ? (
           <div className="settings-body">
@@ -578,7 +488,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="settings-row-head">
                 <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                   <span className="settings-label">
-                    当前版本 v{updateState?.current_version ?? "1.0.6"}
+                    当前版本 v{updateState?.current_version ?? "1.0.7"}
                     {updateState ? ` · ${modeLabel(updateState.mode)}` : ""}
                   </span>
                   <span className="settings-hint">

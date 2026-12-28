@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { NotepadPage } from "../types";
+import type { NotepadPage, StickyNotePrefs } from "../types";
 import {
   IconCheck,
   IconClipboard,
@@ -15,6 +15,8 @@ import "./NotepadDeck.css";
 interface NotepadDeckProps {
   pages: NotepadPage[];
   activePageId: string;
+  stickyPrefs?: StickyNotePrefs | null;
+  onStickyPrefsChange?: (next: StickyNotePrefs) => void;
   onSelectPage: (id: string) => void;
   onAddPage: () => void;
   onRenamePage: (id: string, title: string) => void;
@@ -23,14 +25,7 @@ interface NotepadDeckProps {
   onClose: () => void;
 }
 
-interface StickyNoteState {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  collapsed: boolean;
-  translucent: boolean;
-}
+type StickyNoteState = StickyNotePrefs;
 
 type ResizeAxis = "e" | "s" | "se";
 
@@ -101,28 +96,38 @@ function computeDefaultState(): StickyNoteState {
   return clampGeometry(initial, vw, vh);
 }
 
-function loadStickyState(): StickyNoteState {
+function normalizeStickyPrefs(
+  raw: Partial<StickyNoteState> | null | undefined,
+  fallback: StickyNoteState
+): StickyNoteState {
+  const merged: StickyNoteState = {
+    x: typeof raw?.x === "number" && Number.isFinite(raw.x) ? raw.x : fallback.x,
+    y: typeof raw?.y === "number" && Number.isFinite(raw.y) ? raw.y : fallback.y,
+    width:
+      typeof raw?.width === "number" && Number.isFinite(raw.width)
+        ? raw.width
+        : fallback.width,
+    height:
+      typeof raw?.height === "number" && Number.isFinite(raw.height)
+        ? raw.height
+        : fallback.height,
+    collapsed: typeof raw?.collapsed === "boolean" ? raw.collapsed : fallback.collapsed,
+    translucent: typeof raw?.translucent === "boolean" ? raw.translucent : fallback.translucent,
+  };
+  const { vw, vh } = getViewportSize();
+  return clampGeometry(merged, vw, vh);
+}
+
+function loadStickyState(externalPrefs?: StickyNotePrefs | null): StickyNoteState {
   const fallback = computeDefaultState();
+  if (externalPrefs) {
+    return normalizeStickyPrefs(externalPrefs, fallback);
+  }
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<StickyNoteState>;
-    const merged: StickyNoteState = {
-      x: typeof parsed.x === "number" && Number.isFinite(parsed.x) ? parsed.x : fallback.x,
-      y: typeof parsed.y === "number" && Number.isFinite(parsed.y) ? parsed.y : fallback.y,
-      width:
-        typeof parsed.width === "number" && Number.isFinite(parsed.width)
-          ? parsed.width
-          : fallback.width,
-      height:
-        typeof parsed.height === "number" && Number.isFinite(parsed.height)
-          ? parsed.height
-          : fallback.height,
-      collapsed: typeof parsed.collapsed === "boolean" ? parsed.collapsed : false,
-      translucent: typeof parsed.translucent === "boolean" ? parsed.translucent : false,
-    };
-    const { vw, vh } = getViewportSize();
-    return clampGeometry(merged, vw, vh);
+    return normalizeStickyPrefs(parsed, fallback);
   } catch {
     return fallback;
   }
@@ -224,6 +229,8 @@ const IconCornerGrip: React.FC = () => (
 export const NotepadDeck: React.FC<NotepadDeckProps> = ({
   pages,
   activePageId,
+  stickyPrefs,
+  onStickyPrefsChange,
   onSelectPage,
   onAddPage,
   onRenamePage,
@@ -231,7 +238,7 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
   onDeleteOrClearPage,
   onClose,
 }) => {
-  const [winState, setWinState] = useState<StickyNoteState>(() => loadStickyState());
+  const [winState, setWinState] = useState<StickyNoteState>(() => loadStickyState(stickyPrefs));
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [isResizing, setIsResizing] = useState<boolean>(false);
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
@@ -240,11 +247,43 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
 
   const stateRef = useRef<StickyNoteState>(winState);
   stateRef.current = winState;
+  const isInteractingRef = useRef<boolean>(false);
+  isInteractingRef.current = isDragging || isResizing;
+  const onStickyPrefsChangeRef = useRef(onStickyPrefsChange);
+  onStickyPrefsChangeRef.current = onStickyPrefsChange;
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const tabsRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const activeCleanupRef = useRef<(() => void) | null>(null);
+
+  // Sync external sticky note preferences (e.g. after backend hydration) clamped within viewport
+  useEffect(() => {
+    if (!stickyPrefs || isInteractingRef.current) return;
+    const clamped = normalizeStickyPrefs(stickyPrefs, stateRef.current);
+    setWinState((prev) => {
+      if (
+        prev.x === clamped.x &&
+        prev.y === clamped.y &&
+        prev.width === clamped.width &&
+        prev.height === clamped.height &&
+        prev.collapsed === clamped.collapsed &&
+        prev.translucent === clamped.translucent
+      ) {
+        return prev;
+      }
+      stateRef.current = clamped;
+      persistStickyState(clamped);
+      return clamped;
+    });
+  }, [
+    stickyPrefs?.x,
+    stickyPrefs?.y,
+    stickyPrefs?.width,
+    stickyPrefs?.height,
+    stickyPrefs?.collapsed,
+    stickyPrefs?.translucent,
+  ]);
 
   const activePage = useMemo(
     () => pages.find((p) => p.id === activePageId) ?? pages[0] ?? null,
@@ -295,20 +334,22 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
   }, [activePage?.content]);
 
   const toggleCollapsed = useCallback(() => {
-    setWinState((prev) => {
-      const { vw, vh } = getViewportSize();
-      const next = clampGeometry({ ...prev, collapsed: !prev.collapsed }, vw, vh);
-      persistStickyState(next);
-      return next;
-    });
+    const prev = stateRef.current;
+    const { vw, vh } = getViewportSize();
+    const next = clampGeometry({ ...prev, collapsed: !prev.collapsed }, vw, vh);
+    stateRef.current = next;
+    setWinState(next);
+    persistStickyState(next);
+    onStickyPrefsChangeRef.current?.(next);
   }, []);
 
   const toggleTranslucent = useCallback(() => {
-    setWinState((prev) => {
-      const next: StickyNoteState = { ...prev, translucent: !prev.translucent };
-      persistStickyState(next);
-      return next;
-    });
+    const prev = stateRef.current;
+    const next: StickyNoteState = { ...prev, translucent: !prev.translucent };
+    stateRef.current = next;
+    setWinState(next);
+    persistStickyState(next);
+    onStickyPrefsChangeRef.current?.(next);
   }, []);
 
   // Drag handlers on topbar (Pointer Events + setPointerCapture + window fallback for WebView2 smoothness)
@@ -340,9 +381,13 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
       const dx = ev.clientX - startX;
       const dy = ev.clientY - startY;
       const { vw, vh } = getViewportSize();
-      setWinState((prev) =>
-        clampGeometry({ ...prev, x: originX + dx, y: originY + dy }, vw, vh)
+      const next = clampGeometry(
+        { ...stateRef.current, x: originX + dx, y: originY + dy },
+        vw,
+        vh
       );
+      stateRef.current = next;
+      setWinState(next);
     };
 
     const cleanup = () => {
@@ -367,6 +412,7 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
       }
       setIsDragging(false);
       persistStickyState(stateRef.current);
+      onStickyPrefsChangeRef.current?.(stateRef.current);
     };
 
     const onEnd = (ev: PointerEvent) => {
@@ -425,21 +471,21 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
       const dx = ev.clientX - startX;
       const dy = ev.clientY - startY;
       const { vw, vh } = getViewportSize();
-
-      setWinState((prev) => {
-        const maxW = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, vw - VIEWPORT_MARGIN - prev.x));
-        const maxH = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, vh - VIEWPORT_MARGIN - prev.y));
-        const nextWidth =
-          axis === "e" || axis === "se"
-            ? clamp(Math.round(originWidth + dx), MIN_WIDTH, maxW)
-            : prev.width;
-        const nextHeight =
-          axis === "s" || axis === "se"
-            ? clamp(Math.round(originHeight + dy), MIN_HEIGHT, maxH)
-            : prev.height;
-        if (nextWidth === prev.width && nextHeight === prev.height) return prev;
-        return { ...prev, width: nextWidth, height: nextHeight };
-      });
+      const prev = stateRef.current;
+      const maxW = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, vw - VIEWPORT_MARGIN - prev.x));
+      const maxH = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, vh - VIEWPORT_MARGIN - prev.y));
+      const nextWidth =
+        axis === "e" || axis === "se"
+          ? clamp(Math.round(originWidth + dx), MIN_WIDTH, maxW)
+          : prev.width;
+      const nextHeight =
+        axis === "s" || axis === "se"
+          ? clamp(Math.round(originHeight + dy), MIN_HEIGHT, maxH)
+          : prev.height;
+      if (nextWidth === prev.width && nextHeight === prev.height) return;
+      const next: StickyNoteState = { ...prev, width: nextWidth, height: nextHeight };
+      stateRef.current = next;
+      setWinState(next);
     };
 
     const cleanup = () => {
@@ -464,6 +510,7 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
       }
       setIsResizing(false);
       persistStickyState(stateRef.current);
+      onStickyPrefsChangeRef.current?.(stateRef.current);
     };
 
     const onEnd = (ev: PointerEvent) => {

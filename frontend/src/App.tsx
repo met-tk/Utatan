@@ -13,6 +13,7 @@ import {
   fetchFormatsApi,
   getAutosaveApi,
   getBuiltinSingerStatusApi,
+  getPreferencesApi,
   getUpdateStatusApi,
   importProjectFile,
   isDesktopShell,
@@ -23,6 +24,7 @@ import {
   renderUtauWavApi,
   saveAutosaveApi,
   saveInPlaceApi,
+  savePreferencesApi,
   saveUtatanApi,
   triggerDownload,
 } from "./api";
@@ -63,6 +65,7 @@ import {
   formatShortcutLabel,
   resolveKeymap,
   type ShortcutActionId,
+  type ShortcutOverrides,
 } from "./shortcuts";
 import {
   DEFAULT_STUDIO_SETTINGS,
@@ -83,8 +86,10 @@ import {
   type NotepadPage,
   type PhraseSlot,
   type SectionItem,
+  type StickyNotePrefs,
   type StructuredAlignmentReport,
   type StudioSettings,
+  type ThemePresetId,
   type TrackItem,
   type UpdateState,
   type VocalRulesConfig,
@@ -94,7 +99,22 @@ const GRID_STEPS = [480, 240, 120, 60, 0];
 const MAX_HISTORY = 60;
 const ROMAN = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"];
 const SETTINGS_STORAGE_KEY = "utatan_settings_v1";
+const STICKY_STORAGE_KEY = "utatan_sticky_note_v1";
 const BACKING_AUDIO_EXTS = new Set([".wav", ".mp3", ".ogg", ".flac", ".m4a"]);
+const WINDOW_RESIZE_EDGES = [
+  "top",
+  "bottom",
+  "left",
+  "right",
+  "top-left",
+  "top-right",
+  "bottom-left",
+  "bottom-right",
+] as const;
+
+type HistoryEntry =
+  | { kind: "track"; trackId: string; snapshot: TrackItem }
+  | { kind: "backing_offset"; prevMs: number; nextMs: number };
 
 function isBackingAudioFile(filename: string): boolean {
   const dot = filename.lastIndexOf(".");
@@ -129,32 +149,131 @@ function makePitchTemplateNote(pitch: number): NoteItem {
   };
 }
 
+function normalizeStickyNotePrefs(raw: unknown): StickyNotePrefs | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r.x !== "number" ||
+    !Number.isFinite(r.x) ||
+    typeof r.y !== "number" ||
+    !Number.isFinite(r.y) ||
+    typeof r.width !== "number" ||
+    !Number.isFinite(r.width) ||
+    typeof r.height !== "number" ||
+    !Number.isFinite(r.height)
+  ) {
+    return null;
+  }
+  return {
+    x: Math.round(r.x),
+    y: Math.round(r.y),
+    width: Math.round(r.width),
+    height: Math.round(r.height),
+    collapsed: typeof r.collapsed === "boolean" ? r.collapsed : false,
+    translucent: typeof r.translucent === "boolean" ? r.translucent : false,
+  };
+}
+
+function normalizeStudioSettings(raw: unknown): StudioSettings {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ...DEFAULT_STUDIO_SETTINGS, shortcutOverrides: {} };
+  }
+  const parsed = raw as Record<string, unknown>;
+  const rawMode = typeof parsed.auditionMode === "string" ? parsed.auditionMode : "";
+  const migratedMode: AuditionMode =
+    rawMode === "voicevox"
+      ? "ai"
+      : ["ai", "hybrid", "vocal", "piano", "utau"].includes(rawMode)
+        ? (rawMode as AuditionMode)
+        : DEFAULT_STUDIO_SETTINGS.auditionMode;
+
+  const theme: ThemePresetId =
+    typeof parsed.theme === "string" && parsed.theme in THEME_PALETTES
+      ? (parsed.theme as ThemePresetId)
+      : DEFAULT_STUDIO_SETTINGS.theme;
+
+  const accentMode: "engine" | "custom" =
+    parsed.accentMode === "custom" || parsed.accentMode === "engine"
+      ? parsed.accentMode
+      : DEFAULT_STUDIO_SETTINGS.accentMode;
+
+  const customAccent =
+    typeof parsed.customAccent === "string" && /^#[0-9a-fA-F]{6}$/.test(parsed.customAccent.trim())
+      ? parsed.customAccent.trim()
+      : DEFAULT_STUDIO_SETTINGS.customAccent;
+
+  const numInRange = (val: unknown, min: number, max: number, fallback: number): number =>
+    typeof val === "number" && Number.isFinite(val) ? Math.max(min, Math.min(max, val)) : fallback;
+
+  const rawShortcuts = parsed.shortcutOverrides;
+  const shortcutOverrides: ShortcutOverrides = {};
+  if (rawShortcuts && typeof rawShortcuts === "object" && !Array.isArray(rawShortcuts)) {
+    for (const [k, v] of Object.entries(rawShortcuts as Record<string, unknown>)) {
+      if (typeof v === "string") {
+        (shortcutOverrides as Record<string, string>)[k] = v;
+      }
+    }
+  }
+
+  return {
+    theme,
+    accentMode,
+    customAccent,
+    gridOpacity: numInRange(parsed.gridOpacity, 0.5, 1.8, DEFAULT_STUDIO_SETTINGS.gridOpacity),
+    spotlightDim: numInRange(parsed.spotlightDim, 0.18, 0.78, DEFAULT_STUDIO_SETTINGS.spotlightDim),
+    noteRadius: numInRange(parsed.noteRadius, 2, 8, DEFAULT_STUDIO_SETTINGS.noteRadius),
+    showTooltips:
+      typeof parsed.showTooltips === "boolean"
+        ? parsed.showTooltips
+        : DEFAULT_STUDIO_SETTINGS.showTooltips,
+    auditionMode: migratedMode,
+    backingVolume: numInRange(parsed.backingVolume, 0, 1, DEFAULT_STUDIO_SETTINGS.backingVolume),
+    backingWaveHeight: Math.round(
+      numInRange(parsed.backingWaveHeight, 28, 160, DEFAULT_STUDIO_SETTINGS.backingWaveHeight)
+    ),
+    aiSingerId:
+      typeof parsed.aiSingerId === "number" && Number.isFinite(parsed.aiSingerId)
+        ? Math.round(parsed.aiSingerId)
+        : DEFAULT_STUDIO_SETTINGS.aiSingerId,
+    autoCheckUpdates:
+      typeof parsed.autoCheckUpdates === "boolean"
+        ? parsed.autoCheckUpdates
+        : DEFAULT_STUDIO_SETTINGS.autoCheckUpdates,
+    useUpdateMirrors:
+      typeof parsed.useUpdateMirrors === "boolean"
+        ? parsed.useUpdateMirrors
+        : DEFAULT_STUDIO_SETTINGS.useUpdateMirrors,
+    ignoredUpdateVersion:
+      typeof parsed.ignoredUpdateVersion === "string" && parsed.ignoredUpdateVersion.trim()
+        ? parsed.ignoredUpdateVersion.trim()
+        : null,
+    shortcutOverrides,
+    stickyNote: normalizeStickyNotePrefs(parsed.stickyNote),
+  };
+}
+
 function loadPersistedSettings(): StudioSettings {
   try {
     const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return DEFAULT_STUDIO_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<Omit<StudioSettings, "auditionMode">> & {
-      auditionMode?: string;
-    };
-    const migratedMode: AuditionMode =
-      parsed.auditionMode === "voicevox"
-        ? "ai"
-        : parsed.auditionMode &&
-            ["ai", "hybrid", "vocal", "piano", "utau"].includes(parsed.auditionMode)
-          ? (parsed.auditionMode as AuditionMode)
-          : DEFAULT_STUDIO_SETTINGS.auditionMode;
-    return {
-      ...DEFAULT_STUDIO_SETTINGS,
-      ...parsed,
-      auditionMode: migratedMode,
-      theme: parsed.theme && parsed.theme in THEME_PALETTES ? parsed.theme : DEFAULT_STUDIO_SETTINGS.theme,
-      shortcutOverrides:
-        parsed.shortcutOverrides && typeof parsed.shortcutOverrides === "object"
-          ? parsed.shortcutOverrides
-          : {},
-    };
+    const parsedObj: Record<string, unknown> = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    if (
+      parsedObj &&
+      typeof parsedObj === "object" &&
+      !Array.isArray(parsedObj) &&
+      !parsedObj.stickyNote
+    ) {
+      const legacyStickyRaw = window.localStorage.getItem(STICKY_STORAGE_KEY);
+      if (legacyStickyRaw) {
+        try {
+          parsedObj.stickyNote = JSON.parse(legacyStickyRaw);
+        } catch {
+          // Ignore malformed legacy sticky note payload
+        }
+      }
+    }
+    return normalizeStudioSettings(parsedObj);
   } catch {
-    return DEFAULT_STUDIO_SETTINGS;
+    return { ...DEFAULT_STUDIO_SETTINGS, shortcutOverrides: {} };
   }
 }
 
@@ -243,6 +362,7 @@ export const App: React.FC = () => {
 
   // Studio appearance, embedded AI voicebank & GitHub auto-update state
   const [settings, setSettings] = useState<StudioSettings>(() => loadPersistedSettings());
+  const [prefsHydrated, setPrefsHydrated] = useState<boolean>(false);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [builtinStatus, setBuiltinStatus] = useState<BuiltinSingerStatus | null>(null);
   const [updateState, setUpdateState] = useState<UpdateState | null>(null);
@@ -253,9 +373,11 @@ export const App: React.FC = () => {
   const [backingOffsetMs, setBackingOffsetMs] = useState<number>(0);
   const [backingMuted, setBackingMuted] = useState<boolean>(false);
   const backingName = backingMeta?.name ?? null;
+  const [windowMaximized, setWindowMaximized] = useState<boolean>(false);
+  const [desktopShellReady, setDesktopShellReady] = useState<boolean>(() => isDesktopShell());
 
-  const [undoStack, setUndoStack] = useState<TrackItem[]>([]);
-  const [redoStack, setRedoStack] = useState<TrackItem[]>([]);
+  const [undoStack, setUndoStack] = useState<HistoryEntry[]>([]);
+  const [redoStack, setRedoStack] = useState<HistoryEntry[]>([]);
 
   const copiedNotesRef = useRef<NoteItem[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -267,6 +389,13 @@ export const App: React.FC = () => {
   const toastTimerRef = useRef<number | null>(null);
   const viewportRef = useRef<{ scrollX: number; scrollY: number }>({ scrollX: 0, scrollY: 0 });
   const autosaveReadyRef = useRef<boolean>(false);
+  const prefsHydratedRef = useRef<boolean>(false);
+  const backendPrefsReadyRef = useRef<boolean>(false);
+  const lastSavedPrefsJsonRef = useRef<string | null>(null);
+  const settingsRef = useRef<StudioSettings>(settings);
+  settingsRef.current = settings;
+  const backingOffsetMsRef = useRef<number>(backingOffsetMs);
+  backingOffsetMsRef.current = backingOffsetMs;
 
   const showToast = useCallback((text: string, kind: "error" | "ok" | "info" = "info") => {
     if (toastTimerRef.current !== null) {
@@ -318,14 +447,116 @@ export const App: React.FC = () => {
     };
   }, [baseEngineMeta, settings.accentMode, settings.customAccent, themePalette.isLight]);
 
-  // Persist user studio settings
+  // Hydrate persistent user preferences from backend (%LOCALAPPDATA%/Utatan/settings.json)
   useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await getPreferencesApi();
+        if (cancelled) return;
+        if (res.has_preferences && res.preferences && typeof res.preferences === "object") {
+          const merged = normalizeStudioSettings(res.preferences);
+          lastSavedPrefsJsonRef.current = JSON.stringify(merged);
+          setSettings(merged);
+        } else {
+          const current = settingsRef.current;
+          const currentJson = JSON.stringify(current);
+          const defaultJson = JSON.stringify(DEFAULT_STUDIO_SETTINGS);
+          if (currentJson !== defaultJson) {
+            lastSavedPrefsJsonRef.current = currentJson;
+            void savePreferencesApi(current).catch(() => {});
+          } else {
+            lastSavedPrefsJsonRef.current = defaultJson;
+          }
+        }
+        backendPrefsReadyRef.current = true;
+      } catch {
+        // Backend preferences endpoint unavailable: keep localStorage fallback and NEVER overwrite disk settings.json
+      } finally {
+        if (!cancelled) {
+          prefsHydratedRef.current = true;
+          setPrefsHydrated(true);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Persist user studio settings (localStorage fallback + 300ms debounced backend persistence)
+  useEffect(() => {
+    if (!prefsHydratedRef.current) return;
     try {
       window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
     } catch {
       // Ignore quota errors
     }
-  }, [settings]);
+    if (!backendPrefsReadyRef.current) return;
+    const serialized = JSON.stringify(settings);
+    if (serialized === lastSavedPrefsJsonRef.current) return;
+    const timer = window.setTimeout(() => {
+      void savePreferencesApi(settings)
+        .then(() => {
+          lastSavedPrefsJsonRef.current = serialized;
+        })
+        .catch(() => {});
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [settings, prefsHydrated]);
+
+  // Desktop frameless window maximized state tracker (hides 8-way resize edges when maximized)
+  useEffect(() => {
+    let cancelled = false;
+    const syncWindowState = async () => {
+      const desktopNow = isDesktopShell();
+      if (!cancelled) setDesktopShellReady(desktopNow);
+      if (!desktopNow) {
+        if (!cancelled) setWindowMaximized(false);
+        return;
+      }
+      const queryMax = window.pywebview?.api?.is_maximized;
+      if (typeof queryMax === "function") {
+        try {
+          const maxed = await queryMax();
+          if (!cancelled) setWindowMaximized(Boolean(maxed));
+          return;
+        } catch {
+          // Fall back to screen availability heuristic
+        }
+      }
+      const availW = window.screen?.availWidth ?? 0;
+      const availH = window.screen?.availHeight ?? 0;
+      const heuristicMax =
+        availW > 0 &&
+        availH > 0 &&
+        window.outerWidth >= availW - 2 &&
+        window.outerHeight >= availH - 2;
+      if (!cancelled) setWindowMaximized(heuristicMax);
+    };
+
+    void syncWindowState();
+    const onResizeOrReady = () => {
+      void syncWindowState();
+    };
+    const onMaxEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<boolean>).detail;
+      if (typeof detail === "boolean" && !cancelled) {
+        setWindowMaximized(detail);
+      } else {
+        void syncWindowState();
+      }
+    };
+    window.addEventListener("resize", onResizeOrReady);
+    window.addEventListener("pywebviewready", onResizeOrReady);
+    window.addEventListener("utatan:window-max-change", onMaxEvent);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("resize", onResizeOrReady);
+      window.removeEventListener("pywebviewready", onResizeOrReady);
+      window.removeEventListener("utatan:window-max-change", onMaxEvent);
+    };
+  }, []);
 
   // Sync studio theme palette & accent variables dynamically
   useEffect(() => {
@@ -438,11 +669,12 @@ export const App: React.FC = () => {
         const restoredTick = Math.max(0, savedState.playhead_tick ?? 0);
         setPlayheadTick(restoredTick);
         audioEngine.setCurrentTick(restoredTick);
-        setBackingOffsetMs(
+        const restoredOffset =
           typeof savedState.backing_offset_ms === "number" && Number.isFinite(savedState.backing_offset_ms)
             ? Math.round(savedState.backing_offset_ms)
-            : 0
-        );
+            : 0;
+        backingOffsetMsRef.current = restoredOffset;
+        setBackingOffsetMs(restoredOffset);
         setBackingMuted(Boolean(savedState.backing_muted));
       } else {
         const initialTick =
@@ -451,6 +683,7 @@ export const App: React.FC = () => {
             : 0;
         setPlayheadTick(initialTick);
         audioEngine.setCurrentTick(initialTick);
+        backingOffsetMsRef.current = 0;
         setBackingOffsetMs(0);
         setBackingMuted(false);
       }
@@ -504,8 +737,8 @@ export const App: React.FC = () => {
       const trk = project.tracks[idx];
       const nextProj: KanaProject = { ...project, active_track_index: idx };
       setProject(nextProj);
-      setUndoStack([]);
-      setRedoStack([]);
+      setUndoStack((prev) => prev.filter((item) => item.kind !== "track"));
+      setRedoStack((prev) => prev.filter((item) => item.kind !== "track"));
       setSelectedNoteIds(opts?.selectNoteId ? new Set([opts.selectNoteId]) : new Set());
       setCustomRange(null);
       setRangeEnabled(false);
@@ -638,8 +871,8 @@ export const App: React.FC = () => {
     alignSeqRef.current++;
     // Adding tracks alters track topology vs original source file: disable in-place overwrite to prevent silent track drop
     setProject({ ...project, tracks: nextTracks, active_track_index: nextIdx, can_in_place_patch: false });
-    setUndoStack([]);
-    setRedoStack([]);
+    setUndoStack((prev) => prev.filter((item) => item.kind !== "track"));
+    setRedoStack((prev) => prev.filter((item) => item.kind !== "track"));
     setSelectedNoteIds(new Set());
     setActiveSlotId(null);
     setReport(null);
@@ -666,8 +899,8 @@ export const App: React.FC = () => {
       const nextTracks = [...project.tracks, cloned];
       alignSeqRef.current++;
       setProject({ ...project, tracks: nextTracks, active_track_index: nextIdx, can_in_place_patch: false });
-      setUndoStack([]);
-      setRedoStack([]);
+      setUndoStack((prev) => prev.filter((item) => item.kind !== "track"));
+      setRedoStack((prev) => prev.filter((item) => item.kind !== "track"));
       setSelectedNoteIds(new Set());
       setActiveSlotId(cloned.slots[0]?.id ?? null);
       if (cloned.notes.length > 0) {
@@ -695,8 +928,8 @@ export const App: React.FC = () => {
       alignSeqRef.current++;
       setProject(nextProj);
       audioEngine.updateTrackMix(remaining);
-      setUndoStack([]);
-      setRedoStack([]);
+      setUndoStack((prev) => prev.filter((item) => item.kind !== "track"));
+      setRedoStack((prev) => prev.filter((item) => item.kind !== "track"));
       setSelectedNoteIds(new Set());
       const trk = remaining[nextActive];
       setActiveSlotId(trk?.slots[0]?.id ?? null);
@@ -779,99 +1012,6 @@ export const App: React.FC = () => {
     [updateTracksList]
   );
 
-  const handleShiftTrackTicks = useCallback(
-    (trackIdx: number, deltaTicks: number) => {
-      if (!project || trackIdx < 0 || trackIdx >= project.tracks.length || deltaTicks === 0) return;
-      const trk = project.tracks[trackIdx];
-      if (!trk || (trk.notes.length === 0 && trk.slots.length === 0 && trk.sections.length === 0)) {
-        return;
-      }
-
-      const minStart =
-        trk.notes.length > 0
-          ? Math.min(...trk.notes.map((n) => n.start_pos))
-          : trk.slots.length > 0
-            ? Math.min(...trk.slots.map((s) => s.start_tick))
-            : Math.min(...trk.sections.map((s) => s.start_tick));
-      const effectiveDelta = Math.max(-minStart, Math.round(deltaTicks));
-      if (effectiveDelta === 0) return;
-
-      const updated: TrackItem = {
-        ...cloneTrack(trk),
-        notes: trk.notes
-          .map((n) => ({ ...n, start_pos: Math.max(0, n.start_pos + effectiveDelta) }))
-          .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number),
-        slots: trk.slots.map((sl) => {
-          const nextStart = Math.max(0, sl.start_tick + effectiveDelta);
-          const nextEnd = Math.max(nextStart + 60, sl.end_tick + effectiveDelta);
-          return { ...sl, start_tick: nextStart, end_tick: nextEnd };
-        }),
-        sections: trk.sections.map((sec) => {
-          const nextStart = Math.max(0, sec.start_tick + effectiveDelta);
-          const nextEnd = Math.max(nextStart + 60, sec.end_tick + effectiveDelta);
-          return { ...sec, start_tick: nextStart, end_tick: nextEnd };
-        }),
-      };
-
-      const isActiveTrack = trackIdx === project.active_track_index;
-      if (isActiveTrack) {
-        setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), cloneTrack(trk)]);
-        setRedoStack([]);
-      }
-
-      const nextTracks = project.tracks.map((t, i) => (i === trackIdx ? updated : t));
-      const nextProj: KanaProject = { ...project, tracks: nextTracks };
-      setProject(nextProj);
-      audioEngine.updateTrackMix(nextTracks);
-
-      if (isActiveTrack) {
-        bgAlignSeqMapRef.current.set(updated.id, (bgAlignSeqMapRef.current.get(updated.id) ?? 0) + 1);
-        void runSlotAlignment(updated, nextProj.rules, trackIdx);
-      } else {
-        const targetTrackId = updated.id;
-        const seq = (bgAlignSeqMapRef.current.get(targetTrackId) ?? 0) + 1;
-        bgAlignSeqMapRef.current.set(targetTrackId, seq);
-        void alignSlotsApi({
-          notes: updated.notes,
-          sections: updated.sections,
-          slots: updated.slots,
-          rules: nextProj.rules,
-        })
-          .then((res) => {
-            if (bgAlignSeqMapRef.current.get(targetTrackId) !== seq) return;
-            setProject((prev) => {
-              if (!prev || !prev.tracks.some((t) => t.id === targetTrackId)) return prev;
-              return {
-                ...prev,
-                tracks: prev.tracks.map((t) =>
-                  t.id === targetTrackId
-                    ? { ...t, notes: res.notes, sections: res.sections, slots: res.slots }
-                    : t
-                ),
-              };
-            });
-          })
-          .catch(() => {});
-      }
-    },
-    [project, runSlotAlignment]
-  );
-
-  const handleAlignTrackToPlayhead = useCallback(
-    (trackIdx: number) => {
-      if (!project || trackIdx < 0 || trackIdx >= project.tracks.length) return;
-      const trk = project.tracks[trackIdx];
-      if (!trk || trk.notes.length === 0) return;
-      const firstNoteStart = Math.min(...trk.notes.map((n) => n.start_pos));
-      const targetTick = Math.max(0, Math.round(audioEngine.getCurrentTick()));
-      const delta = targetTick - firstNoteStart;
-      if (delta !== 0) {
-        handleShiftTrackTicks(trackIdx, delta);
-      }
-    },
-    [project, handleShiftTrackTicks]
-  );
-
   const buildProjectSnapshot = useCallback(
     (base: KanaProject): KanaProject => ({
       ...base,
@@ -933,12 +1073,12 @@ export const App: React.FC = () => {
         if (cancelled) return;
         setBuiltinStatus(st);
         if (st.ready && st.singers.length > 0) {
-          setSettings((prev) => ({
-            ...prev,
-            aiSingerId: st.singers.some((s) => s.id === prev.aiSingerId)
+          setSettings((prev) => {
+            const nextId = st.singers.some((s) => s.id === prev.aiSingerId)
               ? prev.aiSingerId
-              : st.default_singer_id,
-          }));
+              : st.default_singer_id;
+            return nextId === prev.aiSingerId ? prev : { ...prev, aiSingerId: nextId };
+          });
         }
       })
       .catch(() => {
@@ -1074,7 +1214,10 @@ export const App: React.FC = () => {
     (updater: (track: TrackItem) => TrackItem, reAlign = true) => {
       if (!project || !activeTrack) return;
       const trackIdx = project.active_track_index;
-      setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), cloneTrack(activeTrack)]);
+      setUndoStack((prev) => [
+        ...prev.slice(-(MAX_HISTORY - 1)),
+        { kind: "track", trackId: activeTrack.id, snapshot: cloneTrack(activeTrack) },
+      ]);
       setRedoStack([]);
 
       const updated = updater(cloneTrack(activeTrack));
@@ -1088,27 +1231,57 @@ export const App: React.FC = () => {
     [project, activeTrack, runSlotAlignment]
   );
 
-  // Undo / Redo
+  // Undo / Redo (supports both note/slot track snapshots and backing timeline offsets)
   const handleUndo = useCallback(() => {
-    if (!project || !activeTrack || undoStack.length === 0) return;
-    const prevSnapshot = undoStack[undoStack.length - 1];
-    const trackIdx = project.active_track_index;
+    if (undoStack.length === 0) return;
+    const entry = undoStack[undoStack.length - 1];
+    if (entry.kind === "backing_offset") {
+      setUndoStack((s) => s.slice(0, -1));
+      setRedoStack((s) => [...s.slice(-(MAX_HISTORY - 1)), entry]);
+      backingOffsetMsRef.current = entry.prevMs;
+      setBackingOffsetMs(entry.prevMs);
+      audioEngine.updateBackingOffset(entry.prevMs);
+      return;
+    }
+    if (!project || !activeTrack) return;
+    const matchedIdx = project.tracks.findIndex((t) => t.id === entry.trackId);
+    const trackIdx = matchedIdx >= 0 ? matchedIdx : project.active_track_index;
+    const currentTrack = project.tracks[trackIdx];
+    if (!currentTrack) return;
     setUndoStack((s) => s.slice(0, -1));
-    setRedoStack((s) => [...s, cloneTrack(activeTrack)]);
-    const nextTracks = project.tracks.map((t, i) => (i === trackIdx ? prevSnapshot : t));
+    setRedoStack((s) => [
+      ...s.slice(-(MAX_HISTORY - 1)),
+      { kind: "track", trackId: currentTrack.id, snapshot: cloneTrack(currentTrack) },
+    ]);
+    const nextTracks = project.tracks.map((t, i) => (i === trackIdx ? entry.snapshot : t));
     setProject({ ...project, tracks: nextTracks });
-    void runSlotAlignment(prevSnapshot, project.rules, trackIdx);
+    void runSlotAlignment(entry.snapshot, project.rules, trackIdx);
   }, [project, activeTrack, undoStack, runSlotAlignment]);
 
   const handleRedo = useCallback(() => {
-    if (!project || !activeTrack || redoStack.length === 0) return;
-    const nextSnapshot = redoStack[redoStack.length - 1];
-    const trackIdx = project.active_track_index;
+    if (redoStack.length === 0) return;
+    const entry = redoStack[redoStack.length - 1];
+    if (entry.kind === "backing_offset") {
+      setRedoStack((s) => s.slice(0, -1));
+      setUndoStack((s) => [...s.slice(-(MAX_HISTORY - 1)), entry]);
+      backingOffsetMsRef.current = entry.nextMs;
+      setBackingOffsetMs(entry.nextMs);
+      audioEngine.updateBackingOffset(entry.nextMs);
+      return;
+    }
+    if (!project || !activeTrack) return;
+    const matchedIdx = project.tracks.findIndex((t) => t.id === entry.trackId);
+    const trackIdx = matchedIdx >= 0 ? matchedIdx : project.active_track_index;
+    const currentTrack = project.tracks[trackIdx];
+    if (!currentTrack) return;
     setRedoStack((s) => s.slice(0, -1));
-    setUndoStack((s) => [...s, cloneTrack(activeTrack)]);
-    const nextTracks = project.tracks.map((t, i) => (i === trackIdx ? nextSnapshot : t));
+    setUndoStack((s) => [
+      ...s.slice(-(MAX_HISTORY - 1)),
+      { kind: "track", trackId: currentTrack.id, snapshot: cloneTrack(currentTrack) },
+    ]);
+    const nextTracks = project.tracks.map((t, i) => (i === trackIdx ? entry.snapshot : t));
     setProject({ ...project, tracks: nextTracks });
-    void runSlotAlignment(nextSnapshot, project.rules, trackIdx);
+    void runSlotAlignment(entry.snapshot, project.rules, trackIdx);
   }, [project, activeTrack, redoStack, runSlotAlignment]);
 
   // Target engine switching
@@ -1454,9 +1627,11 @@ export const App: React.FC = () => {
     async (
       fromTick: number,
       overrideRange?: { start: number; end: number } | null,
-      overrideLoop?: boolean
+      overrideLoop?: boolean,
+      overrideTracks?: TrackItem[]
     ) => {
-      if (!project || project.tracks.length === 0) return;
+      const tracksToPlay = overrideTracks ?? project?.tracks ?? [];
+      if (!project || tracksToPlay.length === 0) return;
       audioEngine.stopSustainedPreview();
       const mySeq = ++playSeqRef.current;
       setIsPlaying(true);
@@ -1475,7 +1650,7 @@ export const App: React.FC = () => {
             : settings.auditionMode;
 
       await audioEngine.startPlayback({
-        tracks: project.tracks,
+        tracks: tracksToPlay,
         tempos: project.tempos,
         ticksPerBeat: project.ticks_per_beat,
         fromTick,
@@ -1487,7 +1662,7 @@ export const App: React.FC = () => {
         aiLeadInSec,
         utauVoicebankId: loadedUtau?.voicebank_id ?? null,
         backingVolume: settings.backingVolume,
-        backingOffsetMs,
+        backingOffsetMs: backingOffsetMsRef.current,
         backingMuted,
         fetchAiChunk:
           builtinStatus?.ready
@@ -1535,13 +1710,120 @@ export const App: React.FC = () => {
       settings.auditionMode,
       settings.backingVolume,
       settings.aiSingerId,
-      backingOffsetMs,
       backingMuted,
       builtinStatus?.ready,
       builtinStatus?.lead_in_frames,
       builtinStatus?.frame_rate,
       loadedUtau,
     ]
+  );
+
+  const startLivePlayback = useCallback(
+    (nextTracks: TrackItem[], fromTick: number) => {
+      void startAudition(fromTick, undefined, undefined, nextTracks);
+    },
+    [startAudition]
+  );
+
+  const handleShiftTrackTicks = useCallback(
+    (trackIdx: number, deltaTicks: number) => {
+      if (!project || trackIdx < 0 || trackIdx >= project.tracks.length || deltaTicks === 0) return;
+      const trk = project.tracks[trackIdx];
+      if (!trk || (trk.notes.length === 0 && trk.slots.length === 0 && trk.sections.length === 0)) {
+        return;
+      }
+
+      const minStart =
+        trk.notes.length > 0
+          ? Math.min(...trk.notes.map((n) => n.start_pos))
+          : trk.slots.length > 0
+            ? Math.min(...trk.slots.map((s) => s.start_tick))
+            : Math.min(...trk.sections.map((s) => s.start_tick));
+      const effectiveDelta = Math.max(-minStart, Math.round(deltaTicks));
+      if (effectiveDelta === 0) return;
+
+      const updated: TrackItem = {
+        ...cloneTrack(trk),
+        notes: trk.notes
+          .map((n) => ({ ...n, start_pos: Math.max(0, n.start_pos + effectiveDelta) }))
+          .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number),
+        slots: trk.slots.map((sl) => {
+          const nextStart = Math.max(0, sl.start_tick + effectiveDelta);
+          const nextEnd = Math.max(nextStart + 60, sl.end_tick + effectiveDelta);
+          return { ...sl, start_tick: nextStart, end_tick: nextEnd };
+        }),
+        sections: trk.sections.map((sec) => {
+          const nextStart = Math.max(0, sec.start_tick + effectiveDelta);
+          const nextEnd = Math.max(nextStart + 60, sec.end_tick + effectiveDelta);
+          return { ...sec, start_tick: nextStart, end_tick: nextEnd };
+        }),
+      };
+
+      const isActiveTrack = trackIdx === project.active_track_index;
+      if (isActiveTrack) {
+        setUndoStack((prev) => [
+          ...prev.slice(-(MAX_HISTORY - 1)),
+          { kind: "track", trackId: trk.id, snapshot: cloneTrack(trk) },
+        ]);
+        setRedoStack([]);
+      }
+
+      const nextTracks = project.tracks.map((t, i) => (i === trackIdx ? updated : t));
+      const nextProj: KanaProject = { ...project, tracks: nextTracks };
+      setProject(nextProj);
+      audioEngine.updateTrackMix(nextTracks);
+
+      if (audioEngine.isCurrentlyPlaying()) {
+        const curTick = Math.max(0, audioEngine.getCurrentTick());
+        startLivePlayback(nextTracks, curTick);
+      }
+
+      if (isActiveTrack) {
+        bgAlignSeqMapRef.current.set(updated.id, (bgAlignSeqMapRef.current.get(updated.id) ?? 0) + 1);
+        void runSlotAlignment(updated, nextProj.rules, trackIdx);
+      } else {
+        const targetTrackId = updated.id;
+        const seq = (bgAlignSeqMapRef.current.get(targetTrackId) ?? 0) + 1;
+        bgAlignSeqMapRef.current.set(targetTrackId, seq);
+        void alignSlotsApi({
+          notes: updated.notes,
+          sections: updated.sections,
+          slots: updated.slots,
+          rules: nextProj.rules,
+        })
+          .then((res) => {
+            if (bgAlignSeqMapRef.current.get(targetTrackId) !== seq) return;
+            setProject((prev) => {
+              if (!prev || !prev.tracks.some((t) => t.id === targetTrackId)) return prev;
+              return {
+                ...prev,
+                tracks: prev.tracks.map((t) =>
+                  t.id === targetTrackId
+                    ? { ...t, notes: res.notes, sections: res.sections, slots: res.slots }
+                    : t
+                ),
+              };
+            });
+          })
+          .catch(() => {});
+      }
+    },
+    [project, runSlotAlignment, startLivePlayback]
+  );
+
+  const handleAlignTrackToPlayhead = useCallback(
+    (trackIdx: number) => {
+      if (!project || trackIdx < 0 || trackIdx >= project.tracks.length) return;
+      const trk = project.tracks[trackIdx];
+      if (!trk || trk.notes.length === 0) return;
+      const firstNoteStart = Math.min(...trk.notes.map((n) => n.start_pos));
+      const targetTick = Math.max(0, Math.round(audioEngine.getCurrentTick()));
+      const delta = targetTick - firstNoteStart;
+      if (delta !== 0) {
+        handleShiftTrackTicks(trackIdx, delta);
+      }
+    },
+    [project, handleShiftTrackTicks]
   );
 
   const handleTogglePlay = useCallback(() => {
@@ -1662,14 +1944,59 @@ export const App: React.FC = () => {
   const handleClearBacking = useCallback(() => {
     audioEngine.clearBackingAudio();
     setBackingMeta(null);
+    backingOffsetMsRef.current = 0;
     setBackingOffsetMs(0);
     setBackingMuted(false);
+    setUndoStack((prev) => prev.filter((item) => item.kind !== "backing_offset"));
+    setRedoStack((prev) => prev.filter((item) => item.kind !== "backing_offset"));
     showToast("已移除伴奏音轨", "info");
   }, [showToast]);
 
   const handleChangeBackingOffsetMs = useCallback((nextMs: number) => {
     if (!Number.isFinite(nextMs)) return;
-    setBackingOffsetMs(Math.max(-600000, Math.min(600000, Math.round(nextMs))));
+    const clamped = Math.max(-600000, Math.min(600000, Math.round(nextMs)));
+    const prevMs = backingOffsetMsRef.current;
+    if (clamped !== prevMs) {
+      setUndoStack((prev) => [
+        ...prev.slice(-(MAX_HISTORY - 1)),
+        { kind: "backing_offset", prevMs, nextMs: clamped },
+      ]);
+      setRedoStack([]);
+      backingOffsetMsRef.current = clamped;
+      setBackingOffsetMs(clamped);
+    }
+    audioEngine.updateBackingOffset(clamped);
+  }, []);
+
+  const handlePreviewBackingOffsetMs = useCallback((nextMs: number) => {
+    if (!Number.isFinite(nextMs)) return;
+    audioEngine.updateBackingOffset(Math.max(-600000, Math.min(600000, Math.round(nextMs))));
+  }, []);
+
+  const handleBackingWaveHeightChange = useCallback((nextH: number) => {
+    if (!Number.isFinite(nextH)) return;
+    const clamped = Math.max(28, Math.min(160, Math.round(nextH)));
+    setSettings((prev) =>
+      prev.backingWaveHeight === clamped ? prev : { ...prev, backingWaveHeight: clamped }
+    );
+  }, []);
+
+  const handleStickyPrefsChange = useCallback((next: StickyNotePrefs) => {
+    setSettings((prev) => {
+      const cur = prev.stickyNote;
+      if (
+        cur &&
+        cur.x === next.x &&
+        cur.y === next.y &&
+        cur.width === next.width &&
+        cur.height === next.height &&
+        cur.collapsed === next.collapsed &&
+        cur.translucent === next.translucent
+      ) {
+        return prev;
+      }
+      return { ...prev, stickyNote: next };
+    });
   }, []);
 
   const handleToggleBackingMute = useCallback(() => {
@@ -1980,7 +2307,10 @@ export const App: React.FC = () => {
       if (!project || !activeTrack) return;
       const seq = ++alignSeqRef.current;
       const targetTrackId = activeTrack.id;
-      setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), cloneTrack(activeTrack)]);
+      setUndoStack((prev) => [
+        ...prev.slice(-(MAX_HISTORY - 1)),
+        { kind: "track", trackId: activeTrack.id, snapshot: cloneTrack(activeTrack) },
+      ]);
       setRedoStack([]);
       try {
         const res = await bulkFillSlotsApi({
@@ -2473,7 +2803,7 @@ export const App: React.FC = () => {
       const combo = eventToShortcutCombo(e);
       if (!combo) return;
 
-      // Secondary convenience aliases: Ctrl+Shift+Z -> redo, Backspace -> delete when note.delete is default Delete
+      // Secondary convenience aliases: Ctrl+Y -> redo (when default Ctrl+Shift+Z), Backspace -> delete (when default Delete)
       let matchedId: ShortcutActionId | null = null;
       const hasNonShiftModifier = e.ctrlKey || e.metaKey || e.altKey || /^F(?:[1-9]|1[0-2])$/.test(combo);
       for (const def of SHORTCUT_ACTIONS) {
@@ -2484,7 +2814,7 @@ export const App: React.FC = () => {
         }
       }
       if (!matchedId && !inText) {
-        if (combo === "Ctrl+Shift+Z") matchedId = "project.redo";
+        if (combo === "Ctrl+Y" && keymap["project.redo"] === "Ctrl+Shift+Z") matchedId = "project.redo";
         else if (combo === "Backspace" && keymap["note.delete"] === "Delete") matchedId = "note.delete";
       }
 
@@ -2894,6 +3224,7 @@ export const App: React.FC = () => {
             backingMeta={backingMeta}
             backingOffsetMs={backingOffsetMs}
             backingMuted={backingMuted}
+            backingWaveHeight={settings.backingWaveHeight}
             engineMeta={engineMeta}
             themePalette={themePalette}
             gridOpacity={settings.gridOpacity}
@@ -2934,6 +3265,8 @@ export const App: React.FC = () => {
             }}
             onChangePlayRange={handleChangePlayRange}
             onChangeBackingOffsetMs={handleChangeBackingOffsetMs}
+            onPreviewBackingOffsetMs={handlePreviewBackingOffsetMs}
+            onBackingWaveHeightChange={handleBackingWaveHeightChange}
             onPreviewNote={handlePreviewNote}
             onPreviewKeyboardKey={handlePreviewKeyboardKey}
             onStartNoteSustain={handleStartNoteSustain}
@@ -3050,6 +3383,8 @@ export const App: React.FC = () => {
         <NotepadDeck
           pages={notepadPages}
           activePageId={activeNotepadPageId}
+          stickyPrefs={settings.stickyNote ?? null}
+          onStickyPrefsChange={handleStickyPrefsChange}
           onSelectPage={setActiveNotepadPageId}
           onAddPage={handleAddNotepadPage}
           onRenamePage={handleRenameNotepadPage}
@@ -3065,15 +3400,8 @@ export const App: React.FC = () => {
           builtinStatus={builtinStatus}
           updateState={updateState}
           loadedUtau={loadedUtau}
-          backingName={backingName}
-          backingOffsetMs={backingOffsetMs}
-          backingMuted={backingMuted}
           onChange={setSettings}
           onPickUtauFolder={() => void handlePickUtauFolder()}
-          onLoadBackingFile={(file) => void handleLoadBackingFile(file)}
-          onClearBacking={handleClearBacking}
-          onToggleBackingMute={handleToggleBackingMute}
-          onChangeBackingOffsetMs={handleChangeBackingOffsetMs}
           onCheckUpdates={() => void handleCheckUpdates(true)}
           onOpenUpdateDialog={() => {
             setSettingsOpen(false);
@@ -3132,6 +3460,24 @@ export const App: React.FC = () => {
             <IconImport size={32} />
           </div>
         </div>
+      )}
+
+      {(desktopShellReady || isDesktopShell()) && !windowMaximized && (
+        <>
+          {WINDOW_RESIZE_EDGES.map((edge) => (
+            <div
+              key={edge}
+              className={`win-resize-edge win-resize-${edge}`}
+              data-resize-edge={edge}
+              aria-hidden="true"
+              onMouseDown={(e) => {
+                if (e.button !== 0) return;
+                e.preventDefault();
+                void window.pywebview?.api?.start_resize?.(edge);
+              }}
+            />
+          ))}
+        </>
       )}
     </div>
   );

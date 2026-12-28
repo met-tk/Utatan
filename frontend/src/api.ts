@@ -8,6 +8,7 @@ import type {
   PhraseSlot,
   SectionItem,
   StructuredAlignmentReport,
+  StudioSettings,
   TempoPoint,
   UpdateState,
   VocalRulesConfig,
@@ -21,6 +22,8 @@ declare global {
         minimize_window?: () => Promise<void>;
         toggle_maximize?: () => Promise<boolean>;
         close_window?: () => Promise<void>;
+        start_resize?: (edge: string) => Promise<boolean>;
+        is_maximized?: () => Promise<boolean>;
         pick_open_file?: () => Promise<string | null>;
         pick_save_file?: (defaultName: string, ext: string) => Promise<string | null>;
         pick_voicebank_dir?: () => Promise<string | null>;
@@ -301,6 +304,28 @@ export async function clearAutosaveApi(): Promise<{ cleared: boolean }> {
   const res = await fetch("/api/session/autosave", {
     method: "DELETE",
     headers: await authHeaders(),
+  });
+  return handleJson(res);
+}
+
+export async function getPreferencesApi(): Promise<{
+  has_preferences: boolean;
+  preferences: Record<string, unknown>;
+}> {
+  const res = await fetch("/api/preferences", {
+    method: "GET",
+    headers: await authHeaders(),
+  });
+  return handleJson(res);
+}
+
+export async function savePreferencesApi(
+  preferences: StudioSettings
+): Promise<{ saved: boolean; bytes?: number }> {
+  const res = await fetch("/api/preferences", {
+    method: "POST",
+    headers: await authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ preferences }),
   });
   return handleJson(res);
 }

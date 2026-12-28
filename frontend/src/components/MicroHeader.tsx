@@ -242,13 +242,22 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
   const particlesOn = rules.particles.ha_to_wa || rules.particles.he_to_e || rules.particles.wo_to_o;
   const desktop = isDesktopShell();
+  const handleToggleMaximize = () => {
+    const fn = window.pywebview?.api?.toggle_maximize;
+    if (typeof fn !== "function") return;
+    void fn()
+      .then((isMax) => {
+        window.dispatchEvent(new CustomEvent("utatan:window-max-change", { detail: Boolean(isMax) }));
+      })
+      .catch(() => {});
+  };
 
   return (
     <header
       className="micro-header pywebview-drag-region"
       onDoubleClick={(e) => {
         if ((e.target as HTMLElement).classList.contains("pywebview-drag-region")) {
-          void window.pywebview?.api?.toggle_maximize?.();
+          handleToggleMaximize();
         }
       }}
     >
@@ -772,7 +781,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
               className="win-btn"
               aria-label="Maximize"
               data-tip="最大化 / 还原"
-              onClick={() => void window.pywebview?.api?.toggle_maximize?.()}
+              onClick={handleToggleMaximize}
             >
               <IconWinMax />
             </button>

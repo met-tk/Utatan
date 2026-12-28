@@ -193,7 +193,7 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                 <IconWaveform size={12} className="backing-wave-ico" />
                 <span
                   className="track-card-name"
-                  data-tip={`${backingMeta.name}（${formatDuration(backingMeta.durationSec)}，也可直接在卷帘波形轨左右拖动对齐）`}
+                  data-tip={`${backingMeta.name}（${formatDuration(backingMeta.durationSec)}，卷帘波形轨可直接拖动吸附，按住 Ctrl 自由放置）`}
                 >
                   {backingMeta.name}
                 </span>

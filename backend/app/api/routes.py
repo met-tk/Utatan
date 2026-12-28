@@ -8,12 +8,12 @@ import os
 import stat
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import quote
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from app.adapters.format_hub import (
     ENGINE_FORMAT_MAP,
@@ -71,7 +71,16 @@ router = APIRouter(prefix="/api")
 ALLOWED_OPEN_EXTS = get_allowed_open_exts()
 ALLOWED_EXPORT_EXTS = get_allowed_export_exts()
 NATIVE_PROJECT_EXTS = {".utatan", ".kroll"}
+MAX_PREFERENCES_BYTES = 256 * 1024
 _AUTOSAVE_LOCK = threading.Lock()
+_PREFERENCES_LOCK = threading.Lock()
+
+
+def _is_reparse_point(info: os.stat_result) -> bool:
+    return bool(
+        getattr(info, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    )
 
 
 def _is_safe_regular_or_absent(path: Path) -> bool:
@@ -81,11 +90,26 @@ def _is_safe_regular_or_absent(path: Path) -> bool:
         info = path.lstat()
     except OSError:
         return False
-    is_reparse = bool(
-        getattr(info, "st_file_attributes", 0)
-        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return (
+        stat.S_ISREG(info.st_mode)
+        and not stat.S_ISLNK(info.st_mode)
+        and not _is_reparse_point(info)
+        and info.st_nlink == 1
     )
-    return stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode) and not is_reparse and info.st_nlink == 1
+
+
+def _is_safe_dir(path: Path) -> bool:
+    if not os.path.lexists(path):
+        return False
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode) and not _is_reparse_point(info)
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"Unsupported JSON constant: {value}")
 
 
 def _get_autosave_path() -> Optional[Path]:
@@ -93,6 +117,41 @@ def _get_autosave_path() -> Optional[Path]:
     if session_dir is None:
         return None
     target = session_dir / "autosave.utatan"
+    if not _is_safe_regular_or_absent(target):
+        return None
+    return target
+
+
+def _has_safe_existing_ancestors(path: Path) -> bool:
+    """Verify every existing ancestor directory (above filesystem root) is a plain non-reparse directory."""
+    cur = path.parent
+    while cur != cur.parent:
+        if os.path.lexists(cur):
+            if not _is_safe_dir(cur):
+                return False
+        cur = cur.parent
+    return True
+
+
+def _get_preferences_path(*, create_dir: bool = False) -> Optional[Path]:
+    session_dir = get_session_data_dir()
+    if session_dir is None:
+        return None
+    if not _has_safe_existing_ancestors(session_dir):
+        return None
+    if os.path.lexists(session_dir):
+        if not _is_safe_dir(session_dir):
+            return None
+    else:
+        if not create_dir:
+            return None
+        try:
+            session_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+        if not _is_safe_dir(session_dir):
+            return None
+    target = session_dir / "settings.json"
     if not _is_safe_regular_or_absent(target):
         return None
     return target
@@ -198,6 +257,10 @@ class InPlaceSaveRequest(BaseModel):
 class SaveUtatanRequest(BaseModel):
     project: KanaProject
     output_path: Optional[str] = None
+
+
+class PreferencesSaveRequest(BaseModel):
+    preferences: dict[str, Any]
 
 
 async def _read_upload_limited(file: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
@@ -566,6 +629,83 @@ def delete_session_autosave() -> dict[str, object]:
             except OSError:
                 pass
     return {"cleared": True}
+
+
+@router.get("/preferences")
+def get_preferences() -> dict[str, Any]:
+    with _PREFERENCES_LOCK:
+        target = _get_preferences_path(create_dir=False)
+        if target is None or not os.path.lexists(target):
+            return {"has_preferences": False, "preferences": {}}
+        try:
+            info = target.lstat()
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or stat.S_ISLNK(info.st_mode)
+                or _is_reparse_point(info)
+                or info.st_nlink != 1
+                or info.st_size > MAX_PREFERENCES_BYTES
+            ):
+                return {"has_preferences": False, "preferences": {}}
+            with target.open("rb") as fp:
+                raw_bytes = fp.read(MAX_PREFERENCES_BYTES + 1)
+            if len(raw_bytes) > MAX_PREFERENCES_BYTES:
+                return {"has_preferences": False, "preferences": {}}
+            data = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+            if not isinstance(data, dict):
+                return {"has_preferences": False, "preferences": {}}
+            return {"has_preferences": True, "preferences": data}
+        except Exception:
+            logger.warning("Ignoring unreadable preferences file")
+            return {"has_preferences": False, "preferences": {}}
+
+
+@router.post("/preferences")
+async def save_preferences(request: Request) -> dict[str, Any]:
+    # Enforce hard pre-parse request ceiling before JSON decoding to prevent memory spikes
+    preparse_limit = MAX_PREFERENCES_BYTES + 4096
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > preparse_limit:
+            raise HTTPException(status_code=400, detail="偏好设置体积超过 256 KiB 上限")
+    try:
+        parsed_body = json.loads(buf.decode("utf-8"), parse_constant=_reject_json_constant)
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=422, detail="偏好设置请求编码无效") from exc
+    except ValueError as exc:
+        msg = str(exc)
+        if "Invalid JSON constant" in msg:
+            raise HTTPException(status_code=400, detail="偏好设置包含不支持的数值常量") from exc
+        raise HTTPException(status_code=422, detail="偏好设置请求 JSON 格式无效") from exc
+    try:
+        req = PreferencesSaveRequest.model_validate(parsed_body)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="偏好设置数据结构无效") from exc
+
+    try:
+        raw = json.dumps(
+            req.preferences,
+            ensure_ascii=False,
+            indent=2,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="偏好设置包含不支持的数据格式") from exc
+    if len(raw) > MAX_PREFERENCES_BYTES:
+        raise HTTPException(status_code=400, detail="偏好设置体积超过 256 KiB 上限")
+    with _PREFERENCES_LOCK:
+        target = _get_preferences_path(create_dir=True)
+        if target is None:
+            raise HTTPException(status_code=400, detail="偏好设置存储路径不可用或不安全")
+        try:
+            atomic_write_bytes(target, raw)
+        except OSError as exc:
+            logger.warning("Could not write preferences file: %s", exc)
+            raise HTTPException(status_code=500, detail="保存偏好设置失败") from exc
+    return {"saved": True, "bytes": len(raw)}
 
 
 @router.get("/voicebank/builtin/status")

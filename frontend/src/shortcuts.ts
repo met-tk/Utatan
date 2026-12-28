@@ -111,7 +111,7 @@ export const SHORTCUT_ACTIONS: readonly ShortcutActionDef[] = [
   // Project & History
   { id: "project.save", category: "project", label: "原位回写 / 保存工程", defaultKey: "Ctrl+S", allowInTextInput: true },
   { id: "project.undo", category: "project", label: "撤销", defaultKey: "Ctrl+Z" },
-  { id: "project.redo", category: "project", label: "重做", defaultKey: "Ctrl+Y" },
+  { id: "project.redo", category: "project", label: "重做", defaultKey: "Ctrl+Shift+Z" },
 
   // Workspace Views
   { id: "view.toggleTrackDock", category: "view", label: "展开 / 收起多轨轨道台", defaultKey: "T" },

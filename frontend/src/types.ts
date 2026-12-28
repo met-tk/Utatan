@@ -359,6 +359,15 @@ export type ThemePresetId =
   | "sakura";
 export type AuditionMode = "ai" | "hybrid" | "vocal" | "piano" | "utau";
 
+export interface StickyNotePrefs {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  collapsed: boolean;
+  translucent: boolean;
+}
+
 export interface StudioSettings {
   theme: ThemePresetId;
   accentMode: "engine" | "custom";
@@ -369,11 +378,13 @@ export interface StudioSettings {
   showTooltips: boolean;
   auditionMode: AuditionMode;
   backingVolume: number; // 0 .. 1
+  backingWaveHeight: number; // 28 .. 160 px
   aiSingerId: number;
   autoCheckUpdates: boolean;
   useUpdateMirrors: boolean;
   ignoredUpdateVersion: string | null;
   shortcutOverrides: ShortcutOverrides;
+  stickyNote?: StickyNotePrefs | null;
 }
 
 export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
@@ -386,11 +397,13 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   showTooltips: true,
   auditionMode: "ai",
   backingVolume: 0.45,
+  backingWaveHeight: 44,
   aiSingerId: 6000,
   autoCheckUpdates: true,
   useUpdateMirrors: true,
   ignoredUpdateVersion: null,
   shortcutOverrides: {},
+  stickyNote: null,
 };
 
 export interface ThemePalette {

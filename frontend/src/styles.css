@@ -2848,3 +2848,76 @@ body,
 [data-theme-mode="light"] .shortcut-row:hover {
   background: rgba(15, 23, 42, 0.055);
 }
+
+/* Frameless Desktop Window 8-Way Resize Hotzones */
+.win-resize-edge {
+  position: fixed;
+  z-index: 240;
+  background: transparent;
+  -webkit-app-region: no-drag;
+  touch-action: none;
+}
+
+.win-resize-top {
+  top: 0;
+  left: 10px;
+  right: 5px;
+  height: 5px;
+  cursor: ns-resize;
+}
+
+.win-resize-bottom {
+  bottom: 0;
+  left: 10px;
+  right: 10px;
+  height: 5px;
+  cursor: ns-resize;
+}
+
+.win-resize-left {
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 5px;
+  cursor: ew-resize;
+}
+
+.win-resize-right {
+  right: 0;
+  top: 5px;
+  bottom: 10px;
+  width: 5px;
+  cursor: ew-resize;
+}
+
+.win-resize-top-left {
+  top: 0;
+  left: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nwse-resize;
+}
+
+.win-resize-top-right {
+  top: 0;
+  right: 0;
+  width: 5px;
+  height: 5px;
+  cursor: nesw-resize;
+}
+
+.win-resize-bottom-left {
+  bottom: 0;
+  left: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nesw-resize;
+}
+
+.win-resize-bottom-right {
+  bottom: 0;
+  right: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nwse-resize;
+}

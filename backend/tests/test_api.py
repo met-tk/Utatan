@@ -389,3 +389,173 @@ def test_utatan_v21_save_extended_export_and_session_autosave(tmp_path: Path, mo
     assert r_del.status_code == 200
     assert client.get("/api/session/autosave", headers=AUTH_HEADERS).json()["has_autosave"] is False
     clear_authorized_paths()
+
+
+def test_preferences_persistence_roundtrip_and_guards(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    from app.api import routes as api_routes
+
+    session_dir = tmp_path / "prefs_session"
+    monkeypatch.setattr(api_routes, "get_session_data_dir", lambda: session_dir)
+
+    # 1. Endpoints are protected by existing session auth middleware
+    assert client.get("/api/preferences").status_code == 403
+    assert client.post("/api/preferences", json={"preferences": {"theme": "daylight"}}).status_code == 403
+
+    # 2. Initial GET returns has_preferences=False when settings.json does not exist
+    r_init = client.get("/api/preferences", headers=AUTH_HEADERS)
+    assert r_init.status_code == 200
+    assert r_init.json() == {"has_preferences": False, "preferences": {}}
+
+    # 3. POST saves full preferences dict and GET restores it accurately
+    prefs_v1 = {
+        "theme": "daylight",
+        "shortcutOverrides": {"playback.toggle": "Space", "edit.undo": "Ctrl+Z"},
+        "backingWaveHeight": 72,
+        "stickyNote": {
+            "x": 120,
+            "y": 90,
+            "width": 320,
+            "height": 240,
+            "collapsed": False,
+            "translucent": True,
+        },
+    }
+    r_save1 = client.post(
+        "/api/preferences",
+        headers=AUTH_HEADERS,
+        json={"preferences": prefs_v1},
+    )
+    assert r_save1.status_code == 200
+    save1_body = r_save1.json()
+    assert save1_body["saved"] is True
+    assert save1_body["bytes"] > 0
+
+    settings_file = session_dir / "settings.json"
+    assert settings_file.is_file()
+
+    r_get1 = client.get("/api/preferences", headers=AUTH_HEADERS)
+    assert r_get1.status_code == 200
+    assert r_get1.json() == {"has_preferences": True, "preferences": prefs_v1}
+
+    # 4. Second POST overwrites previous preferences cleanly
+    prefs_v2 = {
+        "theme": "obsidian",
+        "shortcutOverrides": {"playback.toggle": "Enter"},
+        "backingWaveHeight": 96,
+        "stickyNote": {
+            "x": 200,
+            "y": 140,
+            "width": 360,
+            "height": 280,
+            "collapsed": True,
+            "translucent": False,
+        },
+    }
+    r_save2 = client.post(
+        "/api/preferences",
+        headers=AUTH_HEADERS,
+        json={"preferences": prefs_v2},
+    )
+    assert r_save2.status_code == 200
+    assert r_save2.json()["saved"] is True
+
+    r_get2 = client.get("/api/preferences", headers=AUTH_HEADERS)
+    assert r_get2.status_code == 200
+    assert r_get2.json() == {"has_preferences": True, "preferences": prefs_v2}
+
+    # 5. Oversized payload (> 256 KiB UTF-8) returns 400 and preserves existing file
+    oversized = {"theme": "daylight", "blob": "a" * (256 * 1024 + 64)}
+    r_big = client.post(
+        "/api/preferences",
+        headers=AUTH_HEADERS,
+        json={"preferences": oversized},
+    )
+    assert r_big.status_code == 400
+    assert client.get("/api/preferences", headers=AUTH_HEADERS).json() == {
+        "has_preferences": True,
+        "preferences": prefs_v2,
+    }
+
+    # 6. Corrupted JSON, non-dict root JSON, and oversized disk file safely degrade on GET
+    settings_file.write_text("{corrupted json", encoding="utf-8")
+    r_corrupt = client.get("/api/preferences", headers=AUTH_HEADERS)
+    assert r_corrupt.status_code == 200
+    assert r_corrupt.json() == {"has_preferences": False, "preferences": {}}
+
+    settings_file.write_text('["not", "a", "dict"]', encoding="utf-8")
+    r_non_dict = client.get("/api/preferences", headers=AUTH_HEADERS)
+    assert r_non_dict.status_code == 200
+    assert r_non_dict.json() == {"has_preferences": False, "preferences": {}}
+
+    settings_file.write_text('{"x": NaN}', encoding="utf-8")
+    r_nan = client.get("/api/preferences", headers=AUTH_HEADERS)
+    assert r_nan.status_code == 200
+    assert r_nan.json() == {"has_preferences": False, "preferences": {}}
+
+    settings_file.write_bytes(b'{"k":"' + b"x" * (256 * 1024 + 10) + b'"}')
+    r_disk_big = client.get("/api/preferences", headers=AUTH_HEADERS)
+    assert r_disk_big.status_code == 200
+    assert r_disk_big.json() == {"has_preferences": False, "preferences": {}}
+
+    # 7. Non-regular file (directory at settings.json) and reparse-point guardrails
+    settings_file.unlink()
+    settings_file.mkdir()
+    assert client.get("/api/preferences", headers=AUTH_HEADERS).json() == {
+        "has_preferences": False,
+        "preferences": {},
+    }
+    assert (
+        client.post(
+            "/api/preferences",
+            headers=AUTH_HEADERS,
+            json={"preferences": prefs_v1},
+        ).status_code
+        == 400
+    )
+    settings_file.rmdir()
+
+    # Restore valid file, then simulate FILE_ATTRIBUTE_REPARSE_POINT on file and directory via lstat
+    settings_file.write_text(json.dumps(prefs_v1), encoding="utf-8")
+    orig_lstat = Path.lstat
+    reparse_targets: set[Path] = {settings_file}
+
+    def _fake_reparse_lstat(self: Path):
+        real = orig_lstat(self)
+        if self in reparse_targets:
+            return SimpleNamespace(
+                st_mode=real.st_mode,
+                st_nlink=real.st_nlink,
+                st_size=real.st_size,
+                st_file_attributes=0x400,
+            )
+        return real
+
+    monkeypatch.setattr(Path, "lstat", _fake_reparse_lstat)
+    assert client.get("/api/preferences", headers=AUTH_HEADERS).json() == {
+        "has_preferences": False,
+        "preferences": {},
+    }
+    assert (
+        client.post(
+            "/api/preferences",
+            headers=AUTH_HEADERS,
+            json={"preferences": prefs_v2},
+        ).status_code
+        == 400
+    )
+
+    reparse_targets.clear()
+    reparse_targets.add(session_dir)
+    assert client.get("/api/preferences", headers=AUTH_HEADERS).json() == {
+        "has_preferences": False,
+        "preferences": {},
+    }
+    assert (
+        client.post(
+            "/api/preferences",
+            headers=AUTH_HEADERS,
+            json={"preferences": prefs_v2},
+        ).status_code
+        == 400
+    )

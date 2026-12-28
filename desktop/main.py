@@ -69,8 +69,29 @@ def _wait_for_verified_server(url: str, expected_instance_id: str, timeout: floa
 
 WM_GETMINMAXINFO = 0x0024
 WM_NCDESTROY = 0x0082
+WM_NCLBUTTONDOWN = 0x00A1
 MONITOR_DEFAULTTONEAREST = 0x00000002
 MONITORINFOF_PRIMARY = 0x00000001
+
+HTLEFT = 10
+HTRIGHT = 11
+HTTOP = 12
+HTTOPLEFT = 13
+HTTOPRIGHT = 14
+HTBOTTOM = 15
+HTBOTTOMLEFT = 16
+HTBOTTOMRIGHT = 17
+
+RESIZE_EDGE_TO_HT: dict[str, int] = {
+    "left": HTLEFT,
+    "right": HTRIGHT,
+    "top": HTTOP,
+    "top-left": HTTOPLEFT,
+    "top-right": HTTOPRIGHT,
+    "bottom": HTBOTTOM,
+    "bottom-left": HTBOTTOMLEFT,
+    "bottom-right": HTBOTTOMRIGHT,
+}
 
 ABM_GETSTATE = 0x00000004
 ABM_GETTASKBARPOS = 0x00000005
@@ -133,6 +154,7 @@ _USER32 = None
 _SHELL32 = None
 _WINFORMS_WORKAREA_HOOK_CLS = None
 _WINFORMS_WORKAREA_HOOK_LOCK = threading.Lock()
+_WINFORMS_ACTION_CLS = None
 
 
 def _get_user32():
@@ -145,11 +167,46 @@ def _get_user32():
         dll.GetMonitorInfoW.restype = ctypes.c_int
         dll.IsZoomed.argtypes = [ctypes.c_void_p]
         dll.IsZoomed.restype = ctypes.c_int
+        dll.ReleaseCapture.argtypes = []
+        dll.ReleaseCapture.restype = ctypes.c_int
+        dll.SendMessageW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_size_t,
+            ctypes.c_ssize_t,
+        ]
+        dll.SendMessageW.restype = ctypes.c_ssize_t
         if hasattr(dll, "GetDpiForWindow"):
             dll.GetDpiForWindow.argtypes = [ctypes.c_void_p]
             dll.GetDpiForWindow.restype = ctypes.c_uint32
         _USER32 = dll
     return _USER32
+
+
+def _get_winforms_action_cls():
+    global _WINFORMS_ACTION_CLS
+    if _WINFORMS_ACTION_CLS is not None:
+        return _WINFORMS_ACTION_CLS
+    if os.name != "nt":
+        return None
+    try:
+        import clr  # noqa: F401
+        from System import Action
+
+        _WINFORMS_ACTION_CLS = Action
+        return _WINFORMS_ACTION_CLS
+    except Exception:
+        return None
+
+
+def _make_winforms_action(fn: Callable[[], None]):
+    action_cls = _get_winforms_action_cls()
+    if action_cls is not None:
+        try:
+            return action_cls(fn)
+        except Exception:
+            pass
+    return fn
 
 
 def _get_shell32():
@@ -167,6 +224,10 @@ def _extract_hwnd(native) -> int:
     if native is None:
         return 0
     try:
+        if getattr(native, "IsDisposed", False):
+            return 0
+        if hasattr(native, "IsHandleCreated") and not native.IsHandleCreated:
+            return 0
         handle = getattr(native, "Handle", None)
         if handle is None:
             return 0
@@ -175,6 +236,36 @@ def _extract_hwnd(native) -> int:
         return int(handle)
     except Exception:
         return 0
+
+
+def start_native_window_resize(hwnd: int, edge: str, *, user32=None) -> bool:
+    """Trigger native Win32 modal edge/corner resize on hwnd for a whitelisted 8-direction edge."""
+    if not isinstance(edge, str):
+        return False
+    ht_code = RESIZE_EDGE_TO_HT.get(edge)
+    if ht_code is None:
+        return False
+    try:
+        hwnd_int = int(hwnd)
+    except Exception:
+        return False
+    if hwnd_int <= 0:
+        return False
+
+    dll = user32
+    if dll is None:
+        if os.name != "nt":
+            return False
+        dll = _get_user32()
+    if dll is None:
+        return False
+
+    try:
+        dll.ReleaseCapture()
+        dll.SendMessageW(hwnd_int, WM_NCLBUTTONDOWN, ht_code, 0)
+        return True
+    except Exception:
+        return False
 
 
 def _win32_is_zoomed(hwnd: int) -> bool:
@@ -629,6 +720,8 @@ class DesktopBridge:
             return False
         native = getattr(self._window, "native", None)
         if native is not None:
+            if getattr(native, "IsDisposed", False):
+                return False
             try:
                 if hasattr(native, "WindowState"):
                     return str(native.WindowState).lower() == "maximized"
@@ -641,6 +734,54 @@ class DesktopBridge:
                 except Exception:
                     pass
         return self._is_maximized
+
+    def is_maximized(self) -> bool:
+        """Return whether the attached desktop window is currently maximized."""
+        maximized = bool(self._is_window_maximized())
+        self._is_maximized = maximized
+        return maximized
+
+    def start_resize(self, edge: str) -> bool:
+        """Schedule a non-blocking Win32 8-direction edge/corner resize on the WinForms UI thread."""
+        if not isinstance(edge, str) or edge not in RESIZE_EDGE_TO_HT:
+            return False
+        if self._window is None:
+            return False
+        native = getattr(self._window, "native", None)
+        if native is None or getattr(native, "IsDisposed", False):
+            return False
+        if self._is_window_maximized() or bool(getattr(native, "is_fullscreen", False)):
+            return False
+        if hasattr(native, "IsHandleCreated") and not native.IsHandleCreated:
+            return False
+        hwnd = _extract_hwnd(native)
+        if hwnd <= 0 and not (
+            getattr(native, "InvokeRequired", False) and getattr(native, "IsHandleCreated", False)
+        ):
+            return False
+        begin_invoke = getattr(native, "BeginInvoke", None)
+        if not callable(begin_invoke):
+            return False
+
+        def _do_resize() -> None:
+            try:
+                if getattr(native, "IsDisposed", False):
+                    return
+                if self._is_window_maximized() or bool(getattr(native, "is_fullscreen", False)):
+                    return
+                self._ensure_native_workarea_hook()
+                live_hwnd = _extract_hwnd(native)
+                if live_hwnd <= 0:
+                    return
+                start_native_window_resize(live_hwnd, edge)
+            except Exception:
+                pass
+
+        try:
+            begin_invoke(_make_winforms_action(_do_resize))
+            return True
+        except Exception:
+            return False
 
     def get_session_token(self) -> str:
         return SESSION_TOKEN

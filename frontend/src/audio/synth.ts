@@ -334,8 +334,15 @@ export class StudioAudioEngine {
   private backingBuffer: AudioBuffer | null = null;
   private backingName: string | null = null;
   private backingMeta: BackingAudioMeta | null = null;
+  private backingSource: AudioBufferSourceNode | null = null;
   private backingGain: GainNode | null = null;
+  private backingCleanupEntries: Set<{ timerId: number; cleanup: () => void }> = new Set();
   private liveBackingMix: { volume: number; muted: boolean } | null = null;
+  private activeBackingOffsetMs = 0;
+  private backingSyncedOffsetMs: number | null = null;
+  private activePlayRange: { start: number; end: number } | null = null;
+  private activeEndSec = 0;
+  private activeStartSec = 0;
 
   private rafId: number | null = null;
   private lookaheadTimer: number | null = null;
@@ -429,6 +436,10 @@ export class StudioAudioEngine {
     this.emitPlayhead(Math.max(0, tick), this.isPlaying);
   }
 
+  public isCurrentlyPlaying(): boolean {
+    return this.isPlaying;
+  }
+
   /** Live Mute / Solo / Volume mixer update with 15ms click-free ramp even while playing (silences deleted tracks). */
   public updateTrackMix(tracks: TrackItem[]): void {
     if (!this.ctx || this.trackGains.size === 0) return;
@@ -485,6 +496,171 @@ export class StudioAudioEngine {
     return safeVol * 1.4;
   }
 
+  private clampBackingOffsetMs(offsetMs: number | undefined): number {
+    return typeof offsetMs === "number" && Number.isFinite(offsetMs)
+      ? Math.max(-600000, Math.min(600000, Math.round(offsetMs)))
+      : 0;
+  }
+
+  private removeScheduledNode(node: AudioNode): void {
+    const idx = this.scheduledNodes.indexOf(node);
+    if (idx >= 0) this.scheduledNodes.splice(idx, 1);
+  }
+
+  private flushBackingCleanupTimers(): void {
+    for (const entry of this.backingCleanupEntries) {
+      window.clearTimeout(entry.timerId);
+      entry.cleanup();
+    }
+    this.backingCleanupEntries.clear();
+  }
+
+  private detachBackingSource(fadeSec: number): void {
+    const oldSrc = this.backingSource;
+    const oldGain = this.backingGain;
+    this.backingSource = null;
+    this.backingGain = null;
+    if (!oldSrc && !oldGain) return;
+
+    if (oldSrc) {
+      oldSrc.onended = null;
+      this.removeScheduledNode(oldSrc);
+    }
+    if (oldGain) {
+      this.removeScheduledNode(oldGain);
+    }
+
+    const cleanup = () => {
+      if (oldSrc) {
+        try {
+          oldSrc.stop();
+        } catch {
+          // Already stopped
+        }
+        try {
+          oldSrc.disconnect();
+        } catch {
+          // Already disconnected
+        }
+      }
+      if (oldGain) {
+        try {
+          oldGain.disconnect();
+        } catch {
+          // Already disconnected
+        }
+      }
+    };
+
+    if (fadeSec > 0 && this.ctx) {
+      const now = this.ctx.currentTime;
+      if (oldGain) {
+        this.rampGainToZero(oldGain.gain, now, fadeSec);
+      }
+      if (oldSrc) {
+        try {
+          oldSrc.stop(now + fadeSec + 0.005);
+        } catch {
+          // Already stopped or unstarted
+        }
+      }
+      const entry = { timerId: 0, cleanup };
+      const delayMs = Math.max(25, Math.ceil((fadeSec + 0.013) * 1000));
+      entry.timerId = window.setTimeout(() => {
+        this.backingCleanupEntries.delete(entry);
+        cleanup();
+      }, delayMs);
+      this.backingCleanupEntries.add(entry);
+    } else {
+      cleanup();
+    }
+  }
+
+  private startBackingSegmentAt(
+    ctx: AudioContext,
+    bus: AudioNode,
+    atAudioTime: number,
+    songSec: number,
+    offsetMs: number,
+    endSec: number,
+    fadeInSec: number
+  ): void {
+    this.backingSource = null;
+    this.backingGain = null;
+    if (!this.backingBuffer) return;
+
+    const backingOriginSec = offsetMs / 1000;
+    const samplePos = songSec - backingOriginSec;
+    const remainingPlaySec = Math.max(0, endSec - songSec);
+
+    let startWhen: number | null = null;
+    let bufferOffset = 0;
+    let playLen = 0;
+    let applyFadeIn = false;
+
+    if (samplePos >= 0) {
+      if (samplePos < this.backingBuffer.duration && remainingPlaySec > 0.01) {
+        startWhen = atAudioTime;
+        bufferOffset = samplePos;
+        playLen = Math.min(remainingPlaySec, this.backingBuffer.duration - samplePos);
+        applyFadeIn = fadeInSec > 0;
+      }
+    } else {
+      const delaySec = -samplePos;
+      const remainingWindow = remainingPlaySec - delaySec;
+      if (remainingWindow > 0.01) {
+        startWhen = atAudioTime + delaySec;
+        bufferOffset = 0;
+        playLen = Math.min(remainingWindow, this.backingBuffer.duration);
+      }
+    }
+
+    if (startWhen === null || playLen <= 0.005) return;
+
+    const bSrc = ctx.createBufferSource();
+    bSrc.buffer = this.backingBuffer;
+    const bGain = ctx.createGain();
+    const mix = this.liveBackingMix ?? { volume: 1.0, muted: false };
+    const targetGain = this.computeBackingGainValue(mix.volume, mix.muted);
+    const now = ctx.currentTime;
+
+    if (applyFadeIn && targetGain > 0.0001) {
+      const rampDur = Math.min(fadeInSec, playLen);
+      bGain.gain.setValueAtTime(0.0001, now);
+      if (startWhen > now) {
+        bGain.gain.setValueAtTime(0.0001, startWhen);
+      }
+      bGain.gain.linearRampToValueAtTime(targetGain, startWhen + rampDur);
+    } else {
+      bGain.gain.setValueAtTime(targetGain, now);
+    }
+
+    bSrc.connect(bGain);
+    bGain.connect(bus);
+    bSrc.start(startWhen, bufferOffset, playLen);
+
+    this.backingSource = bSrc;
+    this.backingGain = bGain;
+    this.scheduledNodes.push(bSrc, bGain);
+
+    bSrc.onended = () => {
+      if (this.backingSource === bSrc) {
+        this.backingSource = null;
+      }
+      if (this.backingGain === bGain) {
+        this.backingGain = null;
+      }
+      this.removeScheduledNode(bSrc);
+      this.removeScheduledNode(bGain);
+      try {
+        bSrc.disconnect();
+        bGain.disconnect();
+      } catch {
+        // Already disconnected
+      }
+    };
+  }
+
   public async loadBackingAudio(file: File): Promise<string> {
     const loadSeq = ++this.backingLoadSeq;
     const ctx = this.ensureContext();
@@ -495,6 +671,7 @@ export class StudioAudioEngine {
     this.backingBuffer = decoded;
     this.backingName = file.name;
     this.backingMeta = this.computeBackingMeta(file.name, decoded);
+    this.backingSyncedOffsetMs = null;
     return file.name;
   }
 
@@ -503,9 +680,9 @@ export class StudioAudioEngine {
     this.backingBuffer = null;
     this.backingName = null;
     this.backingMeta = null;
-    if (this.backingGain && this.ctx) {
-      this.backingGain.gain.setTargetAtTime(0.0, this.ctx.currentTime, 0.015);
-    }
+    this.backingSyncedOffsetMs = null;
+    this.flushBackingCleanupTimers();
+    this.detachBackingSource(this.isPlaying && this.ctx ? 0.012 : 0);
   }
 
   public getBackingName(): string | null {
@@ -520,8 +697,57 @@ export class StudioAudioEngine {
   public setBackingMix(volume: number, muted: boolean): void {
     this.liveBackingMix = { volume, muted };
     if (!this.ctx || !this.backingGain) return;
+    const now = this.ctx.currentTime;
     const target = this.computeBackingGainValue(volume, muted);
-    this.backingGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.015);
+    const param = this.backingGain.gain;
+    const extParam = param as AudioParam & {
+      cancelAndHoldAtTime?: (cancelTime: number) => AudioParam;
+    };
+    try {
+      if (typeof extParam.cancelAndHoldAtTime === "function") {
+        extParam.cancelAndHoldAtTime(now);
+      } else {
+        param.cancelScheduledValues(now);
+        param.setValueAtTime(param.value, now);
+      }
+    } catch {
+      // Ignore AudioParam edge cases
+    }
+    param.setTargetAtTime(target, now, 0.015);
+  }
+
+  /** Seamlessly resync backing track audio to the live playhead while playing. */
+  public updateBackingOffset(offsetMs: number): void {
+    const safeMs = this.clampBackingOffsetMs(offsetMs);
+    this.activeBackingOffsetMs = safeMs;
+    if (!this.isPlaying || !this.ctx || !this.backingBuffer || !this.activeTimeline) {
+      return;
+    }
+    if (this.backingSyncedOffsetMs === safeMs) {
+      return;
+    }
+
+    this.detachBackingSource(0.012);
+    const atAudioTime = Math.max(this.startAudioTime, this.ctx.currentTime + 0.004);
+    const curSongSec = this.activeStartSec + Math.max(0, atAudioTime - this.startAudioTime);
+
+    if (!this.activePlayRange) {
+      this.activeEndSec = Math.max(
+        this.activeEndSec,
+        safeMs / 1000 + this.backingBuffer.duration
+      );
+    }
+
+    this.startBackingSegmentAt(
+      this.ctx,
+      this.getBusInput(),
+      atAudioTime,
+      curSongSec,
+      safeMs,
+      this.activeEndSec,
+      0.012
+    );
+    this.backingSyncedOffsetMs = safeMs;
   }
 
   private putCachedPreview(key: string, buf: AudioBuffer): void {
@@ -1258,6 +1484,9 @@ export class StudioAudioEngine {
       return;
     }
 
+    this.sustainSeq++;
+    this.clearSustainFetchTimer();
+
     const synthKind: "piano" | "vocal" | "hybrid" =
       params.mode === "vocal"
         ? "vocal"
@@ -1722,21 +1951,21 @@ export class StudioAudioEngine {
         : activeRange.start
       : params.fromTick;
 
-    const backingOriginSec =
-      typeof params.backingOffsetMs === "number" && Number.isFinite(params.backingOffsetMs)
-        ? params.backingOffsetMs / 1000
-        : 0;
+    const initialOffsetMs = this.clampBackingOffsetMs(params.backingOffsetMs);
+    this.activeBackingOffsetMs = initialOffsetMs;
+    const backingOriginSec = initialOffsetMs / 1000;
     const allMaxEndTick = singingTracks.reduce(
       (acc, trk) =>
         trk.notes.reduce((m, n) => Math.max(m, n.start_pos + n.length), acc),
       timeline.tpb * 4
     );
+    const baseMinEndTick = Math.max(allMaxEndTick + timeline.tpb, startFromTick + timeline.tpb);
     const backingEndTick = this.backingBuffer
       ? timeline.secToTick(Math.max(0, backingOriginSec + this.backingBuffer.duration))
       : 0;
     const endTick = activeRange
       ? activeRange.end
-      : Math.max(allMaxEndTick + timeline.tpb, backingEndTick, startFromTick + timeline.tpb);
+      : Math.max(baseMinEndTick, backingEndTick);
 
     const startSec = timeline.tickToSec(startFromTick);
     const endSec = Math.max(startSec + 0.1, timeline.tickToSec(endTick));
@@ -1800,54 +2029,44 @@ export class StudioAudioEngine {
     const now = ctx.currentTime + 0.025;
     this.startAudioTime = now;
     this.startSec = startSec;
-    this.isPlaying = true;
-    this.liveBackingMix = {
+    this.activeStartSec = startSec;
+    this.activePlayRange = activeRange;
+
+    const effectiveOffsetMs = this.activeBackingOffsetMs;
+    const effectiveEndSec =
+      !activeRange && this.backingBuffer
+        ? Math.max(
+            startSec + 0.1,
+            timeline.tickToSec(
+              Math.max(
+                baseMinEndTick,
+                timeline.secToTick(Math.max(0, effectiveOffsetMs / 1000 + this.backingBuffer.duration))
+              )
+            )
+          )
+        : endSec;
+    this.activeEndSec = effectiveEndSec;
+
+    const effectiveBackingMix = this.liveBackingMix ?? {
       volume: params.backingVolume,
       muted: Boolean(params.backingMuted),
     };
+    this.liveBackingMix = effectiveBackingMix;
+
+    this.isPlaying = true;
     this.emitPlayhead(startFromTick, true);
 
     // 1. Synchronized Backing / Guide Audio Track with millisecond timeline alignment
-    this.backingGain = null;
-    if (this.backingBuffer) {
-      const playDurSec = Math.max(0.05, endSec - startSec);
-      const samplePos = startSec - backingOriginSec;
-      let startWhen: number | null = null;
-      let bufferOffset = 0;
-      let playLen = 0;
-
-      if (samplePos >= 0) {
-        if (samplePos < this.backingBuffer.duration) {
-          startWhen = now;
-          bufferOffset = samplePos;
-          playLen = Math.min(playDurSec, this.backingBuffer.duration - samplePos);
-        }
-      } else {
-        const delaySec = -samplePos;
-        const remainingWindow = playDurSec + samplePos;
-        if (remainingWindow > 0.005) {
-          startWhen = now + delaySec;
-          bufferOffset = 0;
-          playLen = Math.min(remainingWindow, this.backingBuffer.duration);
-        }
-      }
-
-      if (startWhen !== null && playLen > 0.005) {
-        const bSrc = ctx.createBufferSource();
-        bSrc.buffer = this.backingBuffer;
-        const bGain = ctx.createGain();
-        const initGain = this.computeBackingGainValue(
-          params.backingVolume,
-          Boolean(params.backingMuted)
-        );
-        bGain.gain.setValueAtTime(initGain, now);
-        bSrc.connect(bGain);
-        bGain.connect(bus);
-        bSrc.start(startWhen, bufferOffset, playLen);
-        this.backingGain = bGain;
-        this.scheduledNodes.push(bSrc, bGain);
-      }
-    }
+    this.startBackingSegmentAt(
+      ctx,
+      bus,
+      now,
+      startSec,
+      effectiveOffsetMs,
+      this.activeEndSec,
+      0
+    );
+    this.backingSyncedOffsetMs = effectiveOffsetMs;
 
     // 2. Schedule already-cached AI/UTAU chunks immediately + stream remaining chunks in background
     if (useStreamedVoice) {
@@ -1928,12 +2147,12 @@ export class StudioAudioEngine {
       : [];
 
     let nextBeatIdx = Math.ceil(startFromTick / timeline.tpb);
-    const lastBeatIdx = Math.floor(endTick / timeline.tpb);
 
     const runLookahead = () => {
       if (!this.isPlaying || this.playSeq !== mySeq) return;
       const curSongSec = this.startSec + Math.max(0, ctx.currentTime - this.startAudioTime);
-      const horizonSec = Math.min(endSec, curSongSec + LOOKAHEAD_WINDOW_SEC);
+      const currentEndSec = this.activeEndSec;
+      const horizonSec = Math.min(currentEndSec, curSongSec + LOOKAHEAD_WINDOW_SEC);
 
       if (!useStreamedVoice) {
         for (const tc of trackNoteCursors) {
@@ -1941,7 +2160,7 @@ export class StudioAudioEngine {
           while (tc.cursor < tc.items.length && tc.items[tc.cursor].startSec <= horizonSec) {
             const { note, startSec: ns, endSec: ne } = tc.items[tc.cursor++];
             const effStart = Math.max(ns, startSec);
-            const effEnd = Math.min(ne, endSec);
+            const effEnd = Math.min(ne, currentEndSec);
             if (effEnd <= effStart) continue;
             const when = Math.max(ctx.currentTime, this.startAudioTime + (effStart - startSec));
             const durSec = Math.max(0.05, (effEnd - effStart) * 0.94);
@@ -1988,7 +2207,8 @@ export class StudioAudioEngine {
       }
 
       if (params.metronome) {
-        while (nextBeatIdx <= lastBeatIdx) {
+        const dynamicLastBeatIdx = Math.floor(timeline.secToTick(currentEndSec) / timeline.tpb);
+        while (nextBeatIdx <= dynamicLastBeatIdx) {
           const beatSec = timeline.tickToSec(nextBeatIdx * timeline.tpb);
           if (beatSec > horizonSec) break;
           if (beatSec >= startSec - 0.005) {
@@ -2010,15 +2230,17 @@ export class StudioAudioEngine {
       if (!this.isPlaying || this.playSeq !== mySeq || !this.ctx || !this.activeTimeline) return;
       const elapsedSec = Math.max(0, this.ctx.currentTime - this.startAudioTime);
       const curSongSec = this.startSec + elapsedSec;
-      if (curSongSec >= endSec) {
+      if (curSongSec >= this.activeEndSec) {
         if (params.loop) {
           const loopStart = activeRange ? activeRange.start : 0;
           const liveMix = this.liveBackingMix;
+          const liveOffsetMs = this.activeBackingOffsetMs;
           void this.startPlayback({
             ...params,
             fromTick: loopStart,
             backingVolume: liveMix ? liveMix.volume : params.backingVolume,
             backingMuted: liveMix ? liveMix.muted : params.backingMuted,
+            backingOffsetMs: liveOffsetMs,
           });
           return;
         }
@@ -2086,8 +2308,13 @@ export class StudioAudioEngine {
   public stop(notifyPlayhead = true): number {
     this.playSeq++;
     this.isPlaying = false;
-    this.backingGain = null;
+    this.flushBackingCleanupTimers();
+    this.detachBackingSource(0);
+    this.backingSyncedOffsetMs = null;
     this.liveBackingMix = null;
+    this.activePlayRange = null;
+    this.activeEndSec = 0;
+    this.activeStartSec = 0;
     this.stopSustainedPreview();
     if (this.playbackAbort) {
       this.playbackAbort.abort();

@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
-import tempfile
 import threading
 from pathlib import Path
 from typing import Optional
@@ -97,13 +95,6 @@ class BuiltinSingerRenderRequest(BaseModel):
     notes: list[NoteItem]
     tempos: list[TempoPoint] = Field(default_factory=lambda: [TempoPoint(position=0, bpm=128.0)])
     ticks_per_beat: int = 480
-
-
-class ExternalHandoffRequest(BaseModel):
-    project: KanaProject
-    target_engine: EngineType
-    slot_id: Optional[str] = None
-    launch_app: bool = True
 
 
 class AnalyzeRequest(BaseModel):
@@ -547,82 +538,3 @@ def open_update_release_page() -> dict[str, str]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"url": url}
-
-
-@router.post("/audition/handoff")
-def external_engine_handoff(req: ExternalHandoffRequest) -> dict[str, object]:
-    """
-    Export active slot or track to a safe temporary preview project file and optionally
-    open it with the OS-registered vocal synthesizer (Vocaloid 4/6, CeVIO AI, SynthV).
-    Also writes the Synthesizer V live sync TSV payload for Utatan_Sync.lua.
-    """
-    preview_dir = Path(tempfile.gettempdir()) / "utatan_preview"
-    if preview_dir.is_symlink():
-        raise HTTPException(status_code=400, detail="Unsafe preview directory symlink")
-    preview_dir.mkdir(parents=True, exist_ok=True)
-    if preview_dir.is_symlink():
-        raise HTTPException(status_code=400, detail="Unsafe preview directory symlink")
-
-    proj_copy = req.project.model_copy(deep=True)
-    if not proj_copy.tracks:
-        raise HTTPException(status_code=400, detail="Project has no tracks")
-    trk_idx = max(0, min(proj_copy.active_track_index, len(proj_copy.tracks) - 1))
-    trk = proj_copy.tracks[trk_idx]
-
-    if req.slot_id:
-        slot_notes = [n for n in trk.notes if n.slot_id == req.slot_id]
-        if slot_notes:
-            min_start = min(n.start_pos for n in slot_notes)
-            # Shift slot notes cleanly to bar 2 (480 ticks) for immediate audition in host app
-            shift = min_start - 480
-            trk.notes = [
-                n.model_copy(update={"start_pos": max(0, n.start_pos - shift)})
-                for n in slot_notes
-            ]
-
-    meta = ENGINE_FORMAT_MAP[req.target_engine]
-    proj_copy.name = f"Utatan_Preview_{meta['tag']}"
-    try:
-        data, _ = export_project_to_bytes(proj_copy, req.target_engine)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception("External handoff export failed")
-        raise HTTPException(status_code=500, detail="Failed to build preview project") from exc
-
-    out_path = preview_dir / f"utatan_preview_{req.target_engine.value}{meta['ext']}"
-    tsv_path = preview_dir / "utatan_sync_notes.tsv"
-    if out_path.is_symlink() or tsv_path.is_symlink():
-        raise HTTPException(status_code=400, detail="Unsafe preview target symlink")
-
-    # Also refresh SynthV TSV bridge file for Utatan_Sync.lua
-    tsv_lines = []
-    for n in sorted(trk.notes, key=lambda x: (x.start_pos, x.key_number)):
-        start_pos = max(0, int(n.start_pos))
-        length = max(1, int(n.length))
-        key_num = max(0, min(127, int(n.key_number)))
-        raw_lyr = "-" if n.is_slur else (n.custom_lyric or n.lyric or "あ")
-        lyr = raw_lyr.replace("\t", " ").replace("\r", "").replace("\n", "")
-        ph = (n.custom_phoneme or n.phoneme or "").replace("\t", " ").replace("\r", "").replace("\n", "")
-        tsv_lines.append(f"{start_pos}\t{length}\t{key_num}\t{lyr}\t{ph}")
-
-    try:
-        atomic_write_bytes(out_path, data)
-        atomic_write_bytes(tsv_path, "\n".join(tsv_lines).encode("utf-8"))
-    except OSError as exc:
-        logger.exception("External handoff write failed")
-        raise HTTPException(status_code=500, detail="Failed to write preview files") from exc
-
-    launched = False
-    if req.launch_app and hasattr(os, "startfile"):
-        try:
-            os.startfile(str(out_path), "open")  # type: ignore[attr-defined]
-            launched = True
-        except OSError:
-            launched = False
-
-    return {
-        "path": str(out_path),
-        "launched": launched,
-        "engine": req.target_engine.value,
-    }

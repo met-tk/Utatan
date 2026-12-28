@@ -17,7 +17,6 @@ import {
   IconCheck,
   IconClipboard,
   IconExport,
-  IconExternalLaunch,
   IconImport,
   IconLogo,
   IconLoop,
@@ -39,7 +38,7 @@ import {
   IconWinMin,
 } from "./Icons";
 
-export type FlashKey = "patch" | "export" | "copy" | "kroll" | "import" | "handoff" | null;
+export type FlashKey = "patch" | "export" | "copy" | "kroll" | "import" | null;
 
 interface MicroHeaderProps {
   projectName: string;
@@ -72,7 +71,6 @@ interface MicroHeaderProps {
   onToggleMetronome: () => void;
   onSelectAuditionMode: (mode: AuditionMode) => void;
   onSelectAiSinger: (singerId: number) => void;
-  onExternalHandoff: () => void;
   onBpmChange: (bpm: number) => void;
   onCycleGrid: () => void;
   onEngineChange: (engine: EngineType) => void;
@@ -148,7 +146,6 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   onToggleMetronome,
   onSelectAuditionMode,
   onSelectAiSinger,
-  onExternalHandoff,
   onBpmChange,
   onCycleGrid,
   onEngineChange,
@@ -331,7 +328,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
         <div className="window-drag-spacer pywebview-drag-region" />
       </div>
 
-      {/* Center: Studio Transport OLED Capsule + Audition Source & External Handoff */}
+      {/* Center: Studio Transport OLED Capsule + Audition Source */}
       <div className="header-center pywebview-drag-region">
         <div className="glass-capsule">
           <button
@@ -454,15 +451,6 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
               </div>
             )}
           </div>
-
-          <button
-            className={`icon-btn ${flashClass("handoff")}`}
-            aria-label="External Synth Audition"
-            data-tip="导出当前乐句并直接唤起本机正版歌姬软件试听"
-            onClick={onExternalHandoff}
-          >
-            {flash?.key === "handoff" && flash.ok ? <IconCheck /> : <IconExternalLaunch size={14} />}
-          </button>
 
           <span className="micro-sep" />
 

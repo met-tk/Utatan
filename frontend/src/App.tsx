@@ -8,7 +8,6 @@ import {
   detectStructureApi,
   downloadUpdateApi,
   exportProjectApi,
-  externalHandoffApi,
   fetchDemoProject,
   getBuiltinSingerStatusApi,
   getUpdateStatusApi,
@@ -829,21 +828,6 @@ export const App: React.FC = () => {
     setBackingName(null);
   }, []);
 
-  const handleExternalHandoff = useCallback(async () => {
-    if (!project) return;
-    try {
-      await externalHandoffApi({
-        project,
-        target_engine: project.rules.target_engine,
-        slot_id: loopEnabled && activeSlotId ? activeSlotId : null,
-        launch_app: true,
-      });
-      triggerFlash("handoff", true);
-    } catch {
-      triggerFlash("handoff", false);
-    }
-  }, [project, loopEnabled, activeSlotId, triggerFlash]);
-
   // Slot & section editing actions
   const handleSelectSlot = useCallback(
     (slotId: string | null, scrollRoll = false) => {
@@ -1511,7 +1495,6 @@ export const App: React.FC = () => {
         onToggleMetronome={() => setMetronome((v) => !v)}
         onSelectAuditionMode={(mode) => setSettings((prev) => ({ ...prev, auditionMode: mode }))}
         onSelectAiSinger={(id) => setSettings((prev) => ({ ...prev, auditionMode: "ai", aiSingerId: id }))}
-        onExternalHandoff={() => void handleExternalHandoff()}
         onBpmChange={(nextBpm) => {
           setProject((prev) =>
             prev
@@ -1825,7 +1808,6 @@ export const App: React.FC = () => {
           onPickUtauFolder={() => void handlePickUtauFolder()}
           onLoadBackingFile={(file) => void handleLoadBackingFile(file)}
           onClearBacking={handleClearBacking}
-          onExternalHandoff={() => void handleExternalHandoff()}
           onCheckUpdates={() => void handleCheckUpdates(true)}
           onOpenUpdateDialog={() => {
             setSettingsOpen(false);

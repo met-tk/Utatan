@@ -10,14 +10,14 @@
 
 Utatan 面向虚拟歌姬调音师与词曲创作者，打通 **DAW 旋律导入 -> 曲式段落与乐句槽位编排 -> 日语分拍填词与音素微调 -> 离线 AI 歌声试听 -> 多引擎导出或原位无损回写** 的完整工作流。软件采用商业友好许可组件构建，提供无边框 Windows 桌面端、双渠道自动更新与洁净卸载能力。
 
-![Utatan 暗黑主工作台：左侧真实 7 白 5 黑钢琴键盘、中间带日语假名与 Vocaloid 音素的钢琴卷帘、右侧曲式段落与乐句槽位卡](docs/screenshots/v1.0.0/desktop-workbench.png)
+![Utatan 暗黑主工作台：左侧真实 7 白 5 黑钢琴键盘、中间带日语假名与 Vocaloid 音素的钢琴卷帘、右侧曲式段落与乐句槽位卡](docs/screenshots/v1.0.1/desktop-workbench.png)
 
 ## 核心特性
 
 - **多引擎工程互通与原位无损回写**：支持导入 Cubase MIDI（`.mid` / `.midi`）、Vocaloid 4（`.vsqx`）、Vocaloid 6（`.vpr` / `.vprx`）、CeVIO AI / VoiSona（`.ccs` / `.tssln`）、Synthesizer V（`.svp`）、OpenUtau（`.ustx` / `.ust`）、ACE Studio（`.acep`）、DiffSinger（`.ds`）、MusicXML 及原生工程（`.utatan`，向后兼容 `.kroll`）；支持自动创建 `.bak` 备份的原位无损回写，完整保留原工程参数与调音曲线。
 - **结构化曲式段落与乐句槽位**：按曲式段落（`Section`）和独立乐句槽位（`PhraseSlot`）组织歌词，支持拖拽排序与跨段移动；每个乐句槽位独立对齐，彻底杜绝某一句增删字数导致整首歌词跨句串位。
 - **日语形态素分拍与调音级规则**：内置 SudachiPy 日语分析器，自动完成汉字注音、拗音合并与拍数映射，支持按目标歌姬引擎实时切换假名形态、促音策略、长音策略与助词发音（`は→わ` / `へ→え` / `を→お`），并在音符下方直观展示音素。
-- **内置离线 AI 歌声与多源试听**：内置 `voicevox_core` + ONNX Runtime + OpenJTalk + `s0.vvm` 离线歌唱模型（82 组歌唱音色），无需安装外部软件即可点击音符或钢琴键盘直接演唱；同时兼容本地 UTAU `oto.ini` 声库、参考伴奏轨同步及一键外发本机正版 V4 / V6 / CeVIO / Synthesizer V（附带 `scripts/Utatan_Sync.lua` 热同步脚本）。
+- **内置离线 AI 歌声与多源试听**：内置 `voicevox_core` + ONNX Runtime + OpenJTalk + `s0.vvm` 离线歌唱模型（82 组歌唱音色），无需安装外部软件即可点击音符或钢琴键盘直接演唱；同时兼容本地 UTAU `oto.ini` 声库与参考伴奏轨同步。
 - **无边框工作室交互体验**：内置 8 套暗/亮双模态工作室配色主题与强调色自定义，支持鼠标中键画布平移、大幅扩展双轴缩放（横向 `0.10–12.0`、纵向 `8–72px`）、独立播放区间与循环控制。
 - **双渠道安全自动更新**：对齐 `OnKyou` 自动更新架构，支持安装版与便携版自动更新，具备 GitHub Releases API -> 官方 `Utatan-updates.json` -> 多源镜像双独立根域（内置可信镜像锚点防女巫攻击）三层回退，全链路强制 SHA-256、Windows PE 版本身份与路径安全校验。
 
@@ -29,17 +29,17 @@ Utatan 面向虚拟歌姬调音师与词曲创作者，打通 **DAW 旋律导入
 
 | 假名与音素规则配置面板 | 亮色工作室主题与 12 格式跨引擎导出 |
 | :---: | :---: |
-| ![日语填词与音素规则配置浮层](docs/screenshots/v1.0.0/desktop-rules-export.png) | ![日光陶白亮色主题与多引擎导出面板](docs/screenshots/v1.0.0/desktop-light-theme.png) |
+| ![日语填词与音素规则配置浮层](docs/screenshots/v1.0.1/desktop-rules-export.png) | ![日光陶白亮色主题与多引擎导出面板](docs/screenshots/v1.0.1/desktop-light-theme.png) |
 | 实时切换假名模式、促音/长音策略与助词发音规则。 | 8 套暗/亮双模态配色一键切换，支持主流虚拟歌姬格式直出。 |
 
 ### 离线 AI 歌姬试听与自动更新
 
-无需配置外部环境即可离线试听真实日语 AI 歌声；也可在「声库与试听」面板导入外部 UTAU `oto.ini` 声库、叠加参考伴奏轨或一键外发至本机正版调音软件。「应用更新」面板支持启动及每 6 小时静默检查更新，并在直连受阻时经双独立根域共识安全回退。
+无需配置外部环境即可离线试听真实日语 AI 歌声；也可在「声库与试听」面板导入外部 UTAU `oto.ini` 声库或叠加参考伴奏轨同步试听。「应用更新」面板支持启动及每 6 小时静默检查更新，并在直连受阻时经双独立根域共识安全回退。
 
 | 声库与离线 AI 试听设置 | GitHub Releases 自动更新设置 |
 | :---: | :---: |
-| ![声库与试听设置面板，显示内置 82 音色离线 AI 歌声引擎就绪](docs/screenshots/v1.0.0/desktop-audio-settings.png) | ![应用自动更新面板，支持多源镜像双根域交叉校验](docs/screenshots/v1.0.0/desktop-update-settings.png) |
-| 内置 82 音色离线 AI 歌声、UTAU 声库与本机外发热同步。 | 支持安装版与便携版双渠道自动更新及 SHA-256 强制校验。 |
+| ![声库与试听设置面板，显示内置 82 音色离线 AI 歌声引擎就绪](docs/screenshots/v1.0.1/desktop-audio-settings.png) | ![应用自动更新面板，支持多源镜像双根域交叉校验](docs/screenshots/v1.0.1/desktop-update-settings.png) |
+| 内置 82 音色离线 AI 歌声、UTAU 声库与伴奏轨同步。 | 支持安装版与便携版双渠道自动更新及 SHA-256 强制校验。 |
 
 ## 下载与安装（Windows x64）
 

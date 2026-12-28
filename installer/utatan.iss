@@ -59,7 +59,7 @@ LZMANumFastBytes=64
 Name: "zhcn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [Messages]
-ConfirmUninstall=确定要卸载 Utatan 吗？%n%n这将彻底删除 Utatan 程序文件、快捷方式、界面主题偏好、WebView2 缓存以及临时试听文件。%n您自己保存的 MIDI、Vocaloid、CeVIO AI、Synthesizer V、Utatan 工程及外部声库不会被删除。%n%n如需保留设置，请先退出 Utatan 并备份 %%LOCALAPPDATA%%\Utatan。
+ConfirmUninstall=确定要卸载 Utatan 吗？%n%n这将彻底删除 Utatan 程序文件、快捷方式、界面主题偏好与 WebView2 缓存。%n您自己保存的 MIDI、Vocaloid、CeVIO AI、Synthesizer V、Utatan 工程及外部声库不会被删除。%n%n如需保留设置，请先退出 Utatan 并备份 %%LOCALAPPDATA%%\Utatan。
 FinishedHeadingLabel=Utatan 已准备就绪
 FinishedLabel=Utatan 已安装到你的电脑。现在可以启动程序并导入旋律或工程开始填词。
 
@@ -144,7 +144,7 @@ begin
     '应用数据：' + NewLine + Space + DataPath + NewLine + NewLine +
     '仅为当前 Windows 用户安装，并添加开始菜单快捷方式。' + NewLine +
     '覆盖升级将保留主题配色、编辑器偏好与本地状态。' + NewLine +
-    '卸载将彻底清理程序、快捷方式、注册表、WebView2 缓存及临时试听文件，不会触碰个人工程。';
+    '卸载将彻底清理程序、快捷方式、注册表与 WebView2 缓存，不会触碰个人工程。';
   if MemoTasksInfo <> '' then Result := Result + NewLine + NewLine + MemoTasksInfo;
 end;
 
@@ -371,18 +371,6 @@ begin
   end;
 end;
 
-procedure CleanTempPreviewDir;
-var TempRoot, PreviewDir: String;
-begin
-  TempRoot := Trim(GetEnv('TEMP'));
-  if TempRoot = '' then TempRoot := Trim(GetEnv('TMP'));
-  if (Length(TempRoot) < 3) or (TempRoot[2] <> ':') or (TempRoot[3] <> '\') then Exit;
-  PreviewDir := AddBackslash(TempRoot) + 'utatan_preview';
-  if DirExists(PreviewDir) and PlainAncestors(PreviewDir) then begin
-    DelTree(PreviewDir, True, True, True);
-  end;
-end;
-
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 var ResidualUpdates: String;
 begin
@@ -402,7 +390,6 @@ begin
       SaveStringToFile(DataPath + '\.utatan-owned', OwnedId, False);
       RaiseException('Utatan 应用数据未能全部清理，请关闭占用后重试卸载。');
     end;
-    CleanTempPreviewDir;
   end;
 
   if Step = usPostUninstall then begin

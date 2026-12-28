@@ -12,7 +12,6 @@
 - 程序目录 %LOCALAPPDATA%\Programs\Utatan 及全部运行组件
 - 开始菜单快捷方式、桌面快捷方式与 Windows 卸载注册表项
 - 应用数据与 WebView2 缓存目录 %LOCALAPPDATA%\Utatan（经归属标记校验）
-- 外部试听临时目录 %TEMP%\utatan_preview
 
 您自己保存的工程文件（.mid/.vsqx/.vpr/.ccs/.svp/.tssln/.ustx/.utatan 等）以及外部 UTAU 声库不会被移动或删除。请勿将个人工程文件存放到程序安装目录或应用数据目录中。
 

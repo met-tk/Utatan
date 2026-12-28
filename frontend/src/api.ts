@@ -271,25 +271,6 @@ export async function renderBuiltinSingerWavApi(params: {
   return res.arrayBuffer();
 }
 
-export async function externalHandoffApi(params: {
-  project: KanaProject;
-  target_engine: EngineType;
-  slot_id?: string | null;
-  launch_app?: boolean;
-}): Promise<{ path: string; launched: boolean; engine: string }> {
-  const res = await fetch("/api/audition/handoff", {
-    method: "POST",
-    headers: await authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({
-      project: params.project,
-      target_engine: params.target_engine,
-      slot_id: params.slot_id ?? null,
-      launch_app: params.launch_app ?? true,
-    }),
-  });
-  return handleJson(res);
-}
-
 export async function getUpdateStatusApi(): Promise<UpdateState> {
   const res = await fetch("/api/update/status", {
     method: "GET",

@@ -220,7 +220,7 @@ def test_update_api_status_and_dev_mode_guard():
     r = client.get("/api/update/status", headers=AUTH_HEADERS)
     assert r.status_code == 200
     body = r.json()
-    assert body["current_version"] == "1.0.0"
+    assert body["current_version"] == updater.get_version()
     assert body["repository"] == "met-tk/Utatan"
     assert body["mode"] == "dev"
     assert body["can_auto_update"] is False

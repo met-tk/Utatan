@@ -31,7 +31,6 @@ interface SettingsModalProps {
   onPickUtauFolder: () => void;
   onLoadBackingFile: (file: File) => void;
   onClearBacking: () => void;
-  onExternalHandoff: () => void;
   onCheckUpdates: () => void;
   onOpenUpdateDialog: () => void;
   onOpenReleasePage: () => void;
@@ -56,7 +55,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onPickUtauFolder,
   onLoadBackingFile,
   onClearBacking,
-  onExternalHandoff,
   onCheckUpdates,
   onOpenUpdateDialog,
   onOpenReleasePage,
@@ -343,19 +341,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               )}
             </div>
-
-            <div className="settings-section">
-              <div className="settings-row-head">
-                <span className="settings-label">本机正版 V4 / V6 / CeVIO / SynthV 声库试听</span>
-                <button className="action-pill accent" onClick={onExternalHandoff}>
-                  <IconExternalLaunch size={13} />
-                  <span>一键外发试听</span>
-                </button>
-              </div>
-              <div className="settings-hint">
-                VOCALOID / SynthV / CeVIO 声库受 DRM 保护无法直读；点击“一键外发”将当前乐句立即导出并唤起本机正版软件试听，同时刷新 scripts/Utatan_Sync.lua 热同步数据。
-              </div>
-            </div>
           </div>
         ) : (
           <div className="settings-body">
@@ -363,7 +348,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="settings-row-head">
                 <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                   <span className="settings-label">
-                    当前版本 v{updateState?.current_version ?? "1.0.0"}
+                    当前版本 v{updateState?.current_version ?? "1.0.1"}
                     {updateState ? ` · ${modeLabel(updateState.mode)}` : ""}
                   </span>
                   <span className="settings-hint">

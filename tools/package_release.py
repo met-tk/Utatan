@@ -175,8 +175,6 @@ def _run_pyinstaller(version: str) -> Path:
         f"{ROOT / 'VERSION'}{sep}.",
         "--add-data",
         f"{ROOT / 'THIRD_PARTY_LICENSES.txt'}{sep}.",
-        "--add-data",
-        f"{ROOT / 'scripts' / 'Utatan_Sync.lua'}{sep}scripts",
         str(ROOT / "desktop" / "main.py"),
     ]
     print("Running PyInstaller ...")
@@ -192,10 +190,6 @@ def _run_pyinstaller(version: str) -> Path:
     shutil.copy2(ROOT / "VERSION", app_dir / "VERSION")
     shutil.copy2(ROOT / "THIRD_PARTY_LICENSES.txt", app_dir / "THIRD_PARTY_LICENSES.txt")
     shutil.copy2(ROOT / "installer" / "apply-update.ps1", app_dir / "apply-update.ps1")
-
-    scripts_dest = app_dir / "scripts"
-    scripts_dest.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(ROOT / "scripts" / "Utatan_Sync.lua", scripts_dest / "Utatan_Sync.lua")
 
     vv_src = ROOT / "backend" / "runtime" / "voicevox"
     if not (vv_src / "models" / "s0.vvm").is_file():
@@ -293,10 +287,9 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     notes = (
         f"Utatan {version} 正式发行版\n\n"
-        "- 支持 Cubase MIDI、Vocaloid 4/6、CeVIO AI、Synthesizer V、VoiSona、OpenUtau、ACE Studio、DiffSinger 跨引擎导入与无损导出\n"
-        "- 内置离线 VOICEVOX AI 歌唱试听引擎与外部 UTAU 声库兼容\n"
-        "- 支持真实钢琴键盘排布、点击音符/琴键直接演唱发音、中键画布平移与扩展双轴缩放\n"
-        "- 支持 GitHub Releases 双渠道自动更新（安装版 / 便携版）与洁净卸载"
+        "- 精简主标题栏走带区与声库设置，移除低频的外部宿主临时工程唤起与 Lua 桥接，聚焦站内离线 AI 试听与原位无损回写\n"
+        "- 优化导出面板中原生草稿（.utatan）徽章配色与高对比度识别度（适配暗/亮双模态主题）\n"
+        "- 完整保留跨引擎导入导出、内置 VOICEVOX 82 音色离线歌唱与双渠道 GitHub Releases 自动更新"
     )
     manifest = {
         "tag_name": tag,

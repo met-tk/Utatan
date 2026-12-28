@@ -1,4 +1,4 @@
-"""Tests for UTAU oto.ini voicebank loading & pitch-shifted rendering, SSRF guard, and external handoff."""
+"""Tests for UTAU oto.ini voicebank loading & pitch-shifted rendering and SSRF guard."""
 
 from __future__ import annotations
 
@@ -62,7 +62,7 @@ def test_utau_voicebank_load_and_render_wav(tmp_path: Path):
     assert len(wav_bytes) > 44100
 
 
-def test_audition_api_security_and_handoff(tmp_path: Path):
+def test_audition_api_security(tmp_path: Path):
     clear_authorized_paths()
     vb_dir = _create_mini_utau_voicebank(tmp_path / "api_vb")
 
@@ -107,23 +107,6 @@ def test_audition_api_security_and_handoff(tmp_path: Path):
         json={"base_url": "http://169.254.169.254:80"},
     )
     assert r_ssrf.status_code == 400
-
-    # External handoff writes preview project + SynthV TSV safely (launch_app=False in test)
-    demo = client.post("/api/project/demo", headers=AUTH_HEADERS).json()
-    r_handoff = client.post(
-        "/api/audition/handoff",
-        headers=AUTH_HEADERS,
-        json={
-            "project": demo,
-            "target_engine": "v4",
-            "slot_id": demo["tracks"][0]["slots"][0]["id"],
-            "launch_app": False,
-        },
-    )
-    assert r_handoff.status_code == 200
-    preview_path = Path(r_handoff.json()["path"])
-    assert preview_path.is_file()
-    assert preview_path.suffix == ".vsqx"
     clear_authorized_paths()
 
 

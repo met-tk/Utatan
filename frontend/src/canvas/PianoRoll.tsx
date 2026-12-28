@@ -19,8 +19,16 @@ import type {
   ThemePalette,
 } from "../types";
 
+interface GhostTrackLayer {
+  id: string;
+  name: string;
+  color: string;
+  notes: NoteItem[];
+}
+
 interface PianoRollProps {
   notes: NoteItem[];
+  ghostTracks?: GhostTrackLayer[];
   sections: SectionItem[];
   slots: PhraseSlot[];
   slotReports: Record<string, SlotAlignmentDetail>;
@@ -212,6 +220,7 @@ function shadeHex(hex: string, delta: number): string {
 
 export const PianoRoll: React.FC<PianoRollProps> = ({
   notes,
+  ghostTracks = [],
   sections,
   slots,
   slotReports,
@@ -257,6 +266,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 }) => {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [scrollX, setScrollX] = useState(0);
   const [scrollY, setScrollY] = useState((MAX_PITCH - 76) * rowHeight);
@@ -341,16 +351,132 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     prevNoteCountRef.current = notes.length;
   }, [notes, rowHeight, rollBottom]);
 
-  // Follow playhead smoothly
-  useEffect(() => {
-    if (!isPlaying) return;
-    const x = tickToX(playheadTick);
-    if (x > viewport.width - 120) {
-      setScrollX((prev) => prev + (viewport.width - KEY_WIDTH) * 0.5);
-    } else if (x < KEY_WIDTH) {
-      setScrollX(Math.max(0, playheadTick * pxPerTick - 80));
+  // Keep latest layout/theme/note refs for zero-re-render 60fps playhead overlay canvas
+  const overlayStateRef = useRef({
+    viewport,
+    scrollX,
+    scrollY,
+    pxPerTick,
+    rowHeight,
+    rollBottom,
+    accent: engineMeta.accent,
+    isLight: themePalette.isLight,
+    noteRadius,
+    activeNotes,
+  });
+  overlayStateRef.current = {
+    viewport,
+    scrollX,
+    scrollY,
+    pxPerTick,
+    rowHeight,
+    rollBottom,
+    accent: engineMeta.accent,
+    isLight: themePalette.isLight,
+    noteRadius,
+    activeNotes,
+  };
+
+  const drawPlayheadOverlay = useCallback((tick: number, playing: boolean) => {
+    const ov = overlayCanvasRef.current;
+    if (!ov) return;
+    const st = overlayStateRef.current;
+    const dpr = window.devicePixelRatio || 1;
+    const targetW = Math.floor(st.viewport.width * dpr);
+    const targetH = Math.floor(st.viewport.height * dpr);
+    if (ov.width !== targetW || ov.height !== targetH) {
+      ov.width = targetW;
+      ov.height = targetH;
     }
-  }, [isPlaying, playheadTick, tickToX, viewport.width, pxPerTick]);
+    const ctx = ov.getContext("2d");
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const W = st.viewport.width;
+    const H = st.viewport.height;
+    ctx.clearRect(0, 0, W, H);
+
+    const phX = Math.round(KEY_WIDTH + tick * st.pxPerTick - st.scrollX) + 0.5;
+
+    // Highlight active sounding notes & piano key lightly during playback
+    if (playing) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(KEY_WIDTH, HEADER_H, W - KEY_WIDTH, st.rollBottom - HEADER_H);
+      ctx.clip();
+      let soundingPitch: number | null = null;
+      for (let i = 0; i < st.activeNotes.length; i++) {
+        const n = st.activeNotes[i];
+        if (n.is_skipped) continue;
+        if (tick < n.start_pos || tick > n.start_pos + n.length) continue;
+        if (soundingPitch === null) soundingPitch = n.key_number;
+        const nx = KEY_WIDTH + n.start_pos * st.pxPerTick - st.scrollX;
+        const nw = Math.max(10, n.length * st.pxPerTick);
+        const ny = HEADER_H + (MAX_PITCH - n.key_number) * st.rowHeight - st.scrollY + 1.5;
+        const nh = st.rowHeight - 3;
+        if (nx + nw < KEY_WIDTH || nx > W || ny + nh < HEADER_H || ny > st.rollBottom) continue;
+        ctx.fillStyle = st.isLight ? "rgba(255,255,255,0.34)" : "rgba(255,255,255,0.28)";
+        ctx.strokeStyle = st.isLight ? "#0f172a" : "#ffffff";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.roundRect(nx, ny, nw, nh, st.noteRadius);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      if (soundingPitch !== null) {
+        const ky = HEADER_H + (MAX_PITCH - soundingPitch) * st.rowHeight - st.scrollY;
+        if (ky + st.rowHeight >= HEADER_H && ky <= st.rollBottom) {
+          ctx.fillStyle = `${st.accent}48`;
+          ctx.fillRect(0, Math.max(HEADER_H, ky), KEY_WIDTH - 1, st.rowHeight);
+        }
+      }
+    }
+
+    // Playhead vertical laser line + ruler cap
+    if (phX >= KEY_WIDTH && phX <= W) {
+      ctx.strokeStyle = st.accent;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(phX, HEADER_H);
+      ctx.lineTo(phX, st.rollBottom);
+      ctx.stroke();
+
+      ctx.fillStyle = st.accent;
+      ctx.beginPath();
+      ctx.moveTo(phX - 5, RULER_H - 9);
+      ctx.lineTo(phX + 5, RULER_H - 9);
+      ctx.lineTo(phX, RULER_H);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+  }, []);
+
+  // Subscribe directly to audioEngine 60fps playhead pub/sub (zero React state updates during playback!)
+  useEffect(() => {
+    const unsub = audioEngine.subscribePlayhead((tick, playing) => {
+      drawPlayheadOverlay(tick, playing);
+      if (playing) {
+        const st = overlayStateRef.current;
+        const x = KEY_WIDTH + tick * st.pxPerTick - st.scrollX;
+        if (x > st.viewport.width - 110) {
+          setScrollX((prev) => prev + (st.viewport.width - KEY_WIDTH) * 0.55);
+        } else if (x < KEY_WIDTH) {
+          setScrollX(Math.max(0, tick * st.pxPerTick - 80));
+        }
+      }
+    });
+    return unsub;
+  }, [drawPlayheadOverlay]);
+
+  // Redraw playhead overlay whenever static playheadTick, scroll, zoom, or viewport changes
+  useEffect(() => {
+    const t = isPlaying ? audioEngine.getCurrentTick() : playheadTick;
+    drawPlayheadOverlay(t, isPlaying);
+  }, [playheadTick, isPlaying, viewport, scrollX, scrollY, pxPerTick, rowHeight, rollBottom, engineMeta.accent, themePalette.isLight, drawPlayheadOverlay]);
 
   // Observe container resize
   useEffect(() => {
@@ -473,18 +599,22 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     [rollBottom, yToPitch, pitchToY, rowHeight]
   );
 
-  // High-DPI 60fps Studio Render Loop
+  // Static High-DPI Studio Base Layer (NEVER re-runs on 60fps playhead ticks!)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.floor(viewport.width * dpr);
-    canvas.height = Math.floor(viewport.height * dpr);
+    const targetW = Math.floor(viewport.width * dpr);
+    const targetH = Math.floor(viewport.height * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
     ctx.save();
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const W = viewport.width;
     const H = viewport.height;
@@ -664,6 +794,42 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
     }
 
+    // Render translucent ghost notes from other visible tracks (harmony / multi-track reference)
+    if (ghostTracks.length > 0) {
+      for (const gt of ghostTracks) {
+        const gColor = gt.color || "#94a3b8";
+        for (let gi = 0; gi < gt.notes.length; gi++) {
+          const gn = gt.notes[gi];
+          if (gn.is_skipped) continue;
+          const gnx = tickToX(gn.start_pos);
+          const gnw = Math.max(8, gn.length * pxPerTick);
+          const gny = pitchToY(gn.key_number) + 2;
+          const gnh = Math.max(4, rowHeight - 4);
+          if (gnx + gnw < KEY_WIDTH || gnx > W || gny + gnh < HEADER_H || gny > rollBottom) continue;
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.roundRect(gnx, gny, gnw, gnh, Math.max(2, noteRadius - 1));
+          ctx.fillStyle = gColor;
+          ctx.globalAlpha = isLight ? 0.2 : 0.18;
+          ctx.fill();
+          ctx.strokeStyle = gColor;
+          ctx.globalAlpha = isLight ? 0.45 : 0.36;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          if (gn.lyric && gnw >= 24) {
+            ctx.fillStyle = isLight ? "#1e293b" : "#e2e8f0";
+            ctx.globalAlpha = isLight ? 0.48 : 0.38;
+            ctx.font = `500 10px "Yu Gothic UI", sans-serif`;
+            ctx.textAlign = "left";
+            ctx.textBaseline = "middle";
+            ctx.fillText(gn.lyric, gnx + 5, gny + gnh / 2 + 0.5, gnw - 8);
+          }
+          ctx.restore();
+        }
+      }
+    }
+
     // Render sculpted glassmorphic notes
     for (let i = 0; i < activeNotes.length; i++) {
       const n = activeNotes[i];
@@ -677,7 +843,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const isSelected = selectedNoteIds.has(n.id);
       const isHovered = hoveredNoteIds.has(n.id);
       const hasLyric = Boolean(n.lyric) && !n.is_skipped;
-      const isActivePlay = isPlaying && playheadTick >= n.start_pos && playheadTick <= n.start_pos + n.length;
+      const isActivePlay = false;
       const dimmed = Boolean(spotlight && activeSlotId && n.slot_id !== activeSlotId && !isSelected);
 
       ctx.save();
@@ -903,17 +1069,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       ctx.lineWidth = 1;
       ctx.fillRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
       ctx.strokeRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
-    }
-
-    // Playhead laser line
-    const phX = Math.round(tickToX(playheadTick)) + 0.5;
-    if (phX >= KEY_WIDTH && phX <= W) {
-      ctx.strokeStyle = accent;
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(phX, HEADER_H);
-      ctx.lineTo(phX, rollBottom);
-      ctx.stroke();
     }
 
     ctx.restore(); // End main roll clip
@@ -1179,17 +1334,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     ctx.moveTo(KEY_WIDTH, HEADER_H - 0.5);
     ctx.lineTo(W, HEADER_H - 0.5);
     ctx.stroke();
-
-    // Playhead cap on ruler
-    if (phX >= KEY_WIDTH && phX <= W) {
-      ctx.fillStyle = accent;
-      ctx.beginPath();
-      ctx.moveTo(phX - 5, RULER_H - 9);
-      ctx.lineTo(phX + 5, RULER_H - 9);
-      ctx.lineTo(phX, RULER_H);
-      ctx.closePath();
-      ctx.fill();
-    }
     ctx.restore();
 
     // 5. Authentic Real-Piano Keyboard Strip (7 White + 5 Raised Black Keys Aligned to Pitch Lanes)
@@ -1201,14 +1345,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     ctx.fillStyle = themePalette.laneBlack;
     ctx.fillRect(0, HEADER_H, KEY_WIDTH, rollBottom - HEADER_H);
 
-    // Determine currently hovered or sounding pitch for subtle keyboard key feedback
+    // Determine currently hovered pitch for subtle keyboard key feedback (live playback highlight is on overlay canvas)
     let highlightedPitch: number | null = pressedKey;
-    if (highlightedPitch === null && isPlaying) {
-      const sounding = activeNotes.find(
-        (n) => !n.is_skipped && playheadTick >= n.start_pos && playheadTick <= n.start_pos + n.length
-      );
-      if (sounding) highlightedPitch = sounding.key_number;
-    }
     if (highlightedPitch === null && hoverPos && hoverPos.y >= HEADER_H && hoverPos.y <= rollBottom) {
       highlightedPitch =
         hoverPos.x < KEY_WIDTH ? hitTestKeyboardPitch(hoverPos.x, hoverPos.y) : yToPitch(hoverPos.y);
@@ -1394,6 +1532,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   }, [
     viewport,
     activeNotes,
+    ghostTracks,
     activeSections,
     activeSlots,
     slotReports,
@@ -1411,8 +1550,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     spotlight,
     effectivePlayRange,
     pressedKey,
-    playheadTick,
-    isPlaying,
     hoveredNoteIds,
     selectedNoteIds,
     scrollX,
@@ -2236,6 +2373,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         }}
         onDoubleClick={handleDoubleClick}
       />
+      <canvas ref={overlayCanvasRef} className="piano-roll-overlay-canvas" />
 
       {/* Inline Double-Click Lyric & Phoneme Micro Editor */}
       {inlineEdit && (

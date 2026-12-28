@@ -10,13 +10,29 @@ import mido
 from lxml import etree
 
 from app.adapters.format_hub import (
-    create_demo_project,
+    create_empty_project,
     export_project_to_bytes,
     import_project_from_bytes,
 )
 from app.adapters.in_place_patcher import apply_in_place_patch
-from app.core.models import EngineType, SokuonStrategy, VocalRulesConfig
-from app.japanese.aligner import align_lyrics_to_notes
+from app.core.models import EngineType, NoteItem, SokuonStrategy, VocalRulesConfig
+from app.japanese.aligner import align_lyrics_to_notes, auto_detect_structure
+
+
+def _make_test_vocal_project():
+    proj = create_empty_project()
+    proj.name = "Test_Vocal"
+    notes = [
+        NoteItem(id=f"tv_{i}", start_pos=480 + i * 240, length=240, original_length=240, key_number=p, velocity=88)
+        for i, p in enumerate([64, 67, 69, 72, 71, 69, 67, 64])
+    ]
+    secs, slots = auto_detect_structure(notes, phrase_gap_ticks=360, section_gap_ticks=1200, preserve_lyrics=False)
+    if slots:
+        slots[0].lyric_text = "今日は空へー"
+    proj.tracks[0].notes = notes
+    proj.tracks[0].sections = secs
+    proj.tracks[0].slots = slots
+    return proj
 
 
 def _create_cubase_style_midi(path: Path) -> None:
@@ -127,7 +143,7 @@ def test_cubase_midi_import_and_multi_engine_export_roundtrip(tmp_path: Path):
 
 
 def test_lossless_in_place_patch_preserves_custom_tuning_data(tmp_path: Path):
-    base_proj = create_demo_project()
+    base_proj = _make_test_vocal_project()
     trk = base_proj.tracks[0]
     trk.notes = trk.notes[:4]
 
@@ -317,7 +333,7 @@ def test_universal_virtual_instrument_formats_roundtrip():
     )
     from app.japanese.aligner import align_slots_to_notes
 
-    demo = create_demo_project()
+    demo = _make_test_vocal_project()
     rep = align_slots_to_notes(demo.tracks[0].notes, demo.tracks[0].sections, demo.tracks[0].slots, demo.rules)
     demo.tracks[0].notes = rep.notes
 

@@ -435,3 +435,35 @@ export const IconFolder: React.FC<IconProps> = ({ size = 15, className }) => (
     <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
   </svg>
 );
+
+export const IconTracks: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...base(size)} className={className}>
+    <rect x="3.5" y="4.5" width="17" height="3.8" rx="1.2" />
+    <rect x="3.5" y="10.1" width="17" height="3.8" rx="1.2" />
+    <rect x="3.5" y="15.7" width="17" height="3.8" rx="1.2" />
+  </svg>
+);
+
+export const IconEye: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z" />
+    <circle cx="12" cy="12" r="2.6" />
+  </svg>
+);
+
+export const IconEyeOff: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M4 4l16 16" />
+    <path d="M9.9 9.9a3 3 0 0 0 4.2 4.2" />
+    <path d="M6.2 6.6C4 8.2 2.5 12 2.5 12s3.5 6 9.5 6c1.9 0 3.6-.5 5-1.3" />
+    <path d="M14.2 6.3A10.2 10.2 0 0 1 21.5 12s-1.1 2-3.2 3.7" />
+  </svg>
+);
+
+export const IconNewFile: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M14 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5L14 3.5Z" />
+    <path d="M14 3.5V8.5h5" />
+    <path d="M12 11.5v5M9.5 14h5" />
+  </svg>
+);

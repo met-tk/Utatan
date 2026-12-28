@@ -125,6 +125,10 @@ class TrackItem(BaseModel):
     track_type: Literal["singing", "instrumental"] = "singing"
     muted: bool = False
     solo: bool = False
+    volume: float = Field(default=1.0, ge=0.0, le=2.0)
+    color: Optional[str] = None
+    singer_id: Optional[int] = None
+    show_ghost: bool = True
     notes: list[NoteItem] = Field(default_factory=list)
     sections: list[SectionItem] = Field(default_factory=list)
     slots: list[PhraseSlot] = Field(default_factory=list)

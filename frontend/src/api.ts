@@ -106,8 +106,8 @@ export async function fetchFormatsApi(): Promise<{
   return handleJson(res);
 }
 
-export async function fetchDemoProject(): Promise<KanaProject> {
-  const res = await fetch("/api/project/demo", {
+export async function createNewProjectApi(): Promise<KanaProject> {
+  const res = await fetch("/api/project/new", {
     method: "POST",
     headers: await authHeaders(),
   });
@@ -325,18 +325,22 @@ export async function loadUtauVoicebankApi(dirPath: string): Promise<LoadedVoice
   return handleJson<LoadedVoicebankInfo>(res);
 }
 
-export async function renderUtauWavApi(params: {
-  voicebank_id: string;
-  notes: NoteItem[];
-  tempos: TempoPoint[];
-  ticks_per_beat: number;
-}): Promise<ArrayBuffer> {
+export async function renderUtauWavApi(
+  params: {
+    voicebank_id: string;
+    notes: NoteItem[];
+    tempos: TempoPoint[];
+    ticks_per_beat: number;
+  },
+  signal?: AbortSignal
+): Promise<ArrayBuffer> {
   const res = await fetch("/api/voicebank/utau/render", {
     method: "POST",
     headers: await authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(params),
+    signal,
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw new Error(await extractErrorMessage(res));
   return res.arrayBuffer();
 }
 
@@ -348,18 +352,22 @@ export async function getBuiltinSingerStatusApi(): Promise<BuiltinSingerStatus> 
   return handleJson<BuiltinSingerStatus>(res);
 }
 
-export async function renderBuiltinSingerWavApi(params: {
-  singer_id: number;
-  notes: NoteItem[];
-  tempos: TempoPoint[];
-  ticks_per_beat: number;
-}): Promise<ArrayBuffer> {
+export async function renderBuiltinSingerWavApi(
+  params: {
+    singer_id: number;
+    notes: NoteItem[];
+    tempos: TempoPoint[];
+    ticks_per_beat: number;
+  },
+  signal?: AbortSignal
+): Promise<ArrayBuffer> {
   const res = await fetch("/api/voicebank/builtin/render", {
     method: "POST",
     headers: await authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(params),
+    signal,
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw new Error(await extractErrorMessage(res));
   return res.arrayBuffer();
 }
 

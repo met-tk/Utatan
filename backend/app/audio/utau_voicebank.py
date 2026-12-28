@@ -336,13 +336,42 @@ def render_utau_audition_wav(
     if not valid_notes:
         return _encode_pcm16_wav([0.0] * int(SAMPLE_RATE * 0.1))
 
-    raw_bpm = tempos[0].bpm if tempos else 120.0
-    bpm = max(20.0, min(400.0, float(raw_bpm))) if math.isfinite(raw_bpm) else 120.0
-    sec_per_tick = 60.0 / (bpm * max(1, ticks_per_beat))
+    tpb = max(1, min(9600, int(ticks_per_beat or 480)))
+    _max_tick = 10**9
+    clean_tempos: list[tuple[int, float]] = []
+    for tp in sorted(tempos or [], key=lambda t: t.position):
+        bpm_val = max(20.0, min(400.0, float(tp.bpm))) if math.isfinite(tp.bpm) else 120.0
+        pos_val = max(0, min(_max_tick, int(tp.position)))
+        if clean_tempos and clean_tempos[-1][0] == pos_val:
+            clean_tempos[-1] = (pos_val, bpm_val)
+        else:
+            clean_tempos.append((pos_val, bpm_val))
+    if not clean_tempos or clean_tempos[0][0] > 0:
+        clean_tempos.insert(0, (0, clean_tempos[0][1] if clean_tempos else 120.0))
 
-    base_tick = valid_notes[0].start_pos
-    end_tick = max(n.start_pos + n.length for n in valid_notes)
-    total_sec = min(_MAX_RENDER_SECONDS, max(0.25, (end_tick - base_tick) * sec_per_tick + 0.2))
+    tempo_segments: list[tuple[int, float, float]] = []
+    acc_sec = 0.0
+    for idx_t, (pos_t, bpm_t) in enumerate(clean_tempos):
+        if idx_t > 0:
+            prev_pos, prev_bpm = clean_tempos[idx_t - 1]
+            acc_sec += (pos_t - prev_pos) * (60.0 / (prev_bpm * tpb))
+        tempo_segments.append((pos_t, bpm_t, acc_sec))
+
+    def _tick_to_sec(tick: int) -> float:
+        clamped = max(0, min(_max_tick, int(tick)))
+        lo, hi = 0, len(tempo_segments) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if tempo_segments[mid][0] <= clamped:
+                lo = mid
+            else:
+                hi = mid - 1
+        seg_tick, seg_bpm, seg_sec = tempo_segments[lo]
+        return seg_sec + (clamped - seg_tick) * (60.0 / (seg_bpm * tpb))
+
+    base_sec = _tick_to_sec(valid_notes[0].start_pos)
+    end_tick = max(n.start_pos + min(_max_tick, max(1, int(n.length))) for n in valid_notes)
+    total_sec = min(_MAX_RENDER_SECONDS, max(0.25, (_tick_to_sec(end_tick) - base_sec) + 0.2))
     total_samples = int(total_sec * SAMPLE_RATE)
     mix = [0.0] * total_samples
 
@@ -382,11 +411,15 @@ def render_utau_audition_wav(
         sliced, sr, base_midi = cached
         clamped_key = max(0, min(127, int(n.key_number)))
         ratio = 2.0 ** ((clamped_key - base_midi) / 12.0)
-        start_sample = max(0, int((n.start_pos - base_tick) * sec_per_tick * SAMPLE_RATE))
+        note_s_sec = _tick_to_sec(n.start_pos) - base_sec
+        note_e_sec = _tick_to_sec(n.start_pos + min(_max_tick, max(1, int(n.length)))) - base_sec
+        if not (math.isfinite(note_s_sec) and math.isfinite(note_e_sec)):
+            continue
+        start_sample = max(0, int(note_s_sec * SAMPLE_RATE))
         remaining = total_samples - start_sample
         if remaining <= 0:
             continue
-        dur_samples = min(remaining, max(256, int(n.length * sec_per_tick * SAMPLE_RATE)))
+        dur_samples = min(remaining, max(256, int(max(0.01, note_e_sec - note_s_sec) * SAMPLE_RATE)))
 
         rendered = _resample_pitch_and_stretch(sliced, sr, ratio, dur_samples)
         gain = max(0.15, min(1.0, (n.velocity or 80) / 127.0)) * 0.78

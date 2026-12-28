@@ -6,10 +6,10 @@ import {
   cancelUpdateApi,
   checkUpdatesApi,
   clearAutosaveApi,
+  createNewProjectApi,
   detectStructureApi,
   downloadUpdateApi,
   exportProjectApi,
-  fetchDemoProject,
   fetchFormatsApi,
   getAutosaveApi,
   getBuiltinSingerStatusApi,
@@ -37,6 +37,7 @@ import {
   IconScissors,
   IconSlotSlice,
   IconSpotlight,
+  IconTracks,
   IconUndo,
   IconVelocity,
   IconWinClose,
@@ -47,12 +48,21 @@ import { MicroHeader, type FlashKey } from "./components/MicroHeader";
 import { SettingsModal } from "./components/SettingsModal";
 import { SlotDeck } from "./components/SlotDeck";
 import { StudioTooltip } from "./components/StudioTooltip";
+import { TrackDock } from "./components/TrackDock";
 import { isUpdateBusy, UpdateDialog } from "./components/UpdateDialog";
+import {
+  SHORTCUT_ACTIONS,
+  eventToShortcutCombo,
+  formatShortcutLabel,
+  resolveKeymap,
+  type ShortcutActionId,
+} from "./shortcuts";
 import {
   DEFAULT_STUDIO_SETTINGS,
   ENGINE_META,
   SECTION_COLORS,
   THEME_PALETTES,
+  TRACK_COLORS,
   type AuditionMode,
   type BuiltinSingerStatus,
   type EditTool,
@@ -96,6 +106,10 @@ function loadPersistedSettings(): StudioSettings {
       ...parsed,
       auditionMode: migratedMode,
       theme: parsed.theme && parsed.theme in THEME_PALETTES ? parsed.theme : DEFAULT_STUDIO_SETTINGS.theme,
+      shortcutOverrides:
+        parsed.shortcutOverrides && typeof parsed.shortcutOverrides === "object"
+          ? parsed.shortcutOverrides
+          : {},
     };
   } catch {
     return DEFAULT_STUDIO_SETTINGS;
@@ -157,6 +171,8 @@ export const App: React.FC = () => {
   const [showVelocity, setShowVelocity] = useState<boolean>(false);
   const [spotlight, setSpotlight] = useState<boolean>(false);
   const [deckOpen, setDeckOpen] = useState<boolean>(true);
+  const [trackDockOpen, setTrackDockOpen] = useState<boolean>(false);
+  const [showGhostsGlobal, setShowGhostsGlobal] = useState<boolean>(true);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [playheadTick, setPlayheadTick] = useState<number>(0);
   const [selectedNoteIds, setSelectedNoteIds] = useState<Set<string>>(new Set());
@@ -276,10 +292,11 @@ export const App: React.FC = () => {
     root.style.setProperty("--accent-glow", engineMeta.glow);
   }, [engineMeta, themePalette]);
 
-  // Structured per-slot lyric alignment
+  // Structured per-slot lyric alignment (strictly matched by track.id to prevent cross-track overwrite)
   const runSlotAlignment = useCallback(
-    async (track: TrackItem, rules: VocalRulesConfig, trackIdx: number) => {
+    async (track: TrackItem, rules: VocalRulesConfig, _trackIdx?: number) => {
       const seq = ++alignSeqRef.current;
+      const targetTrackId = track.id;
       try {
         const res = await alignSlotsApi({
           notes: track.notes,
@@ -290,9 +307,9 @@ export const App: React.FC = () => {
         if (seq !== alignSeqRef.current) return;
         setReport(res);
         setProject((prev) => {
-          if (!prev || trackIdx >= prev.tracks.length) return prev;
-          const nextTracks = prev.tracks.map((t, i) =>
-            i === trackIdx
+          if (!prev || !prev.tracks.some((t) => t.id === targetTrackId)) return prev;
+          const nextTracks = prev.tracks.map((t) =>
+            t.id === targetTrackId
               ? { ...t, notes: res.notes, sections: res.sections, slots: res.slots }
               : t
           );
@@ -331,12 +348,27 @@ export const App: React.FC = () => {
     async (proj: KanaProject, showImportFlash = false, restoreEditorState = false) => {
       audioEngine.stop();
       setIsPlaying(false);
+      setIsSynthesizing(false);
       const safeIdx =
         proj.tracks.length > 0
           ? Math.max(0, Math.min(proj.active_track_index ?? 0, proj.tracks.length - 1))
           : 0;
-      const normalizedProj: KanaProject = { ...proj, active_track_index: safeIdx };
+      const normalizedTracks = proj.tracks.map((t, i) => ({
+        ...t,
+        index: i,
+        volume: typeof t.volume === "number" ? t.volume : 1.0,
+        color: t.color || TRACK_COLORS[i % TRACK_COLORS.length],
+        show_ghost: t.show_ghost !== false,
+      }));
+      const normalizedProj: KanaProject = {
+        ...proj,
+        tracks: normalizedTracks,
+        active_track_index: safeIdx,
+      };
       setProject(normalizedProj);
+      if (normalizedTracks.length > 1) {
+        setTrackDockOpen(true);
+      }
       setUndoStack([]);
       setRedoStack([]);
       setSelectedNoteIds(new Set());
@@ -344,17 +376,24 @@ export const App: React.FC = () => {
       setRangeEnabled(false);
 
       const savedState = restoreEditorState ? proj.editor_state ?? null : null;
+      const trk = normalizedProj.tracks[safeIdx];
       if (savedState) {
         if (typeof savedState.zoom_x === "number") setZoomX(Math.max(0.1, Math.min(12.0, savedState.zoom_x)));
         if (typeof savedState.row_height === "number") setRowHeight(Math.max(14, Math.min(48, savedState.row_height)));
-        setPlayheadTick(Math.max(0, savedState.playhead_tick ?? 0));
+        const restoredTick = Math.max(0, savedState.playhead_tick ?? 0);
+        setPlayheadTick(restoredTick);
+        audioEngine.setCurrentTick(restoredTick);
       } else {
-        setPlayheadTick(0);
+        const initialTick =
+          trk && trk.notes.length > 0
+            ? Math.min(...trk.notes.map((n) => n.start_pos))
+            : 0;
+        setPlayheadTick(initialTick);
+        audioEngine.setCurrentTick(initialTick);
       }
 
       if (showImportFlash) triggerFlash("import", true);
 
-      const trk = normalizedProj.tracks[safeIdx];
       if (trk) {
         const preferredSlot =
           savedState?.active_slot_id && trk.slots.some((s) => s.id === savedState.active_slot_id)
@@ -362,9 +401,16 @@ export const App: React.FC = () => {
             : (trk.slots[0]?.id ?? null);
         setActiveSlotId(preferredSlot);
         focusTrackNotes(trk, savedState);
-        await runSlotAlignment(trk, normalizedProj.rules, safeIdx);
+        if (trk.notes.length > 0 || trk.slots.length > 0) {
+          await runSlotAlignment(trk, normalizedProj.rules, safeIdx);
+        } else {
+          alignSeqRef.current++;
+          setReport(null);
+        }
       } else {
+        alignSeqRef.current++;
         setActiveSlotId(null);
+        setReport(null);
         focusTrackNotes(undefined, null);
       }
       autosaveReadyRef.current = true;
@@ -372,25 +418,26 @@ export const App: React.FC = () => {
     [focusTrackNotes, runSlotAlignment, triggerFlash]
   );
 
-  const loadDemo = useCallback(async (clearSaved = false) => {
+  const loadNewBlankProject = useCallback(async (clearSaved = false) => {
     try {
       if (clearSaved) {
         void clearAutosaveApi().catch(() => {});
       }
-      const proj = await fetchDemoProject();
+      const proj = await createNewProjectApi();
       await applyLoadedProject(proj, false, false);
+      if (clearSaved) {
+        showToast("已新建空白工程", "info");
+      }
     } catch {
       // Backend still starting
     }
-  }, [applyLoadedProject]);
+  }, [applyLoadedProject, showToast]);
 
   const handleSelectTrack = useCallback(
     (idx: number) => {
       if (!project || idx < 0 || idx >= project.tracks.length || idx === project.active_track_index) {
         return;
       }
-      audioEngine.stop();
-      setIsPlaying(false);
       const trk = project.tracks[idx];
       const nextProj: KanaProject = { ...project, active_track_index: idx };
       setProject(nextProj);
@@ -401,9 +448,200 @@ export const App: React.FC = () => {
       setRangeEnabled(false);
       setActiveSlotId(trk.slots[0]?.id ?? null);
       focusTrackNotes(trk, null);
-      void runSlotAlignment(trk, nextProj.rules, idx);
+      if (trk.notes.length > 0 || trk.slots.length > 0) {
+        void runSlotAlignment(trk, nextProj.rules, idx);
+      } else {
+        alignSeqRef.current++;
+        setReport(null);
+      }
     },
     [project, focusTrackNotes, runSlotAlignment]
+  );
+
+  // Full DAW Multi-Track Operations (Add / Duplicate / Delete / Rename / Mute / Solo / Volume / Color / Singer / Ghost)
+  const updateTracksList = useCallback(
+    (updater: (tracks: TrackItem[]) => TrackItem[], nextActiveIdx?: number, liveMix = false) => {
+      setProject((prev) => {
+        if (!prev) return prev;
+        const nextTracks = updater(prev.tracks).map((t, i) => ({ ...t, index: i }));
+        const safeActive =
+          nextActiveIdx !== undefined
+            ? Math.max(0, Math.min(nextActiveIdx, nextTracks.length - 1))
+            : Math.max(0, Math.min(prev.active_track_index, nextTracks.length - 1));
+        if (liveMix) {
+          audioEngine.updateTrackMix(nextTracks);
+        }
+        return { ...prev, tracks: nextTracks, active_track_index: safeActive };
+      });
+    },
+    []
+  );
+
+  const handleAddTrack = useCallback(() => {
+    if (!project) return;
+    const nextIdx = project.tracks.length;
+    const newTrack: TrackItem = {
+      id: `trk_${Date.now().toString(36)}_${nextIdx}`,
+      index: nextIdx,
+      name: `Vocal ${nextIdx + 1}`,
+      track_type: "singing",
+      muted: false,
+      solo: false,
+      volume: 1.0,
+      color: TRACK_COLORS[nextIdx % TRACK_COLORS.length],
+      singer_id: null,
+      show_ghost: true,
+      notes: [],
+      sections: [],
+      slots: [],
+      raw_lyric_text: "",
+      anchor_note_index: 0,
+      slur_spans: {},
+      reading_overrides: {},
+    };
+    const nextTracks = [...project.tracks, newTrack];
+    alignSeqRef.current++;
+    // Adding tracks alters track topology vs original source file: disable in-place overwrite to prevent silent track drop
+    setProject({ ...project, tracks: nextTracks, active_track_index: nextIdx, can_in_place_patch: false });
+    setUndoStack([]);
+    setRedoStack([]);
+    setSelectedNoteIds(new Set());
+    setActiveSlotId(null);
+    setReport(null);
+    setTrackDockOpen(true);
+    showToast(`已新建轨道：${newTrack.name}`, "ok");
+  }, [project, showToast]);
+
+  const handleDuplicateTrack = useCallback(
+    (idx: number) => {
+      if (!project || idx < 0 || idx >= project.tracks.length) return;
+      const src = project.tracks[idx];
+      const cloned = cloneTrack(src);
+      const nextIdx = project.tracks.length;
+      cloned.id = `trk_${Date.now().toString(36)}_d${nextIdx}`;
+      cloned.index = nextIdx;
+      cloned.name = `${src.name || `Vocal ${idx + 1}`} (Copy)`;
+      cloned.color = TRACK_COLORS[nextIdx % TRACK_COLORS.length];
+      cloned.notes = cloned.notes.map((n, ni) => ({
+        ...n,
+        id: `n_${Date.now().toString(36)}_${ni}`,
+        source_track_index: null,
+        source_note_index: null,
+      }));
+      const nextTracks = [...project.tracks, cloned];
+      alignSeqRef.current++;
+      setProject({ ...project, tracks: nextTracks, active_track_index: nextIdx, can_in_place_patch: false });
+      setUndoStack([]);
+      setRedoStack([]);
+      setSelectedNoteIds(new Set());
+      setActiveSlotId(cloned.slots[0]?.id ?? null);
+      if (cloned.notes.length > 0) {
+        void runSlotAlignment(cloned, project.rules, nextIdx);
+      } else {
+        setReport(null);
+      }
+      showToast(`已复制轨道：${cloned.name}`, "ok");
+    },
+    [project, runSlotAlignment, showToast]
+  );
+
+  const handleDeleteTrack = useCallback(
+    (idx: number) => {
+      if (!project || project.tracks.length <= 1 || idx < 0 || idx >= project.tracks.length) return;
+      const remaining = project.tracks.filter((_, i) => i !== idx).map((t, i) => ({ ...t, index: i }));
+      const nextActive = Math.max(0, Math.min(project.active_track_index >= idx ? project.active_track_index - 1 : project.active_track_index, remaining.length - 1));
+      // Deleting a track shifts remaining track indices: disable in-place patch so Ctrl+S cannot overwrite wrong track on disk
+      const nextProj: KanaProject = {
+        ...project,
+        tracks: remaining,
+        active_track_index: nextActive,
+        can_in_place_patch: false,
+      };
+      alignSeqRef.current++;
+      setProject(nextProj);
+      audioEngine.updateTrackMix(remaining);
+      setUndoStack([]);
+      setRedoStack([]);
+      setSelectedNoteIds(new Set());
+      const trk = remaining[nextActive];
+      setActiveSlotId(trk?.slots[0]?.id ?? null);
+      if (trk && (trk.notes.length > 0 || trk.slots.length > 0)) {
+        void runSlotAlignment(trk, nextProj.rules, nextActive);
+      } else {
+        setReport(null);
+      }
+    },
+    [project, runSlotAlignment]
+  );
+
+  const handleRenameTrack = useCallback(
+    (idx: number, name: string) => {
+      updateTracksList((ts) => ts.map((t, i) => (i === idx ? { ...t, name } : t)));
+    },
+    [updateTracksList]
+  );
+
+  const handleToggleTrackMute = useCallback(
+    (idx: number) => {
+      updateTracksList(
+        (ts) => ts.map((t, i) => (i === idx ? { ...t, muted: !t.muted } : t)),
+        undefined,
+        true
+      );
+    },
+    [updateTracksList]
+  );
+
+  const handleToggleTrackSolo = useCallback(
+    (idx: number) => {
+      updateTracksList(
+        (ts) => ts.map((t, i) => (i === idx ? { ...t, solo: !t.solo } : t)),
+        undefined,
+        true
+      );
+    },
+    [updateTracksList]
+  );
+
+  const handleTrackVolumeChange = useCallback(
+    (idx: number, volume: number) => {
+      updateTracksList(
+        (ts) => ts.map((t, i) => (i === idx ? { ...t, volume } : t)),
+        undefined,
+        true
+      );
+    },
+    [updateTracksList]
+  );
+
+  const handleCycleTrackColor = useCallback(
+    (idx: number) => {
+      updateTracksList((ts) =>
+        ts.map((t, i) => {
+          if (i !== idx) return t;
+          const curIdx = TRACK_COLORS.indexOf(t.color || TRACK_COLORS[i % TRACK_COLORS.length]);
+          const nextColor = TRACK_COLORS[(curIdx + 1) % TRACK_COLORS.length];
+          return { ...t, color: nextColor };
+        })
+      );
+    },
+    [updateTracksList]
+  );
+
+  const handleTrackSingerChange = useCallback(
+    (idx: number, singerId: number | null) => {
+      updateTracksList((ts) => ts.map((t, i) => (i === idx ? { ...t, singer_id: singerId } : t)));
+    },
+    [updateTracksList]
+  );
+
+  const handleToggleTrackGhost = useCallback(
+    (idx: number) => {
+      updateTracksList((ts) =>
+        ts.map((t, i) => (i === idx ? { ...t, show_ghost: t.show_ghost === false } : t))
+      );
+    },
+    [updateTracksList]
   );
 
   const buildProjectSnapshot = useCallback(
@@ -416,12 +654,12 @@ export const App: React.FC = () => {
         scroll_y: Math.round(viewportRef.current.scrollY),
         zoom_x: zoomX,
         row_height: rowHeight,
-        playhead_tick: Math.round(playheadTick),
+        playhead_tick: Math.round(audioEngine.getCurrentTick()),
         audition_mode: settings.auditionMode,
         ai_singer_id: settings.aiSingerId,
       },
     }),
-    [activeSlotId, zoomX, rowHeight, playheadTick, settings.auditionMode, settings.aiSingerId]
+    [activeSlotId, zoomX, rowHeight, settings.auditionMode, settings.aiSingerId]
   );
 
   useEffect(() => {
@@ -435,10 +673,10 @@ export const App: React.FC = () => {
           return;
         }
       } catch {
-        // Fallback to demo project
+        // Fallback to blank project
       }
       if (!cancelled) {
-        await loadDemo(false);
+        await loadNewBlankProject(false);
       }
     })();
 
@@ -481,7 +719,45 @@ export const App: React.FC = () => {
       cancelled = true;
       audioEngine.stop();
     };
-  }, [applyLoadedProject, loadDemo, showToast]);
+  }, [applyLoadedProject, loadNewBlankProject, showToast]);
+
+  // Proactive 1-chunk pre-warm after load/edit so even the very first Space press sings instantly
+  useEffect(() => {
+    if (!project || !activeTrack || activeTrack.notes.length === 0) return;
+    if (settings.auditionMode !== "ai" || !builtinStatus?.ready || isPlaying) return;
+    const leadFrames = builtinStatus.lead_in_frames ?? 15;
+    const frameRate = builtinStatus.frame_rate ?? 93.75;
+    const timer = window.setTimeout(() => {
+      audioEngine.prewarmOpeningChunk({
+        track: activeTrack,
+        tempos: project.tempos,
+        ticksPerBeat: project.ticks_per_beat,
+        fromTick: audioEngine.getCurrentTick(),
+        singerId: settings.aiSingerId,
+        aiLeadInSec: leadFrames / frameRate,
+        fetchAiChunk: (singerId, notes, signal) =>
+          renderBuiltinSingerWavApi(
+            {
+              singer_id: singerId,
+              notes,
+              tempos: project.tempos,
+              ticks_per_beat: project.ticks_per_beat,
+            },
+            signal
+          ),
+      });
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [
+    project,
+    activeTrack,
+    settings.auditionMode,
+    settings.aiSingerId,
+    builtinStatus?.ready,
+    builtinStatus?.lead_in_frames,
+    builtinStatus?.frame_rate,
+    isPlaying,
+  ]);
 
   // Automatic debounced session autosave (.utatan snapshot) for seamless resume across restarts
   useEffect(() => {
@@ -674,20 +950,21 @@ export const App: React.FC = () => {
         ];
       }
 
+      const effectiveTrackSingerId = activeTrack?.singer_id ?? settings.aiSingerId;
       const run = () => {
         if (hasLyric && settings.auditionMode === "ai" && builtinStatus?.ready) {
           const leadFrames = builtinStatus.lead_in_frames ?? 15;
           const frameRate = builtinStatus.frame_rate ?? 93.75;
           const trimSec = Math.max(0, leadFrames / frameRate - 0.015);
           void audioEngine.triggerRenderedNotePreview({
-            cacheKey: `ai:${settings.aiSingerId}:${pitch}:${cacheLyric}`,
+            cacheKey: `ai:${effectiveTrackSingerId}:${pitch}:${cacheLyric}`,
             trimStartSec: trimSec,
             velocityNorm: velNorm,
             fallbackMidi: pitch,
             fallbackLyric: rawLyric,
             fetchWav: () =>
               renderBuiltinSingerWavApi({
-                singer_id: settings.aiSingerId,
+                singer_id: effectiveTrackSingerId,
                 notes: previewNotes,
                 tempos: [{ position: 0, bpm: 120 }],
                 ticks_per_beat: 480,
@@ -780,91 +1057,32 @@ export const App: React.FC = () => {
     [settings.auditionMode, builtinStatus?.ready, loadedUtau, handlePreviewNote]
   );
 
-  // Playback control (in-process embedded AI singer, built-in formant vocal, piano, UTAU WAV & synced backing track)
+  // Real-time chunked streaming multi-track playback (0ms cached pause/resume, live M/S/Volume, full Tempo Map)
   const startAudition = useCallback(
     async (
       fromTick: number,
       overrideRange?: { start: number; end: number } | null,
       overrideLoop?: boolean
     ) => {
-      if (!project || !activeTrack) return;
+      if (!project || project.tracks.length === 0) return;
       const mySeq = ++playSeqRef.current;
-      audioEngine.stop();
       setIsPlaying(true);
 
       const range = overrideRange !== undefined ? overrideRange : activePlayRange;
       const shouldLoop = overrideLoop !== undefined ? overrideLoop : loopEnabled;
-      const effectiveStart =
-        range && range.end > range.start
-          ? fromTick >= range.start && fromTick < range.end
-            ? fromTick
-            : range.start
-          : fromTick;
-      const effectiveEnd = range && range.end > range.start ? range.end : Number.POSITIVE_INFINITY;
+      const leadFrames = builtinStatus?.lead_in_frames ?? 15;
+      const frameRate = builtinStatus?.frame_rate ?? 93.75;
+      const aiLeadInSec = leadFrames / frameRate;
 
-      let effectiveMode: AuditionMode = settings.auditionMode;
-      let renderedWavBuffer: ArrayBuffer | null = null;
-      let renderedStartTick: number | undefined;
-
-      const slice = activeTrack.notes
-        .filter(
-          (n) =>
-            !n.is_skipped &&
-            n.length > 0 &&
-            n.start_pos + n.length > effectiveStart &&
-            n.start_pos < effectiveEnd
-        )
-        .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number);
-
-      if (effectiveMode === "ai") {
-        if (slice.length > 0) {
-          setIsSynthesizing(true);
-          try {
-            renderedWavBuffer = await renderBuiltinSingerWavApi({
-              singer_id: settings.aiSingerId,
-              notes: slice,
-              tempos: project.tempos,
-              ticks_per_beat: project.ticks_per_beat,
-            });
-            const bpm = project.tempos[0]?.bpm || 120;
-            const secPerTick = 60 / (bpm * (project.ticks_per_beat || 480));
-            const leadFrames = builtinStatus?.lead_in_frames ?? 15;
-            const frameRate = builtinStatus?.frame_rate ?? 93.75;
-            renderedStartTick = slice[0].start_pos - (leadFrames / frameRate) / secPerTick;
-          } catch {
-            effectiveMode = "hybrid";
-          } finally {
-            if (playSeqRef.current === mySeq) setIsSynthesizing(false);
-          }
-        } else {
-          effectiveMode = "hybrid";
-        }
-      } else if (effectiveMode === "utau") {
-        if (loadedUtau && slice.length > 0) {
-          setIsSynthesizing(true);
-          try {
-            renderedWavBuffer = await renderUtauWavApi({
-              voicebank_id: loadedUtau.voicebank_id,
-              notes: slice,
-              tempos: project.tempos,
-              ticks_per_beat: project.ticks_per_beat,
-            });
-            renderedStartTick = slice[0].start_pos;
-          } catch {
-            effectiveMode = "hybrid";
-          } finally {
-            if (playSeqRef.current === mySeq) setIsSynthesizing(false);
-          }
-        } else {
-          effectiveMode = "hybrid";
-        }
-      }
-
-      // Guard against Stop or a newer play trigger arriving while async synthesis was running
-      if (playSeqRef.current !== mySeq) return;
+      const effectiveMode: AuditionMode =
+        settings.auditionMode === "ai" && !builtinStatus?.ready
+          ? "hybrid"
+          : settings.auditionMode === "utau" && !loadedUtau
+            ? "hybrid"
+            : settings.auditionMode;
 
       await audioEngine.startPlayback({
-        notes: activeTrack.notes,
+        tracks: project.tracks,
         tempos: project.tempos,
         ticksPerBeat: project.ticks_per_beat,
         fromTick,
@@ -872,22 +1090,57 @@ export const App: React.FC = () => {
         loop: shouldLoop,
         metronome,
         mode: effectiveMode,
+        defaultAiSingerId: settings.aiSingerId,
+        aiLeadInSec,
+        utauVoicebankId: loadedUtau?.voicebank_id ?? null,
         backingVolume: settings.backingVolume,
-        renderedWavBuffer,
-        renderedStartTick,
-        onTick: (tick) => setPlayheadTick(tick),
-        onEnded: () => setIsPlaying(false),
+        fetchAiChunk:
+          builtinStatus?.ready
+            ? (singerId, notes, signal) =>
+                renderBuiltinSingerWavApi(
+                  {
+                    singer_id: singerId,
+                    notes,
+                    tempos: project.tempos,
+                    ticks_per_beat: project.ticks_per_beat,
+                  },
+                  signal
+                )
+            : undefined,
+        fetchUtauChunk:
+          loadedUtau
+            ? (voicebankId, notes, signal) =>
+                renderUtauWavApi(
+                  {
+                    voicebank_id: voicebankId,
+                    notes,
+                    tempos: project.tempos,
+                    ticks_per_beat: project.ticks_per_beat,
+                  },
+                  signal
+                )
+            : undefined,
+        onBufferingChange: (buf) => {
+          if (playSeqRef.current === mySeq) setIsSynthesizing(buf);
+        },
+        onEnded: (resetTick) => {
+          if (playSeqRef.current === mySeq) {
+            setIsSynthesizing(false);
+            setIsPlaying(false);
+            setPlayheadTick(resetTick);
+          }
+        },
       });
     },
     [
       project,
-      activeTrack,
       activePlayRange,
       loopEnabled,
       metronome,
       settings.auditionMode,
       settings.backingVolume,
       settings.aiSingerId,
+      builtinStatus?.ready,
       builtinStatus?.lead_in_frames,
       builtinStatus?.frame_rate,
       loadedUtau,
@@ -898,24 +1151,32 @@ export const App: React.FC = () => {
     if (isPlaying) {
       playSeqRef.current++;
       setIsSynthesizing(false);
-      audioEngine.stop();
+      const stoppedAt = audioEngine.stop();
       setIsPlaying(false);
+      setPlayheadTick(stoppedAt);
       return;
     }
+    const curTick = audioEngine.getCurrentTick();
     if (activePlayRange) {
       const startAt =
-        playheadTick >= activePlayRange.start && playheadTick < activePlayRange.end
-          ? playheadTick
+        curTick >= activePlayRange.start && curTick < activePlayRange.end
+          ? curTick
           : activePlayRange.start;
       void startAudition(startAt, activePlayRange, loopEnabled);
       return;
     }
     const maxNoteEnd =
-      activeTrack?.notes.reduce((acc, n) => Math.max(acc, n.start_pos + n.length), 0) ?? 0;
-    const startAt = playheadTick >= maxNoteEnd && maxNoteEnd > 0 ? 0 : playheadTick;
-    if (startAt !== playheadTick) setPlayheadTick(startAt);
+      project?.tracks.reduce(
+        (acc, t) => t.notes.reduce((m, n) => Math.max(m, n.start_pos + n.length), acc),
+        0
+      ) ?? 0;
+    const startAt = curTick >= maxNoteEnd && maxNoteEnd > 0 ? 0 : curTick;
+    if (startAt !== curTick) {
+      setPlayheadTick(startAt);
+      audioEngine.setCurrentTick(startAt);
+    }
     void startAudition(startAt, null, loopEnabled);
-  }, [isPlaying, activePlayRange, loopEnabled, playheadTick, activeTrack, startAudition]);
+  }, [isPlaying, activePlayRange, loopEnabled, project, startAudition]);
 
   const handleToggleRange = useCallback(() => {
     if (rangeEnabled) {
@@ -953,6 +1214,7 @@ export const App: React.FC = () => {
       setRangeEnabled(true);
       setLoopEnabled(true);
       setPlayheadTick(range.start);
+      audioEngine.setCurrentTick(range.start);
       void startAudition(range.start, range, true);
     },
     [startAudition]
@@ -1280,7 +1542,8 @@ export const App: React.FC = () => {
   const handleBulkPour = useCallback(
     async (bulkText: string) => {
       if (!project || !activeTrack) return;
-      const trackIdx = project.active_track_index;
+      const seq = ++alignSeqRef.current;
+      const targetTrackId = activeTrack.id;
       setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), cloneTrack(activeTrack)]);
       setRedoStack([]);
       try {
@@ -1291,11 +1554,12 @@ export const App: React.FC = () => {
           bulk_text: bulkText,
           rules: project.rules,
         });
+        if (seq !== alignSeqRef.current) return;
         setReport(res);
         setProject((prev) => {
-          if (!prev) return prev;
-          const nextTracks = prev.tracks.map((t, i) =>
-            i === trackIdx
+          if (!prev || !prev.tracks.some((t) => t.id === targetTrackId)) return prev;
+          const nextTracks = prev.tracks.map((t) =>
+            t.id === targetTrackId
               ? { ...t, notes: res.notes, sections: res.sections, slots: res.slots }
               : t
           );
@@ -1459,34 +1723,40 @@ export const App: React.FC = () => {
     }
   }, [project, activeTrack, showToast, triggerFlash]);
 
-  // DAW-grade keyboard shortcuts (Transpose, Nudge, Copy/Paste/Duplicate, Select All, Tools, Playback)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      const inText = tag === "TEXTAREA" || tag === "INPUT";
+  const keymap = useMemo(
+    () => resolveKeymap(settings.shortcutOverrides),
+    [settings.shortcutOverrides]
+  );
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
-        e.preventDefault();
+  // Extensible registry-driven DAW keyboard shortcut engine (IME-safe, user-customizable)
+  useEffect(() => {
+    const handlers: Record<ShortcutActionId, () => void> = {
+      "project.save": () => {
         if (project?.can_in_place_patch) void handleSaveInPlace();
         else void handleSaveKroll();
-        return;
-      }
+      },
+      "project.undo": () => handleUndo(),
+      "project.redo": () => handleRedo(),
 
-      if (inText) return;
+      "transport.playPause": () => handleTogglePlay(),
+      "transport.toggleLoop": () => setLoopEnabled((v) => !v),
+      "transport.toggleRange": () => handleToggleRange(),
+      "transport.toggleMetronome": () => setMetronome((v) => !v),
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
-        e.preventDefault();
-        if (e.shiftKey) handleRedo();
-        else handleUndo();
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
-        e.preventDefault();
-        handleRedo();
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && activeTrack) {
-        e.preventDefault();
+      "tool.select": () => setTool("select"),
+      "tool.split": () => setTool("split"),
+      "tool.merge": () => setTool("merge"),
+      "tool.draw": () => setTool("draw"),
+      "tool.slotSlice": () => setTool("slot_slice"),
+
+      "view.toggleTrackDock": () => setTrackDockOpen((v) => !v),
+      "view.toggleDeck": () => setDeckOpen((v) => !v),
+      "view.toggleVelocity": () => setShowVelocity((v) => !v),
+      "view.toggleSpotlight": () => setSpotlight((v) => !v),
+      "view.togglePhonemes": () => setShowPhonemes((v) => !v),
+
+      "note.selectAll": () => {
+        if (!activeTrack) return;
         const slotNoteIds = activeSlotId
           ? activeTrack.notes.filter((n) => n.slot_id === activeSlotId).map((n) => n.id)
           : [];
@@ -1497,19 +1767,18 @@ export const App: React.FC = () => {
         } else {
           setSelectedNoteIds(new Set(activeTrack.notes.map((n) => n.id)));
         }
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && activeTrack && selectedNoteIds.size > 0) {
-        e.preventDefault();
+      },
+      "note.copy": () => {
+        if (!activeTrack || selectedNoteIds.size === 0) return;
         copiedNotesRef.current = activeTrack.notes
           .filter((n) => selectedNoteIds.has(n.id))
           .map((n) => ({ ...n }));
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v" && activeTrack && copiedNotesRef.current.length > 0) {
-        e.preventDefault();
+      },
+      "note.paste": () => {
+        if (!activeTrack || copiedNotesRef.current.length === 0) return;
         const minStart = Math.min(...copiedNotesRef.current.map((n) => n.start_pos));
-        const offset = Math.max(0, playheadTick - minStart);
+        const curTick = Math.round(audioEngine.getCurrentTick());
+        const offset = Math.max(0, curTick - minStart);
         const pasted: NoteItem[] = copiedNotesRef.current.map((n, i) => ({
           ...n,
           id: `n_${Date.now().toString(36)}_${i}_${Math.random().toString(36).slice(2, 5)}`,
@@ -1521,10 +1790,9 @@ export const App: React.FC = () => {
           notes: [...t.notes, ...pasted].sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number),
         }));
         setSelectedNoteIds(new Set(pasted.map((n) => n.id)));
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d" && activeTrack && selectedNoteIds.size > 0) {
-        e.preventDefault();
+      },
+      "note.duplicate": () => {
+        if (!activeTrack || selectedNoteIds.size === 0) return;
         const sel = activeTrack.notes.filter((n) => selectedNoteIds.has(n.id));
         const minStart = Math.min(...sel.map((n) => n.start_pos));
         const maxEnd = Math.max(...sel.map((n) => n.start_pos + n.length));
@@ -1540,39 +1808,24 @@ export const App: React.FC = () => {
           notes: [...t.notes, ...duped].sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number),
         }));
         setSelectedNoteIds(new Set(duped.map((n) => n.id)));
-        return;
-      }
-
-      if (e.code === "Space") {
-        e.preventDefault();
-        handleTogglePlay();
-      } else if (e.key === "1") {
-        setTool("select");
-      } else if (e.key === "2") {
-        setTool("split");
-      } else if (e.key === "3") {
-        setTool("merge");
-      } else if (e.key === "4") {
-        setTool("draw");
-      } else if (e.key === "5") {
-        setTool("slot_slice");
-      } else if ((e.key === "Delete" || e.key === "Backspace") && selectedNoteIds.size > 0) {
-        e.preventDefault();
+      },
+      "note.delete": () => {
+        if (selectedNoteIds.size === 0) return;
         mutateTrack((t) => ({
           ...t,
           notes: t.notes.filter((n) => !selectedNoteIds.has(n.id)),
         }));
         setSelectedNoteIds(new Set());
-      } else if ((e.key === "ArrowUp" || e.key === "ArrowDown") && selectedNoteIds.size > 0 && activeTrack) {
-        e.preventDefault();
-        const delta = (e.key === "ArrowUp" ? 1 : -1) * (e.shiftKey ? 12 : 1);
+      },
+      "note.transposeUp": () => {
+        if (!activeTrack || selectedNoteIds.size === 0) return;
         let previewNote: NoteItem | null = null;
         let previewPitch = 64;
         mutateTrack((t) => ({
           ...t,
           notes: t.notes.map((n) => {
             if (!selectedNoteIds.has(n.id)) return n;
-            const p = Math.max(36, Math.min(96, n.key_number + delta));
+            const p = Math.max(36, Math.min(96, n.key_number + 1));
             if (previewNote === null) {
               previewNote = n;
               previewPitch = p;
@@ -1580,37 +1833,234 @@ export const App: React.FC = () => {
             return { ...n, key_number: p };
           }),
         }));
-        if (previewNote !== null) {
-          handlePreviewNote(previewNote, previewPitch, true);
-        }
-      } else if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && selectedNoteIds.size > 0) {
-        e.preventDefault();
+        if (previewNote !== null) handlePreviewNote(previewNote, previewPitch, true);
+      },
+      "note.transposeDown": () => {
+        if (!activeTrack || selectedNoteIds.size === 0) return;
+        let previewNote: NoteItem | null = null;
+        let previewPitch = 64;
+        mutateTrack((t) => ({
+          ...t,
+          notes: t.notes.map((n) => {
+            if (!selectedNoteIds.has(n.id)) return n;
+            const p = Math.max(36, Math.min(96, n.key_number - 1));
+            if (previewNote === null) {
+              previewNote = n;
+              previewPitch = p;
+            }
+            return { ...n, key_number: p };
+          }),
+        }));
+        if (previewNote !== null) handlePreviewNote(previewNote, previewPitch, true);
+      },
+      "note.octaveUp": () => {
+        if (!activeTrack || selectedNoteIds.size === 0) return;
+        let previewNote: NoteItem | null = null;
+        let previewPitch = 64;
+        mutateTrack((t) => ({
+          ...t,
+          notes: t.notes.map((n) => {
+            if (!selectedNoteIds.has(n.id)) return n;
+            const p = Math.max(36, Math.min(96, n.key_number + 12));
+            if (previewNote === null) {
+              previewNote = n;
+              previewPitch = p;
+            }
+            return { ...n, key_number: p };
+          }),
+        }));
+        if (previewNote !== null) handlePreviewNote(previewNote, previewPitch, true);
+      },
+      "note.octaveDown": () => {
+        if (!activeTrack || selectedNoteIds.size === 0) return;
+        let previewNote: NoteItem | null = null;
+        let previewPitch = 64;
+        mutateTrack((t) => ({
+          ...t,
+          notes: t.notes.map((n) => {
+            if (!selectedNoteIds.has(n.id)) return n;
+            const p = Math.max(36, Math.min(96, n.key_number - 12));
+            if (previewNote === null) {
+              previewNote = n;
+              previewPitch = p;
+            }
+            return { ...n, key_number: p };
+          }),
+        }));
+        if (previewNote !== null) handlePreviewNote(previewNote, previewPitch, true);
+      },
+      "note.nudgeLeft": () => {
+        if (selectedNoteIds.size === 0) return;
         const step = gridTicks > 0 ? gridTicks : 60;
-        const delta = e.key === "ArrowRight" ? step : -step;
         mutateTrack((t) => ({
           ...t,
           notes: t.notes
-            .map((n) => (selectedNoteIds.has(n.id) ? { ...n, start_pos: Math.max(0, n.start_pos + delta) } : n))
+            .map((n) => (selectedNoteIds.has(n.id) ? { ...n, start_pos: Math.max(0, n.start_pos - step) } : n))
             .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number),
         }));
-      }
+      },
+      "note.nudgeRight": () => {
+        if (selectedNoteIds.size === 0) return;
+        const step = gridTicks > 0 ? gridTicks : 60;
+        mutateTrack((t) => ({
+          ...t,
+          notes: t.notes
+            .map((n) => (selectedNoteIds.has(n.id) ? { ...n, start_pos: Math.max(0, n.start_pos + step) } : n))
+            .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number),
+        }));
+      },
+      "note.lengthen": () => {
+        if (selectedNoteIds.size === 0) return;
+        const step = gridTicks > 0 ? gridTicks : 60;
+        mutateTrack((t) => ({
+          ...t,
+          notes: t.notes.map((n) => {
+            if (!selectedNoteIds.has(n.id)) return n;
+            const nextLen = n.length + step;
+            return { ...n, length: nextLen, original_length: nextLen };
+          }),
+        }));
+      },
+      "note.shorten": () => {
+        if (selectedNoteIds.size === 0) return;
+        const step = gridTicks > 0 ? gridTicks : 60;
+        mutateTrack((t) => ({
+          ...t,
+          notes: t.notes.map((n) => {
+            if (!selectedNoteIds.has(n.id)) return n;
+            const nextLen = Math.max(30, n.length - step);
+            return { ...n, length: nextLen, original_length: nextLen };
+          }),
+        }));
+      },
+      "note.quantize": () => {
+        if (selectedNoteIds.size === 0) return;
+        const step = gridTicks > 0 ? gridTicks : 120;
+        mutateTrack((t) => ({
+          ...t,
+          notes: t.notes
+            .map((n) => {
+              if (!selectedNoteIds.has(n.id)) return n;
+              const qStart = Math.max(0, Math.round(n.start_pos / step) * step);
+              const qLen = Math.max(30, Math.round(n.length / step) * step || step);
+              return { ...n, start_pos: qStart, length: qLen, original_length: qLen };
+            })
+            .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number),
+        }));
+        showToast("已将选中音符量化对齐至当前网格", "info");
+      },
+      "note.splitHalf": () => {
+        if (!activeTrack || selectedNoteIds.size === 0) return;
+        const newSel = new Set<string>();
+        let didSplit = false;
+        mutateTrack((t) => ({
+          ...t,
+          notes: t.notes
+            .flatMap((n) => {
+              if (!selectedNoteIds.has(n.id) || n.length < 60) return [n];
+              didSplit = true;
+              const lenA = Math.floor(n.length / 2);
+              const lenB = n.length - lenA;
+              const noteA: NoteItem = { ...n, length: lenA, original_length: lenA };
+              const noteB: NoteItem = {
+                ...n,
+                id: `n_${Date.now().toString(36)}_s${Math.random().toString(36).slice(2, 6)}`,
+                start_pos: n.start_pos + lenA,
+                length: lenB,
+                original_length: lenB,
+                lyric: "",
+                phoneme: null,
+                custom_lyric: null,
+                custom_phoneme: null,
+                is_slur: false,
+                source_note_index: null,
+              };
+              newSel.add(noteA.id);
+              newSel.add(noteB.id);
+              return [noteA, noteB];
+            })
+            .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number),
+        }));
+        if (didSplit) setSelectedNoteIds(newSel);
+      },
+      "note.mergeSelected": () => {
+        if (!activeTrack || selectedNoteIds.size < 2) return;
+        const orderedSel = activeTrack.notes
+          .filter((n) => selectedNoteIds.has(n.id))
+          .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number);
+        if (orderedSel.length < 2) return;
+        const head = orderedSel[0];
+        const maxEnd = Math.max(...orderedSel.map((n) => n.start_pos + n.length));
+        const mergedLen = Math.max(30, maxEnd - head.start_pos);
+        const dropIds = new Set(orderedSel.slice(1).map((n) => n.id));
+        mutateTrack((t) => ({
+          ...t,
+          notes: t.notes
+            .filter((n) => !dropIds.has(n.id))
+            .map((n) => (n.id === head.id ? { ...n, length: mergedLen, original_length: mergedLen } : n)),
+        }));
+        setSelectedNoteIds(new Set([head.id]));
+      },
+      "note.toggleLock": () => {
+        if (!activeTrack || selectedNoteIds.size === 0) return;
+        const selNotes = activeTrack.notes.filter((n) => selectedNoteIds.has(n.id));
+        const allLocked = selNotes.length > 0 && selNotes.every((n) => n.locked);
+        mutateTrack((t) => ({
+          ...t,
+          notes: t.notes.map((n) => (selectedNoteIds.has(n.id) ? { ...n, locked: !allLocked } : n)),
+        }));
+      },
     };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      // Pause workbench shortcuts while Settings or Update modal is open (avoids conflict with shortcut recording)
+      if (settingsOpen || updateDialogOpen) return;
+
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      const inText = tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT";
+      const combo = eventToShortcutCombo(e);
+      if (!combo) return;
+
+      // Secondary convenience aliases: Ctrl+Shift+Z -> redo, Backspace -> delete when note.delete is default Delete
+      let matchedId: ShortcutActionId | null = null;
+      const hasNonShiftModifier = e.ctrlKey || e.metaKey || e.altKey || /^F(?:[1-9]|1[0-2])$/.test(combo);
+      for (const def of SHORTCUT_ACTIONS) {
+        if (keymap[def.id] && keymap[def.id] === combo) {
+          if (inText && (!def.allowInTextInput || !hasNonShiftModifier)) continue;
+          matchedId = def.id;
+          break;
+        }
+      }
+      if (!matchedId && !inText) {
+        if (combo === "Ctrl+Shift+Z") matchedId = "project.redo";
+        else if (combo === "Backspace" && keymap["note.delete"] === "Delete") matchedId = "note.delete";
+      }
+
+      if (!matchedId) return;
+      e.preventDefault();
+      handlers[matchedId]();
+    };
+
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    settingsOpen,
+    updateDialogOpen,
+    keymap,
     project?.can_in_place_patch,
     activeTrack,
     activeSlotId,
     selectedNoteIds,
-    playheadTick,
     gridTicks,
     handleUndo,
     handleRedo,
     handleSaveInPlace,
     handleSaveKroll,
     handleTogglePlay,
+    handleToggleRange,
     handlePreviewNote,
     mutateTrack,
+    showToast,
   ]);
 
   // Bidirectional roll <-> slot mora highlight set
@@ -1626,6 +2076,24 @@ export const App: React.FC = () => {
     }
     return set;
   }, [hoveredMoraId, report]);
+
+  // Translucent ghost notes for all other visible tracks in multi-track projects
+  const ghostTracks = useMemo(() => {
+    if (!project || !showGhostsGlobal || project.tracks.length <= 1) return [];
+    return project.tracks
+      .filter(
+        (t, idx) =>
+          idx !== project.active_track_index &&
+          t.show_ghost !== false &&
+          t.notes.length > 0
+      )
+      .map((t, i) => ({
+        id: t.id,
+        name: t.name,
+        color: t.color || TRACK_COLORS[i % TRACK_COLORS.length],
+        notes: t.notes,
+      }));
+  }, [project, showGhostsGlobal]);
 
   return (
     <div
@@ -1712,6 +2180,7 @@ export const App: React.FC = () => {
         loadedUtau={loadedUtau}
         canInPlacePatch={Boolean(project?.can_in_place_patch)}
         flash={flash}
+        keymap={keymap}
         onImportClick={() => void handleImportClick()}
         onSaveKroll={() => void handleSaveKroll()}
         onSaveInPlace={() => void handleSaveInPlace()}
@@ -1719,7 +2188,7 @@ export const App: React.FC = () => {
         onExportPlugin={(fmt) => void handleExportPlugin(fmt)}
         onSelectTrack={handleSelectTrack}
         onCopyClipboard={() => void handleCopyClipboard()}
-        onResetDemo={() => void loadDemo(true)}
+        onNewProject={() => void loadNewBlankProject(true)}
         onTogglePlay={handleTogglePlay}
         onToggleRange={handleToggleRange}
         onToggleLoop={() => setLoopEnabled((v) => !v)}
@@ -1755,7 +2224,7 @@ export const App: React.FC = () => {
               className={`rail-btn ${tool === "select" ? "active" : ""}`}
               aria-label="Select"
               data-tip="选择 / 移动 / 框选音符（双击音符直改假名音素）"
-              data-kbd="1"
+              data-kbd={keymap["tool.select"] ? formatShortcutLabel(keymap["tool.select"]) : undefined}
               onClick={() => setTool("select")}
             >
               <IconPointer />
@@ -1764,7 +2233,7 @@ export const App: React.FC = () => {
               className={`rail-btn ${tool === "split" ? "active" : ""}`}
               aria-label="Split Note"
               data-tip="切分音符（激光切割）"
-              data-kbd="2"
+              data-kbd={keymap["tool.split"] ? formatShortcutLabel(keymap["tool.split"]) : undefined}
               onClick={() => setTool("split")}
             >
               <IconScissors />
@@ -1773,7 +2242,7 @@ export const App: React.FC = () => {
               className={`rail-btn ${tool === "merge" ? "active" : ""}`}
               aria-label="Merge Notes"
               data-tip="合并相邻音符"
-              data-kbd="3"
+              data-kbd={keymap["tool.merge"] ? formatShortcutLabel(keymap["tool.merge"]) : undefined}
               onClick={() => setTool("merge")}
             >
               <IconGlue />
@@ -1782,7 +2251,7 @@ export const App: React.FC = () => {
               className={`rail-btn ${tool === "draw" ? "active" : ""}`}
               aria-label="Draw Note"
               data-tip="绘制新音符"
-              data-kbd="4"
+              data-kbd={keymap["tool.draw"] ? formatShortcutLabel(keymap["tool.draw"]) : undefined}
               onClick={() => setTool("draw")}
             >
               <IconPen />
@@ -1791,7 +2260,7 @@ export const App: React.FC = () => {
               className={`rail-btn ${tool === "slot_slice" ? "active" : ""}`}
               aria-label="Slice Phrase Slot"
               data-tip="切分乐句槽位边界"
-              data-kbd="5"
+              data-kbd={keymap["tool.slotSlice"] ? formatShortcutLabel(keymap["tool.slotSlice"]) : undefined}
               onClick={() => setTool("slot_slice")}
             >
               <IconSlotSlice />
@@ -1803,7 +2272,7 @@ export const App: React.FC = () => {
               className="rail-btn"
               aria-label="Undo"
               data-tip="撤销"
-              data-kbd="Ctrl+Z"
+              data-kbd={keymap["project.undo"] ? formatShortcutLabel(keymap["project.undo"]) : undefined}
               disabled={undoStack.length === 0}
               onClick={handleUndo}
             >
@@ -1813,7 +2282,7 @@ export const App: React.FC = () => {
               className="rail-btn"
               aria-label="Redo"
               data-tip="重做"
-              data-kbd="Ctrl+Y"
+              data-kbd={keymap["project.redo"] ? formatShortcutLabel(keymap["project.redo"]) : undefined}
               disabled={redoStack.length === 0}
               onClick={handleRedo}
             >
@@ -1826,6 +2295,7 @@ export const App: React.FC = () => {
               className={`rail-btn ${spotlight ? "active" : ""}`}
               aria-label="Spotlight Focus"
               data-tip="当前乐句聚光灯聚焦开关"
+              data-kbd={keymap["view.toggleSpotlight"] ? formatShortcutLabel(keymap["view.toggleSpotlight"]) : undefined}
               onClick={() => setSpotlight((v) => !v)}
             >
               <IconSpotlight />
@@ -1834,18 +2304,34 @@ export const App: React.FC = () => {
               className={`rail-btn ${showVelocity ? "active" : ""}`}
               aria-label="Velocity Lane"
               data-tip="展开 / 收起底部力度绘制轨"
+              data-kbd={keymap["view.toggleVelocity"] ? formatShortcutLabel(keymap["view.toggleVelocity"]) : undefined}
               onClick={() => setShowVelocity((v) => !v)}
             >
               <IconVelocity />
             </button>
 
-            {project && project.tracks.length > 1 && (
+            <div className="tool-rail-sep" />
+
+            <button
+              className={`rail-btn track-dock-toggle ${trackDockOpen ? "active" : ""}`}
+              aria-label="Multi-Track Panel"
+              data-tip={`展开 / 收起多轨混音与轨道管理面板（共 ${project?.tracks.length ?? 1} 轨）`}
+              data-kbd={keymap["view.toggleTrackDock"] ? formatShortcutLabel(keymap["view.toggleTrackDock"]) : undefined}
+              onClick={() => setTrackDockOpen((v) => !v)}
+            >
+              <IconTracks />
+              {project && project.tracks.length > 1 && (
+                <span className="rail-badge">{project.tracks.length}</span>
+              )}
+            </button>
+
+            {project && project.tracks.length > 1 && !trackDockOpen && (
               <>
-                <div className="tool-rail-sep" />
                 {project.tracks.map((trk, idx) => (
                   <button
                     key={trk.id}
                     className={`track-node ${project.active_track_index === idx ? "active" : ""}`}
+                    style={{ "--trk-dot": trk.color || TRACK_COLORS[idx % TRACK_COLORS.length] } as React.CSSProperties}
                     data-tip={`切换至音轨 ${idx + 1}（${trk.name} · ${trk.notes.length} 音符）`}
                     onClick={() => handleSelectTrack(idx)}
                   >
@@ -1876,9 +2362,33 @@ export const App: React.FC = () => {
           </div>
         </aside>
 
+        {trackDockOpen && project && (
+          <TrackDock
+            tracks={project.tracks}
+            activeTrackIndex={project.active_track_index}
+            auditionMode={settings.auditionMode}
+            builtinSingers={builtinStatus?.singers ?? []}
+            defaultAiSingerId={settings.aiSingerId}
+            showGhostsGlobal={showGhostsGlobal}
+            onSelectTrack={handleSelectTrack}
+            onAddTrack={handleAddTrack}
+            onDuplicateTrack={handleDuplicateTrack}
+            onDeleteTrack={handleDeleteTrack}
+            onRenameTrack={handleRenameTrack}
+            onToggleMute={handleToggleTrackMute}
+            onToggleSolo={handleToggleTrackSolo}
+            onChangeVolume={handleTrackVolumeChange}
+            onCycleColor={handleCycleTrackColor}
+            onChangeSinger={handleTrackSingerChange}
+            onToggleTrackGhost={handleToggleTrackGhost}
+            onToggleGhostsGlobal={() => setShowGhostsGlobal((v) => !v)}
+          />
+        )}
+
         <div className="canvas-stage">
           <PianoRoll
             notes={activeTrack?.notes ?? []}
+            ghostTracks={ghostTracks}
             sections={activeTrack?.sections ?? []}
             slots={activeTrack?.slots ?? []}
             slotReports={report?.slot_reports ?? {}}
@@ -1912,10 +2422,12 @@ export const App: React.FC = () => {
             onHoverNote={(n) => setHoveredNoteMoraId(n?.mora_id ?? null)}
             onSeekPlayhead={(tick) => {
               setPlayheadTick(tick);
+              audioEngine.setCurrentTick(tick);
               if (isPlaying) {
                 playSeqRef.current++;
                 setIsSynthesizing(false);
-                audioEngine.stop();
+                audioEngine.stop(false);
+                audioEngine.setCurrentTick(tick);
                 setIsPlaying(false);
               }
             }}
@@ -1996,6 +2508,7 @@ export const App: React.FC = () => {
                 const hit = activeTrack?.notes.find((n) => n.id === noteIds[0]);
                 if (hit) {
                   setPlayheadTick(hit.start_pos);
+                  audioEngine.setCurrentTick(hit.start_pos);
                   handlePreviewNote(hit, hit.key_number, true);
                 }
               }

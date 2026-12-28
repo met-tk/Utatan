@@ -29,8 +29,8 @@ LEAD_IN_FRAMES = 15  # 0.16s silent lead-in required by VOICEVOX singing score
 TAIL_OUT_FRAMES = 20
 _MAX_RENDER_SECONDS = 75.0
 _MAX_NOTES = 600
-_MAX_CACHE_ENTRIES = 32
-_MAX_CACHED_WAV_BYTES = 12 * 1024 * 1024
+_MAX_CACHE_ENTRIES = 128
+_MAX_CACHED_WAV_BYTES = 16 * 1024 * 1024
 
 RUNTIME_ROOT = get_voicevox_runtime_dir()
 
@@ -387,12 +387,44 @@ class EmbeddedVoicevoxEngine:
             else self._default_singer_id
         )
 
-        raw_bpm = tempos[0].bpm if tempos else 120.0
-        bpm = max(20.0, min(400.0, float(raw_bpm))) if math.isfinite(raw_bpm) else 120.0
         tpb = max(1, min(9600, int(ticks_per_beat or 480)))
-        sec_per_tick = 60.0 / (bpm * tpb)
 
-        base_tick = valid_notes[0].start_pos
+        # Build exact piecewise-linear Tempo Map with tick clamping to prevent float overflow
+        _MAX_TICK = 10**9
+        clean_tempos: list[tuple[int, float]] = []
+        for tp in sorted(tempos or [], key=lambda t: t.position):
+            bpm_val = max(20.0, min(400.0, float(tp.bpm))) if math.isfinite(tp.bpm) else 120.0
+            pos_val = max(0, min(_MAX_TICK, int(tp.position)))
+            if clean_tempos and clean_tempos[-1][0] == pos_val:
+                clean_tempos[-1] = (pos_val, bpm_val)
+            else:
+                clean_tempos.append((pos_val, bpm_val))
+        if not clean_tempos or clean_tempos[0][0] > 0:
+            first_bpm = clean_tempos[0][1] if clean_tempos else 120.0
+            clean_tempos.insert(0, (0, first_bpm))
+
+        # Precompute cumulative seconds at each tempo point: (tick, bpm, sec_at_tick)
+        tempo_segments: list[tuple[int, float, float]] = []
+        acc_sec = 0.0
+        for idx_t, (pos_t, bpm_t) in enumerate(clean_tempos):
+            if idx_t > 0:
+                prev_pos, prev_bpm = clean_tempos[idx_t - 1]
+                acc_sec += (pos_t - prev_pos) * (60.0 / (prev_bpm * tpb))
+            tempo_segments.append((pos_t, bpm_t, acc_sec))
+
+        def _tick_to_sec(tick: int) -> float:
+            clamped = max(0, min(_MAX_TICK, int(tick)))
+            lo, hi = 0, len(tempo_segments) - 1
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if tempo_segments[mid][0] <= clamped:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            seg_tick, seg_bpm, seg_sec = tempo_segments[lo]
+            return seg_sec + (clamped - seg_tick) * (60.0 / (seg_bpm * tpb))
+
+        base_sec = _tick_to_sec(valid_notes[0].start_pos)
         max_frames = int(_MAX_RENDER_SECONDS * VOICEVOX_FRAME_RATE)
 
         # Build drift-free cumulative-frame singing score
@@ -402,11 +434,12 @@ class EmbeddedVoicevoxEngine:
         last_hira = "あ"
 
         for n in valid_notes:
-            start_frame = max(0, int(round((n.start_pos - base_tick) * sec_per_tick * VOICEVOX_FRAME_RATE)))
-            end_frame = max(
-                start_frame + 2,
-                int(round((n.start_pos + n.length - base_tick) * sec_per_tick * VOICEVOX_FRAME_RATE)),
-            )
+            note_start_sec = _tick_to_sec(n.start_pos) - base_sec
+            note_end_sec = _tick_to_sec(n.start_pos + min(_MAX_TICK, max(1, int(n.length)))) - base_sec
+            if not (math.isfinite(note_start_sec) and math.isfinite(note_end_sec)):
+                continue
+            start_frame = max(0, int(round(note_start_sec * VOICEVOX_FRAME_RATE)))
+            end_frame = max(start_frame + 2, int(round(note_end_sec * VOICEVOX_FRAME_RATE)))
             if start_frame >= max_frames:
                 break
             end_frame = min(end_frame, max_frames)

@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from app.adapters.format_hub import (
     ENGINE_FORMAT_MAP,
     IN_PLACE_PATCHABLE_EXTS,
-    create_demo_project,
+    create_empty_project,
     export_project_to_bytes,
     get_allowed_export_exts,
     get_allowed_open_exts,
@@ -228,20 +228,9 @@ def get_formats() -> dict[str, object]:
     }
 
 
-@router.post("/project/demo", response_model=KanaProject)
-def demo_project() -> KanaProject:
-    proj = create_demo_project()
-    trk = proj.tracks[0]
-    report = align_slots_to_notes(
-        notes=trk.notes,
-        sections=trk.sections,
-        slots=trk.slots,
-        rules=proj.rules,
-    )
-    trk.notes = report.notes
-    trk.sections = report.sections
-    trk.slots = report.slots
-    return proj
+@router.post("/project/new", response_model=KanaProject)
+def new_empty_project() -> KanaProject:
+    return create_empty_project()
 
 
 @router.post("/project/import", response_model=KanaProject)

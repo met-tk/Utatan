@@ -202,3 +202,27 @@ def test_embedded_builtin_ai_singer_status_and_render_with_cache():
     )
     assert r_rom2.status_code == 200
     assert r_rom2.content[:4] == b"RIFF"
+
+    # Multi-tempo curve synthesis: tempo speedup from 60 BPM -> 240 BPM must produce noticeably shorter WAV than flat 60 BPM
+    multi_notes = [
+        {"id": "t1", "start_pos": 0, "length": 480, "key_number": 64, "lyric": "あ"},
+        {"id": "t2", "start_pos": 480, "length": 480, "key_number": 67, "lyric": "い"},
+        {"id": "t3", "start_pos": 960, "length": 480, "key_number": 69, "lyric": "う"},
+    ]
+    r_slow = client.post(
+        "/api/voicebank/builtin/render",
+        headers=AUTH_HEADERS,
+        json={"singer_id": singer_id, "tempos": [{"position": 0, "bpm": 60.0}], "ticks_per_beat": 480, "notes": multi_notes},
+    )
+    r_accel = client.post(
+        "/api/voicebank/builtin/render",
+        headers=AUTH_HEADERS,
+        json={
+            "singer_id": singer_id,
+            "tempos": [{"position": 0, "bpm": 60.0}, {"position": 480, "bpm": 240.0}],
+            "ticks_per_beat": 480,
+            "notes": multi_notes,
+        },
+    )
+    assert r_slow.status_code == 200 and r_accel.status_code == 200
+    assert len(r_accel.content) < len(r_slow.content) * 0.72

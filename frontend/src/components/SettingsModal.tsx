@@ -1,5 +1,18 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { isDesktopShell } from "../api";
+import {
+  SHORTCUT_ACTIONS,
+  SHORTCUT_ACTION_MAP,
+  SHORTCUT_CATEGORIES_ORDER,
+  SHORTCUT_CATEGORY_LABELS,
+  SHORTCUT_PRESETS,
+  eventToShortcutCombo,
+  findShortcutConflicts,
+  formatShortcutLabel,
+  resolveKeymap,
+  type ShortcutActionId,
+  type ShortcutOverrides,
+} from "../shortcuts";
 import {
   SECTION_COLORS,
   THEME_PALETTES,
@@ -60,8 +73,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenReleasePage,
   onClose,
 }) => {
-  const [tab, setTab] = useState<"appearance" | "audio" | "update">("appearance");
+  const [tab, setTab] = useState<"appearance" | "audio" | "shortcuts" | "update">("appearance");
+  const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null);
+  const [shortcutFilter, setShortcutFilter] = useState<string>("");
   const audioFileRef = useRef<HTMLInputElement | null>(null);
+
+  const keymap = useMemo(() => resolveKeymap(settings.shortcutOverrides), [settings.shortcutOverrides]);
+  const conflicts = useMemo(() => findShortcutConflicts(keymap), [keymap]);
+
+  const setShortcutBinding = (actionId: ShortcutActionId, nextCombo: string) => {
+    const def = SHORTCUT_ACTION_MAP[actionId];
+    const nextOverrides: ShortcutOverrides = { ...(settings.shortcutOverrides ?? {}) };
+    if (nextCombo === def.defaultKey) {
+      delete nextOverrides[actionId];
+    } else {
+      nextOverrides[actionId] = nextCombo;
+    }
+    onChange({ ...settings, shortcutOverrides: nextOverrides });
+  };
+
+  // Capture-phase key recorder when binding a shortcut
+  useEffect(() => {
+    if (!recordingId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape" || e.code === "Escape") {
+        setRecordingId(null);
+        return;
+      }
+      const combo = eventToShortcutCombo(e);
+      if (!combo) return;
+      setShortcutBinding(recordingId, combo);
+      setRecordingId(null);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [recordingId, settings]);
   const desktop = isDesktopShell();
   const selectedAiSinger =
     builtinStatus?.singers.find((s) => s.id === settings.aiSingerId) ??
@@ -77,19 +125,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div className="settings-tabs">
             <button
               className={`settings-tab ${tab === "appearance" ? "active" : ""}`}
-              onClick={() => setTab("appearance")}
+              onClick={() => {
+                setRecordingId(null);
+                setTab("appearance");
+              }}
             >
               外观与配色
             </button>
             <button
               className={`settings-tab ${tab === "audio" ? "active" : ""}`}
-              onClick={() => setTab("audio")}
+              onClick={() => {
+                setRecordingId(null);
+                setTab("audio");
+              }}
             >
               声库与试听
             </button>
             <button
+              className={`settings-tab ${tab === "shortcuts" ? "active" : ""}`}
+              onClick={() => setTab("shortcuts")}
+            >
+              快捷键
+            </button>
+            <button
               className={`settings-tab ${tab === "update" ? "active" : ""}`}
-              onClick={() => setTab("update")}
+              onClick={() => {
+                setRecordingId(null);
+                setTab("update");
+              }}
             >
               应用更新
             </button>
@@ -342,13 +405,143 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
             </div>
           </div>
+        ) : tab === "shortcuts" ? (
+          <div className="settings-body">
+            <div className="shortcut-toolbar">
+              <input
+                className="shortcut-search-input"
+                type="text"
+                value={shortcutFilter}
+                placeholder="筛选操作名称或按键..."
+                onChange={(e) => setShortcutFilter(e.target.value)}
+              />
+
+              <select
+                className="settings-select shortcut-preset-select"
+                aria-label="Shortcut Preset"
+                value=""
+                onChange={(e) => {
+                  const preset = SHORTCUT_PRESETS.find((p) => p.id === e.target.value);
+                  if (!preset) return;
+                  setRecordingId(null);
+                  onChange({ ...settings, shortcutOverrides: { ...preset.overrides } });
+                }}
+              >
+                <option value="" disabled>
+                  切换快捷键预设...
+                </option>
+                {SHORTCUT_PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+
+              <button
+                className="action-pill"
+                onClick={() => {
+                  setRecordingId(null);
+                  onChange({ ...settings, shortcutOverrides: {} });
+                }}
+              >
+                <IconRefresh size={12} />
+                <span>恢复默认</span>
+              </button>
+            </div>
+
+            <div className="settings-hint">
+              点击任意按键胶囊直接按下目标单键或组合键即可绑定（按 Esc 取消；支持在日语/中文输入法开启状态下使用）。
+            </div>
+
+            <div className="shortcut-groups">
+              {SHORTCUT_CATEGORIES_ORDER.map((cat) => {
+                const q = shortcutFilter.trim().toLowerCase();
+                const items = SHORTCUT_ACTIONS.filter((a) => {
+                  if (a.category !== cat) return false;
+                  if (!q) return true;
+                  return (
+                    a.label.toLowerCase().includes(q) ||
+                    (keymap[a.id] || "").toLowerCase().includes(q) ||
+                    formatShortcutLabel(keymap[a.id] || "").toLowerCase().includes(q)
+                  );
+                });
+                if (items.length === 0) return null;
+
+                return (
+                  <div key={cat} className="shortcut-group">
+                    <div className="shortcut-group-title">{SHORTCUT_CATEGORY_LABELS[cat]}</div>
+                    <div className="shortcut-list">
+                      {items.map((act) => {
+                        const combo = keymap[act.id];
+                        const isRec = recordingId === act.id;
+                        const isCustom = combo !== act.defaultKey;
+                        const conflictPeers = conflicts[act.id] ?? [];
+                        const hasConflict = conflictPeers.length > 0;
+                        const conflictTip = hasConflict
+                          ? `与「${conflictPeers.map((cid) => SHORTCUT_ACTION_MAP[cid].label).join("、")}」按键冲突`
+                          : undefined;
+
+                        return (
+                          <div key={act.id} className={`shortcut-row ${hasConflict ? "conflict" : ""}`}>
+                            <div className="shortcut-row-info">
+                              <span className="shortcut-row-label">{act.label}</span>
+                              {hasConflict && (
+                                <span className="shortcut-conflict-tag" data-tip={conflictTip}>
+                                  冲突
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="shortcut-row-controls">
+                              <button
+                                className={`shortcut-key-pill ${isRec ? "recording" : ""} ${!combo ? "unbound" : ""} ${isCustom ? "custom" : ""}`}
+                                onClick={() => setRecordingId(isRec ? null : act.id)}
+                              >
+                                {isRec ? "请按下按键..." : formatShortcutLabel(combo)}
+                              </button>
+
+                              <button
+                                className="track-mini-btn"
+                                aria-label="Clear Shortcut"
+                                data-tip="清空此快捷键"
+                                disabled={!combo}
+                                onClick={() => {
+                                  if (isRec) setRecordingId(null);
+                                  setShortcutBinding(act.id, "");
+                                }}
+                              >
+                                <IconWinClose size={11} />
+                              </button>
+
+                              <button
+                                className="track-mini-btn"
+                                aria-label="Reset Shortcut"
+                                data-tip={`恢复默认（${formatShortcutLabel(act.defaultKey)}）`}
+                                disabled={!isCustom}
+                                onClick={() => {
+                                  if (isRec) setRecordingId(null);
+                                  setShortcutBinding(act.id, act.defaultKey);
+                                }}
+                              >
+                                <IconRefresh size={11} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         ) : (
           <div className="settings-body">
             <div className="settings-section">
               <div className="settings-row-head">
                 <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                   <span className="settings-label">
-                    当前版本 v{updateState?.current_version ?? "1.0.2"}
+                    当前版本 v{updateState?.current_version ?? "1.0.3"}
                     {updateState ? ` · ${modeLabel(updateState.mode)}` : ""}
                   </span>
                   <span className="settings-hint">

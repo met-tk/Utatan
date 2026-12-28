@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { isDesktopShell } from "../api";
+import { formatShortcutLabel, type ResolvedKeymap } from "../shortcuts";
 import {
   ALL_EXPORT_ENGINES,
   ENGINE_META,
@@ -24,6 +25,7 @@ import {
   IconLoop,
   IconMagnet,
   IconMetronome,
+  IconNewFile,
   IconPhoneme,
   IconPlay,
   IconRangeLock,
@@ -32,7 +34,6 @@ import {
   IconSettings,
   IconSidebar,
   IconSliders,
-  IconSpark,
   IconStop,
   IconVoiceWave,
   IconWinClose,
@@ -64,6 +65,7 @@ interface MicroHeaderProps {
   loadedUtau: LoadedVoicebankInfo | null;
   canInPlacePatch: boolean;
   flash: { key: FlashKey; ok: boolean } | null;
+  keymap: ResolvedKeymap;
   onImportClick: () => void;
   onSaveKroll: () => void;
   onSaveInPlace: () => void;
@@ -71,7 +73,7 @@ interface MicroHeaderProps {
   onExportPlugin: (fmt: ExtendedFormatInfo) => void;
   onSelectTrack: (trackIndex: number) => void;
   onCopyClipboard: () => void;
-  onResetDemo: () => void;
+  onNewProject: () => void;
   onTogglePlay: () => void;
   onToggleRange: () => void;
   onToggleLoop: () => void;
@@ -144,6 +146,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   loadedUtau,
   canInPlacePatch,
   flash,
+  keymap,
   onImportClick,
   onSaveKroll,
   onSaveInPlace,
@@ -151,7 +154,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   onExportPlugin,
   onSelectTrack,
   onCopyClipboard,
-  onResetDemo,
+  onNewProject,
   onTogglePlay,
   onToggleRange,
   onToggleLoop,
@@ -260,7 +263,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
             className={`icon-btn ${canInPlacePatch ? "patch-ready" : ""} ${flashClass("patch")}`}
             aria-label="In-Place Patch"
             data-tip={canInPlacePatch ? "原位无损回写原工程（自动 .bak 备份）" : "仅打开本地 V4/V6/CeVIO/SV 工程后可用原位回写"}
-            data-kbd="Ctrl+S"
+            data-kbd={keymap["project.save"] ? formatShortcutLabel(keymap["project.save"]) : undefined}
             disabled={!canInPlacePatch}
             onClick={onSaveInPlace}
           >
@@ -352,7 +355,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
             className={`icon-btn ${flashClass("kroll")}`}
             aria-label="Save Draft"
             data-tip="保存工作区草稿 (.utatan)"
-            data-kbd="Ctrl+S"
+            data-kbd={keymap["project.save"] ? formatShortcutLabel(keymap["project.save"]) : undefined}
             onClick={onSaveKroll}
           >
             {flash?.key === "kroll" && flash.ok ? <IconCheck /> : <IconSaveDisk />}
@@ -371,11 +374,11 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
           <button
             className="icon-btn"
-            aria-label="Demo"
-            data-tip="载入 2 段 4 句示例工程"
-            onClick={onResetDemo}
+            aria-label="New Project"
+            data-tip="新建空白工程"
+            onClick={onNewProject}
           >
-            <IconSpark />
+            <IconNewFile />
           </button>
         </div>
 
@@ -447,7 +450,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                       : "试听标尺选定区间"
                     : "从播放头开始试听整曲"
             }
-            data-kbd="Space"
+            data-kbd={keymap["transport.playPause"] ? formatShortcutLabel(keymap["transport.playPause"]) : undefined}
             onClick={onTogglePlay}
           >
             {isPlaying ? <IconStop /> : <IconPlay />}
@@ -461,6 +464,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                 ? "区间播放已开启（可拖动标尺左右定位标 L/R 自由调区，点击关闭限制）"
                 : "当前整曲自由播放（点击开启可自由拖拽的区间播放限制）"
             }
+            data-kbd={keymap["transport.toggleRange"] ? formatShortcutLabel(keymap["transport.toggleRange"]) : undefined}
             onClick={onToggleRange}
           >
             <IconRangeLock />
@@ -478,6 +482,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                   ? "单次播放区间（点击开启区间循环）"
                   : "单次播放整曲（点击开启循环播放）"
             }
+            data-kbd={keymap["transport.toggleLoop"] ? formatShortcutLabel(keymap["transport.toggleLoop"]) : undefined}
             onClick={onToggleLoop}
           >
             <IconLoop />
@@ -487,6 +492,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
             className={`icon-btn ${metronome ? "active" : ""}`}
             aria-label="Metronome"
             data-tip="节拍器开关"
+            data-kbd={keymap["transport.toggleMetronome"] ? formatShortcutLabel(keymap["transport.toggleMetronome"]) : undefined}
             onClick={onToggleMetronome}
           >
             <IconMetronome />
@@ -710,6 +716,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
             className={`icon-btn ${deckOpen ? "active" : ""}`}
             aria-label="Slot Deck"
             data-tip="展开 / 收起曲式结构与乐句槽位栏"
+            data-kbd={keymap["view.toggleDeck"] ? formatShortcutLabel(keymap["view.toggleDeck"]) : undefined}
             onClick={onToggleDeck}
           >
             <IconSidebar />

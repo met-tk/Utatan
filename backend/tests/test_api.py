@@ -9,18 +9,41 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from app.adapters.format_hub import create_demo_project, export_project_to_bytes
+from app.adapters.format_hub import create_empty_project, export_project_to_bytes
 from app.adapters.in_place_patcher import apply_in_place_patch
-from app.core.models import EngineType, VocalRulesConfig
+from app.core.models import EngineType, NoteItem, VocalRulesConfig
 from app.core.security import SESSION_TOKEN, authorize_open_path, clear_authorized_paths
-from app.japanese.aligner import align_lyrics_to_notes
+from app.japanese.aligner import align_lyrics_to_notes, align_slots_to_notes, auto_detect_structure
 from app.main import app
 
 client = TestClient(app)
 AUTH_HEADERS = {"X-Utatan-Token": SESSION_TOKEN}
 
 
-def test_health_formats_demo_align_export_and_kroll_roundtrip():
+def _make_sample_project():
+    proj = create_empty_project()
+    proj.name = "Sample_Song"
+    melody = [
+        (480, 240, 64), (720, 240, 67), (960, 240, 69), (1200, 240, 72), (1440, 480, 71),
+        (2880, 240, 69), (3120, 240, 71), (3360, 240, 72), (3600, 480, 74),
+        (5280, 240, 72), (5520, 240, 74), (5760, 240, 76), (6000, 480, 79),
+        (7680, 240, 76), (7920, 240, 74), (8160, 240, 72), (8400, 240, 71), (8640, 480, 72),
+    ]
+    notes = [
+        NoteItem(id=f"s_n_{i}", start_pos=pos, length=dur, original_length=dur, key_number=pitch, velocity=88)
+        for i, (pos, dur, pitch) in enumerate(melody)
+    ]
+    secs, slots = auto_detect_structure(notes, phrase_gap_ticks=360, section_gap_ticks=1200, preserve_lyrics=False)
+    for sl, txt in zip(slots, ["今日は空", "扉開く", "星追う", ""]):
+        sl.lyric_text = txt
+    rep = align_slots_to_notes(notes, secs, slots, proj.rules)
+    proj.tracks[0].notes = rep.notes
+    proj.tracks[0].sections = rep.sections
+    proj.tracks[0].slots = rep.slots
+    return proj
+
+
+def test_health_formats_new_project_align_export_and_utatan_roundtrip():
     r = client.get("/api/health")
     assert r.status_code == 200
     body = r.json()
@@ -32,11 +55,16 @@ def test_health_formats_demo_align_export_and_kroll_roundtrip():
     engines = {item["engine"] for item in r_fmt.json()["formats"]}
     assert {"v4", "v6", "cevio", "synthv", "midi"}.issubset(engines)
 
-    r_demo = client.post("/api/project/demo", headers=AUTH_HEADERS)
-    assert r_demo.status_code == 200
-    proj = r_demo.json()
-    assert len(proj["tracks"][0]["notes"]) == 39
-    assert len(proj["tracks"][0]["sections"]) == 2
+    # /api/project/new returns a clean empty project (no built-in demo lyrics)
+    r_new = client.post("/api/project/new", headers=AUTH_HEADERS)
+    assert r_new.status_code == 200
+    empty_proj = r_new.json()
+    assert empty_proj["name"] == "Untitled"
+    assert len(empty_proj["tracks"]) == 1
+    assert empty_proj["tracks"][0]["notes"] == []
+    assert empty_proj["tracks"][0]["volume"] == 1.0
+
+    proj = _make_sample_project().model_dump()
     assert len(proj["tracks"][0]["slots"]) == 4
     assert proj["tracks"][0]["notes"][0]["lyric"] == "きょ"
     assert proj["tracks"][0]["slots"][3]["lyric_text"] == ""
@@ -67,7 +95,6 @@ def test_health_formats_demo_align_export_and_kroll_roundtrip():
     )
     assert r_clip.status_code == 200
     assert "きょ" in r_clip.json()["text"]
-    assert "ー" in r_clip.json()["text"]
 
     r_exp = client.post(
         "/api/project/export",
@@ -82,16 +109,16 @@ def test_health_formats_demo_align_export_and_kroll_roundtrip():
     r_reimp = client.post(
         "/api/project/import",
         headers=AUTH_HEADERS,
-        files={"file": ("demo.utatan", r_draft.content, "application/json")},
+        files={"file": ("sample.utatan", r_draft.content, "application/json")},
     )
     assert r_reimp.status_code == 200
-    assert r_reimp.json()["name"] == "Demo_Melody"
+    assert r_reimp.json()["name"] == "Sample_Song"
 
     # Backward compatibility: legacy .kroll import still loads cleanly
     r_legacy = client.post(
         "/api/project/import",
         headers=AUTH_HEADERS,
-        files={"file": ("demo.kroll", r_draft.content, "application/json")},
+        files={"file": ("sample.kroll", r_draft.content, "application/json")},
     )
     assert r_legacy.status_code == 200
 
@@ -134,7 +161,7 @@ def test_security_guardrails_auth_origin_host_paths_xml_zip_and_backup(tmp_path:
     )
 
     # 4. Imported .kroll strips attacker-supplied source_path & can_in_place_patch
-    demo = create_demo_project()
+    demo = _make_sample_project()
     malicious_kroll = demo.model_dump()
     malicious_kroll["source_path"] = str(secret_vsqx)
     malicious_kroll["can_in_place_patch"] = True
@@ -228,7 +255,7 @@ def test_security_guardrails_auth_origin_host_paths_xml_zip_and_backup(tmp_path:
     assert opened.status_code == 200
     proj_dict = opened.json()
     notes_v1 = align_lyrics_to_notes(
-        create_demo_project().tracks[0].notes,
+        _make_sample_project().tracks[0].notes,
         "ああああああああああああああああああああああ",
         VocalRulesConfig(target_engine=EngineType.V4),
     ).notes
@@ -240,7 +267,7 @@ def test_security_guardrails_auth_origin_host_paths_xml_zip_and_backup(tmp_path:
 
     # Second in-place patch must NOT overwrite the pristine .bak!
     notes_v2 = align_lyrics_to_notes(
-        create_demo_project().tracks[0].notes,
+        _make_sample_project().tracks[0].notes,
         "いいいいいいいいいいいいいいいいいいいいいい",
         VocalRulesConfig(target_engine=EngineType.V4),
     ).notes
@@ -267,8 +294,12 @@ def test_utatan_v21_save_extended_export_and_session_autosave(tmp_path: Path, mo
     assert ".dv" in fmt_body["open_extensions"]
     assert ".ustx" in fmt_body["open_extensions"]
 
-    # 2. Export extended plugin via target_plugin
-    demo = client.post("/api/project/demo", headers=AUTH_HEADERS).json()
+    # 2. Export extended plugin via target_plugin + multi-track metadata persistence in .utatan 2.1
+    demo = _make_sample_project().model_dump()
+    demo["tracks"][0]["volume"] = 0.85
+    demo["tracks"][0]["color"] = "#FB7185"
+    demo["tracks"][0]["singer_id"] = 6000
+    demo["tracks"][0]["show_ghost"] = False
     r_ext_exp = client.post(
         "/api/project/export",
         headers=AUTH_HEADERS,
@@ -311,6 +342,10 @@ def test_utatan_v21_save_extended_export_and_session_autosave(tmp_path: Path, mo
     assert saved_json["schema_version"] == "2.1"
     assert saved_json["source_path"] is None
     assert saved_json["editor_state"]["scroll_x"] == 640
+    assert saved_json["tracks"][0]["volume"] == 0.85
+    assert saved_json["tracks"][0]["color"] == "#FB7185"
+    assert saved_json["tracks"][0]["singer_id"] == 6000
+    assert saved_json["tracks"][0]["show_ghost"] is False
 
     # Re-opening authorized local .utatan retains source_path for direct Ctrl+S overwrite
     authorize_open_path(str(local_utatan), allow_in_place_save=True)

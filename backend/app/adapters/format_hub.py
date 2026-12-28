@@ -53,6 +53,18 @@ logger = logging.getLogger("utatan.format_hub")
 
 STANDARD_TPB = 480
 
+# Studio track accent colors assigned automatically to multi-track vocal parts
+TRACK_PALETTE: tuple[str, ...] = (
+    "#2DD4BF",
+    "#38BDF8",
+    "#A78BFA",
+    "#FB7185",
+    "#F59E0B",
+    "#34D399",
+    "#60A5FA",
+    "#F472B6",
+)
+
 # Non-musical subtitle/graphic plugins excluded from virtual instrument project catalog
 _EXCLUDED_NON_PROJECT_PLUGINS = {"ass", "lrc", "srt", "svg"}
 
@@ -516,6 +528,7 @@ def _import_vsqx_native(content: bytes, name: str, source_path: Optional[str] = 
                 track_type="singing",
                 muted=muted,
                 solo=solo,
+                color=TRACK_PALETTE[t_idx % len(TRACK_PALETTE)],
                 notes=note_items,
                 sections=secs,
                 slots=sls,
@@ -664,6 +677,7 @@ def _import_midi_with_mido(midi_path: Path, name: str, source_path: Optional[str
                     index=track_counter,
                     name=track_name or f"Track {track_counter + 1}",
                     track_type="singing",
+                    color=TRACK_PALETTE[track_counter % len(TRACK_PALETTE)],
                     notes=extracted,
                     sections=secs,
                     slots=sls,
@@ -810,6 +824,7 @@ def import_project_from_bytes(
                     track_type="singing",
                     muted=bool(getattr(trk, "mute", False)),
                     solo=bool(getattr(trk, "solo", False)),
+                    color=TRACK_PALETTE[singing_idx % len(TRACK_PALETTE)],
                     notes=note_items,
                     sections=secs,
                     slots=sls,
@@ -1104,92 +1119,28 @@ def export_project_to_bytes(
     return raw, out_filename
 
 
-def create_demo_project() -> KanaProject:
-    """
-    Create a 2-section, 4-phrase-slot Japanese J-Pop melody demo project.
-    Phrases 01-03 showcase filled structured Japanese lyrics; Phrase 04 is intentionally
-    pre-allocated as an empty slot to immediately demonstrate slot-based workflow.
-    """
-    melody = [
-        (480, 240, 64, 86),
-        (720, 240, 67, 84),
-        (960, 240, 69, 88),
-        (1200, 240, 72, 96),
-        (1440, 480, 71, 92),
-        (1920, 240, 69, 86),
-        (2160, 240, 67, 84),
-        (2400, 480, 64, 82),
-        (2880, 240, 62, 78),
-        (3120, 240, 64, 84),
-        (3360, 480, 67, 92),
-        (4320, 240, 69, 88),
-        (4560, 240, 71, 90),
-        (4800, 240, 72, 96),
-        (5040, 240, 74, 98),
-        (5280, 480, 76, 104),
-        (5760, 240, 74, 94),
-        (6000, 240, 72, 90),
-        (6240, 240, 71, 88),
-        (6480, 240, 69, 84),
-        (6720, 480, 71, 92),
-        (7200, 720, 72, 98),
-        (9600, 240, 72, 96),
-        (9840, 240, 74, 100),
-        (10080, 240, 76, 106),
-        (10320, 480, 79, 112),
-        (10800, 240, 76, 102),
-        (11040, 240, 74, 96),
-        (11280, 240, 72, 94),
-        (11520, 480, 74, 100),
-        (12000, 720, 76, 108),
-        (13440, 240, 76, 100),
-        (13680, 240, 74, 96),
-        (13920, 240, 72, 94),
-        (14160, 240, 71, 90),
-        (14400, 480, 69, 92),
-        (14880, 240, 71, 94),
-        (15120, 240, 72, 98),
-        (15360, 960, 72, 104),
-    ]
-    notes = [
-        NoteItem(
-            id=f"demo_n_{i}",
-            start_pos=pos,
-            length=dur,
-            original_length=dur,
-            key_number=pitch,
-            velocity=vel,
-        )
-        for i, (pos, dur, pitch, vel) in enumerate(melody)
-    ]
-    sections, slots = auto_detect_structure(notes, phrase_gap_ticks=360, section_gap_ticks=1200, preserve_lyrics=False)
-    preset_lyrics = [
-        "今日は空へ行くよずっと",
-        "運命(さだめ)の扉開けてー",
-        "光る星を追うー",
-        "",
-    ]
-    for sl, text in zip(slots, preset_lyrics):
-        sl.lyric_text = text
-
+def create_empty_project() -> KanaProject:
+    """Create a clean, empty single-track Utatan project ready for import or note drawing."""
     return KanaProject(
+        schema_version="2.1",
         project_id=uuid.uuid4().hex[:12],
-        name="Demo_Melody",
-        source_format="mid",
+        name="Untitled",
+        source_format="utatan",
         can_in_place_patch=False,
         ticks_per_beat=STANDARD_TPB,
-        tempos=[TempoPoint(position=0, bpm=128.0)],
+        tempos=[TempoPoint(position=0, bpm=120.0)],
         time_signatures=[TimeSignaturePoint(bar_index=0, numerator=4, denominator=4)],
         tracks=[
             TrackItem(
                 id="trk_0",
                 index=0,
-                name="Lead Vocal",
+                name="Vocal 1",
                 track_type="singing",
-                notes=notes,
-                sections=sections,
-                slots=slots,
-                raw_lyric_text="\n".join(t for t in preset_lyrics if t),
+                color=TRACK_PALETTE[0],
+                notes=[],
+                sections=[],
+                slots=[],
+                raw_lyric_text="",
             )
         ],
         active_track_index=0,

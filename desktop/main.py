@@ -187,14 +187,14 @@ def main() -> None:
                 out_path = Path(sys.argv[idx + 1])
         try:
             from app.adapters.format_hub import (
-                create_demo_project,
+                create_empty_project,
                 export_project_to_bytes,
                 import_project_from_bytes,
                 list_extended_formats,
                 list_supported_formats,
             )
             from app.audio.embedded_singer import embedded_singer
-            from app.core.models import EngineType, VocalRulesConfig
+            from app.core.models import EngineType, NoteItem, VocalRulesConfig
             from app.core.runtime_paths import get_frontend_dist, get_version, get_voicevox_runtime_dir
             from app.japanese.analyzer import analyze_japanese_lyrics
 
@@ -217,7 +217,13 @@ def main() -> None:
                 raise RuntimeError(f"Self-check failed: expected >=15 extended plugins, got {len(extended_fmts)}")
 
             # Verify live multi-engine export + round-trip import inside frozen bundle (catches missing xsdata/yaml/construct)
-            demo = create_demo_project()
+            probe_proj = create_empty_project()
+            probe_proj.tracks[0].notes = [
+                NoteItem(id="sc_0", start_pos=480, length=240, original_length=240, key_number=64, lyric="さ"),
+                NoteItem(id="sc_1", start_pos=720, length=240, original_length=240, key_number=67, lyric="く"),
+                NoteItem(id="sc_2", start_pos=960, length=240, original_length=240, key_number=69, lyric="ら"),
+                NoteItem(id="sc_3", start_pos=1200, length=480, original_length=480, key_number=72, lyric="-", is_slur=True),
+            ]
             for eng in (
                 EngineType.V4,
                 EngineType.V6,
@@ -228,7 +234,7 @@ def main() -> None:
                 EngineType.DIFFSINGER,
                 EngineType.MIDI,
             ):
-                blob, fname = export_project_to_bytes(demo, eng)
+                blob, fname = export_project_to_bytes(probe_proj, eng)
                 reimported = import_project_from_bytes(fname, blob)
                 if not reimported.tracks or not reimported.tracks[0].notes:
                     raise RuntimeError(f"Self-check failed: round-trip empty for {eng.value}")

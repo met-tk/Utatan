@@ -1,3 +1,5 @@
+import type { ShortcutOverrides } from "./shortcuts";
+
 export type EngineType =
   | "v4"
   | "v6"
@@ -97,6 +99,10 @@ export interface TrackItem {
   track_type: "singing" | "instrumental";
   muted: boolean;
   solo: boolean;
+  volume?: number;
+  color?: string | null;
+  singer_id?: number | null;
+  show_ghost?: boolean;
   notes: NoteItem[];
   sections: SectionItem[];
   slots: PhraseSlot[];
@@ -105,6 +111,17 @@ export interface TrackItem {
   slur_spans: Record<string, number>;
   reading_overrides: Record<string, string>;
 }
+
+export const TRACK_COLORS = [
+  "#2DD4BF",
+  "#38BDF8",
+  "#A78BFA",
+  "#FB7185",
+  "#F59E0B",
+  "#34D399",
+  "#60A5FA",
+  "#F472B6",
+];
 
 export interface EditorState {
   active_slot_id: string | null;
@@ -346,6 +363,7 @@ export interface StudioSettings {
   autoCheckUpdates: boolean;
   useUpdateMirrors: boolean;
   ignoredUpdateVersion: string | null;
+  shortcutOverrides: ShortcutOverrides;
 }
 
 export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
@@ -362,6 +380,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   autoCheckUpdates: true,
   useUpdateMirrors: true,
   ignoredUpdateVersion: null,
+  shortcutOverrides: {},
 };
 
 export interface ThemePalette {

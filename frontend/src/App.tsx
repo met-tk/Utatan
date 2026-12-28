@@ -787,15 +787,24 @@ export const App: React.FC = () => {
     [settings.useUpdateMirrors, settings.ignoredUpdateVersion]
   );
 
+  const deferBootUpdateCheckRef = useRef<boolean>(false);
+
   useEffect(() => {
     void getUpdateStatusApi()
-      .then((st) => setUpdateState(st))
+      .then((st) => {
+        setUpdateState(st);
+        if (st.error) {
+          deferBootUpdateCheckRef.current = true;
+          showToast(st.error, "error");
+        }
+      })
       .catch(() => {});
-  }, []);
+  }, [showToast]);
 
   useEffect(() => {
     if (!settings.autoCheckUpdates) return;
     const bootTimer = window.setTimeout(() => {
+      if (deferBootUpdateCheckRef.current) return;
       void handleCheckUpdates(false);
     }, 3500);
     const interval = window.setInterval(() => {

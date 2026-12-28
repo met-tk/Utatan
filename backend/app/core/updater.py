@@ -13,6 +13,7 @@ Features:
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import ctypes
 import hashlib
@@ -97,6 +98,169 @@ SEMVER_RE = rf"{NUMBER_RE}\.{NUMBER_RE}\.{NUMBER_RE}"
 EXPECTED_SETUP_DESCRIPTIONS = {"Utatan 安装程序", "Utatan Setup"}
 
 _WINDOWS_RESERVED_RE = re.compile(r"(?i)^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\..*)?$")
+
+# On Windows, a directly spawned detached hidden console can exit with code 0 before
+# PowerShell reads -File. Align with OnKyou's two-stage launcher: a short non-detached
+# hidden PowerShell launcher starts an independent apply-update.ps1 worker via
+# Start-Process and waits for the worker to publish its PID into a unique ready file.
+_START_UPDATE_WORKER = "\n".join(
+    [
+        "$ErrorActionPreference = 'Stop'",
+        "$argsLine = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"' + $env:UTATAN_UPDATER_SCRIPT + '\"'",
+        "$worker = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $argsLine -WorkingDirectory $env:UTATAN_UPDATER_UPDATE_DIR -WindowStyle Hidden -PassThru",
+        "for ($i = 0; $i -lt 200; $i++) {",
+        "  if ($worker.HasExited) { exit 1 }",
+        "  if ([IO.File]::Exists($env:UTATAN_UPDATER_READY)) { exit 0 }",
+        "  Start-Sleep -Milliseconds 50",
+        "}",
+        "exit 2",
+    ]
+)
+
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+_GENERIC_READ = 0x80000000
+_FILE_SHARE_ALL = 0x00000007
+_OPEN_EXISTING = 3
+_ERROR_SHARING_VIOLATION = 32
+
+
+def _is_process_alive(pid: int) -> bool:
+    """Side-effect-free process liveness check (avoids Windows os.kill(pid, 0) pitfalls and DWORD truncation)."""
+    if type(pid) is not int or not (0 < pid <= 0xFFFFFFFF):
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    from ctypes import wintypes as win
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [win.DWORD, win.BOOL, win.DWORD]
+    kernel.OpenProcess.restype = win.HANDLE
+    kernel.GetExitCodeProcess.argtypes = [win.HANDLE, ctypes.POINTER(win.DWORD)]
+    kernel.GetExitCodeProcess.restype = win.BOOL
+    kernel.CloseHandle.argtypes = [win.HANDLE]
+    kernel.CloseHandle.restype = win.BOOL
+
+    handle = kernel.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return False
+    try:
+        exit_code = win.DWORD(0)
+        if not kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return False
+        return exit_code.value == _STILL_ACTIVE
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _is_worker_lock_held(lock_path: Path) -> bool:
+    """Return True iff another process holds a non-read-shared lock on worker.lock."""
+    if not os.path.lexists(lock_path):
+        return False
+    try:
+        _assert_private_path(lock_path, expect_dir=False)
+    except (OSError, ValueError):
+        return False
+    if os.name != "nt":
+        return False
+    from ctypes import wintypes as win
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        win.LPCWSTR,
+        win.DWORD,
+        win.DWORD,
+        win.LPVOID,
+        win.DWORD,
+        win.DWORD,
+        win.HANDLE,
+    ]
+    kernel.CreateFileW.restype = win.HANDLE
+    kernel.CloseHandle.argtypes = [win.HANDLE]
+    kernel.CloseHandle.restype = win.BOOL
+
+    invalid = win.HANDLE(-1).value
+    # Use full share flags with GENERIC_READ: still triggers ERROR_SHARING_VIOLATION
+    # against the worker's FileShare.Delete lock without excluding concurrent probes.
+    handle = kernel.CreateFileW(str(lock_path), _GENERIC_READ, _FILE_SHARE_ALL, None, _OPEN_EXISTING, 0, None)
+    if handle == invalid:
+        return ctypes.get_last_error() == _ERROR_SHARING_VIOLATION
+    kernel.CloseHandle(win.HANDLE(handle))
+    return False
+
+
+def active_update_worker(storage_dir: Path) -> bool:
+    """Return True iff an independent apply-update.ps1 worker has committed running and holds worker.lock."""
+    updates_dir = storage_dir / ".updates"
+    running = updates_dir / "running"
+    lock = updates_dir / "worker.lock"
+    if not os.path.lexists(running) or not os.path.lexists(lock):
+        return False
+    try:
+        _assert_private_path(storage_dir, expect_dir=True)
+        _assert_private_path(updates_dir, expect_dir=True)
+        _assert_private_path(running, expect_dir=False)
+        _assert_private_path(lock, expect_dir=False)
+        if running.stat().st_size > 32:
+            return False
+        pid_raw = running.read_text(encoding="ascii", errors="strict").strip()
+        if not pid_raw.isdigit() or len(pid_raw) > 10:
+            return False
+        pid = int(pid_raw)
+    except (OSError, ValueError):
+        return False
+    if not (0 < pid <= 0xFFFFFFFF) or not _is_process_alive(pid):
+        return False
+    # Windows may reuse a PID after a crash; only a live worker holds worker.lock.
+    return _is_worker_lock_held(lock)
+
+
+def _has_active_or_starting_worker(storage_dir: Path) -> bool:
+    """Protect .updates/ both during committed runs and during pre-commit worker handshakes holding worker.lock."""
+    return active_update_worker(storage_dir) or _is_worker_lock_held(storage_dir / ".updates" / "worker.lock")
+
+
+def _has_unrecovered_rollback(updates_dir: Path) -> bool:
+    """Fail-closed check for any non-empty rollback directory inside .updates/."""
+    if not os.path.lexists(updates_dir):
+        return False
+    _assert_private_path(updates_dir, expect_dir=True)
+    for entry in updates_dir.iterdir():
+        name_low = entry.name.lower()
+        if name_low == "rollback" or name_low.startswith("rollback-"):
+            try:
+                _assert_private_path(entry, expect_dir=True)
+                if any(entry.iterdir()):
+                    return True
+            except ValueError:
+                # Non-directory or reparse entry must not short-circuit scanning genuine rollback dirs.
+                continue
+            except OSError:
+                # Fail-closed on transient permission/AV lock errors: never allow rollback deletion.
+                return True
+    return False
+
+
+def cleanup_stale_updates(storage_dir: Path) -> None:
+    """Safely remove stale .updates payloads when no active/starting worker or unrecovered rollback exists."""
+    updates_dir = storage_dir / ".updates"
+    if not os.path.lexists(updates_dir):
+        return
+    try:
+        _assert_private_path(storage_dir, expect_dir=True)
+        _assert_private_path(updates_dir, expect_dir=True)
+        if _has_active_or_starting_worker(storage_dir):
+            return
+        # Never discard the only remaining copy of files from an interrupted portable rollback.
+        if _has_unrecovered_rollback(updates_dir):
+            return
+        shutil.rmtree(updates_dir, ignore_errors=True)
+    except (OSError, ValueError):
+        pass
 
 
 def version_key(version: str) -> tuple[int, int, int]:
@@ -630,6 +794,7 @@ class UpdateManager:
         self._shutdown_cb: Optional[Callable[[], None]] = None
         self._phase: str = "idle"
         self._error: Optional[str] = None
+        self._startup_failure: Optional[str] = None
         self._release: Optional[dict[str, Any]] = None
         self._downloaded_path: Optional[Path] = None
         self._received_bytes: int = 0
@@ -637,6 +802,31 @@ class UpdateManager:
 
     def set_shutdown_callback(self, cb: Callable[[], None]) -> None:
         self._shutdown_cb = cb
+
+    def inspect_and_cleanup_startup(self, storage: Path) -> Optional[str]:
+        """On startup, detect any failed or interrupted prior update before cleaning stale .updates files."""
+        updates_dir = storage / ".updates"
+        prior_msg: Optional[str] = None
+        if os.path.lexists(updates_dir) and not _has_active_or_starting_worker(storage):
+            failed_text = self._read_prior_failure(storage)
+            try:
+                has_rollback = _has_unrecovered_rollback(updates_dir)
+            except (OSError, ValueError):
+                has_rollback = True
+            if failed_text:
+                prior_msg = f"上次自动更新未完成：{failed_text}"
+            elif has_rollback:
+                prior_msg = "上次便携更新的备份尚未完全恢复，请保留 .updates 下的回滚目录并手动更新。"
+            elif os.path.lexists(updates_dir / "running"):
+                log_hint = storage / "logs" / "update.log"
+                prior_msg = f"上次自动更新意外中断，请重试或从发布页手动安装（日志：{log_hint}）。"
+            cleanup_stale_updates(storage)
+        if prior_msg:
+            with self._lock:
+                self._startup_failure = prior_msg
+                if self._phase == "idle" and self._error is None:
+                    self._error = prior_msg
+        return prior_msg
 
     def _detect_safe(self) -> tuple[str, Path, bool, Optional[str]]:
         try:
@@ -703,6 +893,8 @@ class UpdateManager:
         with self._lock:
             if prior_err and self._phase == "idle" and self._error is None:
                 self._error = f"上次自动更新未完成：{prior_err}"
+            elif self._startup_failure and self._phase == "idle" and self._error is None:
+                self._error = self._startup_failure
             return self._status_unlocked(mode, can_auto, dist_err)
 
     def check(self, use_mirrors: bool = False) -> dict[str, Any]:
@@ -724,6 +916,7 @@ class UpdateManager:
             self._active_job_id = job_id
             self._phase = "checking"
             self._error = None
+            self._startup_failure = None
 
         try:
             release = check_latest(channel=mode, use_mirrors=use_mirrors, cancel=cancel_ev)
@@ -757,6 +950,14 @@ class UpdateManager:
         mode, storage, can_auto, dist_err = self._detect_safe()
         if not can_auto or dist_err:
             raise ValueError(dist_err or "当前开发运行模式不支持自动覆盖安装，请前往发布页下载")
+        if _has_active_or_starting_worker(storage):
+            raise ValueError("更新正在进行中，请等待 Utatan 重新打开。")
+        try:
+            has_rollback = _has_unrecovered_rollback(storage / ".updates")
+        except (OSError, ValueError) as exc:
+            raise ValueError("更新目录状态异常，请检查 .updates 目录后手动更新。") from exc
+        if has_rollback:
+            raise ValueError("上次更新的备份尚未恢复，请保留 .updates 下的回滚目录并手动更新。")
 
         cancel_ev = threading.Event()
         job_id = uuid.uuid4().hex[:12]
@@ -770,6 +971,7 @@ class UpdateManager:
             self._active_job_id = job_id
             self._phase = "downloading"
             self._error = None
+            self._startup_failure = None
             self._received_bytes = 0
             self._total_bytes = int(release["size"])
             self._downloaded_path = None
@@ -789,7 +991,9 @@ class UpdateManager:
         with self._lock:
             if self._active_cancel is not None:
                 self._active_cancel.set()
-            if self._phase in ("checking", "downloading", "extracting"):
+            # Keep _active_job_id owned during extracting/verifying/installing so no second
+            # worker thread can race .updates/ cleanup before the active job finishes unwinding.
+            if self._phase in ("checking", "downloading"):
                 self._active_job_id = None
                 self._phase = "available" if self._release else "idle"
                 self._received_bytes = 0
@@ -822,6 +1026,11 @@ class UpdateManager:
         try:
             if os.path.lexists(storage):
                 _assert_private_path(storage, expect_dir=True)
+            if _has_active_or_starting_worker(storage):
+                raise ValueError("更新正在进行中，请等待 Utatan 重新打开。")
+            cleanup_stale_updates(storage)
+            if _has_unrecovered_rollback(update_dir):
+                raise ValueError("上次更新的备份尚未恢复，请保留 .updates 下的回滚目录并手动更新。")
             update_dir.mkdir(parents=True, exist_ok=True)
             _assert_private_path(update_dir, expect_dir=True)
 
@@ -1015,7 +1224,16 @@ class UpdateManager:
         job_id: str,
         cancel_ev: threading.Event,
     ) -> None:
-        """Copy apply-update.ps1 with UTF-8 BOM to update_dir, launch it, and complete ready/running handshake."""
+        """Copy apply-update.ps1 with UTF-8 BOM, start an independent worker via OnKyou's two-stage launcher, and commit via atomic ready->running rename."""
+        # Enter non-reentrant handoff phase BEFORE touching .updates/ markers or spawning launcher.
+        with self._lock:
+            if self._active_job_id != job_id or cancel_ev.is_set():
+                raise InterruptedError()
+            self._phase = "verifying"
+
+        if _has_active_or_starting_worker(storage):
+            raise ValueError("更新正在进行中，请等待 Utatan 重新打开。")
+
         apply_src = self._find_apply_script()
         _assert_private_path(apply_src, expect_dir=False)
 
@@ -1027,7 +1245,11 @@ class UpdateManager:
             raw_script = b"\xef\xbb\xbf" + raw_script
         script_copy.write_bytes(raw_script)
 
-        ready_file = update_dir / "ready"
+        script_str = str(script_copy)
+        if '"' in script_str or any(ord(ch) < 32 for ch in script_str):
+            raise ValueError("更新辅助脚本路径包含非法字符")
+
+        ready_file = update_dir / f"ready-{uuid.uuid4().hex}"
         running_file = update_dir / "running"
         for marker in (ready_file, running_file):
             if os.path.lexists(marker):
@@ -1045,79 +1267,117 @@ class UpdateManager:
                 "UTATAN_UPDATER_UPDATE_DIR": str(update_dir),
                 "UTATAN_UPDATER_INSTALLER": str(installer_path) if installer_path else "",
                 "UTATAN_UPDATER_NEW_DIR": str(stage_dir) if stage_dir else "",
+                "UTATAN_UPDATER_SCRIPT": script_str,
                 "UTATAN_UPDATER_READY": str(ready_file),
                 "UTATAN_UPDATER_RUNNING": str(running_file),
             }
         )
 
         ps_exe = str(Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe")
-        creation_flags = (
-            getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        )
-        proc = subprocess.Popen(
+        encoded_launcher = base64.b64encode(_START_UPDATE_WORKER.encode("utf-16-le")).decode("ascii")
+        # Never combine DETACHED_PROCESS with CREATE_NO_WINDOW on Windows PowerShell:
+        # doing so causes powershell.exe to exit silently with code 0 before executing.
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+        failure_msg = "更新助手未能启动，Utatan 将保持打开。请重试或前往发布页手动下载安装。"
+        launcher = subprocess.Popen(
             [
                 ps_exe,
+                "-NoLogo",
                 "-NoProfile",
                 "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(script_copy),
+                "-EncodedCommand",
+                encoded_launcher,
             ],
+            cwd=str(update_dir),
             env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             creationflags=creation_flags,
             close_fds=True,
         )
 
-        # Handshake step 1: wait up to 15s for helper to write its PID into ready_file
-        deadline = time.monotonic() + 15.0
-        helper_ready = False
-        while time.monotonic() < deadline:
-            if cancel_ev.is_set():
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-                raise InterruptedError()
-            if ready_file.is_file():
-                try:
-                    _assert_private_path(ready_file, expect_dir=False)
-                    pid_text = ready_file.read_text(encoding="utf-8").strip()
-                    if pid_text.isdigit() and int(pid_text) == proc.pid and proc.poll() is None:
-                        helper_ready = True
-                        break
-                except (OSError, ValueError):
-                    pass
-            if proc.poll() is not None:
-                raise ValueError(f"更新辅助进程异常退出（退出码 {proc.returncode}），请检查安全软件拦截或手动安装")
-            time.sleep(0.1)
-
-        if not helper_ready:
+        def _stop_launcher() -> None:
             try:
-                proc.terminate()
+                launcher.terminate()
+                launcher.wait(timeout=2.0)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                ready_file.unlink(missing_ok=True)
             except OSError:
                 pass
-            raise ValueError("更新辅助进程启动超时，请检查系统 PowerShell 策略或前往发布页手动安装")
 
-        # Irreversible handoff point: atomically lock phase='installing' BEFORE writing running_file
+        # Handshake step 1: wait up to 15s for the short-lived launcher to spawn the independent worker and observe ready-<uuid>
+        deadline = time.monotonic() + 15.0
+        while True:
+            if cancel_ev.is_set():
+                _stop_launcher()
+                raise InterruptedError()
+            rc = launcher.poll()
+            if rc is not None:
+                if rc != 0:
+                    try:
+                        ready_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    if rc == 2:
+                        raise ValueError("等待更新助手启动超时，Utatan 将保持打开。请稍后重试。")
+                    raise ValueError(f"{failure_msg}（启动器状态码 {rc}）")
+                break
+            if time.monotonic() >= deadline:
+                _stop_launcher()
+                raise ValueError("等待更新助手启动超时，Utatan 将保持打开。请稍后重试。")
+            time.sleep(0.05)
+
+        # Handshake step 2: even exit code 0 can mean the script never ran; verify the independent worker wrote its own live PID
+        worker_pid = 0
+        try:
+            _assert_private_path(ready_file, expect_dir=False)
+            pid_text = ready_file.read_text(encoding="utf-8").strip()
+            if pid_text.isdigit() and len(pid_text) <= 10:
+                worker_pid = int(pid_text)
+        except (OSError, ValueError):
+            worker_pid = 0
+
+        if not (0 < worker_pid <= 0xFFFFFFFF) or not _is_process_alive(worker_pid):
+            try:
+                ready_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise ValueError(failure_msg)
+
+        # Irreversible handoff point: lock phase='installing' BEFORE atomically renaming ready-<uuid> -> running
         with self._lock:
             if self._active_job_id != job_id or cancel_ev.is_set():
                 try:
-                    proc.terminate()
+                    ready_file.unlink(missing_ok=True)
                 except OSError:
                     pass
                 raise InterruptedError()
+            if not _is_process_alive(worker_pid):
+                try:
+                    ready_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise ValueError(failure_msg)
             self._downloaded_path = dest
             self._phase = "installing"
 
-        # Handshake step 2: signal helper to wait for our exit and execute installation + relaunch
-        tmp_running = update_dir / f"running.{os.getpid()}.tmp"
-        tmp_running.write_text(str(os.getpid()), encoding="ascii")
-        os.replace(tmp_running, running_file)
+        # Commit: atomically rename ready-<uuid> (containing worker PID) to running; worker acts ONLY when running == its PID
+        try:
+            os.replace(ready_file, running_file)
+        except Exception:
+            try:
+                ready_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            with self._lock:
+                if self._active_job_id == job_id:
+                    self._downloaded_path = None
+                    self._phase = "verifying"
+            raise
 
     def _find_apply_script(self) -> Path:
         for cand in (

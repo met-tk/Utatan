@@ -293,7 +293,9 @@ def test_prior_failure_marker_surfaced_and_cleared(tmp_path: Path, monkeypatch):
     assert st2["error"] is None
 
 
-def test_spawn_and_handshake_helper_writes_bom_and_completes_handshake(tmp_path: Path, monkeypatch):
+def test_spawn_and_handshake_helper_uses_two_stage_launcher_and_atomic_rename(tmp_path: Path, monkeypatch):
+    import os
+    import subprocess
     import threading
 
     mgr = updater.UpdateManager()
@@ -304,16 +306,14 @@ def test_spawn_and_handshake_helper_writes_bom_and_completes_handshake(tmp_path:
     update_dir.mkdir(parents=True)
     src_script = app_dir / "apply-update.ps1"
     src_script.write_text("# test helper\n", encoding="utf-8")
-    installer_exe = update_dir / "Utatan-1.0.2-setup-win-x64.exe"
+    installer_exe = update_dir / "Utatan-1.0.4-setup-win-x64.exe"
     installer_exe.write_bytes(b"MZ")
 
     captured: dict[str, object] = {}
 
-    class FakeProc:
-        pid = 42424
-
+    class FakeLauncher:
         def poll(self):
-            return None
+            return 0
 
         def terminate(self):
             pass
@@ -321,9 +321,10 @@ def test_spawn_and_handshake_helper_writes_bom_and_completes_handshake(tmp_path:
     def fake_popen(cmd, **kwargs):
         captured["cmd"] = cmd
         captured["env"] = kwargs["env"]
+        captured["creationflags"] = kwargs.get("creationflags")
         ready_path = Path(kwargs["env"]["UTATAN_UPDATER_READY"])
-        ready_path.write_text(str(FakeProc.pid), encoding="ascii")
-        return FakeProc()
+        ready_path.write_text(str(os.getpid()), encoding="ascii")
+        return FakeLauncher()
 
     monkeypatch.setattr(mgr, "_find_apply_script", lambda: src_script)
     monkeypatch.setattr(updater, "get_app_root", lambda: app_dir)
@@ -333,7 +334,7 @@ def test_spawn_and_handshake_helper_writes_bom_and_completes_handshake(tmp_path:
     mgr._phase = "verifying"
     mgr._spawn_and_handshake_helper(
         mode="installed",
-        version="1.0.2",
+        version="1.0.4",
         storage=storage,
         update_dir=update_dir,
         dest=installer_exe,
@@ -345,11 +346,208 @@ def test_spawn_and_handshake_helper_writes_bom_and_completes_handshake(tmp_path:
 
     copied = update_dir / "apply-update.ps1"
     assert copied.read_bytes().startswith(b"\xef\xbb\xbf")
-    assert (update_dir / "running").is_file()
+    assert captured["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    assert "-EncodedCommand" in captured["cmd"]
+    running = update_dir / "running"
+    assert running.is_file()
+    assert running.read_text(encoding="ascii").strip() == str(os.getpid())
     assert mgr._phase == "installing"
     assert mgr._downloaded_path == installer_exe
     env = captured["env"]
     assert isinstance(env, dict)
     assert env["UTATAN_UPDATER_MODE"] == "installed"
-    assert env["UTATAN_UPDATER_VERSION"] == "1.0.2"
+    assert env["UTATAN_UPDATER_VERSION"] == "1.0.4"
     assert env["UTATAN_UPDATER_INSTALLER"] == str(installer_exe)
+    assert env["UTATAN_UPDATER_SCRIPT"] == str(copied)
+
+
+def test_spawn_and_handshake_rejects_silent_zero_exit_without_ready_file(tmp_path: Path, monkeypatch):
+    import threading
+
+    mgr = updater.UpdateManager()
+    app_dir = tmp_path / "app"
+    storage = tmp_path / "storage"
+    update_dir = storage / ".updates"
+    app_dir.mkdir()
+    update_dir.mkdir(parents=True)
+    src_script = app_dir / "apply-update.ps1"
+    src_script.write_text("# test helper\n", encoding="utf-8")
+    installer_exe = update_dir / "Utatan-1.0.4-setup-win-x64.exe"
+    installer_exe.write_bytes(b"MZ")
+
+    class SilentZeroLauncher:
+        def poll(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+    monkeypatch.setattr(mgr, "_find_apply_script", lambda: src_script)
+    monkeypatch.setattr(updater, "get_app_root", lambda: app_dir)
+    monkeypatch.setattr(updater.subprocess, "Popen", lambda *a, **kw: SilentZeroLauncher())
+
+    mgr._active_job_id = "job-test-zero"
+    mgr._phase = "verifying"
+    with pytest.raises(ValueError, match="更新助手未能启动"):
+        mgr._spawn_and_handshake_helper(
+            mode="installed",
+            version="1.0.4",
+            storage=storage,
+            update_dir=update_dir,
+            dest=installer_exe,
+            installer_path=installer_exe,
+            stage_dir=None,
+            job_id="job-test-zero",
+            cancel_ev=threading.Event(),
+        )
+    assert not (update_dir / "running").exists()
+    assert mgr._phase == "verifying"
+
+
+def test_startup_inspection_detects_interrupted_running_and_preserves_rollback(tmp_path: Path):
+    # 1. Orphaned 'running' file with dead PID signals interrupted update and cleans .updates
+    storage1 = tmp_path / "s1"
+    upd1 = storage1 / ".updates"
+    upd1.mkdir(parents=True)
+    (upd1 / "running").write_text("99999999", encoding="ascii")
+    (upd1 / "leftover.exe").write_bytes(b"MZ")
+
+    mgr1 = updater.UpdateManager()
+    msg1 = mgr1.inspect_and_cleanup_startup(storage1)
+    assert msg1 is not None and "意外中断" in msg1
+    assert not upd1.exists()
+
+    # 2. Non-empty rollback directory MUST NEVER be discarded even if a non-dir rollback* sibling precedes it
+    storage2 = tmp_path / "s2"
+    upd2 = storage2 / ".updates"
+    rb = upd2 / "rollback-real"
+    rb.mkdir(parents=True)
+    (upd2 / "rollback-a-file.txt").write_text("not a dir", encoding="utf-8")
+    (rb / "Utatan.exe").write_bytes(b"BACKUP")
+
+    mgr2 = updater.UpdateManager()
+    msg2 = mgr2.inspect_and_cleanup_startup(storage2)
+    assert msg2 is not None and "回滚目录" in msg2
+    assert (rb / "Utatan.exe").is_file()
+
+    # 3. _is_process_alive rejects non-int / out-of-DWORD-range PIDs without truncation
+    assert updater._is_process_alive(True) is False  # type: ignore[arg-type]
+    assert updater._is_process_alive(2**32 + 4) is False
+    assert updater._is_process_alive(0) is False
+
+
+def test_windows_real_two_stage_portable_handoff_e2e(tmp_path: Path):
+    """Real Windows E2E test (no subprocess mock): two-stage PowerShell launcher -> independent apply-update.ps1 -> swap -> relaunch."""
+    import os
+    import subprocess
+    import sys
+    import time
+
+    if os.name != "nt":
+        pytest.skip("Windows-only E2E update handoff test")
+
+    csc = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    if not csc.is_file():
+        pytest.skip("Windows .NET csc.exe not available")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    real_apply_ps1 = repo_root / "installer" / "apply-update.ps1"
+    assert real_apply_ps1.is_file()
+
+    # Include both spaces and CJK characters in path to verify quoting and UTF-8 BOM handling
+    app_dir = tmp_path / "Utatan 便携 测试"
+    app_dir.mkdir(parents=True)
+    (app_dir / "data").mkdir()
+    (app_dir / "data" / "prefs.json").write_text('{"keep":true}', encoding="utf-8")
+    (app_dir / "VERSION").write_text("1.0.3", encoding="ascii")
+    (app_dir / "apply-update.ps1").write_bytes(real_apply_ps1.read_bytes())
+
+    cs_src = tmp_path / "ProbeExe.cs"
+    cs_src.write_text(
+        'using System.IO;\n'
+        'class ProbeExe {\n'
+        '  static int Main() {\n'
+        '    var ver = File.ReadAllText("VERSION").Trim();\n'
+        '    File.WriteAllText("restarted.txt", ver);\n'
+        '    return 0;\n'
+        '  }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    exe_path = app_dir / "Utatan.exe"
+    subprocess.run(
+        [str(csc), "/nologo", "/target:winexe", f"/out:{exe_path}", str(cs_src)],
+        check=True,
+        timeout=45,
+        capture_output=True,
+    )
+
+    update_dir = app_dir / ".updates"
+    stage_dir = update_dir / "stage-1.0.4-e2e"
+    stage_dir.mkdir(parents=True)
+    (stage_dir / "Utatan.exe").write_bytes(exe_path.read_bytes())
+    (stage_dir / "VERSION").write_text("1.0.4", encoding="ascii")
+    (stage_dir / "payload.txt").write_text("updated-ok", encoding="utf-8")
+    (stage_dir / "apply-update.ps1").write_bytes(real_apply_ps1.read_bytes())
+
+    # Spawn a real child Python process acting as the parent Utatan process that hands off and exits
+    parent_script = tmp_path / "parent_handoff.py"
+    parent_script.write_text(
+        "import sys, threading\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(repo_root / 'backend')!r})\n"
+        "from app.core import updater\n"
+        f"app_dir = Path({str(app_dir)!r})\n"
+        f"update_dir = Path({str(update_dir)!r})\n"
+        f"stage_dir = Path({str(stage_dir)!r})\n"
+        "updater.get_app_root = lambda: app_dir\n"
+        "mgr = updater.UpdateManager()\n"
+        "mgr._active_job_id = 'e2e'\n"
+        "mgr._phase = 'extracting'\n"
+        "mgr._spawn_and_handshake_helper(\n"
+        "    mode='portable', version='1.0.4', storage=app_dir, update_dir=update_dir,\n"
+        "    dest=update_dir / 'Utatan-1.0.4-portable-win-x64.zip', installer_path=None,\n"
+        "    stage_dir=stage_dir, job_id='e2e', cancel_ev=threading.Event(),\n"
+        ")\n"
+        "assert updater.active_update_worker(app_dir) is True\n"
+        "print('HANDSHAKE_OK', flush=True)\n",
+        encoding="utf-8",
+    )
+
+    env_e2e = os.environ.copy()
+    env_e2e["UTATAN_UPDATER_HEADLESS"] = "1"
+    res = subprocess.run(
+        [sys.executable, str(parent_script)],
+        env=env_e2e,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert res.returncode == 0, f"parent handoff failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}"
+    assert "HANDSHAKE_OK" in res.stdout
+
+    restarted = app_dir / "restarted.txt"
+    deadline = time.monotonic() + 25.0
+    while not restarted.is_file() and time.monotonic() < deadline:
+        time.sleep(0.15)
+
+    log_path = app_dir / "logs" / "update.log"
+    log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else "<no log>"
+    assert restarted.is_file(), f"Independent worker did not complete update & relaunch.\nLog:\n{log_text}"
+    assert restarted.read_text(encoding="utf-8").strip() == "1.0.4"
+    assert (app_dir / "VERSION").read_text(encoding="ascii").strip() == "1.0.4"
+    assert (app_dir / "payload.txt").read_text(encoding="utf-8") == "updated-ok"
+    assert (app_dir / "data" / "prefs.json").read_text(encoding="utf-8") == '{"keep":true}'
+    assert "Portable update to 1.0.4 verified." in log_text
+    assert not (update_dir / "failed").exists()
+
+    # Wait briefly for worker finally block to finish releasing worker.lock
+    for _ in range(30):
+        if not updater.active_update_worker(app_dir):
+            break
+        time.sleep(0.1)
+    assert updater.active_update_worker(app_dir) is False
+    mgr_after = updater.UpdateManager()
+    assert mgr_after.inspect_and_cleanup_startup(app_dir) is None
+    assert not update_dir.exists()

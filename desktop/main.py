@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import socket
-import stat
 import sys
 import threading
 import time
@@ -281,27 +280,14 @@ def main() -> None:
                 wv_dir.mkdir(parents=True, exist_ok=True)
                 storage_path = str(wv_dir)
                 private_mode = False
-                # Clean stale installer payloads left behind by previous auto-updates
-                updates_dir = data_dir / ".updates"
-                if os.path.lexists(updates_dir) and not os.path.lexists(updates_dir / "worker.lock"):
-                    try:
-                        u_info = updates_dir.lstat()
-                        u_reparse = bool(
-                            getattr(u_info, "st_file_attributes", 0)
-                            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-                        )
-                        if stat.S_ISDIR(u_info.st_mode) and not stat.S_ISLNK(u_info.st_mode) and not u_reparse:
-                            for leftover in updates_dir.glob("Utatan-*-setup-win-x64.exe"):
-                                l_info = leftover.lstat()
-                                if stat.S_ISREG(l_info.st_mode) and not stat.S_ISLNK(l_info.st_mode):
-                                    leftover.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                # Detect prior failed/interrupted updates and safely clean stale .updates payloads
+                update_manager.inspect_and_cleanup_startup(data_dir)
         elif mode == "portable":
             wv_dir = storage_root / "data" / "webview"
             wv_dir.mkdir(parents=True, exist_ok=True)
             storage_path = str(wv_dir)
             private_mode = False
+            update_manager.inspect_and_cleanup_startup(storage_root)
 
     icon_path: Optional[str] = None
     for cand in (

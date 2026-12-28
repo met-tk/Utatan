@@ -35,15 +35,17 @@ function Test-TreeHasReparsePoint {
     if (-not (Test-Path -LiteralPath $RootPath)) {
         return $false
     }
-    $rootAttrs = [System.IO.File]::GetAttributes($RootPath)
-    if (($rootAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-        return $true
-    }
-    if (($rootAttrs -band [System.IO.FileAttributes]::Directory) -ne 0) {
-        $children = Get-ChildItem -LiteralPath $RootPath -Recurse -Force -ErrorAction SilentlyContinue
-        foreach ($entry in $children) {
-            if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                return $true
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push([System.IO.Path]::GetFullPath($RootPath))
+    while ($stack.Count -gt 0) {
+        $current = $stack.Pop()
+        $attrs = [System.IO.File]::GetAttributes($current)
+        if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            return $true
+        }
+        if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) {
+            foreach ($child in [System.IO.Directory]::EnumerateFileSystemEntries($current)) {
+                $stack.Push($child)
             }
         }
     }
@@ -77,6 +79,9 @@ function Write-UpdateLog {
 
 function Show-RelaunchAlert {
     param([string]$Text)
+    if (($env:UTATAN_UPDATER_HEADLESS -eq "1") -or (-not [Environment]::UserInteractive)) {
+        return
+    }
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
         [System.Windows.Forms.MessageBox]::Show($Text, "Utatan 更新提示", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
@@ -99,20 +104,23 @@ $readyFile = [System.IO.Path]::GetFullPath($readyFileRaw)
 $runningFile = [System.IO.Path]::GetFullPath($runningFileRaw)
 $targetExe = Join-Path $appDir "Utatan.exe"
 
-if (-not (Test-NoReparseAncestors $appDir) -or -not (Test-NoReparseAncestors $storageDir) -or -not (Test-NoReparseAncestors $updateDir)) {
+if (-not (Test-NoReparseAncestors $appDir) -or -not (Test-NoReparseAncestors $storageDir) -or -not (Test-NoReparseAncestors $updateDir) -or -not (Test-NoReparseAncestors $readyFile) -or -not (Test-NoReparseAncestors $runningFile)) {
     exit 4
 }
 if (-not (Test-IsChildPath $readyFile $updateDir) -or -not (Test-IsChildPath $runningFile $updateDir)) {
     exit 3
 }
-if (-not (Test-Path -LiteralPath $targetExe) -or (Test-TreeHasReparsePoint $targetExe)) {
+if (-not (Test-Path -LiteralPath $targetExe -PathType Leaf) -or (Test-TreeHasReparsePoint $targetExe)) {
     exit 5
 }
 
 $installedMarkerPath = Join-Path $appDir "installed.json"
 if ($mode -eq "installed") {
-    $expectedInstallDir = [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "Programs\Utatan")).TrimEnd('\')
-    $expectedStorageDir = [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "Utatan")).TrimEnd('\')
+    $localAppData = [Environment]::GetFolderPath("LocalApplicationData")
+    if ([string]::IsNullOrWhiteSpace($localAppData)) { $localAppData = $env:LOCALAPPDATA }
+    if ([string]::IsNullOrWhiteSpace($localAppData)) { exit 5 }
+    $expectedInstallDir = [System.IO.Path]::GetFullPath((Join-Path $localAppData "Programs\Utatan")).TrimEnd('\')
+    $expectedStorageDir = [System.IO.Path]::GetFullPath((Join-Path $localAppData "Utatan")).TrimEnd('\')
     if (-not $appDir.Equals($expectedInstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
         exit 5
     }
@@ -123,7 +131,7 @@ if ($mode -eq "installed") {
     if (-not $updateDir.Equals($expectedUpdateDir, [System.StringComparison]::OrdinalIgnoreCase)) {
         exit 3
     }
-    if (-not (Test-Path -LiteralPath $installedMarkerPath) -or (Test-TreeHasReparsePoint $installedMarkerPath)) {
+    if (-not (Test-Path -LiteralPath $installedMarkerPath -PathType Leaf) -or (Test-TreeHasReparsePoint $installedMarkerPath)) {
         exit 5
     }
     $markerText = (Get-Content -LiteralPath $installedMarkerPath -Raw -Encoding UTF8).Trim()
@@ -132,7 +140,7 @@ if ($mode -eq "installed") {
     }
     if ([string]::IsNullOrWhiteSpace($installerRaw)) { exit 2 }
     $installer = [System.IO.Path]::GetFullPath($installerRaw)
-    if (-not (Test-IsChildPath $installer $updateDir) -or -not (Test-Path -LiteralPath $installer) -or (Test-TreeHasReparsePoint $installer)) {
+    if (-not (Test-IsChildPath $installer $updateDir) -or -not (Test-Path -LiteralPath $installer -PathType Leaf) -or (Test-TreeHasReparsePoint $installer)) {
         exit 3
     }
     $expectedSetupName = "Utatan-$expectedVersion-setup-win-x64.exe"
@@ -152,16 +160,29 @@ if ($mode -eq "installed") {
     }
     if ([string]::IsNullOrWhiteSpace($newDirRaw)) { exit 2 }
     $newDir = [System.IO.Path]::GetFullPath($newDirRaw).TrimEnd('\')
-    if (-not (Test-IsChildPath $newDir $updateDir) -or -not (Test-Path -LiteralPath $newDir) -or (Test-TreeHasReparsePoint $newDir)) {
+    $newExe = Join-Path $newDir "Utatan.exe"
+    # Fast pre-handshake check (O(1)) so launcher's 10s ready timeout cannot trip on large trees;
+    # full recursive reparse scan of $newDir runs immediately after handshake commit.
+    if (-not (Test-IsChildPath $newDir $updateDir) -or -not (Test-NoReparseAncestors $newDir) -or -not (Test-Path -LiteralPath $newExe -PathType Leaf) -or (Test-TreeHasReparsePoint $newExe)) {
         exit 3
     }
 }
 
+# Pin the parent process handle BEFORE publishing readiness so OS PID reuse cannot race the wait.
+$parentProc = $null
+try {
+    $parentProc = Get-Process -Id $waitPid -ErrorAction Stop
+    $null = $parentProc.Handle
+} catch {
+    exit 11
+}
+
 $logsDir = Join-Path $storageDir "logs"
 if (-not (Test-Path -LiteralPath $logsDir)) {
-    New-Item -ItemType Directory -Path $logsDir -Force | Out-Null
+    [void][System.IO.Directory]::CreateDirectory($logsDir)
 }
 if (-not (Test-NoReparseAncestors $logsDir)) {
+    if ($null -ne $parentProc) { $parentProc.Dispose() }
     exit 4
 }
 $logFile = Join-Path $logsDir "update.log"
@@ -170,9 +191,11 @@ $lockFile = Join-Path $updateDir "worker.lock"
 $lockStream = $null
 
 try {
-    $lockStream = [System.IO.File]::Open($lockFile, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    # Hold non-read/write-shared lock (Delete allowed) matching OnKyou's worker.lock semantics.
+    $lockStream = [System.IO.File]::Open($lockFile, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Delete)
 } catch {
     Write-UpdateLog $logFile "Another update worker is already holding worker.lock; exiting."
+    if ($null -ne $parentProc) { $parentProc.Dispose() }
     exit 10
 }
 
@@ -183,84 +206,98 @@ try {
     Write-UpdateLog $logFile "Helper started (pid=$PID, mode=$mode, targetVersion=$expectedVersion, waitPid=$waitPid)"
     Write-Utf8Atomic $readyFile ([string]$PID)
 
-    # Wait up to 20s for parent Utatan process to acknowledge and signal running
-    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    function Test-RunningCommitted {
+        if (-not [System.IO.File]::Exists($runningFile)) { return $false }
+        $runningPid = [System.IO.File]::ReadAllText($runningFile).Trim()
+        return ($runningPid -eq [string]$PID)
+    }
+
+    # Wait up to 30s for parent Utatan to atomically rename ready-<uuid> -> running (preserving our PID).
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
     while ([DateTime]::UtcNow -lt $deadline) {
-        if (Test-Path -LiteralPath $runningFile) {
-            $handshakeCompleted = $true
-            break
+        if ([System.IO.File]::Exists($runningFile)) {
+            try {
+                if (Test-RunningCommitted) {
+                    $handshakeCompleted = $true
+                    break
+                }
+            } catch {
+                # Transient AV or mid-rename lock: retry without falling through to HasExited check.
+                Start-Sleep -Milliseconds 50
+                continue
+            }
         }
-        if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) {
-            Write-UpdateLog $logFile "Parent process exited before writing running handshake; aborting safely."
+        if (-not [System.IO.File]::Exists($readyFile) -and -not [System.IO.File]::Exists($runningFile)) {
+            Start-Sleep -Milliseconds 30
+            if ([System.IO.File]::Exists($runningFile)) { continue }
+            Write-UpdateLog $logFile "Parent cancelled before committing running handshake; aborting safely."
+            exit 13
+        }
+        if ($parentProc.HasExited) {
+            # Re-check runningFile after parent exit (bounded retry) to eliminate rename-then-exit TOCTOU.
+            for ($retry = 0; $retry -lt 5; $retry++) {
+                try {
+                    if (Test-RunningCommitted) {
+                        $handshakeCompleted = $true
+                        break
+                    }
+                } catch {
+                    # Transient lock
+                }
+                Start-Sleep -Milliseconds 40
+            }
+            if ($handshakeCompleted) { break }
+            Write-UpdateLog $logFile "Parent process exited before committing running handshake; aborting safely."
             exit 11
         }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds 50
     }
     if (-not $handshakeCompleted) {
         Write-UpdateLog $logFile "Timed out waiting for parent running handshake."
         exit 12
     }
 
-    Remove-Item -LiteralPath $readyFile -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $runningFile -Force -ErrorAction SilentlyContinue
-    Write-UpdateLog $logFile "Handshake complete; waiting for parent Utatan (pid=$waitPid) to exit."
-
-    try {
-        $parentProc = [System.Diagnostics.Process]::GetProcessById($waitPid)
-        if ($parentProc -and -not $parentProc.HasExited) {
-            $null = $parentProc.WaitForExit(60000)
-        }
-    } catch {
-        # Parent already exited
-    }
-
-    # Double-check that no Utatan.exe process from $appDir still holds file locks
-    $stillRunning = $true
-    for ($i = 0; $i -lt 60; $i++) {
-        $stillRunning = $false
-        if (Get-Process -Id $waitPid -ErrorAction SilentlyContinue) {
-            $stillRunning = $true
-        } else {
-            try {
-                $procs = Get-CimInstance -ClassName Win32_Process -Filter "Name = 'Utatan.exe'" -ErrorAction SilentlyContinue
-                foreach ($p in $procs) {
-                    if ($p.ExecutablePath -and $p.ExecutablePath.Equals($targetExe, [System.StringComparison]::OrdinalIgnoreCase)) {
-                        $stillRunning = $true
-                        break
-                    }
-                }
-            } catch {
-                # Ignore CIM query failure if main PID already exited
-            }
-        }
-        if (-not $stillRunning) { break }
-        Start-Sleep -Milliseconds 250
-    }
-
-    if ($stillRunning -or (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) {
+    Write-UpdateLog $logFile "Handshake committed; waiting for parent Utatan (pid=$waitPid) to exit."
+    if (-not $parentProc.WaitForExit(60000)) {
         throw "旧版本 Utatan 进程未能在等待窗口内退出，无法覆盖更新。"
     }
-    Start-Sleep -Milliseconds 300
+
+    # Double-check no other Utatan.exe process from $appDir still holds file locks.
+    $stillRunning = $true
+    for ($i = 0; $i -lt 120; $i++) {
+        $locked = Get-Process -Name "Utatan" -ErrorAction SilentlyContinue | Where-Object {
+            try { $_.Path -and $_.Path.Equals($targetExe, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }
+        }
+        if (-not $locked) {
+            $stillRunning = $false
+            break
+        }
+        Start-Sleep -Milliseconds 150
+    }
+    if ($stillRunning) {
+        throw "旧版本 Utatan 进程仍占用程序文件，无法覆盖更新。"
+    }
+    Start-Sleep -Milliseconds 250
 
     if ($mode -eq "installed") {
         $innoLog = Join-Path $logsDir "inno-update.log"
         Write-UpdateLog $logFile "Launching silent Inno Setup installer: $installer"
-        $innoArgs = @(
-            '/SILENT',
-            '/SUPPRESSMSGBOXES',
-            '/NORESTART',
-            '/SP-',
-            '/CLOSEAPPLICATIONS',
-            ('/LOG="' + $innoLog + '"')
-        )
-        $proc = Start-Process -FilePath $installer -ArgumentList $innoArgs -PassThru -Wait
-        if ($null -eq $proc -or $proc.ExitCode -ne 0) {
-            $code = if ($null -eq $proc) { -1 } else { $proc.ExitCode }
-            throw "安装程序返回异常退出码（$code），请查看日志：$innoLog"
+        $innoArgs = '/SILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /LOG="' + $innoLog + '"'
+        $setup = Start-Process -FilePath $installer -WorkingDirectory $updateDir -ArgumentList $innoArgs -PassThru
+        if ($null -eq $setup) {
+            throw "无法启动安装程序：$installer"
+        }
+        $null = $setup.Handle
+        $setup.WaitForExit()
+        $exitCode = $setup.ExitCode
+        $setup.Dispose()
+        Write-UpdateLog $logFile ("Installer finished with exit code " + $exitCode)
+        if ($exitCode -ne 0) {
+            throw "安装程序返回异常退出码（$exitCode），请查看日志：$innoLog"
         }
 
         $verPath = Join-Path $appDir "VERSION"
-        $installedVer = if (Test-Path -LiteralPath $verPath) { (Get-Content -LiteralPath $verPath -Raw -Encoding ASCII).Trim() } else { "" }
+        $installedVer = if (Test-Path -LiteralPath $verPath -PathType Leaf) { (Get-Content -LiteralPath $verPath -Raw -Encoding ASCII).Trim() } else { "" }
         if ($installedVer -ne $expectedVersion) {
             throw "安装完成后版本号校验不符（当前：$installedVer，预期：$expectedVersion）。"
         }
@@ -272,9 +309,9 @@ try {
             throw "便携更新解包目录包含非法重解析点。"
         }
         $protected = @("data", ".updates", "installed.json")
-        $items = Get-ChildItem -LiteralPath $newDir -Force | Where-Object {
+        $items = @(Get-ChildItem -LiteralPath $newDir -Force | Where-Object {
             $protected -notcontains $_.Name.ToLowerInvariant()
-        }
+        })
         foreach ($item in $items) {
             $dest = Join-Path $appDir $item.Name
             if (Test-TreeHasReparsePoint $dest) {
@@ -282,24 +319,34 @@ try {
             }
         }
 
-        $rollbackDir = Join-Path $updateDir ("rollback-" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8))
-        New-Item -ItemType Directory -Path $rollbackDir -Force | Out-Null
-        $moved = New-Object System.Collections.ArrayList
+        $rollbackDir = Join-Path $updateDir "rollback"
+        if (Test-Path -LiteralPath $rollbackDir) {
+            $rollbackDir = Join-Path $updateDir ("rollback-" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8))
+        }
+        [void][System.IO.Directory]::CreateDirectory($rollbackDir)
+        $backedUp = New-Object System.Collections.ArrayList
+        $applied = New-Object System.Collections.ArrayList
 
         try {
+            # Pass 1 (OnKyou pattern): move existing files to rollback FIRST before moving any new files in.
             foreach ($item in $items) {
                 $dest = Join-Path $appDir $item.Name
-                $bak = $null
                 if (Test-Path -LiteralPath $dest) {
                     $bak = Join-Path $rollbackDir $item.Name
                     Move-Item -LiteralPath $dest -Destination $bak -Force
+                    $null = $backedUp.Add(@{ Dest = $dest; Backup = $bak })
                 }
-                $null = $moved.Add(@{ Dest = $dest; Backup = $bak })
+            }
+
+            # Pass 2: move staged new files into appDir.
+            foreach ($item in $items) {
+                $dest = Join-Path $appDir $item.Name
                 Move-Item -LiteralPath $item.FullName -Destination $dest -Force
+                $null = $applied.Add($dest)
             }
 
             $verPath = Join-Path $appDir "VERSION"
-            $installedVer = if (Test-Path -LiteralPath $verPath) { (Get-Content -LiteralPath $verPath -Raw -Encoding ASCII).Trim() } else { "" }
+            $installedVer = if (Test-Path -LiteralPath $verPath -PathType Leaf) { (Get-Content -LiteralPath $verPath -Raw -Encoding ASCII).Trim() } else { "" }
             if ($installedVer -ne $expectedVersion) {
                 throw "便携版替换后版本号校验不符（当前：$installedVer，预期：$expectedVersion）。"
             }
@@ -307,18 +354,26 @@ try {
         } catch {
             Write-UpdateLog $logFile ("Portable swap failed; rolling back: " + $_.Exception.Message)
             $rollbackOk = $true
-            for ($idx = $moved.Count - 1; $idx -ge 0; $idx--) {
-                $rec = $moved[$idx]
+            for ($idx = $applied.Count - 1; $idx -ge 0; $idx--) {
+                $dest = $applied[$idx]
                 try {
-                    if (Test-Path -LiteralPath $rec.Dest) {
-                        Remove-Item -LiteralPath $rec.Dest -Recurse -Force
+                    if (Test-Path -LiteralPath $dest) {
+                        Remove-Item -LiteralPath $dest -Recurse -Force
                     }
-                    if ($rec.Backup -and (Test-Path -LiteralPath $rec.Backup)) {
+                } catch {
+                    $rollbackOk = $false
+                    Write-UpdateLog $logFile ("Rollback cleanup failed for " + $dest + ": " + $_.Exception.Message)
+                }
+            }
+            for ($idx = $backedUp.Count - 1; $idx -ge 0; $idx--) {
+                $rec = $backedUp[$idx]
+                try {
+                    if (Test-Path -LiteralPath $rec.Backup) {
                         Move-Item -LiteralPath $rec.Backup -Destination $rec.Dest -Force
                     }
                 } catch {
                     $rollbackOk = $false
-                    Write-UpdateLog $logFile ("Rollback step failed for " + $rec.Dest + ": " + $_.Exception.Message)
+                    Write-UpdateLog $logFile ("Rollback restore failed for " + $rec.Dest + ": " + $_.Exception.Message)
                 }
             }
             if ($rollbackOk) {
@@ -351,13 +406,16 @@ try {
     Remove-Item -LiteralPath $readyFile -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $runningFile -Force -ErrorAction SilentlyContinue
     if ($null -ne $lockStream) {
-        try { $lockStream.Close() } catch {}
+        try { $lockStream.Dispose() } catch {}
         Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue
+    }
+    if ($null -ne $parentProc) {
+        try { $parentProc.Dispose() } catch {}
     }
 }
 
 if ($handshakeCompleted) {
-    if (Test-Path -LiteralPath $targetExe) {
+    if (Test-Path -LiteralPath $targetExe -PathType Leaf) {
         try {
             Write-UpdateLog $logFile ("Relaunching Utatan.exe (success=$updateSucceeded)")
             Start-Process -FilePath $targetExe -WorkingDirectory $appDir | Out-Null

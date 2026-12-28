@@ -121,3 +121,30 @@ def ensure_owned_user_data_dir() -> Path | None:
         return data_dir
     except OSError:
         return None
+
+
+def get_session_data_dir() -> Path | None:
+    """Return safe, private directory for session autosave (installed, portable, or dev)."""
+    if is_frozen():
+        app_root = get_app_root()
+        if os.path.lexists(app_root / "installed.json"):
+            return ensure_owned_user_data_dir()
+        data_dir = app_root / "data"
+        try:
+            if os.path.lexists(app_root) and _is_reparse_or_symlink(app_root):
+                return None
+            if os.path.lexists(data_dir) and _is_reparse_or_symlink(data_dir):
+                return None
+            data_dir.mkdir(parents=True, exist_ok=True)
+            if _is_reparse_or_symlink(data_dir):
+                return None
+            return data_dir
+        except OSError:
+            return None
+
+    dev_dir = get_app_root() / ".cache" / "session"
+    try:
+        dev_dir.mkdir(parents=True, exist_ok=True)
+        return dev_dir
+    except OSError:
+        return None

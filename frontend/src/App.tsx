@@ -5,10 +5,13 @@ import {
   bulkFillSlotsApi,
   cancelUpdateApi,
   checkUpdatesApi,
+  clearAutosaveApi,
   detectStructureApi,
   downloadUpdateApi,
   exportProjectApi,
   fetchDemoProject,
+  fetchFormatsApi,
+  getAutosaveApi,
   getBuiltinSingerStatusApi,
   getUpdateStatusApi,
   importProjectFile,
@@ -18,8 +21,9 @@ import {
   openUpdateReleaseApi,
   renderBuiltinSingerWavApi,
   renderUtauWavApi,
+  saveAutosaveApi,
   saveInPlaceApi,
-  saveKrollApi,
+  saveUtatanApi,
   triggerDownload,
 } from "./api";
 import { audioEngine } from "./audio/synth";
@@ -35,6 +39,7 @@ import {
   IconSpotlight,
   IconUndo,
   IconVelocity,
+  IconWinClose,
   IconZoomIn,
   IconZoomOut,
 } from "./components/Icons";
@@ -51,7 +56,9 @@ import {
   type AuditionMode,
   type BuiltinSingerStatus,
   type EditTool,
+  type EditorState,
   type EngineType,
+  type ExtendedFormatInfo,
   type KanaProject,
   type LoadedVoicebankInfo,
   type MoraUnit,
@@ -157,7 +164,22 @@ export const App: React.FC = () => {
   const [hoveredNoteMoraId, setHoveredNoteMoraId] = useState<string | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
   const [flash, setFlash] = useState<{ key: FlashKey; ok: boolean } | null>(null);
-  const [focusTickTrigger, setFocusTickTrigger] = useState<{ tick: number; seq: number } | null>(null);
+  const [toast, setToast] = useState<{ kind: "error" | "ok" | "info"; text: string; seq: number } | null>(null);
+  const [extendedFormats, setExtendedFormats] = useState<ExtendedFormatInfo[]>([]);
+  const [openExtensions, setOpenExtensions] = useState<string[]>([
+    ".mid", ".midi", ".vsqx", ".vsq", ".vpr", ".vprx", ".xvsq", ".ppsf",
+    ".ccs", ".svp", ".s5p", ".tssln", ".tsmsln", ".ustx", ".ust",
+    ".acep", ".acet", ".ace", ".ds", ".dspx", ".tlp", ".tlpx", ".vvproj",
+    ".dv", ".sk", ".nn", ".svip", ".svip3", ".json", ".ufdata",
+    ".musicxml", ".xml", ".mxl", ".utatan", ".kroll",
+  ]);
+  const [focusTickTrigger, setFocusTickTrigger] = useState<{
+    tick?: number;
+    pitch?: number;
+    scrollX?: number;
+    scrollY?: number;
+    seq: number;
+  } | null>(null);
 
   // Studio appearance, embedded AI voicebank & GitHub auto-update state
   const [settings, setSettings] = useState<StudioSettings>(() => loadPersistedSettings());
@@ -177,6 +199,20 @@ export const App: React.FC = () => {
   const alignSeqRef = useRef<number>(0);
   const playSeqRef = useRef<number>(0);
   const dragPreviewTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const viewportRef = useRef<{ scrollX: number; scrollY: number }>({ scrollX: 0, scrollY: 0 });
+  const autosaveReadyRef = useRef<boolean>(false);
+
+  const showToast = useCallback((text: string, kind: "error" | "ok" | "info" = "info") => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast((prev) => ({ kind, text, seq: (prev?.seq ?? 0) + 1 }));
+    toastTimerRef.current = window.setTimeout(
+      () => setToast(null),
+      kind === "error" ? 6500 : 3800
+    );
+  }, []);
 
   const triggerFlash = useCallback((key: FlashKey, ok = true) => {
     setFlash({ key, ok });
@@ -269,42 +305,153 @@ export const App: React.FC = () => {
     []
   );
 
+  const focusTrackNotes = useCallback((trk: TrackItem | undefined, savedState?: EditorState | null) => {
+    if (savedState && typeof savedState.scroll_x === "number" && typeof savedState.scroll_y === "number") {
+      setFocusTickTrigger((prev) => ({
+        scrollX: savedState.scroll_x,
+        scrollY: savedState.scroll_y,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+      return;
+    }
+    if (!trk || trk.notes.length === 0) {
+      setFocusTickTrigger((prev) => ({ tick: 0, pitch: 68, seq: (prev?.seq ?? 0) + 1 }));
+      return;
+    }
+    const firstTick = Math.min(...trk.notes.map((n) => n.start_pos));
+    const avgPitch = trk.notes.reduce((sum, n) => sum + n.key_number, 0) / trk.notes.length;
+    setFocusTickTrigger((prev) => ({
+      tick: firstTick,
+      pitch: avgPitch,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+  }, []);
+
   const applyLoadedProject = useCallback(
-    async (proj: KanaProject, showImportFlash = false) => {
+    async (proj: KanaProject, showImportFlash = false, restoreEditorState = false) => {
       audioEngine.stop();
       setIsPlaying(false);
-      setProject(proj);
+      const safeIdx =
+        proj.tracks.length > 0
+          ? Math.max(0, Math.min(proj.active_track_index ?? 0, proj.tracks.length - 1))
+          : 0;
+      const normalizedProj: KanaProject = { ...proj, active_track_index: safeIdx };
+      setProject(normalizedProj);
       setUndoStack([]);
       setRedoStack([]);
       setSelectedNoteIds(new Set());
-      setPlayheadTick(0);
       setCustomRange(null);
       setRangeEnabled(false);
+
+      const savedState = restoreEditorState ? proj.editor_state ?? null : null;
+      if (savedState) {
+        if (typeof savedState.zoom_x === "number") setZoomX(Math.max(0.1, Math.min(12.0, savedState.zoom_x)));
+        if (typeof savedState.row_height === "number") setRowHeight(Math.max(14, Math.min(48, savedState.row_height)));
+        setPlayheadTick(Math.max(0, savedState.playhead_tick ?? 0));
+      } else {
+        setPlayheadTick(0);
+      }
+
       if (showImportFlash) triggerFlash("import", true);
 
-      const trk = proj.tracks[0];
+      const trk = normalizedProj.tracks[safeIdx];
       if (trk) {
-        setActiveSlotId(trk.slots[0]?.id ?? null);
-        await runSlotAlignment(trk, proj.rules, 0);
+        const preferredSlot =
+          savedState?.active_slot_id && trk.slots.some((s) => s.id === savedState.active_slot_id)
+            ? savedState.active_slot_id
+            : (trk.slots[0]?.id ?? null);
+        setActiveSlotId(preferredSlot);
+        focusTrackNotes(trk, savedState);
+        await runSlotAlignment(trk, normalizedProj.rules, safeIdx);
       } else {
         setActiveSlotId(null);
+        focusTrackNotes(undefined, null);
       }
+      autosaveReadyRef.current = true;
     },
-    [runSlotAlignment, triggerFlash]
+    [focusTrackNotes, runSlotAlignment, triggerFlash]
   );
 
-  const loadDemo = useCallback(async () => {
+  const loadDemo = useCallback(async (clearSaved = false) => {
     try {
+      if (clearSaved) {
+        void clearAutosaveApi().catch(() => {});
+      }
       const proj = await fetchDemoProject();
-      await applyLoadedProject(proj, false);
+      await applyLoadedProject(proj, false, false);
     } catch {
       // Backend still starting
     }
   }, [applyLoadedProject]);
 
+  const handleSelectTrack = useCallback(
+    (idx: number) => {
+      if (!project || idx < 0 || idx >= project.tracks.length || idx === project.active_track_index) {
+        return;
+      }
+      audioEngine.stop();
+      setIsPlaying(false);
+      const trk = project.tracks[idx];
+      const nextProj: KanaProject = { ...project, active_track_index: idx };
+      setProject(nextProj);
+      setUndoStack([]);
+      setRedoStack([]);
+      setSelectedNoteIds(new Set());
+      setCustomRange(null);
+      setRangeEnabled(false);
+      setActiveSlotId(trk.slots[0]?.id ?? null);
+      focusTrackNotes(trk, null);
+      void runSlotAlignment(trk, nextProj.rules, idx);
+    },
+    [project, focusTrackNotes, runSlotAlignment]
+  );
+
+  const buildProjectSnapshot = useCallback(
+    (base: KanaProject): KanaProject => ({
+      ...base,
+      schema_version: "2.1",
+      editor_state: {
+        active_slot_id: activeSlotId,
+        scroll_x: Math.round(viewportRef.current.scrollX),
+        scroll_y: Math.round(viewportRef.current.scrollY),
+        zoom_x: zoomX,
+        row_height: rowHeight,
+        playhead_tick: Math.round(playheadTick),
+        audition_mode: settings.auditionMode,
+        ai_singer_id: settings.aiSingerId,
+      },
+    }),
+    [activeSlotId, zoomX, rowHeight, playheadTick, settings.auditionMode, settings.aiSingerId]
+  );
+
   useEffect(() => {
-    void loadDemo();
     let cancelled = false;
+    void (async () => {
+      try {
+        const saved = await getAutosaveApi();
+        if (!cancelled && saved.has_autosave && saved.project) {
+          await applyLoadedProject(saved.project, false, true);
+          showToast(`已恢复上次编辑会话：${saved.project.name}`, "info");
+          return;
+        }
+      } catch {
+        // Fallback to demo project
+      }
+      if (!cancelled) {
+        await loadDemo(false);
+      }
+    })();
+
+    void fetchFormatsApi()
+      .then((res) => {
+        if (cancelled) return;
+        if (Array.isArray(res.extended_formats)) setExtendedFormats(res.extended_formats);
+        if (Array.isArray(res.open_extensions) && res.open_extensions.length > 0) {
+          setOpenExtensions(res.open_extensions);
+        }
+      })
+      .catch(() => {});
+
     void getBuiltinSingerStatusApi()
       .then((st) => {
         if (cancelled) return;
@@ -334,7 +481,17 @@ export const App: React.FC = () => {
       cancelled = true;
       audioEngine.stop();
     };
-  }, [loadDemo]);
+  }, [applyLoadedProject, loadDemo, showToast]);
+
+  // Automatic debounced session autosave (.utatan snapshot) for seamless resume across restarts
+  useEffect(() => {
+    if (!project || !autosaveReadyRef.current) return;
+    const timer = window.setTimeout(() => {
+      const snap = buildProjectSnapshot(project);
+      void saveAutosaveApi(snap).catch(() => {});
+    }, 1600);
+    return () => window.clearTimeout(timer);
+  }, [project, activeSlotId, zoomX, rowHeight, buildProjectSnapshot]);
 
   // Dual-channel GitHub auto-update status, 6-hour scheduled check, and download progress polling
   const handleCheckUpdates = useCallback(
@@ -375,7 +532,7 @@ export const App: React.FC = () => {
   }, [settings.autoCheckUpdates, handleCheckUpdates]);
 
   useEffect(() => {
-    if (!isUpdateBusy(updateState?.phase)) return;
+    if (!isUpdateBusy(updateState?.phase) || updateState?.phase === "installing") return;
     const poll = window.setInterval(() => {
       void getUpdateStatusApi()
         .then((st) => setUpdateState(st))
@@ -1158,26 +1315,34 @@ export const App: React.FC = () => {
       if (path) {
         try {
           const proj = await openProjectByPath(path);
-          await applyLoadedProject(proj, true);
-        } catch {
+          const isUtatan = path.toLowerCase().endsWith(".utatan") || path.toLowerCase().endsWith(".kroll");
+          await applyLoadedProject(proj, true, isUtatan);
+          const trackInfo = proj.tracks.length > 1 ? `（共 ${proj.tracks.length} 条音轨）` : "";
+          showToast(`已导入工程：${proj.name}${trackInfo}`, "ok");
+        } catch (err) {
           triggerFlash("import", false);
+          showToast(`导入失败：${err instanceof Error ? err.message : "无法解析该工程文件"}`, "error");
         }
       }
       return;
     }
     fileInputRef.current?.click();
-  }, [applyLoadedProject, triggerFlash]);
+  }, [applyLoadedProject, showToast, triggerFlash]);
 
   const handleFileSelected = useCallback(
     async (file: File) => {
       try {
         const proj = await importProjectFile(file);
-        await applyLoadedProject(proj, true);
-      } catch {
+        const isUtatan = file.name.toLowerCase().endsWith(".utatan") || file.name.toLowerCase().endsWith(".kroll");
+        await applyLoadedProject(proj, true, isUtatan);
+        const trackInfo = proj.tracks.length > 1 ? `（共 ${proj.tracks.length} 条音轨）` : "";
+        showToast(`已导入工程：${proj.name}${trackInfo}`, "ok");
+      } catch (err) {
         triggerFlash("import", false);
+        showToast(`导入失败：${err instanceof Error ? err.message : "无法解析该工程文件"}`, "error");
       }
     },
-    [applyLoadedProject, triggerFlash]
+    [applyLoadedProject, showToast, triggerFlash]
   );
 
   const handleExportEngine = useCallback(
@@ -1194,33 +1359,93 @@ export const App: React.FC = () => {
         const res = await exportProjectApi(project, engine, outputPath);
         if (res.blob) triggerDownload(res.blob, res.filename);
         triggerFlash("export", true);
-      } catch {
+        showToast(`已导出 ${meta.badge} 工程（${meta.ext}）`, "ok");
+      } catch (err) {
         triggerFlash("export", false);
+        showToast(`导出失败：${err instanceof Error ? err.message : "无法生成目标格式"}`, "error");
       }
     },
-    [project, triggerFlash]
+    [project, showToast, triggerFlash]
+  );
+
+  const handleExportPlugin = useCallback(
+    async (fmt: ExtendedFormatInfo) => {
+      if (!project) return;
+      try {
+        let outputPath: string | undefined;
+        if (isDesktopShell() && window.pywebview?.api?.pick_save_file) {
+          const chosen = await window.pywebview.api.pick_save_file(`${project.name}${fmt.ext}`, fmt.ext);
+          if (!chosen) return;
+          outputPath = chosen;
+        }
+        const res = await exportProjectApi(project, project.rules.target_engine, outputPath, fmt.plugin);
+        if (res.blob) triggerDownload(res.blob, res.filename);
+        triggerFlash("export", true);
+        showToast(`已导出 ${fmt.label}（${fmt.ext}）`, "ok");
+      } catch (err) {
+        triggerFlash("export", false);
+        showToast(`导出 ${fmt.label} 失败：${err instanceof Error ? err.message : "格式转换错误"}`, "error");
+      }
+    },
+    [project, showToast, triggerFlash]
   );
 
   const handleSaveInPlace = useCallback(async () => {
     if (!project || !project.can_in_place_patch) return;
     try {
-      await saveInPlaceApi(project, project.active_track_index, true);
+      const res = await saveInPlaceApi(project, project.active_track_index, true, true);
       triggerFlash("patch", true);
-    } catch {
+      const countText = res.patched_tracks && res.patched_tracks > 1 ? `（已同步 ${res.patched_tracks} 轨）` : "";
+      showToast(`已原位无损回写原工程${countText}`, "ok");
+    } catch (err) {
       triggerFlash("patch", false);
+      showToast(`原位回写失败：${err instanceof Error ? err.message : "写入受阻"}`, "error");
     }
-  }, [project, triggerFlash]);
+  }, [project, showToast, triggerFlash]);
 
   const handleSaveKroll = useCallback(async () => {
     if (!project) return;
     try {
-      const blob = await saveKrollApi(project);
-      triggerDownload(blob, `${project.name || "Untitled"}.utatan`);
+      const snap = buildProjectSnapshot(project);
+      let outputPath: string | undefined;
+      const existingUtatan =
+        project.source_path &&
+        (project.source_path.toLowerCase().endsWith(".utatan") ||
+          project.source_path.toLowerCase().endsWith(".kroll"));
+
+      if (isDesktopShell() && window.pywebview?.api?.pick_save_file) {
+        if (existingUtatan && project.source_path) {
+          outputPath = project.source_path;
+        } else {
+          const chosen = await window.pywebview.api.pick_save_file(
+            `${project.name || "Untitled"}.utatan`,
+            ".utatan"
+          );
+          if (!chosen) return;
+          outputPath = chosen;
+        }
+      }
+      const res = await saveUtatanApi(snap, outputPath);
+      if (res.blob) {
+        triggerDownload(res.blob, res.filename);
+      } else if (res.savedPath) {
+        setProject((prev) =>
+          prev
+            ? {
+                ...prev,
+                source_path: res.savedPath ?? prev.source_path,
+                source_format: "utatan",
+              }
+            : prev
+        );
+      }
       triggerFlash("kroll", true);
-    } catch {
+      showToast("已保存 Utatan 原生工程（.utatan）", "ok");
+    } catch (err) {
       triggerFlash("kroll", false);
+      showToast(`保存工程失败：${err instanceof Error ? err.message : "写入失败"}`, "error");
     }
-  }, [project, triggerFlash]);
+  }, [buildProjectSnapshot, project, showToast, triggerFlash]);
 
   const handleCopyClipboard = useCallback(async () => {
     if (!project || !activeTrack) return;
@@ -1228,10 +1453,11 @@ export const App: React.FC = () => {
       const text = await buildClipboardApi(activeTrack.notes, project.rules.target_engine);
       await navigator.clipboard.writeText(text);
       triggerFlash("copy", true);
-    } catch {
+    } catch (err) {
       triggerFlash("copy", false);
+      showToast(`复制歌词失败：${err instanceof Error ? err.message : "剪贴板不可用"}`, "error");
     }
-  }, [project, activeTrack, triggerFlash]);
+  }, [project, activeTrack, showToast, triggerFlash]);
 
   // DAW-grade keyboard shortcuts (Transpose, Nudge, Copy/Paste/Duplicate, Select All, Tools, Playback)
   useEffect(() => {
@@ -1443,7 +1669,7 @@ export const App: React.FC = () => {
       <input
         ref={fileInputRef}
         type="file"
-        accept=".mid,.midi,.vsqx,.vpr,.vprx,.ccs,.svp,.s5p,.tssln,.ustx,.ust,.acep,.ds,.musicxml,.xml,.utatan,.kroll"
+        accept={openExtensions.join(",")}
         style={{ display: "none" }}
         onChange={(e) => {
           const f = e.target.files?.[0];
@@ -1454,6 +1680,9 @@ export const App: React.FC = () => {
 
       <MicroHeader
         projectName={project?.name ?? "Utatan"}
+        tracks={project?.tracks ?? []}
+        activeTrackIndex={project?.active_track_index ?? 0}
+        extendedFormats={extendedFormats}
         rules={
           project?.rules ?? {
             target_engine: "v4",
@@ -1487,8 +1716,10 @@ export const App: React.FC = () => {
         onSaveKroll={() => void handleSaveKroll()}
         onSaveInPlace={() => void handleSaveInPlace()}
         onExportEngine={(eng) => void handleExportEngine(eng)}
+        onExportPlugin={(fmt) => void handleExportPlugin(fmt)}
+        onSelectTrack={handleSelectTrack}
         onCopyClipboard={() => void handleCopyClipboard()}
-        onResetDemo={() => void loadDemo()}
+        onResetDemo={() => void loadDemo(true)}
         onTogglePlay={handleTogglePlay}
         onToggleRange={handleToggleRange}
         onToggleLoop={() => setLoopEnabled((v) => !v)}
@@ -1615,13 +1846,8 @@ export const App: React.FC = () => {
                   <button
                     key={trk.id}
                     className={`track-node ${project.active_track_index === idx ? "active" : ""}`}
-                    data-tip={`切换至音轨 ${idx + 1}（${trk.name}）`}
-                    onClick={() => {
-                      setProject({ ...project, active_track_index: idx });
-                      setSelectedNoteIds(new Set());
-                      setActiveSlotId(trk.slots[0]?.id ?? null);
-                      void runSlotAlignment(trk, project.rules, idx);
-                    }}
+                    data-tip={`切换至音轨 ${idx + 1}（${trk.name} · ${trk.notes.length} 音符）`}
+                    onClick={() => handleSelectTrack(idx)}
                   >
                     {idx + 1}
                   </button>
@@ -1677,6 +1903,9 @@ export const App: React.FC = () => {
             zoomX={zoomX}
             rowHeight={rowHeight}
             focusTickTrigger={focusTickTrigger}
+            onViewportChange={(vp) => {
+              viewportRef.current = vp;
+            }}
             onSelectSlot={(id) => handleSelectSlot(id, false)}
             onPlaySlotLoop={handlePlaySlotLoop}
             onSelectNotes={setSelectedNoteIds}
@@ -1824,7 +2053,11 @@ export const App: React.FC = () => {
           onStart={() =>
             void downloadUpdateApi(settings.useUpdateMirrors)
               .then((st) => setUpdateState(st))
-              .catch(() => {})
+              .catch((err) => {
+                const msg = err instanceof Error ? err.message : "启动更新下载失败";
+                setUpdateState((prev) => (prev ? { ...prev, phase: "error", error: msg } : prev));
+                showToast(msg, "error");
+              })
           }
           onCancel={() =>
             void cancelUpdateApi()
@@ -1838,6 +2071,20 @@ export const App: React.FC = () => {
           }}
           onClose={() => setUpdateDialogOpen(false)}
         />
+      )}
+
+      {toast && (
+        <div className={`studio-toast ${toast.kind}`} role="status" aria-live="polite">
+          <span className="studio-toast-dot" />
+          <span className="studio-toast-text">{toast.text}</span>
+          <button
+            className="studio-toast-close"
+            aria-label="Close Toast"
+            onClick={() => setToast(null)}
+          >
+            <IconWinClose size={11} />
+          </button>
+        </div>
       )}
 
       <StudioTooltip enabled={settings.showTooltips} />

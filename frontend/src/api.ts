@@ -1,6 +1,7 @@
 import type {
   BuiltinSingerStatus,
   EngineType,
+  ExtendedFormatInfo,
   KanaProject,
   LoadedVoicebankInfo,
   NoteItem,
@@ -64,12 +65,45 @@ export function isDesktopShell(): boolean {
   return Boolean(window.pywebview?.api?.pick_open_file);
 }
 
+async function extractErrorMessage(res: Response): Promise<string> {
+  const text = await res.text().catch(() => "");
+  if (text) {
+    try {
+      const parsed = JSON.parse(text) as { detail?: unknown; message?: unknown };
+      if (typeof parsed.detail === "string" && parsed.detail.trim()) return parsed.detail.trim();
+      if (typeof parsed.message === "string" && parsed.message.trim()) return parsed.message.trim();
+    } catch {
+      // Plain text error body
+    }
+    return text.slice(0, 220);
+  }
+  return `请求失败（HTTP ${res.status}）`;
+}
+
 async function handleJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(text || `HTTP ${res.status}`);
+    throw new Error(await extractErrorMessage(res));
   }
   return (await res.json()) as T;
+}
+
+export async function fetchFormatsApi(): Promise<{
+  formats: Array<{
+    engine: string;
+    plugin: string;
+    ext: string;
+    tag: string;
+    available: boolean;
+    in_place_patch: boolean;
+  }>;
+  extended_formats: ExtendedFormatInfo[];
+  open_extensions: string[];
+}> {
+  const res = await fetch("/api/formats", {
+    method: "GET",
+    headers: await authHeaders(),
+  });
+  return handleJson(res);
 }
 
 export async function fetchDemoProject(): Promise<KanaProject> {
@@ -159,7 +193,8 @@ export async function buildClipboardApi(
 export async function exportProjectApi(
   project: KanaProject,
   targetEngine: EngineType,
-  outputPath?: string
+  outputPath?: string,
+  targetPlugin?: string
 ): Promise<{ blob?: Blob; filename: string; savedPath?: string }> {
   const res = await fetch("/api/project/export", {
     method: "POST",
@@ -167,18 +202,19 @@ export async function exportProjectApi(
     body: JSON.stringify({
       project,
       target_engine: targetEngine,
+      target_plugin: targetPlugin ?? null,
       output_path: outputPath ?? null,
     }),
   });
   if (!res.ok) {
-    throw new Error(await res.text());
+    throw new Error(await extractErrorMessage(res));
   }
   if (outputPath) {
     const json = (await res.json()) as { saved: boolean; path: string };
     return { filename: outputPath, savedPath: json.path };
   }
   const encoded = res.headers.get("X-Utatan-Filename");
-  const filename = encoded ? decodeURIComponent(encoded) : `${project.name}.${targetEngine}`;
+  const filename = encoded ? decodeURIComponent(encoded) : `${project.name}.${targetPlugin || targetEngine}`;
   const blob = await res.blob();
   return { blob, filename };
 }
@@ -186,8 +222,9 @@ export async function exportProjectApi(
 export async function saveInPlaceApi(
   project: KanaProject,
   trackIndex: number,
-  syncGeometry = true
-): Promise<{ patched: boolean; path: string; backup_path: string | null }> {
+  syncGeometry = true,
+  patchAllTracks = true
+): Promise<{ patched: boolean; path: string; backup_path: string | null; patched_tracks?: number }> {
   const res = await fetch("/api/project/save-in-place", {
     method: "POST",
     headers: await authHeaders({ "Content-Type": "application/json" }),
@@ -196,9 +233,35 @@ export async function saveInPlaceApi(
       track_index: trackIndex,
       sync_geometry: syncGeometry,
       create_backup: true,
+      patch_all_tracks: patchAllTracks,
     }),
   });
   return handleJson(res);
+}
+
+export async function saveUtatanApi(
+  project: KanaProject,
+  outputPath?: string
+): Promise<{ blob?: Blob; filename: string; savedPath?: string }> {
+  const res = await fetch("/api/project/save-utatan", {
+    method: "POST",
+    headers: await authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      project,
+      output_path: outputPath ?? null,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(await extractErrorMessage(res));
+  }
+  if (outputPath) {
+    const json = (await res.json()) as { saved: boolean; path: string };
+    return { filename: outputPath, savedPath: json.path };
+  }
+  const encoded = res.headers.get("X-Utatan-Filename");
+  const filename = encoded ? decodeURIComponent(encoded) : `${project.name || "Untitled"}.utatan`;
+  const blob = await res.blob();
+  return { blob, filename };
 }
 
 export async function saveKrollApi(project: KanaProject): Promise<Blob> {
@@ -208,9 +271,38 @@ export async function saveKrollApi(project: KanaProject): Promise<Blob> {
     body: JSON.stringify(project),
   });
   if (!res.ok) {
-    throw new Error(await res.text());
+    throw new Error(await extractErrorMessage(res));
   }
   return res.blob();
+}
+
+export async function getAutosaveApi(): Promise<{
+  has_autosave: boolean;
+  project: KanaProject | null;
+  updated_at?: number;
+}> {
+  const res = await fetch("/api/session/autosave", {
+    method: "GET",
+    headers: await authHeaders(),
+  });
+  return handleJson(res);
+}
+
+export async function saveAutosaveApi(project: KanaProject): Promise<{ saved: boolean; bytes?: number }> {
+  const res = await fetch("/api/session/autosave", {
+    method: "POST",
+    headers: await authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(project),
+  });
+  return handleJson(res);
+}
+
+export async function clearAutosaveApi(): Promise<{ cleared: boolean }> {
+  const res = await fetch("/api/session/autosave", {
+    method: "DELETE",
+    headers: await authHeaders(),
+  });
+  return handleJson(res);
 }
 
 export function triggerDownload(blob: Blob, filename: string): void {

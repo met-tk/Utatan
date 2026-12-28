@@ -1,14 +1,21 @@
-"""Multi-format project I/O hub combining LibreSVIP (40+ plugins), mido (Cubase MIDI), and Japanese post-processors."""
+"""Multi-format project I/O hub combining LibreSVIP (36+ vocal synth plugins), native VSQX/MIDI parsers, and Japanese post-processors."""
 
 from __future__ import annotations
 
+import io
 import json
+import logging
+import re
 import tempfile
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any, Optional
 
 import mido
+import wanakana
+from lxml import etree
+from libresvip.extension.base import ReadOnlyConverterMixin
 from libresvip.extension.manager import plugin_manager
 from libresvip.model.base import (
     Note as SvipNote,
@@ -35,15 +42,21 @@ from app.core.models import (
 from app.core.security import (
     MAX_UPLOAD_BYTES,
     assert_safe_xml_bytes,
+    parse_safe_xml,
     sanitize_filename_stem,
     validate_zip_bytes_safe,
 )
 from app.japanese.aligner import auto_detect_structure
 from app.japanese.phonemes import resolve_vocaloid_phoneme, slur_symbol_for_engine
 
+logger = logging.getLogger("utatan.format_hub")
+
 STANDARD_TPB = 480
 
-# Map Utatan EngineType -> (libresvip plugin id, file extension, display tag)
+# Non-musical subtitle/graphic plugins excluded from virtual instrument project catalog
+_EXCLUDED_NON_PROJECT_PLUGINS = {"ass", "lrc", "srt", "svg"}
+
+# Primary Utatan EngineType -> (libresvip plugin id, file extension, display tag)
 ENGINE_FORMAT_MAP: dict[EngineType, dict[str, str]] = {
     EngineType.V4: {"plugin": "vsqx", "ext": ".vsqx", "tag": "V4"},
     EngineType.V6: {"plugin": "vpr", "ext": ".vpr", "tag": "V6"},
@@ -58,31 +71,116 @@ ENGINE_FORMAT_MAP: dict[EngineType, dict[str, str]] = {
     EngineType.MUSICXML: {"plugin": "musicxml", "ext": ".musicxml", "tag": "XML"},
 }
 
-EXT_TO_PLUGIN: dict[str, str] = {
+# Friendly tags for extended virtual singer / instrument project plugins
+_EXTRA_PLUGIN_TAGS: dict[str, tuple[str, str]] = {
+    "vsq": ("VSQ2", "VOCALOID 2"),
+    "vprx": ("V7", "VOCALOID 7"),
+    "xvsq": ("Cad", "Cadencii"),
+    "ppsf": ("Piapro", "Piapro Studio"),
+    "s5p": ("SV1", "Synthesizer V Editor"),
+    "tsmsln": ("VSnM", "VoiSona Mobile"),
+    "ace": ("ACEm", "ACE Virtual Singer"),
+    "dspx": ("DSPX", "DiffScope"),
+    "tlp": ("TLP", "TuneLab Legacy"),
+    "tlpx": ("TLPX", "TuneLab"),
+    "vvproj": ("VV", "VOICEVOX"),
+    "dv": ("DV", "DeepVocal"),
+    "nn": ("NN", "NIAONiao"),
+    "svip": ("SVIP", "X Studio"),
+    "svip3": ("XS3", "NetEase XStudio"),
+    "json": ("OSVIP", "OpenSVIP JSON"),
+    "ufdata": ("UF3", "UtaFormatix3"),
+    "vog": ("Vog", "Vogen"),
+    "vspx": ("VSPX", "VocalSharp"),
+    "vshp": ("VSHP", "VocalShifter"),
+    "vfp": ("VFP", "VOX Factory"),
+    "aisp": ("AISP", "AISingers"),
+    "mtp": ("MTP", "Muta"),
+    "vxf": ("VXF", "VX-beta"),
+    "y77": ("Y77", "Yuan77"),
+}
+
+_STATIC_EXT_TO_PLUGIN: dict[str, str] = {
     ".vsqx": "vsqx",
     ".vpr": "vpr",
     ".vprx": "vprx",
     ".vsq": "vsq",
+    ".xvsq": "xvsq",
     ".ccs": "ccs",
     ".svp": "svp",
     ".s5p": "s5p",
     ".tssln": "tssln",
+    ".tsmsln": "tsmsln",
     ".ustx": "ustx",
     ".ust": "ust",
     ".acep": "acep",
+    ".acet": "acep",
+    ".ace": "ace",
     ".ds": "ds",
     ".dspx": "dspx",
     ".tlp": "tlp",
+    ".tlpx": "tlpx",
     ".ufdata": "ufdata",
     ".musicxml": "musicxml",
     ".xml": "musicxml",
+    ".mxl": "musicxml",
     ".mid": "mid",
     ".midi": "mid",
     ".ppsf": "ppsf",
     ".svip": "svip",
+    ".svip3": "svip3",
+    ".dv": "dv",
+    ".sk": "dv",
+    ".nn": "nn",
+    ".vvproj": "vvproj",
+    ".vog": "vog",
+    ".vspx": "vspx",
+    ".vshp": "vshp",
+    ".vfp": "vfp",
+    ".aisp": "aisp",
+    ".mtp": "mtp",
+    ".vxf": "vxf",
+    ".y77": "y77",
+    ".json": "json",
 }
 
+
+def _build_ext_to_plugin_map() -> dict[str, str]:
+    mapping = dict(_STATIC_EXT_TO_PLUGIN)
+    svs_plugins = plugin_manager.plugins.get("svs", {})
+    for plugin_id, plugin in svs_plugins.items():
+        if plugin_id in _EXCLUDED_NON_PROJECT_PLUGINS:
+            continue
+        suffixes = getattr(getattr(plugin, "info", None), "suffixes", ()) or ()
+        for raw_sfx in suffixes:
+            ext = raw_sfx.lower() if raw_sfx.startswith(".") else f".{raw_sfx.lower()}"
+            mapping.setdefault(ext, plugin_id)
+    return mapping
+
+
+EXT_TO_PLUGIN: dict[str, str] = _build_ext_to_plugin_map()
 IN_PLACE_PATCHABLE_EXTS = {".vsqx", ".vpr", ".ccs", ".svp"}
+_XML_EXTS = {".vsqx", ".ccs", ".musicxml", ".xml", ".tssln", ".tsmsln", ".xvsq", ".vspx"}
+_ALWAYS_ZIP_EXTS = {".vpr", ".vprx", ".mxl"}
+
+
+class _UnsupportedVsqxRootError(ValueError):
+    """Internal signal that a .vsqx document has a non-vsq3/vsq4 root and may fall back to LibreSVIP."""
+
+
+def get_allowed_open_exts() -> set[str]:
+    return set(EXT_TO_PLUGIN.keys()) | {".utatan", ".kroll"}
+
+
+def get_allowed_export_exts() -> set[str]:
+    exts = {meta["ext"] for meta in ENGINE_FORMAT_MAP.values()} | {".utatan", ".kroll"}
+    for plugin_id, plugin in plugin_manager.plugins.get("svs", {}).items():
+        if plugin_id in _EXCLUDED_NON_PROJECT_PLUGINS or issubclass(plugin, ReadOnlyConverterMixin):
+            continue
+        out_sfx = getattr(getattr(plugin, "info", None), "suffix", "")
+        if out_sfx:
+            exts.add(out_sfx.lower() if out_sfx.startswith(".") else f".{out_sfx.lower()}")
+    return exts
 
 
 def list_supported_formats() -> list[dict[str, Any]]:
@@ -95,8 +193,39 @@ def list_supported_formats() -> list[dict[str, Any]]:
                 "plugin": meta["plugin"],
                 "ext": meta["ext"],
                 "tag": meta["tag"],
-                "available": plugin is not None,
+                "available": (plugin is not None) or (meta["plugin"] in ("vsqx", "mid")),
                 "in_place_patch": meta["ext"] in IN_PLACE_PATCHABLE_EXTS,
+            }
+        )
+    return result
+
+
+def list_extended_formats() -> list[dict[str, Any]]:
+    """Return all additional exportable LibreSVIP virtual synth / instrument project formats beyond the primary 11."""
+    primary_plugins = {meta["plugin"] for meta in ENGINE_FORMAT_MAP.values()}
+    svs_plugins = plugin_manager.plugins.get("svs", {})
+    result: list[dict[str, Any]] = []
+    for plugin_id in sorted(svs_plugins.keys()):
+        if plugin_id in primary_plugins or plugin_id in _EXCLUDED_NON_PROJECT_PLUGINS:
+            continue
+        plugin = svs_plugins[plugin_id]
+        if issubclass(plugin, ReadOnlyConverterMixin):
+            continue
+        info = getattr(plugin, "info", None)
+        out_sfx = getattr(info, "suffix", "") or plugin_id
+        ext = out_sfx.lower() if out_sfx.startswith(".") else f".{out_sfx.lower()}"
+        tag, label = _EXTRA_PLUGIN_TAGS.get(
+            plugin_id,
+            (plugin_id.upper()[:5], getattr(info, "file_format", plugin_id) or plugin_id),
+        )
+        result.append(
+            {
+                "plugin": plugin_id,
+                "ext": ext,
+                "tag": tag,
+                "label": label,
+                "available": True,
+                "in_place_patch": ext in IN_PLACE_PATCHABLE_EXTS,
             }
         )
     return result
@@ -105,17 +234,312 @@ def list_supported_formats() -> list[dict[str, Any]]:
 def _guess_engine_from_ext(ext: str) -> EngineType:
     mapping = {
         ".vsqx": EngineType.V4,
+        ".vsq": EngineType.V4,
+        ".xvsq": EngineType.V4,
+        ".ppsf": EngineType.V4,
         ".vpr": EngineType.V6,
+        ".vprx": EngineType.V6,
         ".ccs": EngineType.CEVIO,
         ".svp": EngineType.SYNTHV,
+        ".s5p": EngineType.SYNTHV,
         ".tssln": EngineType.VOISONA,
+        ".tsmsln": EngineType.VOISONA,
         ".ustx": EngineType.OPENUTAU,
         ".ust": EngineType.UTAU,
         ".acep": EngineType.ACE,
+        ".acet": EngineType.ACE,
+        ".ace": EngineType.ACE,
         ".ds": EngineType.DIFFSINGER,
+        ".dspx": EngineType.DIFFSINGER,
         ".musicxml": EngineType.MUSICXML,
+        ".xml": EngineType.MUSICXML,
+        ".mxl": EngineType.MUSICXML,
+        ".mid": EngineType.MIDI,
+        ".midi": EngineType.MIDI,
     }
     return mapping.get(ext.lower(), EngineType.V4)
+
+
+def _select_initial_track_index(tracks: list[TrackItem]) -> int:
+    """Prefer the first singing track that actually contains notes so multi-track projects never open blank."""
+    for idx, trk in enumerate(tracks):
+        if trk.track_type == "singing" and trk.notes:
+            return idx
+    return 0
+
+
+def _local_name(tag: Any) -> str:
+    if not isinstance(tag, str):
+        return ""
+    return tag.split("}", 1)[1] if "}" in tag else tag
+
+
+def _find_child(elem: Any, name: str) -> Any:
+    for child in elem:
+        if _local_name(child.tag) == name:
+            return child
+    return None
+
+
+def _find_children(elem: Any, name: str) -> list[Any]:
+    return [c for c in elem if _local_name(c.tag) == name]
+
+
+def _child_text(elem: Any, name: str, default: str = "") -> str:
+    ch = _find_child(elem, name)
+    if ch is None or ch.text is None:
+        return default
+    return ch.text
+
+
+def _child_int(elem: Any, name: str, default: int = 0) -> int:
+    txt = _child_text(elem, name, "").strip()
+    if not txt:
+        return default
+    try:
+        return int(round(float(txt)))
+    except ValueError:
+        return default
+
+
+_XML_DECL_ENC_RE = re.compile(r'(<\?xml\b[^?]*?encoding\s*=\s*["\'])[^"\']+(["\'])', re.IGNORECASE)
+
+
+def _normalize_xml_encoding_to_utf8(raw: bytes) -> bytes:
+    """Safely transcode UTF-8-BOM / UTF-16 / Shift-JIS XML declarations into clean UTF-8 bytes for lxml."""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16")
+        text = _XML_DECL_ENC_RE.sub(r'\1UTF-8\2', text, count=1)
+        return text.encode("utf-8")
+    head = raw[:256].decode("ascii", errors="ignore")
+    m = re.search(r'<\?xml\b[^?]*?encoding\s*=\s*["\']([^"\']+)["\']', head, re.IGNORECASE)
+    if m:
+        enc = m.group(1).strip().lower()
+        if enc not in ("utf-8", "utf8"):
+            try:
+                text = raw.decode(enc)
+                text = _XML_DECL_ENC_RE.sub(r'\1UTF-8\2', text, count=1)
+                return text.encode("utf-8")
+            except (LookupError, UnicodeDecodeError):
+                pass
+    try:
+        raw.decode("utf-8")
+        return raw
+    except UnicodeDecodeError:
+        for fallback in ("cp932", "shift_jis", "gb18030", "latin1"):
+            try:
+                text = raw.decode(fallback)
+                text = _XML_DECL_ENC_RE.sub(r'\1UTF-8\2', text, count=1)
+                return text.encode("utf-8")
+            except UnicodeDecodeError:
+                continue
+        return raw
+
+
+def _import_vsqx_native(content: bytes, name: str, source_path: Optional[str] = None) -> KanaProject:
+    """
+    Fault-tolerant, namespace-agnostic native VOCALOID 3/4/Piapro .vsqx parser using lxml.
+    Preserves ALL <vsTrack> tracks (even without matching <mixer><vsUnit>), multi-part indices,
+    preMeasure offsets, exact source coordinates for lossless multi-track in-place patching,
+    and ignores unknown vendor extension tags that break strict xsdata schemas.
+    """
+    xml_bytes = _normalize_xml_encoding_to_utf8(content)
+    try:
+        root = parse_safe_xml(xml_bytes, strip_cdata=False)
+    except etree.XMLSyntaxError as exc:
+        raise ValueError("无法解析 VSQX XML 结构，文件可能已损坏") from exc
+    root_name = _local_name(root.tag).lower()
+    if root_name not in ("vsq4", "vsq3"):
+        raise _UnsupportedVsqxRootError(
+            f"不是有效的 VSQX 文档根节点（期望 vsq3/vsq4，实际为 {root_name or '未知'}）"
+        )
+
+    is_vsq4 = root_name == "vsq4"
+    part_tag = "vsPart" if is_vsq4 else "musicalPart"
+    pos_tag = "t" if is_vsq4 else "posTick"
+    dur_tag = "dur" if is_vsq4 else "durTick"
+    pitch_tag = "n" if is_vsq4 else "noteNum"
+    vel_tag = "v" if is_vsq4 else "velocity"
+    lyric_tag = "y" if is_vsq4 else "lyric"
+    phoneme_tag = "p" if is_vsq4 else "phnms"
+    track_name_tag = "name" if is_vsq4 else "trackName"
+    track_no_tag = "tNo" if is_vsq4 else "vsTrackNo"
+    ts_bar_tag = "m" if is_vsq4 else "posMes"
+    ts_num_tag = "nu" if is_vsq4 else "nume"
+    ts_den_tag = "de" if is_vsq4 else "denomi"
+    tempo_pos_tag = "t" if is_vsq4 else "posTick"
+    tempo_val_tag = "v" if is_vsq4 else "bpm"
+
+    master = _find_child(root, "masterTrack")
+    resolution = _child_int(master, "resolution", STANDARD_TPB) if master is not None else STANDARD_TPB
+    if resolution <= 0:
+        resolution = STANDARD_TPB
+    scale = STANDARD_TPB / resolution
+    pre_measure = max(0, _child_int(master, "preMeasure", 0)) if master is not None else 0
+
+    raw_ts: list[tuple[int, int, int]] = []
+    raw_tempos: list[tuple[int, float]] = []
+    if master is not None:
+        for ts_el in _find_children(master, "timeSig"):
+            m_bar = max(0, _child_int(ts_el, ts_bar_tag, 0))
+            nu = max(1, min(64, _child_int(ts_el, ts_num_tag, 4)))
+            de = max(1, min(64, _child_int(ts_el, ts_den_tag, 4)))
+            raw_ts.append((m_bar, nu, de))
+        for tp_el in _find_children(master, "tempo"):
+            t_pos = max(0, round(_child_int(tp_el, tempo_pos_tag, 0) * scale))
+            raw_bpm = _child_int(tp_el, tempo_val_tag, 12000)
+            bpm = round(raw_bpm / 100.0, 3) if raw_bpm > 0 else 120.0
+            bpm = max(10.0, min(999.0, bpm))
+            raw_tempos.append((t_pos, bpm))
+
+    if not raw_ts:
+        raw_ts = [(0, 4, 4)]
+    raw_ts.sort(key=lambda x: x[0])
+
+    # Compute tick_prefix corresponding to preMeasure bars
+    tick_prefix = 0
+    if pre_measure > 0:
+        cur_bar = 0
+        cur_nu, cur_de = raw_ts[0][1], raw_ts[0][2]
+        for bar_idx, nu, de in raw_ts:
+            if bar_idx >= pre_measure:
+                break
+            if bar_idx > cur_bar:
+                tick_prefix += round((bar_idx - cur_bar) * STANDARD_TPB * 4 * cur_nu / cur_de)
+                cur_bar = bar_idx
+            cur_nu, cur_de = nu, de
+        if pre_measure > cur_bar:
+            tick_prefix += round((pre_measure - cur_bar) * STANDARD_TPB * 4 * cur_nu / cur_de)
+
+    # Read mixer mute/solo state by track number when present (never drop tracks if missing)
+    unit_state: dict[int, tuple[bool, bool]] = {}
+    mixer_el = _find_child(root, "mixer")
+    if mixer_el is not None:
+        for u_idx, u_el in enumerate(_find_children(mixer_el, "vsUnit")):
+            u_no = _child_int(u_el, track_no_tag, u_idx)
+            muted = _child_int(u_el, "m" if is_vsq4 else "mute", 0) != 0
+            solo = _child_int(u_el, "s" if is_vsq4 else "solo", 0) != 0
+            unit_state[u_no] = (muted, solo)
+
+    vs_tracks = _find_children(root, "vsTrack")
+    # Inspect raw minimum note onset across all tracks to decide whether tick_prefix applies cleanly
+    min_raw_onset: Optional[int] = None
+    for vs_trk in vs_tracks:
+        for part_el in _find_children(vs_trk, part_tag):
+            p_pos = round(_child_int(part_el, pos_tag, 0) * scale)
+            for note_el in _find_children(part_el, "note"):
+                raw_start = p_pos + round(_child_int(note_el, pos_tag, 0) * scale)
+                if min_raw_onset is None or raw_start < min_raw_onset:
+                    min_raw_onset = raw_start
+
+    effective_prefix = tick_prefix if (min_raw_onset is None or min_raw_onset >= tick_prefix) else 0
+
+    # Shift time signatures & tempos relative to effective_prefix
+    time_sigs: list[TimeSignaturePoint] = []
+    if effective_prefix > 0 and pre_measure > 0:
+        base_nu, base_de = raw_ts[0][1], raw_ts[0][2]
+        for bar_idx, nu, de in raw_ts:
+            if bar_idx <= pre_measure:
+                base_nu, base_de = nu, de
+            else:
+                time_sigs.append(TimeSignaturePoint(bar_index=bar_idx - pre_measure, numerator=nu, denominator=de))
+        time_sigs.insert(0, TimeSignaturePoint(bar_index=0, numerator=base_nu, denominator=base_de))
+    else:
+        for bar_idx, nu, de in raw_ts:
+            time_sigs.append(TimeSignaturePoint(bar_index=bar_idx, numerator=nu, denominator=de))
+    if not time_sigs or time_sigs[0].bar_index > 0:
+        time_sigs.insert(0, TimeSignaturePoint(bar_index=0, numerator=4, denominator=4))
+
+    tempos: list[TempoPoint] = []
+    if raw_tempos:
+        raw_tempos.sort(key=lambda x: x[0])
+        base_bpm = raw_tempos[0][1]
+        seen_t: set[int] = set()
+        for t_pos, bpm in raw_tempos:
+            if t_pos <= effective_prefix:
+                base_bpm = bpm
+            else:
+                shifted = t_pos - effective_prefix
+                if shifted not in seen_t:
+                    tempos.append(TempoPoint(position=shifted, bpm=bpm))
+                    seen_t.add(shifted)
+        tempos.insert(0, TempoPoint(position=0, bpm=base_bpm))
+    else:
+        tempos = [TempoPoint(position=0, bpm=120.0)]
+
+    tracks: list[TrackItem] = []
+    for t_idx, vs_trk in enumerate(vs_tracks):
+        t_no = _child_int(vs_trk, track_no_tag, t_idx)
+        trk_name = _child_text(vs_trk, track_name_tag, "").strip() or f"Vocal {t_idx + 1}"
+        muted, solo = unit_state.get(t_no, (False, False))
+
+        note_items: list[NoteItem] = []
+        parts = _find_children(vs_trk, part_tag)
+        for p_idx, part_el in enumerate(parts):
+            part_pos = round(_child_int(part_el, pos_tag, 0) * scale)
+            for n_idx, note_el in enumerate(_find_children(part_el, "note")):
+                rel_t = round(_child_int(note_el, pos_tag, 0) * scale)
+                dur = max(15, round(_child_int(note_el, dur_tag, 240) * scale))
+                pitch = max(0, min(127, _child_int(note_el, pitch_tag, 60)))
+                vel = max(1, min(127, _child_int(note_el, vel_tag, 64)))
+                lyr = _child_text(note_el, lyric_tag, "").strip()
+                ph = _child_text(note_el, phoneme_tag, "").strip() or None
+                is_slur = lyr in ("-", "ー")
+                abs_start = max(0, (part_pos + rel_t) - effective_prefix)
+                note_items.append(
+                    NoteItem(
+                        id=f"n_{uuid.uuid4().hex[:10]}",
+                        start_pos=abs_start,
+                        length=dur,
+                        original_length=dur,
+                        key_number=pitch,
+                        velocity=vel,
+                        lyric=lyr,
+                        phoneme=ph,
+                        is_slur=is_slur,
+                        source_track_index=t_idx,
+                        source_part_index=p_idx,
+                        source_note_index=n_idx,
+                    )
+                )
+
+        note_items.sort(key=lambda x: (x.start_pos, x.key_number))
+        raw_lyr = " ".join((n.lyric if not n.is_slur else "-") for n in note_items if n.lyric)
+        secs, sls = auto_detect_structure(note_items, preserve_lyrics=True)
+        tracks.append(
+            TrackItem(
+                id=f"trk_{t_idx}",
+                index=t_idx,
+                name=trk_name,
+                track_type="singing",
+                muted=muted,
+                solo=solo,
+                notes=note_items,
+                sections=secs,
+                slots=sls,
+                raw_lyric_text=raw_lyr,
+            )
+        )
+
+    if not tracks:
+        tracks.append(TrackItem(id="trk_0", index=0, name="Vocal 1", notes=[]))
+
+    return KanaProject(
+        project_id=uuid.uuid4().hex[:12],
+        name=name,
+        source_format="vsqx",
+        source_path=source_path,
+        can_in_place_patch=bool(source_path),
+        ticks_per_beat=STANDARD_TPB,
+        tempos=tempos,
+        time_signatures=time_sigs,
+        tracks=tracks,
+        active_track_index=_select_initial_track_index(tracks),
+        rules=VocalRulesConfig(target_engine=EngineType.V4),
+        metadata={"vsqx_pre_measure_ticks": effective_prefix},
+    )
 
 
 def _import_midi_with_mido(midi_path: Path, name: str, source_path: Optional[str] = None) -> KanaProject:
@@ -140,7 +564,6 @@ def _import_midi_with_mido(midi_path: Path, name: str, source_path: Optional[str
     time_sigs: list[TimeSignaturePoint] = []
     tracks: list[TrackItem] = []
 
-    # First pass: collect global tempo and time signature events across all tracks
     raw_tempos: list[tuple[int, float]] = []
     raw_ts: list[tuple[int, int, int]] = []
     for trk in mid.tracks:
@@ -182,7 +605,6 @@ def _import_midi_with_mido(midi_path: Path, name: str, source_path: Optional[str
     else:
         time_sigs.append(TimeSignaturePoint(bar_index=0, numerator=4, denominator=4))
 
-    # Second pass: extract note tracks and lyrics
     track_counter = 0
     for trk in mid.tracks:
         abs_t = 0
@@ -225,7 +647,6 @@ def _import_midi_with_mido(midi_path: Path, name: str, source_path: Optional[str
 
         if extracted:
             extracted.sort(key=lambda n: (n.start_pos, n.key_number))
-            # Prevent monophonic overlap on consecutive vocal notes (trim earlier note neatly)
             for i in range(len(extracted) - 1):
                 curr = extracted[i]
                 nxt = extracted[i + 1]
@@ -264,7 +685,7 @@ def _import_midi_with_mido(midi_path: Path, name: str, source_path: Optional[str
         tempos=tempos,
         time_signatures=time_sigs,
         tracks=tracks,
-        active_track_index=0,
+        active_track_index=_select_initial_track_index(tracks),
         rules=VocalRulesConfig(target_engine=EngineType.V4),
     )
 
@@ -274,30 +695,52 @@ def import_project_from_bytes(
     content: bytes,
     source_path: Optional[str] = None,
 ) -> KanaProject:
-    """Import any supported project file (.mid, .vsqx, .vpr, .ccs, .svp, .utatan, .kroll, etc.) into KanaProject."""
+    """Import any supported virtual singer / DAW project file into KanaProject."""
     if len(content) > MAX_UPLOAD_BYTES:
-        raise ValueError("Project file exceeds maximum allowed size")
+        raise ValueError("工程文件超过 50MB 安全体积上限")
 
     p = Path(filename)
     ext = p.suffix.lower()
     stem = sanitize_filename_stem(p.stem, fallback="Untitled")
 
     if ext in (".utatan", ".kroll"):
-        data = json.loads(content.decode("utf-8"))
-        proj = KanaProject.model_validate(data)
-        # Never trust embedded local filesystem paths from an imported draft
-        proj.source_path = None
-        proj.can_in_place_patch = False
+        try:
+            data = json.loads(content.decode("utf-8"))
+            proj = KanaProject.model_validate(data)
+        except Exception as exc:
+            raise ValueError(f"无法解析 {ext} 原生工程文件，文件内容可能已损坏") from exc
+        if source_path is not None:
+            # Locally opened authorized .utatan/.kroll draft can save directly back to itself
+            proj.source_path = source_path
+            proj.source_format = ext.lstrip(".")
+            proj.can_in_place_patch = False
+        else:
+            # Never trust embedded local filesystem paths from an uploaded draft
+            proj.source_path = None
+            proj.can_in_place_patch = False
+        if proj.tracks:
+            proj.active_track_index = max(0, min(proj.active_track_index, len(proj.tracks) - 1))
         return proj
 
     if ext not in (".mid", ".midi") and ext not in EXT_TO_PLUGIN:
-        raise ValueError(f"Unsupported project format: {ext}")
+        raise ValueError(f"暂不支持的文件格式：{ext or '无扩展名'}")
 
-    # Pre-validate XML / ZIP containers before handing off to downstream parsers
-    if ext in (".vsqx", ".ccs", ".musicxml", ".xml", ".tssln"):
-        assert_safe_xml_bytes(content)
-    elif ext in (".vpr", ".vprx", ".ppsf"):
+    # Pre-validate ZIP / XML containers safely (defends against prepended-junk ZIPs & UTF-16/UTF-32 XML XXE)
+    if ext in _ALWAYS_ZIP_EXTS or content.startswith(b"PK\x03\x04") or zipfile.is_zipfile(io.BytesIO(content)):
         validate_zip_bytes_safe(content)
+    elif ext in _XML_EXTS or content.lstrip()[:24].replace(b"\x00", b"").startswith(b"<?xml"):
+        assert_safe_xml_bytes(content)
+
+    # Native fault-tolerant VSQX 3/4 importer (handles missing xmlns, extra vendor tags, multi-track & preMeasure)
+    if ext == ".vsqx":
+        try:
+            return _import_vsqx_native(content, name=stem, source_path=source_path)
+        except _UnsupportedVsqxRootError:
+            # Fall back to LibreSVIP ONLY for unexpected root element, never for XML security rejections
+            plugin = plugin_manager.get_plugin("svs", "vsqx")
+            if plugin is None:
+                raise
+            logger.warning("Native VSQX parser fell back to LibreSVIP for %s", filename)
 
     with tempfile.TemporaryDirectory() as td:
         tmp_file = Path(td) / f"input{ext}"
@@ -309,20 +752,24 @@ def import_project_from_bytes(
         plugin_id = EXT_TO_PLUGIN[ext]
         plugin = plugin_manager.get_plugin("svs", plugin_id)
         if plugin is None:
-            raise RuntimeError(f"LibreSVIP plugin not available for format: {plugin_id}")
+            raise RuntimeError(f"当前运行环境缺少 {ext}（{plugin_id}）解析插件")
 
-        svip_proj: SvipProject = plugin.load(tmp_file, {})
+        try:
+            svip_proj: SvipProject = plugin.load(tmp_file, {})
+        except Exception as exc:
+            logger.exception("LibreSVIP plugin %s failed on %s", plugin_id, filename)
+            raise ValueError(f"无法解析 {ext} 工程文件：{type(exc).__name__}") from exc
 
     tempos = [
-        TempoPoint(position=int(t.position), bpm=float(t.bpm))
+        TempoPoint(position=max(0, int(t.position)), bpm=max(10.0, min(999.0, float(t.bpm))))
         for t in (svip_proj.song_tempo_list or [])
     ] or [TempoPoint(position=0, bpm=120.0)]
 
     time_sigs = [
         TimeSignaturePoint(
-            bar_index=int(ts.bar_index),
-            numerator=int(ts.numerator),
-            denominator=int(ts.denominator),
+            bar_index=max(0, int(ts.bar_index)),
+            numerator=max(1, min(64, int(ts.numerator))),
+            denominator=max(1, min(64, int(ts.denominator))),
         )
         for ts in (svip_proj.time_signature_list or [])
     ] or [TimeSignaturePoint(bar_index=0, numerator=4, denominator=4)]
@@ -338,10 +785,10 @@ def import_project_from_bytes(
                 note_items.append(
                     NoteItem(
                         id=f"n_{uuid.uuid4().hex[:10]}",
-                        start_pos=int(n.start_pos),
+                        start_pos=max(0, int(n.start_pos)),
                         length=max(15, int(n.length)),
                         original_length=max(15, int(n.length)),
-                        key_number=int(n.key_number),
+                        key_number=max(0, min(127, int(n.key_number))),
                         lyric=lyr,
                         phoneme=n.pronunciation or None,
                         is_slur=is_slur,
@@ -351,7 +798,7 @@ def import_project_from_bytes(
                     )
                 )
             note_items.sort(key=lambda x: (x.start_pos, x.key_number))
-            raw_lyr = "".join(
+            raw_lyr = " ".join(
                 (n.lyric if not n.is_slur else "-") for n in note_items if n.lyric
             )
             secs, sls = auto_detect_structure(note_items, preserve_lyrics=True)
@@ -361,6 +808,8 @@ def import_project_from_bytes(
                     index=singing_idx,
                     name=trk.title or f"Vocal {singing_idx + 1}",
                     track_type="singing",
+                    muted=bool(getattr(trk, "mute", False)),
+                    solo=bool(getattr(trk, "solo", False)),
                     notes=note_items,
                     sections=secs,
                     slots=sls,
@@ -383,7 +832,7 @@ def import_project_from_bytes(
         tempos=tempos,
         time_signatures=time_sigs,
         tracks=tracks,
-        active_track_index=0,
+        active_track_index=_select_initial_track_index(tracks),
         rules=VocalRulesConfig(target_engine=detected_engine),
     )
 
@@ -392,7 +841,6 @@ def _export_midi_with_mido(project: KanaProject) -> bytes:
     """Export KanaProject as clean Standard MIDI Type 1 with UTF-8 lyric meta events."""
     mid = mido.MidiFile(type=1, ticks_per_beat=STANDARD_TPB, charset="utf-8")
 
-    # Conductor track for tempo & time signatures
     meta_track = mido.MidiTrack()
     meta_track.append(mido.MetaMessage("track_name", name=project.name or "TempoMap", time=0))
     meta_events: list[tuple[int, mido.MetaMessage]] = []
@@ -441,17 +889,49 @@ def _export_midi_with_mido(project: KanaProject) -> bytes:
         mtrk.append(mido.MetaMessage("end_of_track", time=0))
         mid.tracks.append(mtrk)
 
-    import io
-
     buf = io.BytesIO()
     mid.save(file=buf)
     return buf.getvalue()
 
 
-def _build_svip_project(project: KanaProject, target_engine: EngineType) -> SvipProject:
-    """Convert KanaProject into a LibreSVIP Project tailored for target_engine."""
+_VOCALOID_PLUGINS = {"vsqx", "vsq", "vpr", "vprx", "xvsq", "ppsf"}
+
+
+def _kana_to_diffsinger_romaji(lyric: str) -> str:
+    """Convert Japanese kana/romaji lyric to a valid key in DiffSinger japanese_dict_full.txt."""
+    s = lyric.strip()
+    if not s or s in ("-", "ー"):
+        return "a"
+    if s in ("っ", "ッ", "cl"):
+        return "cl"
+    if s in ("ん", "ン", "n", "n'"):
+        return "n"
+    romaji = wanakana.to_romaji(s).lower().replace("'", "").replace("-", "")
+    romaji = re.sub(r"[^a-z]", "", romaji)
+    if romaji in ("nn", "m"):
+        return "n"
+    if romaji == "ltsu" or romaji == "xtu" or romaji == "xtsu":
+        return "cl"
+    return romaji or "a"
+
+
+def _build_svip_project(
+    project: KanaProject,
+    target_engine: EngineType,
+    target_plugin: Optional[str] = None,
+) -> SvipProject:
+    """Convert KanaProject into a LibreSVIP Project tailored for target_engine / target_plugin."""
     slur_sym = slur_symbol_for_engine(target_engine)
-    is_vocaloid = target_engine in (EngineType.V4, EngineType.V6)
+    if target_plugin is not None:
+        is_vocaloid = target_plugin in _VOCALOID_PLUGINS
+        is_romaji_pron = target_plugin in ("ds", "nn")
+        is_ascii_lyric = target_plugin == "nn"
+        is_synthv = target_plugin in ("svp", "s5p")
+    else:
+        is_vocaloid = target_engine in (EngineType.V4, EngineType.V6)
+        is_romaji_pron = target_engine == EngineType.DIFFSINGER
+        is_ascii_lyric = False
+        is_synthv = target_engine == EngineType.SYNTHV
 
     svip_tracks: list[SvipSingingTrack] = []
     for trk in project.tracks:
@@ -462,7 +942,15 @@ def _build_svip_project(project: KanaProject, target_engine: EngineType) -> Svip
             pron: Optional[str] = None
             if is_vocaloid:
                 pron = note.phoneme or resolve_vocaloid_phoneme(lyr, prev_lyric=prev_lyric)
-            elif target_engine == EngineType.SYNTHV and lyr == "っ":
+            elif is_romaji_pron:
+                if note.is_slur:
+                    pron = "-" if is_ascii_lyric else None
+                else:
+                    rom = _kana_to_diffsinger_romaji(lyr)
+                    pron = rom
+                    if is_ascii_lyric and not re.fullmatch(r"[\u4e00-\u9fff-]|[a-z]+", lyr):
+                        lyr = rom
+            elif is_synthv and lyr == "っ":
                 pron = "cl"
             svip_notes.append(
                 SvipNote(
@@ -475,7 +963,14 @@ def _build_svip_project(project: KanaProject, target_engine: EngineType) -> Svip
             )
             if not note.is_slur:
                 prev_lyric = lyr
-        svip_tracks.append(SvipSingingTrack(title=trk.name or "Vocal", note_list=svip_notes))
+        svip_tracks.append(
+            SvipSingingTrack(
+                title=trk.name or "Vocal",
+                mute=trk.muted,
+                solo=trk.solo,
+                note_list=svip_notes,
+            )
+        )
 
     tempos = [
         SvipSongTempo(position=max(0, int(t.position)), bpm=float(t.bpm))
@@ -504,13 +999,13 @@ def _japanese_output_options(target_engine: EngineType) -> dict[str, Any]:
         return {
             "vsqx_version": 4,
             "pretty_xml": True,
-            "default_lang_id": 0,  # Japanese
+            "default_lang_id": 0,
             "default_singer_name": "MIKU_V4X_Original_EVEC",
         }
     if target_engine == EngineType.V6:
         return {
             "is_ai_singer": True,
-            "default_lang_id": 0,  # Japanese
+            "default_lang_id": 0,
             "default_singer_name": "HARUKA",
         }
     if target_engine == EngineType.SYNTHV:
@@ -527,16 +1022,58 @@ def _japanese_output_options(target_engine: EngineType) -> dict[str, Any]:
         return {
             "default_singer_name": "さとうささら",
         }
+    if target_engine == EngineType.DIFFSINGER:
+        return {
+            "dict_name": "japanese_dict_full",
+        }
     return {}
 
 
-def export_project_to_bytes(project: KanaProject, target_engine: EngineType) -> tuple[bytes, str]:
+def export_project_to_bytes(
+    project: KanaProject,
+    target_engine: EngineType,
+    target_plugin: Optional[str] = None,
+) -> tuple[bytes, str]:
     """
-    Export KanaProject to the target engine's native format.
+    Export KanaProject to the target engine or any LibreSVIP virtual synth plugin format.
     Returns (file_bytes, suggested_filename).
     """
-    meta = ENGINE_FORMAT_MAP[target_engine]
     safe_stem = sanitize_filename_stem(project.name, fallback="Untitled")
+
+    if target_plugin:
+        clean_plugin = target_plugin.strip().lower()
+        if clean_plugin in _EXCLUDED_NON_PROJECT_PLUGINS:
+            raise ValueError(f"不支持导出为非工程格式：{clean_plugin}")
+        if clean_plugin == "mid":
+            return _export_midi_with_mido(project), f"{safe_stem}.mid"
+        plugin = plugin_manager.get_plugin("svs", clean_plugin)
+        if plugin is None:
+            raise RuntimeError(f"导出插件不可用：{clean_plugin}")
+        if issubclass(plugin, ReadOnlyConverterMixin):
+            raise ValueError(f"{clean_plugin} 格式仅支持导入，不支持导出")
+        info = getattr(plugin, "info", None)
+        out_sfx = getattr(info, "suffix", "") or clean_plugin
+        ext = out_sfx.lower() if out_sfx.startswith(".") else f".{out_sfx.lower()}"
+        out_filename = f"{safe_stem}{ext}"
+        inferred_engine = _guess_engine_from_ext(ext)
+        svip_proj = _build_svip_project(project, inferred_engine, target_plugin=clean_plugin)
+        options = _japanese_output_options(inferred_engine) if clean_plugin in {m["plugin"] for m in ENGINE_FORMAT_MAP.values()} else {}
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / f"export{ext}"
+            plugin.dump(out_path, svip_proj, options)
+            raw = out_path.read_bytes()
+        if clean_plugin == "vsqx":
+            for idx, trk in enumerate(project.tracks):
+                raw = ensure_vsqx_japanese_phonemes(raw, trk.notes, track_index=idx, sync_geometry=False)
+        elif clean_plugin == "vpr":
+            for idx, trk in enumerate(project.tracks):
+                raw = ensure_vpr_japanese_phonemes(raw, trk.notes, track_index=idx, sync_geometry=False)
+        elif clean_plugin == "ccs":
+            for idx, trk in enumerate(project.tracks):
+                raw = patch_ccs_bytes(raw, trk.notes, track_index=idx, sync_geometry=False)
+        return raw, out_filename
+
+    meta = ENGINE_FORMAT_MAP[target_engine]
     out_filename = f"{safe_stem}{meta['ext']}"
 
     if target_engine == EngineType.MIDI:
@@ -544,18 +1081,16 @@ def export_project_to_bytes(project: KanaProject, target_engine: EngineType) -> 
 
     plugin = plugin_manager.get_plugin("svs", meta["plugin"])
     if plugin is None:
-        raise RuntimeError(f"Export plugin unavailable for {target_engine.value}")
+        raise RuntimeError(f"导出插件不可用：{target_engine.value}")
 
     svip_proj = _build_svip_project(project, target_engine)
     options = _japanese_output_options(target_engine)
 
     with tempfile.TemporaryDirectory() as td:
-        # Fixed safe temp filename; never concatenate untrusted project.name into disk paths
         out_path = Path(td) / f"export{meta['ext']}"
         plugin.dump(out_path, svip_proj, options)
         raw = out_path.read_bytes()
 
-    # Post-process Japanese X-SAMPA phonemes & Slur tags for guaranteed engine fidelity
     if target_engine == EngineType.V4:
         for idx, trk in enumerate(project.tracks):
             raw = ensure_vsqx_japanese_phonemes(raw, trk.notes, track_index=idx, sync_geometry=False)
@@ -575,55 +1110,46 @@ def create_demo_project() -> KanaProject:
     Phrases 01-03 showcase filled structured Japanese lyrics; Phrase 04 is intentionally
     pre-allocated as an empty slot to immediately demonstrate slot-based workflow.
     """
-    # Section I (Verse): Phrase 01 (10 notes) + Phrase 02 (11 notes)
-    # Section II (Chorus): Phrase 03 (9 notes) + Phrase 04 (8 notes, pre-allocated blank slot)
     melody = [
-        # Phrase 01: 10 notes -> "今日は空へ行くよずっと" (きょ う わ そ ら え い く よ ず[っ] と -> 11 w/o sokuon trim, 10 w/ V4 trim)
-        (480, 240, 64, 86),    # E4
-        (720, 240, 67, 84),    # G4
-        (960, 240, 69, 88),    # A4
-        (1200, 240, 72, 96),   # C5
-        (1440, 480, 71, 92),   # B4
-        (1920, 240, 69, 86),   # A4
-        (2160, 240, 67, 84),   # G4
-        (2400, 480, 64, 82),   # E4
-        (2880, 240, 62, 78),   # D4
-        (3120, 240, 64, 84),   # E4
-        (3360, 480, 67, 92),   # G4  (11 notes)
-        # Phrase rest gap (3840 -> 4320 = 480 ticks)
-        # Phrase 02: 11 notes -> "運命(さだめ)の扉開けてー"
-        (4320, 240, 69, 88),   # A4
-        (4560, 240, 71, 90),   # B4
-        (4800, 240, 72, 96),   # C5
-        (5040, 240, 74, 98),   # D5
-        (5280, 480, 76, 104),  # E5
-        (5760, 240, 74, 94),   # D5
-        (6000, 240, 72, 90),   # C5
-        (6240, 240, 71, 88),   # B4
-        (6480, 240, 69, 84),   # A4
-        (6720, 480, 71, 92),   # B4
-        (7200, 720, 72, 98),   # C5  (11 notes)
-        # Section rest gap (7920 -> 9600 = 1680 ticks -> auto Section II)
-        # Phrase 03: 9 notes -> "光る星を追いかけー"
-        (9600, 240, 72, 96),   # C5
-        (9840, 240, 74, 100),  # D5
-        (10080, 240, 76, 106), # E5
-        (10320, 480, 79, 112), # G5
-        (10800, 240, 76, 102), # E5
-        (11040, 240, 74, 96),  # D5
-        (11280, 240, 72, 94),  # C5
-        (11520, 480, 74, 100), # D5
-        (12000, 720, 76, 108), # E5  (9 notes)
-        # Phrase rest gap (12720 -> 13440 = 720 ticks)
-        # Phrase 04: 8 notes -> Pre-allocated EMPTY slot waiting for user lyrics!
-        (13440, 240, 76, 100), # E5
-        (13680, 240, 74, 96),  # D5
-        (13920, 240, 72, 94),  # C5
-        (14160, 240, 71, 90),  # B4
-        (14400, 480, 69, 92),  # A4
-        (14880, 240, 71, 94),  # B4
-        (15120, 240, 72, 98),  # C5
-        (15360, 960, 72, 104), # C5  (8 notes)
+        (480, 240, 64, 86),
+        (720, 240, 67, 84),
+        (960, 240, 69, 88),
+        (1200, 240, 72, 96),
+        (1440, 480, 71, 92),
+        (1920, 240, 69, 86),
+        (2160, 240, 67, 84),
+        (2400, 480, 64, 82),
+        (2880, 240, 62, 78),
+        (3120, 240, 64, 84),
+        (3360, 480, 67, 92),
+        (4320, 240, 69, 88),
+        (4560, 240, 71, 90),
+        (4800, 240, 72, 96),
+        (5040, 240, 74, 98),
+        (5280, 480, 76, 104),
+        (5760, 240, 74, 94),
+        (6000, 240, 72, 90),
+        (6240, 240, 71, 88),
+        (6480, 240, 69, 84),
+        (6720, 480, 71, 92),
+        (7200, 720, 72, 98),
+        (9600, 240, 72, 96),
+        (9840, 240, 74, 100),
+        (10080, 240, 76, 106),
+        (10320, 480, 79, 112),
+        (10800, 240, 76, 102),
+        (11040, 240, 74, 96),
+        (11280, 240, 72, 94),
+        (11520, 480, 74, 100),
+        (12000, 720, 76, 108),
+        (13440, 240, 76, 100),
+        (13680, 240, 74, 96),
+        (13920, 240, 72, 94),
+        (14160, 240, 71, 90),
+        (14400, 480, 69, 92),
+        (14880, 240, 71, 94),
+        (15120, 240, 72, 98),
+        (15360, 960, 72, 104),
     ]
     notes = [
         NoteItem(
@@ -641,7 +1167,7 @@ def create_demo_project() -> KanaProject:
         "今日は空へ行くよずっと",
         "運命(さだめ)の扉開けてー",
         "光る星を追うー",
-        "",  # Intentionally empty pre-allocated slot!
+        "",
     ]
     for sl, text in zip(slots, preset_lyrics):
         sl.lyric_text = text

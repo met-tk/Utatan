@@ -8,9 +8,11 @@ import {
   type BuiltinSingerInfo,
   type ChoonStrategy,
   type EngineType,
+  type ExtendedFormatInfo,
   type KanaOutputMode,
   type LoadedVoicebankInfo,
   type SokuonStrategy,
+  type TrackItem,
   type VocalRulesConfig,
 } from "../types";
 import {
@@ -42,6 +44,9 @@ export type FlashKey = "patch" | "export" | "copy" | "kroll" | "import" | null;
 
 interface MicroHeaderProps {
   projectName: string;
+  tracks: TrackItem[];
+  activeTrackIndex: number;
+  extendedFormats: ExtendedFormatInfo[];
   rules: VocalRulesConfig;
   bpm: number;
   gridTicks: number;
@@ -63,6 +68,8 @@ interface MicroHeaderProps {
   onSaveKroll: () => void;
   onSaveInPlace: () => void;
   onExportEngine: (engine: EngineType) => void;
+  onExportPlugin: (fmt: ExtendedFormatInfo) => void;
+  onSelectTrack: (trackIndex: number) => void;
   onCopyClipboard: () => void;
   onResetDemo: () => void;
   onTogglePlay: () => void;
@@ -117,6 +124,9 @@ const CHOON_OPTS: Array<{ v: ChoonStrategy; s: string; tip: string }> = [
 
 export const MicroHeader: React.FC<MicroHeaderProps> = ({
   projectName,
+  tracks,
+  activeTrackIndex,
+  extendedFormats,
   rules,
   bpm,
   gridTicks,
@@ -138,6 +148,8 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   onSaveKroll,
   onSaveInPlace,
   onExportEngine,
+  onExportPlugin,
+  onSelectTrack,
   onCopyClipboard,
   onResetDemo,
   onTogglePlay,
@@ -155,16 +167,23 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   onOpenSettings,
 }) => {
   const [exportOpen, setExportOpen] = useState(false);
+  const [showMoreFormats, setShowMoreFormats] = useState(false);
+  const [tracksOpen, setTracksOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const exportRef = useRef<HTMLDivElement | null>(null);
+  const tracksRef = useRef<HTMLDivElement | null>(null);
   const rulesRef = useRef<HTMLDivElement | null>(null);
   const voiceRef = useRef<HTMLDivElement | null>(null);
   const bpmDragRef = useRef<{ startY: number; startBpm: number } | null>(null);
 
   useEffect(() => {
     const close = (e: MouseEvent) => {
-      if (exportRef.current && !exportRef.current.contains(e.target as Node)) setExportOpen(false);
+      if (exportRef.current && !exportRef.current.contains(e.target as Node)) {
+        setExportOpen(false);
+        setShowMoreFormats(false);
+      }
+      if (tracksRef.current && !tracksRef.current.contains(e.target as Node)) setTracksOpen(false);
       if (rulesRef.current && !rulesRef.current.contains(e.target as Node)) setRulesOpen(false);
       if (voiceRef.current && !voiceRef.current.contains(e.target as Node)) setVoiceOpen(false);
     };
@@ -270,6 +289,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                       style={{ "--tile-color": meta.accent } as React.CSSProperties}
                       onClick={() => {
                         setExportOpen(false);
+                        setShowMoreFormats(false);
                         onExportEngine(eng);
                       }}
                     >
@@ -283,12 +303,47 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                   style={{ "--tile-color": "#14b8a6" } as React.CSSProperties}
                   onClick={() => {
                     setExportOpen(false);
+                    setShowMoreFormats(false);
                     onSaveKroll();
                   }}
                 >
                   <span className="export-tile-badge">UTN</span>
                   <span className="export-tile-ext">.utatan</span>
                 </button>
+
+                {extendedFormats.length > 0 && (
+                  <button
+                    className="export-more-toggle"
+                    onClick={() => setShowMoreFormats((v) => !v)}
+                  >
+                    <span>
+                      {showMoreFormats
+                        ? "收起扩展虚拟乐器格式"
+                        : `更多虚拟乐器格式（+${extendedFormats.length}）`}
+                    </span>
+                  </button>
+                )}
+
+                {showMoreFormats && extendedFormats.length > 0 && (
+                  <div className="export-extended-list">
+                    {extendedFormats.map((fmt) => (
+                      <button
+                        key={fmt.plugin}
+                        className="export-tile compact"
+                        style={{ "--tile-color": "#94a3b8" } as React.CSSProperties}
+                        data-tip={`${fmt.label} (${fmt.ext})`}
+                        onClick={() => {
+                          setExportOpen(false);
+                          setShowMoreFormats(false);
+                          onExportPlugin(fmt);
+                        }}
+                      >
+                        <span className="export-tile-badge">{fmt.tag}</span>
+                        <span className="export-tile-ext">{fmt.ext}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -325,6 +380,53 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
         </div>
 
         <span className="project-crumb pywebview-drag-region">{projectName}</span>
+
+        {tracks.length > 1 && (
+          <div className="popover-anchor" ref={tracksRef}>
+            <button
+              className={`track-switcher-pill ${tracksOpen ? "active" : ""}`}
+              aria-label="Switch Track"
+              data-tip={`多轨工程：当前第 ${activeTrackIndex + 1} / ${tracks.length} 轨，点击切换音轨`}
+              onClick={() => setTracksOpen((v) => !v)}
+            >
+              <span className="track-switcher-idx">
+                T{activeTrackIndex + 1}/{tracks.length}
+              </span>
+              <span className="track-switcher-name">
+                {tracks[activeTrackIndex]?.name || `Vocal ${activeTrackIndex + 1}`}
+              </span>
+            </button>
+
+            {tracksOpen && (
+              <div className="glass-popover track-popover">
+                <div className="popover-caption">多轨切换（共 {tracks.length} 轨）</div>
+                <div className="track-list">
+                  {tracks.map((trk, idx) => {
+                    const isAct = idx === activeTrackIndex;
+                    const filledCount = trk.notes.filter((n) => Boolean((n.custom_lyric || n.lyric || "").trim())).length;
+                    return (
+                      <button
+                        key={trk.id}
+                        className={`track-item ${isAct ? "active" : ""}`}
+                        onClick={() => {
+                          setTracksOpen(false);
+                          onSelectTrack(idx);
+                        }}
+                      >
+                        <span className="track-item-idx">T{idx + 1}</span>
+                        <span className="track-item-name">{trk.name || `Vocal ${idx + 1}`}</span>
+                        <span className="track-item-meta">
+                          {filledCount}/{trk.notes.length}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="window-drag-spacer pywebview-drag-region" />
       </div>
 

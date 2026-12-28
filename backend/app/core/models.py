@@ -135,8 +135,23 @@ class TrackItem(BaseModel):
     reading_overrides: dict[str, str] = Field(default_factory=dict)
 
 
+class EditorState(BaseModel):
+    """Persisted workspace viewport and audition state inside native .utatan projects."""
+    active_slot_id: Optional[str] = None
+    scroll_x: Optional[float] = None
+    scroll_y: Optional[float] = None
+    zoom_x: Optional[float] = None
+    row_height: Optional[float] = None
+    audition_mode: Optional[str] = None
+    ai_singer_id: Optional[int] = None
+    show_phonemes: Optional[bool] = None
+    show_velocity: Optional[bool] = None
+    playhead_tick: int = Field(default=0, ge=0)
+    saved_at: Optional[str] = None
+
+
 class KanaProject(BaseModel):
-    schema_version: str = "2.0"
+    schema_version: str = "2.1"
     project_id: str
     name: str = "Untitled"
     source_format: str = "mid"
@@ -150,6 +165,7 @@ class KanaProject(BaseModel):
     tracks: list[TrackItem] = Field(default_factory=list)
     active_track_index: int = 0
     rules: VocalRulesConfig = Field(default_factory=VocalRulesConfig)
+    editor_state: Optional[EditorState] = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 

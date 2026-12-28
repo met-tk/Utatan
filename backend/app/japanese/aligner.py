@@ -122,11 +122,22 @@ def auto_detect_structure(
             lyric_guess = ""
             if preserve_lyrics:
                 pieces = [
-                    (n.custom_lyric or n.lyric)
+                    (n.custom_lyric or n.lyric).strip()
                     for n in grp
-                    if (n.custom_lyric or n.lyric) and not n.is_skipped
+                    if (n.custom_lyric or n.lyric) and (n.custom_lyric or n.lyric).strip() and not n.is_skipped
                 ]
-                lyric_guess = "".join(pieces)
+                # Preserve syllable boundaries when notes contain Latin/Romaji lyrics (e.g. 'ha', 'ru', 'ka')
+                # so SudachiPy does not collapse an entire phrase into a single unknown word.
+                out_parts: list[str] = []
+                for idx_p, piece in enumerate(pieces):
+                    if idx_p > 0:
+                        prev_p = pieces[idx_p - 1]
+                        prev_ascii = prev_p[-1].isascii() and prev_p[-1].isalnum()
+                        curr_ascii = piece[0].isascii() and piece[0].isalnum()
+                        if prev_ascii or curr_ascii:
+                            out_parts.append(" ")
+                    out_parts.append(piece)
+                lyric_guess = "".join(out_parts)
             slots.append(
                 PhraseSlot(
                     id=f"slot_{uuid.uuid4().hex[:8]}",

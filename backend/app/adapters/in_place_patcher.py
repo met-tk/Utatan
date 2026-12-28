@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import tempfile
 import zipfile
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Optional
 
 from lxml import etree
 
-from app.core.models import NoteItem
+from app.core.models import NoteItem, TrackItem
 from app.core.security import (
     MAX_UPLOAD_BYTES,
     MAX_ZIP_ENTRIES,
@@ -77,12 +78,43 @@ def _midi_to_cevio_pitch(midi_key: int) -> tuple[int, int]:
     return step, octave
 
 
+_PATCHER_XML_ENC_RE = re.compile(r'(<\?xml\b[^?]*?encoding\s*=\s*["\'])[^"\']+(["\'])', re.IGNORECASE)
+
+
+def _normalize_xml_bytes_utf8(raw: bytes) -> bytes:
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = _PATCHER_XML_ENC_RE.sub(r'\1UTF-8\2', raw.decode("utf-16"), count=1)
+        return text.encode("utf-8")
+    head = raw[:256].decode("ascii", errors="ignore")
+    m = re.search(r'<\?xml\b[^?]*?encoding\s*=\s*["\']([^"\']+)["\']', head, re.IGNORECASE)
+    if m and m.group(1).strip().lower() not in ("utf-8", "utf8"):
+        try:
+            text = _PATCHER_XML_ENC_RE.sub(r'\1UTF-8\2', raw.decode(m.group(1).strip()), count=1)
+            return text.encode("utf-8")
+        except (LookupError, UnicodeDecodeError):
+            pass
+    try:
+        raw.decode("utf-8")
+        return raw
+    except UnicodeDecodeError:
+        for enc in ("cp932", "shift_jis", "gb18030"):
+            try:
+                text = _PATCHER_XML_ENC_RE.sub(r'\1UTF-8\2', raw.decode(enc), count=1)
+                return text.encode("utf-8")
+            except UnicodeDecodeError:
+                continue
+        return raw
+
+
 def ensure_vsqx_japanese_phonemes(
     xml_bytes: bytes,
     notes: list[NoteItem],
     track_index: int = 0,
     sync_geometry: bool = False,
     strict: bool = False,
+    pre_measure_ticks: int = 0,
 ) -> bytes:
     """
     In-place patch a VOCALOID 3/4 .vsqx XML document.
@@ -91,7 +123,7 @@ def ensure_vsqx_japanese_phonemes(
     if track_index < 0:
         raise ValueError("track_index must be non-negative")
 
-    root = parse_safe_xml(xml_bytes, strip_cdata=False)
+    root = parse_safe_xml(_normalize_xml_bytes_utf8(xml_bytes), strip_cdata=False)
     root_name = _local_name(root.tag)
     is_vsq4 = root_name == "vsq4"
 
@@ -169,7 +201,7 @@ def ensure_vsqx_japanese_phonemes(
             del p_el.attrib["lock"]
 
         if sync_geometry:
-            rel_pos = max(0, note.start_pos - part_pos)
+            rel_pos = max(0, (note.start_pos + pre_measure_ticks) - part_pos)
             t_el = _find_child(note_el, pos_tag)
             if t_el is not None:
                 t_el.text = str(rel_pos)
@@ -429,12 +461,81 @@ def patch_svp_bytes(
     return out
 
 
+def apply_in_place_patch_tracks(
+    source_path: Path,
+    tracks: list[TrackItem],
+    sync_geometry: bool = False,
+    create_backup: bool = True,
+    pre_measure_ticks: int = 0,
+) -> tuple[Path, Optional[Path]]:
+    """
+    Losslessly patch ALL singing tracks in an existing multi-track VSQX / VPR / CCS / SVP file on disk.
+    Creates at most one pristine original .bak backup and writes atomically.
+    """
+    if not source_path.is_file():
+        raise FileNotFoundError(f"Source project file not found: {source_path}")
+
+    ext = source_path.suffix.lower()
+    if ext not in (".vsqx", ".vpr", ".ccs", ".svp"):
+        raise ValueError(f"In-place patching is supported for .vsqx, .vpr, .ccs, .svp (got {ext})")
+
+    if source_path.stat().st_size > MAX_UPLOAD_BYTES:
+        raise ValueError("Source project file exceeds maximum allowed size")
+
+    raw_bytes = source_path.read_bytes()
+    patched = raw_bytes
+    matched_tracks = 0
+
+    for idx, trk in enumerate(tracks):
+        if trk.track_type != "singing" or not trk.notes:
+            continue
+        t_idx = trk.index if trk.index >= 0 else idx
+        try:
+            if ext == ".vsqx":
+                patched = ensure_vsqx_japanese_phonemes(
+                    patched,
+                    trk.notes,
+                    track_index=t_idx,
+                    sync_geometry=sync_geometry,
+                    strict=True,
+                    pre_measure_ticks=pre_measure_ticks,
+                )
+            elif ext == ".vpr":
+                patched = ensure_vpr_japanese_phonemes(
+                    patched, trk.notes, track_index=t_idx, sync_geometry=sync_geometry, strict=True
+                )
+            elif ext == ".ccs":
+                patched = patch_ccs_bytes(
+                    patched, trk.notes, track_index=t_idx, sync_geometry=sync_geometry, strict=True
+                )
+            else:
+                patched = patch_svp_bytes(
+                    patched, trk.notes, track_index=t_idx, sync_geometry=sync_geometry, strict=True
+                )
+            matched_tracks += 1
+        except ValueError:
+            continue
+
+    if matched_tracks == 0:
+        raise ValueError("原工程文件中未匹配到可回写的音轨，请确认源文件未被外部修改结构")
+
+    backup_path: Optional[Path] = None
+    if create_backup:
+        backup_path = source_path.with_suffix(source_path.suffix + ".bak")
+        if not backup_path.exists():
+            atomic_write_bytes(backup_path, raw_bytes)
+
+    atomic_write_bytes(source_path, patched)
+    return source_path, backup_path
+
+
 def apply_in_place_patch(
     source_path: Path,
     notes: list[NoteItem],
     track_index: int = 0,
     sync_geometry: bool = False,
     create_backup: bool = True,
+    pre_measure_ticks: int = 0,
 ) -> tuple[Path, Optional[Path]]:
     """
     Losslessly patch an existing VSQX / VPR / CCS / SVP file on disk.
@@ -456,7 +557,12 @@ def apply_in_place_patch(
 
     if ext == ".vsqx":
         patched = ensure_vsqx_japanese_phonemes(
-            raw_bytes, notes, track_index=track_index, sync_geometry=sync_geometry, strict=True
+            raw_bytes,
+            notes,
+            track_index=track_index,
+            sync_geometry=sync_geometry,
+            strict=True,
+            pre_measure_ticks=pre_measure_ticks,
         )
     elif ext == ".vpr":
         patched = ensure_vpr_japanese_phonemes(

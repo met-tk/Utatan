@@ -207,3 +207,136 @@ def test_lossless_in_place_patch_preserves_custom_tuning_data(tmp_path: Path):
     assert svp_after["tracks"][0]["mainGroup"]["vocalModes"]["Power"] == 0.85
     assert svp_after["tracks"][0]["mainGroup"]["notes"][0]["systemAttributes"]["retakeId"] == 3
     assert svp_after["tracks"][0]["mainGroup"]["notes"][0]["lyrics"] == "ほ"
+
+
+def test_fault_tolerant_multitrack_vsqx_v3_v4_romaji_and_premeasure_patch(tmp_path: Path):
+    from app.adapters.in_place_patcher import apply_in_place_patch_tracks
+    from app.japanese.aligner import align_slots_to_notes
+
+    # VSQX 4 WITHOUT xmlns, WITH unknown vendor tags, missing <vsUnit>, preMeasure=1,
+    # Track 1 empty, Track 2 & Track 3 populated with Romaji lyrics and custom <cc>.
+    quirky_vsq4 = """<?xml version="1.0" encoding="UTF-8"?>
+<vsq4>
+  <vendorExt foo="bar"/>
+  <masterTrack>
+    <resolution>480</resolution>
+    <preMeasure>1</preMeasure>
+    <timeSig><m>0</m><nu>4</nu><de>4</de></timeSig>
+    <tempo><t>0</t><v>13200</v></tempo>
+  </masterTrack>
+  <vsTrack>
+    <tNo>0</tNo>
+    <name><![CDATA[Empty Guide]]></name>
+    <vsPart><t>1920</t><playTime>1920</playTime></vsPart>
+  </vsTrack>
+  <vsTrack>
+    <tNo>1</tNo>
+    <name><![CDATA[Lead Vocal]]></name>
+    <vsPart>
+      <t>1920</t><playTime>3840</playTime>
+      <cc><t>240</t><v id="P">4096</v></cc>
+      <note><t>0</t><dur>480</dur><n>64</n><v>88</v><y><![CDATA[ha]]></y><p><![CDATA[h a]]></p></note>
+      <note><t>480</t><dur>480</dur><n>67</n><v>88</v><y><![CDATA[ru]]></y><p><![CDATA[4 M]]></p></note>
+    </vsPart>
+  </vsTrack>
+  <vsTrack>
+    <tNo>2</tNo>
+    <name><![CDATA[Harmony]]></name>
+    <vsPart>
+      <t>1920</t><playTime>3840</playTime>
+      <note><t>0</t><dur>480</dur><n>60</n><v>76</v><y><![CDATA[ka]]></y><p><![CDATA[k a]]></p></note>
+    </vsPart>
+  </vsTrack>
+</vsq4>
+""".encode("utf-8")
+
+    vsqx_path = tmp_path / "quirky_multi.vsqx"
+    vsqx_path.write_bytes(quirky_vsq4)
+
+    proj = import_project_from_bytes(vsqx_path.name, quirky_vsq4, source_path=str(vsqx_path))
+    assert len(proj.tracks) == 3
+    # Must auto-select Track 2 (index 1) because Track 1 is empty
+    assert proj.active_track_index == 1
+    assert proj.metadata.get("vsqx_pre_measure_ticks") == 1920
+    assert [n.lyric for n in proj.tracks[1].notes] == ["ha", "ru"]
+    assert [n.lyric for n in proj.tracks[2].notes] == ["ka"]
+
+    # Slot alignment must preserve space-separated Romaji lyrics cleanly
+    rep = align_slots_to_notes(proj.tracks[1].notes, proj.tracks[1].sections, proj.tracks[1].slots, proj.rules)
+    assert [n.lyric for n in rep.notes] == ["ha", "ru"]
+
+    # Multi-track in-place patch updates tracks 2 & 3 while preserving custom <cc> and single pristine .bak
+    proj.tracks[1].notes[0].lyric = "そ"
+    proj.tracks[1].notes[1].lyric = "ら"
+    proj.tracks[2].notes[0].lyric = "あ"
+    patched_path, bak_path = apply_in_place_patch_tracks(
+        vsqx_path,
+        proj.tracks,
+        sync_geometry=False,
+        create_backup=True,
+        pre_measure_ticks=int(proj.metadata.get("vsqx_pre_measure_ticks") or 0),
+    )
+    assert bak_path is not None and bak_path.read_bytes() == quirky_vsq4
+    patched_text = patched_path.read_text(encoding="utf-8")
+    assert ">4096<" in patched_text
+    assert "<![CDATA[そ]]>" in patched_text
+    assert "<![CDATA[ら]]>" in patched_text
+    assert "<![CDATA[あ]]>" in patched_text
+
+    # VSQX 3 legacy tag names (<vsq3>, <posTick>, <durTick>, <noteNum>, <lyric>, <phnms>)
+    vsq3_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<vsq3>
+  <masterTrack>
+    <resolution>480</resolution>
+    <preMeasure>1</preMeasure>
+    <timeSig><posMes>0</posMes><nume>4</nume><denomi>4</denomi></timeSig>
+    <tempo><posTick>0</posTick><bpm>12000</bpm></tempo>
+  </masterTrack>
+  <vsTrack>
+    <vsTrackNo>0</vsTrackNo>
+    <trackName><![CDATA[Miku V3]]></trackName>
+    <musicalPart>
+      <posTick>1920</posTick><playTime>1920</playTime>
+      <note><posTick>0</posTick><durTick>480</durTick><noteNum>69</noteNum><velocity>90</velocity><lyric><![CDATA[み]]></lyric><phnms><![CDATA[m' i]]></phnms></note>
+      <note><posTick>480</posTick><durTick>480</durTick><noteNum>71</noteNum><velocity>90</velocity><lyric><![CDATA[く]]></lyric><phnms><![CDATA[k M]]></phnms></note>
+    </musicalPart>
+  </vsTrack>
+</vsq3>
+""".encode("utf-8")
+    proj3 = import_project_from_bytes("legacy_v3.vsqx", vsq3_xml)
+    assert len(proj3.tracks) == 1
+    assert [n.lyric for n in proj3.tracks[0].notes] == ["み", "く"]
+
+
+def test_universal_virtual_instrument_formats_roundtrip():
+    import pytest
+    from app.adapters.format_hub import (
+        ENGINE_FORMAT_MAP,
+        get_allowed_open_exts,
+        list_extended_formats,
+    )
+    from app.japanese.aligner import align_slots_to_notes
+
+    demo = create_demo_project()
+    rep = align_slots_to_notes(demo.tracks[0].notes, demo.tracks[0].sections, demo.tracks[0].slots, demo.rules)
+    demo.tracks[0].notes = rep.notes
+
+    extended = list_extended_formats()
+    assert len(extended) >= 20
+    assert ".vshp" in get_allowed_open_exts()
+
+    # Export -> re-import across ALL primary (11) + extended (24) exportable virtual instrument formats
+    for eng in ENGINE_FORMAT_MAP:
+        blob, fname = export_project_to_bytes(demo, eng)
+        reimp = import_project_from_bytes(fname, blob)
+        assert reimp.tracks and len(reimp.tracks[0].notes) > 0, f"Empty roundtrip for {eng.value}"
+
+    for fmt in extended:
+        pid = fmt["plugin"]
+        blob, fname = export_project_to_bytes(demo, EngineType.V4, target_plugin=pid)
+        reimp = import_project_from_bytes(fname, blob)
+        assert reimp.tracks and len(reimp.tracks[0].notes) > 0, f"Empty roundtrip for {pid}"
+
+    # Read-only plugin (vshp) refuses export cleanly with ValueError
+    with pytest.raises(ValueError):
+        export_project_to_bytes(demo, EngineType.V4, target_plugin="vshp")

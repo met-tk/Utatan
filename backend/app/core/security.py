@@ -139,11 +139,14 @@ _INLINE_DTD_SUBSET_RE = re.compile(rb"<!DOCTYPE[^>]*\[", re.IGNORECASE | re.DOTA
 
 
 def assert_safe_xml_bytes(xml_bytes: bytes) -> None:
-    """Reject oversized XML payloads, ENTITY declarations, and inline DTD subsets."""
+    """Reject oversized XML payloads, ENTITY declarations, and inline DTD subsets (incl. UTF-16/UTF-32)."""
     if len(xml_bytes) > MAX_XML_BYTES:
         raise ValueError("XML payload exceeds maximum allowed size")
-    upper = xml_bytes.upper()
-    if b"<!ENTITY" in upper or _INLINE_DTD_SUBSET_RE.search(xml_bytes[:65536]):
+    if xml_bytes.startswith((b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00")) or b"\x00" in xml_bytes[:64]:
+        probe = xml_bytes.replace(b"\x00", b"")
+    else:
+        probe = xml_bytes
+    if b"<!ENTITY" in probe.upper() or _INLINE_DTD_SUBSET_RE.search(probe):
         raise ValueError("XML ENTITY and inline DTD subset declarations are forbidden")
 
 
@@ -189,7 +192,11 @@ def validate_zip_bytes_safe(zip_bytes: bytes) -> None:
     if len(zip_bytes) > MAX_UPLOAD_BYTES:
         raise ValueError("ZIP archive exceeds maximum allowed size")
     total_uncompressed = 0
-    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zin:
+    try:
+        zin = zipfile.ZipFile(io.BytesIO(zip_bytes), "r")
+    except zipfile.BadZipFile as exc:
+        raise ValueError("ZIP 工程容器已损坏或格式无效") from exc
+    with zin:
         infos = zin.infolist()
         if len(infos) > MAX_ZIP_ENTRIES:
             raise ValueError("ZIP archive contains too many entries")

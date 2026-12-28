@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+import stat
 import threading
 from pathlib import Path
 from typing import Optional
@@ -14,14 +17,20 @@ from pydantic import BaseModel, Field
 
 from app.adapters.format_hub import (
     ENGINE_FORMAT_MAP,
-    EXT_TO_PLUGIN,
     IN_PLACE_PATCHABLE_EXTS,
     create_demo_project,
     export_project_to_bytes,
+    get_allowed_export_exts,
+    get_allowed_open_exts,
     import_project_from_bytes,
+    list_extended_formats,
     list_supported_formats,
 )
-from app.adapters.in_place_patcher import apply_in_place_patch, atomic_write_bytes
+from app.adapters.in_place_patcher import (
+    apply_in_place_patch,
+    apply_in_place_patch_tracks,
+    atomic_write_bytes,
+)
 from app.audio.embedded_singer import embedded_singer
 from app.audio.utau_voicebank import UtauVoicebank, load_utau_voicebank, render_utau_audition_wav
 from app.audio.voicevox_client import list_voicevox_singers, render_voicevox_singing_wav
@@ -37,7 +46,7 @@ from app.core.models import (
     TempoPoint,
     VocalRulesConfig,
 )
-from app.core.runtime_paths import get_version
+from app.core.runtime_paths import get_session_data_dir, get_version
 from app.core.security import (
     INSTANCE_ID,
     MAX_UPLOAD_BYTES,
@@ -59,8 +68,34 @@ from app.japanese.analyzer import analyze_japanese_lyrics
 logger = logging.getLogger("utatan.api")
 router = APIRouter(prefix="/api")
 
-ALLOWED_OPEN_EXTS = set(EXT_TO_PLUGIN.keys()) | {".utatan", ".kroll"}
-ALLOWED_EXPORT_EXTS = {meta["ext"] for meta in ENGINE_FORMAT_MAP.values()} | {".utatan", ".kroll"}
+ALLOWED_OPEN_EXTS = get_allowed_open_exts()
+ALLOWED_EXPORT_EXTS = get_allowed_export_exts()
+NATIVE_PROJECT_EXTS = {".utatan", ".kroll"}
+_AUTOSAVE_LOCK = threading.Lock()
+
+
+def _is_safe_regular_or_absent(path: Path) -> bool:
+    if not os.path.lexists(path):
+        return True
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    is_reparse = bool(
+        getattr(info, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    )
+    return stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode) and not is_reparse and info.st_nlink == 1
+
+
+def _get_autosave_path() -> Optional[Path]:
+    session_dir = get_session_data_dir()
+    if session_dir is None:
+        return None
+    target = session_dir / "autosave.utatan"
+    if not _is_safe_regular_or_absent(target):
+        return None
+    return target
 
 # In-memory cache of the currently mounted UTAU / OpenUtau voicebank
 _VOICEBANK_LOCK = threading.Lock()
@@ -143,7 +178,8 @@ class ClipboardRequest(BaseModel):
 
 class ExportRequest(BaseModel):
     project: KanaProject
-    target_engine: EngineType
+    target_engine: EngineType = EngineType.V4
+    target_plugin: Optional[str] = None
     output_path: Optional[str] = None
 
 
@@ -156,6 +192,12 @@ class InPlaceSaveRequest(BaseModel):
     track_index: int = Field(default=0, ge=0)
     sync_geometry: bool = False
     create_backup: bool = True
+    patch_all_tracks: bool = True
+
+
+class SaveUtatanRequest(BaseModel):
+    project: KanaProject
+    output_path: Optional[str] = None
 
 
 async def _read_upload_limited(file: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
@@ -179,7 +221,11 @@ def health() -> dict[str, str]:
 
 @router.get("/formats")
 def get_formats() -> dict[str, object]:
-    return {"formats": list_supported_formats()}
+    return {
+        "formats": list_supported_formats(),
+        "extended_formats": list_extended_formats(),
+        "open_extensions": sorted(get_allowed_open_exts()),
+    }
 
 
 @router.post("/project/demo", response_model=KanaProject)
@@ -201,17 +247,20 @@ def demo_project() -> KanaProject:
 @router.post("/project/import", response_model=KanaProject)
 async def import_uploaded_project(file: UploadFile = File(...)) -> KanaProject:
     if not file.filename:
-        raise HTTPException(status_code=400, detail="Missing filename")
+        raise HTTPException(status_code=400, detail="未提供工程文件名")
     content = await _read_upload_limited(file, MAX_UPLOAD_BYTES)
     if not content:
-        raise HTTPException(status_code=400, detail="Empty file")
+        raise HTTPException(status_code=400, detail="工程文件为空")
     try:
         return import_project_from_bytes(file.filename, content)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        logger.error("Project import runtime error: %s", exc)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Project import failed")
-        raise HTTPException(status_code=500, detail="Failed to parse project file") from exc
+        raise HTTPException(status_code=500, detail="工程文件解析失败，请确认文件未损坏且格式受支持") from exc
 
 
 @router.post("/project/open-path", response_model=KanaProject)
@@ -223,20 +272,23 @@ def open_local_project(req: OpenPathRequest) -> KanaProject:
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
-    if target.suffix.lower() not in ALLOWED_OPEN_EXTS:
-        raise HTTPException(status_code=400, detail="Unsupported project extension")
+    if target.suffix.lower() not in get_allowed_open_exts():
+        raise HTTPException(status_code=400, detail=f"暂不支持的工程格式：{target.suffix or '无扩展名'}")
     if not target.is_file():
-        raise HTTPException(status_code=404, detail="File not found")
+        raise HTTPException(status_code=404, detail="工程文件不存在")
     if target.stat().st_size > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="Project file exceeds size limit")
+        raise HTTPException(status_code=413, detail="工程文件超过 50MB 安全体积上限")
 
     try:
         return import_project_from_bytes(target.name, target.read_bytes(), source_path=str(target))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        logger.error("Local open runtime error: %s", exc)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Local open failed")
-        raise HTTPException(status_code=500, detail="Failed to open local project") from exc
+        raise HTTPException(status_code=500, detail="本地工程解析失败，请确认文件未损坏") from exc
 
 
 @router.post("/lyrics/analyze", response_model=LyricAnalysisResult)
@@ -312,23 +364,30 @@ def export_project(req: ExportRequest) -> Response:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-        if dest.suffix.lower() not in ALLOWED_EXPORT_EXTS:
-            raise HTTPException(status_code=400, detail="Unsupported export extension")
+        if dest.suffix.lower() not in get_allowed_export_exts():
+            raise HTTPException(status_code=400, detail=f"不支持导出该扩展名：{dest.suffix}")
 
     try:
-        data, filename = export_project_to_bytes(req.project, req.target_engine)
+        data, filename = export_project_to_bytes(
+            req.project,
+            req.target_engine,
+            target_plugin=req.target_plugin,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        logger.error("Export runtime error: %s", exc)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Export failed")
-        raise HTTPException(status_code=500, detail="Failed to export project") from exc
+        raise HTTPException(status_code=500, detail="工程导出失败，请尝试切换目标格式") from exc
 
     if dest is not None:
         try:
             atomic_write_bytes(dest, data)
         except Exception as exc:
             logger.exception("Atomic export write failed")
-            raise HTTPException(status_code=500, detail="Failed to save exported file") from exc
+            raise HTTPException(status_code=500, detail="保存导出文件失败，请检查目标目录写入权限") from exc
         return JSONResponse(
             content={"saved": True, "path": str(dest), "bytes": len(data)},
         )
@@ -347,9 +406,9 @@ def export_project(req: ExportRequest) -> Response:
 @router.post("/project/save-in-place")
 def save_in_place(req: InPlaceSaveRequest) -> dict[str, object]:
     if not req.project.source_path:
-        raise HTTPException(status_code=400, detail="Project has no local source_path for in-place patching")
-    if req.track_index < 0 or req.track_index >= len(req.project.tracks):
-        raise HTTPException(status_code=400, detail="Invalid track_index")
+        raise HTTPException(status_code=400, detail="当前工程没有关联的本地源文件，请先另存为或导出")
+    if not req.project.tracks or req.track_index < 0 or req.track_index >= len(req.project.tracks):
+        raise HTTPException(status_code=400, detail="音轨索引无效")
 
     try:
         source_file = require_authorized_path(req.project.source_path, mode="save")
@@ -359,30 +418,89 @@ def save_in_place(req: InPlaceSaveRequest) -> dict[str, object]:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     if source_file.suffix.lower() not in IN_PLACE_PATCHABLE_EXTS:
-        raise HTTPException(status_code=400, detail="Only .vsqx, .vpr, .ccs, .svp support in-place patching")
+        raise HTTPException(status_code=400, detail="仅 .vsqx、.vpr、.ccs、.svp 格式支持原位无损回写")
 
-    trk = req.project.tracks[req.track_index]
+    raw_pre = req.project.metadata.get("vsqx_pre_measure_ticks") if isinstance(req.project.metadata, dict) else 0
     try:
-        patched, backup = apply_in_place_patch(
-            source_path=source_file,
-            notes=trk.notes,
-            track_index=req.track_index,
-            sync_geometry=req.sync_geometry,
-            create_backup=req.create_backup,
-        )
+        pre_measure_ticks = max(0, int(raw_pre or 0))
+    except (TypeError, ValueError):
+        pre_measure_ticks = 0
+
+    try:
+        if req.patch_all_tracks and len(req.project.tracks) > 1:
+            patched, backup = apply_in_place_patch_tracks(
+                source_path=source_file,
+                tracks=req.project.tracks,
+                sync_geometry=req.sync_geometry,
+                create_backup=req.create_backup,
+                pre_measure_ticks=pre_measure_ticks,
+            )
+        else:
+            trk = req.project.tracks[req.track_index]
+            patched, backup = apply_in_place_patch(
+                source_path=source_file,
+                notes=trk.notes,
+                track_index=req.track_index,
+                sync_geometry=req.sync_geometry,
+                create_backup=req.create_backup,
+                pre_measure_ticks=pre_measure_ticks,
+            )
     except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="Source file not found") from exc
+        raise HTTPException(status_code=404, detail="原工程文件不存在") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("In-place patch failed")
-        raise HTTPException(status_code=500, detail="In-place patch failed") from exc
+        raise HTTPException(status_code=500, detail="原位无损回写失败") from exc
 
     return {
         "patched": True,
         "path": str(patched),
         "backup_path": str(backup) if backup else None,
+        "patched_tracks": len(req.project.tracks) if (req.patch_all_tracks and len(req.project.tracks) > 1) else 1,
     }
+
+
+@router.post("/project/save-utatan")
+def save_utatan_project(req: SaveUtatanRequest) -> Response:
+    """Save native .utatan project (schema 2.1 with full multi-track + editor_state) locally or as download."""
+    dest: Optional[Path] = None
+    if req.output_path is not None:
+        try:
+            dest = require_authorized_path(req.output_path, mode="save")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if dest.suffix.lower() not in NATIVE_PROJECT_EXTS:
+            raise HTTPException(status_code=400, detail="原生工程文件仅支持 .utatan 或 .kroll 扩展名")
+
+    portable = req.project.model_copy(deep=True)
+    portable.schema_version = "2.1"
+    portable.source_path = None
+    portable.can_in_place_patch = False
+    payload = portable.model_dump_json(indent=2).encode("utf-8")
+    if len(payload) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="工程数据超过安全体积上限")
+
+    if dest is not None:
+        try:
+            atomic_write_bytes(dest, payload)
+        except Exception as exc:
+            logger.exception("Failed to save .utatan project")
+            raise HTTPException(status_code=500, detail="保存 .utatan 工程失败") from exc
+        return JSONResponse(content={"saved": True, "path": str(dest), "bytes": len(payload)})
+
+    safe_stem = sanitize_filename_stem(req.project.name, fallback="Untitled")
+    safe_name = quote(f"{safe_stem}.utatan")
+    return Response(
+        content=payload,
+        media_type="application/json",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{safe_name}",
+            "X-Utatan-Filename": safe_name,
+        },
+    )
 
 
 @router.post("/project/save-draft")
@@ -390,6 +508,7 @@ def save_in_place(req: InPlaceSaveRequest) -> dict[str, object]:
 def save_draft(project: KanaProject) -> Response:
     # Strip machine-local paths from exported portable .utatan drafts
     portable = project.model_copy(deep=True)
+    portable.schema_version = "2.1"
     portable.source_path = None
     portable.can_in_place_patch = False
     payload = portable.model_dump_json(indent=2).encode("utf-8")
@@ -400,6 +519,64 @@ def save_draft(project: KanaProject) -> Response:
         media_type="application/json",
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{safe_name}"},
     )
+
+
+@router.get("/session/autosave")
+def get_session_autosave() -> dict[str, object]:
+    with _AUTOSAVE_LOCK:
+        target = _get_autosave_path()
+        if target is None or not target.is_file():
+            return {"has_autosave": False, "project": None}
+        try:
+            if target.stat().st_size > MAX_UPLOAD_BYTES:
+                return {"has_autosave": False, "project": None}
+            raw = json.loads(target.read_bytes().decode("utf-8"))
+            proj = KanaProject.model_validate(raw)
+            proj.source_path = None
+            proj.can_in_place_patch = False
+            if proj.tracks:
+                proj.active_track_index = max(0, min(proj.active_track_index, len(proj.tracks) - 1))
+            return {
+                "has_autosave": True,
+                "project": proj.model_dump(),
+                "updated_at": target.stat().st_mtime,
+            }
+        except Exception:
+            logger.warning("Ignoring unreadable session autosave file")
+            return {"has_autosave": False, "project": None}
+
+
+@router.post("/session/autosave")
+def save_session_autosave(project: KanaProject) -> dict[str, object]:
+    portable = project.model_copy(deep=True)
+    portable.schema_version = "2.1"
+    portable.source_path = None
+    portable.can_in_place_patch = False
+    payload = portable.model_dump_json().encode("utf-8")
+    if len(payload) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="会话快照体积超出上限")
+    with _AUTOSAVE_LOCK:
+        target = _get_autosave_path()
+        if target is None:
+            return {"saved": False}
+        try:
+            atomic_write_bytes(target, payload)
+        except OSError:
+            logger.warning("Could not write session autosave")
+            return {"saved": False}
+    return {"saved": True, "bytes": len(payload)}
+
+
+@router.delete("/session/autosave")
+def delete_session_autosave() -> dict[str, object]:
+    with _AUTOSAVE_LOCK:
+        target = _get_autosave_path()
+        if target is not None and os.path.lexists(target) and _is_safe_regular_or_absent(target):
+            try:
+                target.unlink()
+            except OSError:
+                pass
+    return {"cleared": True}
 
 
 @router.get("/voicebank/builtin/status")

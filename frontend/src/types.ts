@@ -106,6 +106,26 @@ export interface TrackItem {
   reading_overrides: Record<string, string>;
 }
 
+export interface EditorState {
+  active_slot_id: string | null;
+  scroll_x: number;
+  scroll_y: number;
+  zoom_x: number;
+  row_height: number;
+  playhead_tick: number;
+  audition_mode: string | null;
+  ai_singer_id: number | null;
+}
+
+export interface ExtendedFormatInfo {
+  plugin: string;
+  ext: string;
+  tag: string;
+  label: string;
+  available: boolean;
+  in_place_patch: boolean;
+}
+
 export interface KanaProject {
   schema_version: string;
   project_id: string;
@@ -119,6 +139,7 @@ export interface KanaProject {
   tracks: TrackItem[];
   active_track_index: number;
   rules: VocalRulesConfig;
+  editor_state?: EditorState | null;
   metadata: Record<string, unknown>;
 }
 

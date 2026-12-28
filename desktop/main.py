@@ -22,7 +22,7 @@ if not getattr(sys, "frozen", False):
     if str(BACKEND_DIR) not in sys.path:
         sys.path.insert(0, str(BACKEND_DIR))
 
-from app.adapters.format_hub import IN_PLACE_PATCHABLE_EXTS  # noqa: E402
+from app.adapters.format_hub import IN_PLACE_PATCHABLE_EXTS, get_allowed_open_exts  # noqa: E402
 from app.core.runtime_paths import (  # noqa: E402
     ensure_owned_user_data_dir,
     get_app_root,
@@ -111,8 +111,10 @@ class DesktopBridge:
 
         if self._window is None:
             return None
+        patterns = ";".join(f"*{ext}" for ext in sorted(get_allowed_open_exts()))
         file_types = (
-            "Vocal Projects (*.mid;*.midi;*.vsqx;*.vpr;*.vprx;*.ccs;*.svp;*.tssln;*.ustx;*.ust;*.acep;*.ds;*.musicxml;*.utatan;*.kroll)",
+            f"All Vocal Projects ({patterns})",
+            "Utatan Projects (*.utatan;*.kroll)",
             "All Files (*.*)",
         )
         result = self._window.create_file_dialog(
@@ -120,10 +122,17 @@ class DesktopBridge:
             allow_multiple=False,
             file_types=file_types,
         )
-        if result and len(result) > 0:
-            selected = str(result[0])
+        selected: Optional[str] = None
+        if isinstance(result, (list, tuple)):
+            selected = str(result[0]) if result else None
+        elif result:
+            selected = str(result)
+        if selected:
             ext = Path(selected).suffix.lower()
-            authorize_open_path(selected, allow_in_place_save=(ext in IN_PLACE_PATCHABLE_EXTS))
+            authorize_open_path(
+                selected,
+                allow_in_place_save=(ext in IN_PLACE_PATCHABLE_EXTS or ext in {".utatan", ".kroll"}),
+            )
             return selected
         return None
 
@@ -177,8 +186,15 @@ def main() -> None:
             if idx + 1 < len(sys.argv):
                 out_path = Path(sys.argv[idx + 1])
         try:
+            from app.adapters.format_hub import (
+                create_demo_project,
+                export_project_to_bytes,
+                import_project_from_bytes,
+                list_extended_formats,
+                list_supported_formats,
+            )
             from app.audio.embedded_singer import embedded_singer
-            from app.core.models import VocalRulesConfig
+            from app.core.models import EngineType, VocalRulesConfig
             from app.core.runtime_paths import get_frontend_dist, get_version, get_voicevox_runtime_dir
             from app.japanese.analyzer import analyze_japanese_lyrics
 
@@ -191,13 +207,41 @@ def main() -> None:
             analyzed = analyze_japanese_lyrics("桜が咲く", VocalRulesConfig())
             if len(analyzed.morae) < 4:
                 raise RuntimeError("Self-check failed: SudachiPy Japanese engine returned invalid morae")
-            import libresvip  # noqa: F401
+
+            primary_fmts = list_supported_formats()
+            missing_primary = [f["plugin"] for f in primary_fmts if not f["available"]]
+            if missing_primary:
+                raise RuntimeError(f"Self-check failed: unavailable primary LibreSVIP plugins: {missing_primary}")
+            extended_fmts = list_extended_formats()
+            if len(extended_fmts) < 15:
+                raise RuntimeError(f"Self-check failed: expected >=15 extended plugins, got {len(extended_fmts)}")
+
+            # Verify live multi-engine export + round-trip import inside frozen bundle (catches missing xsdata/yaml/construct)
+            demo = create_demo_project()
+            for eng in (
+                EngineType.V4,
+                EngineType.V6,
+                EngineType.CEVIO,
+                EngineType.SYNTHV,
+                EngineType.OPENUTAU,
+                EngineType.UTAU,
+                EngineType.DIFFSINGER,
+                EngineType.MIDI,
+            ):
+                blob, fname = export_project_to_bytes(demo, eng)
+                reimported = import_project_from_bytes(fname, blob)
+                if not reimported.tracks or not reimported.tracks[0].notes:
+                    raise RuntimeError(f"Self-check failed: round-trip empty for {eng.value}")
 
             status = embedded_singer.get_status()
             if not status.get("ready"):
                 raise RuntimeError(f"Self-check failed: embedded AI singer not ready: {status}")
             singers_count = len(status.get("singers", []))
-            msg = f"Utatan {get_version()} self-check OK (morae={len(analyzed.morae)}, singers={singers_count})"
+            msg = (
+                f"Utatan {get_version()} self-check OK "
+                f"(morae={len(analyzed.morae)}, singers={singers_count}, "
+                f"primary_formats={len(primary_fmts)}, extended_formats={len(extended_fmts)})"
+            )
             if out_path is not None:
                 out_path.write_text(msg, encoding="utf-8")
             if sys.stdout is not None:
@@ -233,7 +277,7 @@ def main() -> None:
                 private_mode = False
                 # Clean stale installer payloads left behind by previous auto-updates
                 updates_dir = data_dir / ".updates"
-                if os.path.lexists(updates_dir):
+                if os.path.lexists(updates_dir) and not os.path.lexists(updates_dir / "worker.lock"):
                     try:
                         u_info = updates_dir.lstat()
                         u_reparse = bool(
@@ -298,7 +342,19 @@ def main() -> None:
         js_api=bridge,
     )
     bridge.attach(window)
-    update_manager.set_shutdown_callback(bridge.close_window)
+
+    def _shutdown_for_update() -> None:
+        # Arm process-exit watchdog FIRST so a blocked cross-thread WinForms/WebView2 destroy can never stall the update
+        watchdog = threading.Timer(2.0, lambda: os._exit(0))
+        watchdog.daemon = True
+        watchdog.start()
+        server.should_exit = True
+        try:
+            bridge.close_window()
+        except Exception:
+            pass
+
+    update_manager.set_shutdown_callback(_shutdown_for_update)
     try:
         webview.start(
             debug=False,

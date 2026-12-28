@@ -67,7 +67,7 @@ FinishedLabel=Utatan 已安装到你的电脑。现在可以启动程序并导�
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "快捷方式："; Flags: unchecked
 
 [Files]
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "data,.updates,installed.json,apply-update.ps1"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "data,.updates,installed.json"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "installed.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "information.txt"; DestDir: "{app}"; DestName: "使用与卸载说明.txt"; Flags: ignoreversion
 Source: "..\.tools\innosetup\app\License.txt"; DestDir: "{app}\licenses"; DestName: "Inno-Setup.txt"; Flags: ignoreversion
@@ -78,7 +78,6 @@ Name: "{autodesktop}\Utatan"; Filename: "{app}\Utatan.exe"; Tasks: desktopicon; 
 
 [Run]
 Filename: "{app}\Utatan.exe"; Description: "启动 Utatan"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\Utatan.exe"; Flags: nowait postinstall; Check: ShouldAutoRelaunch
 
 [Code]
 const
@@ -129,11 +128,6 @@ end;
 function NoCloseAppsRequested: Boolean;
 begin
   Result := HasParamFlag('/NOCLOSEAPPLICATIONS');
-end;
-
-function ShouldAutoRelaunch: Boolean;
-begin
-  Result := WizardSilent and HasParamFlag('/AUTORELAUNCH');
 end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo,

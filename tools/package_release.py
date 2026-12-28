@@ -104,6 +104,44 @@ def _run_pyinstaller(version: str) -> Path:
 
     py_exe = sys.executable
     sep = ";" if os.name == "nt" else ":"
+    libresvip_runtime_pkgs = [
+        "xsdata",
+        "xsdata_pydantic",
+        "backports.zstd",
+        "bidict",
+        "cbor2",
+        "charset_normalizer",
+        "construct",
+        "construct_typed",
+        "jinja2",
+        "jyutping",
+        "ko_pron",
+        "loguru",
+        "more_itertools",
+        "packaging",
+        "platformdirs",
+        "portion",
+        "protobuf",
+        "pydantic_extra_types",
+        "pydantic_settings",
+        "pymediainfo",
+        "pypinyin",
+        "pysubs2",
+        "retrie",
+        "ruamel.yaml",
+        "sortedcontainers",
+        "svg",
+        "tatsu",
+        "that_depends",
+        "upath",
+        "wanakana",
+        "yaml",
+        "zhon",
+    ]
+    collect_extra_args: list[str] = []
+    for pkg in libresvip_runtime_pkgs:
+        collect_extra_args.extend(["--collect-all", pkg])
+
     cmd = [
         py_exe,
         "-m",
@@ -141,6 +179,7 @@ def _run_pyinstaller(version: str) -> Path:
         "sudachidict_core",
         "--collect-all",
         "voicevox_core",
+        *collect_extra_args,
         "--hidden-import",
         "uvicorn.logging",
         "--hidden-import",
@@ -172,11 +211,14 @@ def _run_pyinstaller(version: str) -> Path:
         "--add-data",
         f"{ROOT / 'installer' / 'icon.ico'}{sep}installer",
         "--add-data",
+        f"{ROOT / 'installer' / 'apply-update.ps1'}{sep}installer",
+        "--add-data",
         f"{ROOT / 'VERSION'}{sep}.",
         "--add-data",
         f"{ROOT / 'THIRD_PARTY_LICENSES.txt'}{sep}.",
         str(ROOT / "desktop" / "main.py"),
     ]
+    _ensure_utf8_bom(ROOT / "installer" / "apply-update.ps1")
     print("Running PyInstaller ...")
     pyi_env = os.environ.copy()
     pyi_env["PYINSTALLER_CONFIG_DIR"] = str(ROOT / ".cache" / "pyinstaller")
@@ -287,9 +329,10 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     notes = (
         f"Utatan {version} 正式发行版\n\n"
-        "- 精简主标题栏走带区与声库设置，移除低频的外部宿主临时工程唤起与 Lua 桥接，聚焦站内离线 AI 试听与原位无损回写\n"
-        "- 优化导出面板中原生草稿（.utatan）徽章配色与高对比度识别度（适配暗/亮双模态主题）\n"
-        "- 完整保留跨引擎导入导出、内置 VOICEVOX 82 音色离线歌唱与双渠道 GitHub Releases 自动更新"
+        "- 重构双渠道自动更新架构：安装版与便携版统一走握手式独立更新守护脚本，彻底修复静默安装后无法自动重启、镜像 CDN 重定向拦截与大文件下载超时问题\n"
+        "- 全格式虚拟乐器与歌姬工程完整支持：打包补齐 36+ 种 LibreSVIP 工程解析依赖，新增高容错原生 VSQX 3/4 解析器与全量扩展格式导出入口，并补充清晰错误提示气泡\n"
+        "- 完整多轨工程适配：顶部智能音轨切换器（自动定位首条有效音轨、自动聚焦首音符时间与音高），支持多轨原位无损回写并保留全部包络参数与单次原始 .bak 备份\n"
+        "- 升级原生 .utatan 工程格式（Schema 2.1）与断点续编：完整记录多轨歌词、槽位、视图滚动缩放与声源状态，启动自动恢复上次会话，支持桌面原生保存与 Ctrl+S 直接覆写"
     )
     manifest = {
         "tag_name": tag,

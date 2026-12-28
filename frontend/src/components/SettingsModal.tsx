@@ -348,7 +348,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="settings-row-head">
                 <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                   <span className="settings-label">
-                    当前版本 v{updateState?.current_version ?? "1.0.1"}
+                    当前版本 v{updateState?.current_version ?? "1.0.2"}
                     {updateState ? ` · ${modeLabel(updateState.mode)}` : ""}
                   </span>
                   <span className="settings-hint">

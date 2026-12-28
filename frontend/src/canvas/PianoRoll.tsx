@@ -44,7 +44,14 @@ interface PianoRollProps {
   selectedNoteIds: Set<string>;
   zoomX: number;
   rowHeight: number;
-  focusTickTrigger: { tick: number; seq: number } | null;
+  focusTickTrigger: {
+    tick?: number;
+    pitch?: number;
+    scrollX?: number;
+    scrollY?: number;
+    seq: number;
+  } | null;
+  onViewportChange?: (viewport: { scrollX: number; scrollY: number }) => void;
   onSelectSlot: (slotId: string | null) => void;
   onPlaySlotLoop: (slot: PhraseSlot) => void;
   onSelectNotes: (ids: Set<string>) => void;
@@ -229,6 +236,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   zoomX,
   rowHeight,
   focusTickTrigger,
+  onViewportChange,
   onSelectSlot,
   onPlaySlotLoop,
   onSelectNotes,
@@ -296,12 +304,31 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     [rowHeight, scrollY]
   );
 
-  // Smoothly scroll viewport to a focused slot when triggered from SlotDeck
+  // Smoothly scroll viewport to a focused slot, track first note, or restored .utatan viewport
   useEffect(() => {
     if (!focusTickTrigger) return;
-    const targetX = focusTickTrigger.tick * pxPerTick;
-    setScrollX(Math.max(0, targetX - 96));
-  }, [focusTickTrigger, pxPerTick]);
+    if (typeof focusTickTrigger.scrollX === "number") {
+      setScrollX(Math.max(0, focusTickTrigger.scrollX));
+    } else if (typeof focusTickTrigger.tick === "number") {
+      const targetX = focusTickTrigger.tick * pxPerTick;
+      setScrollX(Math.max(0, targetX - 96));
+    }
+    if (typeof focusTickTrigger.scrollY === "number") {
+      setScrollY(Math.max(0, focusTickTrigger.scrollY));
+    } else if (typeof focusTickTrigger.pitch === "number") {
+      const centerPitch = Math.min(MAX_PITCH - 4, Math.max(MIN_PITCH + 6, Math.round(focusTickTrigger.pitch + 3)));
+      setScrollY(Math.max(0, (MAX_PITCH - centerPitch) * rowHeight - (rollBottom - HEADER_H) * 0.28));
+    }
+  }, [focusTickTrigger, pxPerTick, rowHeight, rollBottom]);
+
+  // Report viewport scroll position for .utatan / autosave editor_state persistence
+  useEffect(() => {
+    if (!onViewportChange) return;
+    const timer = window.setTimeout(() => {
+      onViewportChange({ scrollX, scrollY });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [scrollX, scrollY, onViewportChange]);
 
   // Center pitch vertically on initial project load
   const prevNoteCountRef = useRef(0);

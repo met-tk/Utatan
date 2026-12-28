@@ -156,7 +156,7 @@ def test_security_guardrails_auth_origin_host_paths_xml_zip_and_backup(tmp_path:
     assert not escape_target.exists()
     assert suggested == "escaped.vsqx"
 
-    # 6. XML DOCTYPE / ENTITY payload is rejected
+    # 6. XML DOCTYPE / ENTITY payloads (UTF-8, UTF-16, and .vspx) are all rejected (no fallback)
     xxe_xml = b'<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY x "boom">]><vsq4>&x;</vsq4>'
     assert (
         client.post(
@@ -166,8 +166,34 @@ def test_security_guardrails_auth_origin_host_paths_xml_zip_and_backup(tmp_path:
         ).status_code
         == 400
     )
+    utf16_xxe_ccs = '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE foo [<!ENTITY x "EXPANDED">]><Scenario Lyric="&x;"/>'.encode("utf-16")
+    assert (
+        client.post(
+            "/api/project/import",
+            headers=AUTH_HEADERS,
+            files={"file": ("xxe_utf16.ccs", utf16_xxe_ccs, "application/xml")},
+        ).status_code
+        == 400
+    )
+    utf16_xxe_vsqx = '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE foo [<!ENTITY x "EXPANDED">]><vsq4>&x;</vsq4>'.encode("utf-16")
+    assert (
+        client.post(
+            "/api/project/import",
+            headers=AUTH_HEADERS,
+            files={"file": ("xxe_utf16.vsqx", utf16_xxe_vsqx, "application/xml")},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/project/import",
+            headers=AUTH_HEADERS,
+            files={"file": ("xxe.vspx", xxe_xml, "application/xml")},
+        ).status_code
+        == 400
+    )
 
-    # 7. Zip Slip inside .vpr is rejected
+    # 7. Zip Slip inside .vpr (including prepended-junk polyglot ZIP) is rejected
     zbuf = io.BytesIO()
     with zipfile.ZipFile(zbuf, "w") as zf:
         zf.writestr("../../evil.txt", b"pwn")
@@ -176,6 +202,14 @@ def test_security_guardrails_auth_origin_host_paths_xml_zip_and_backup(tmp_path:
             "/api/project/import",
             headers=AUTH_HEADERS,
             files={"file": ("slip.vpr", zbuf.getvalue(), "application/zip")},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/project/import",
+            headers=AUTH_HEADERS,
+            files={"file": ("polyglot.vpr", b"JUNK_PREFIX" + zbuf.getvalue(), "application/zip")},
         ).status_code
         == 400
     )
@@ -213,4 +247,101 @@ def test_security_guardrails_auth_origin_host_paths_xml_zip_and_backup(tmp_path:
     apply_in_place_patch(orig_file, notes_v2, track_index=0)
     assert bak_file.read_bytes() == pristine_bak
     assert "<![CDATA[い]]>" in orig_file.read_text(encoding="utf-8")
+    clear_authorized_paths()
+
+
+def test_utatan_v21_save_extended_export_and_session_autosave(tmp_path: Path, monkeypatch):
+    from app.api import routes as api_routes
+    from app.core.security import authorize_save_path
+
+    clear_authorized_paths()
+    monkeypatch.setattr(api_routes, "get_session_data_dir", lambda: tmp_path / "session")
+    (tmp_path / "session").mkdir(parents=True, exist_ok=True)
+
+    # 1. /api/formats includes extended_formats and open_extensions
+    r_fmt = client.get("/api/formats", headers=AUTH_HEADERS)
+    assert r_fmt.status_code == 200
+    fmt_body = r_fmt.json()
+    assert len(fmt_body["extended_formats"]) >= 20
+    assert ".utatan" in fmt_body["open_extensions"]
+    assert ".dv" in fmt_body["open_extensions"]
+    assert ".ustx" in fmt_body["open_extensions"]
+
+    # 2. Export extended plugin via target_plugin
+    demo = client.post("/api/project/demo", headers=AUTH_HEADERS).json()
+    r_ext_exp = client.post(
+        "/api/project/export",
+        headers=AUTH_HEADERS,
+        json={"project": demo, "target_engine": "v4", "target_plugin": "tlpx"},
+    )
+    assert r_ext_exp.status_code == 200
+    assert len(r_ext_exp.content) > 100
+
+    # 3. Save .utatan 2.1 with editor_state to authorized local path
+    demo["editor_state"] = {
+        "active_slot_id": demo["tracks"][0]["slots"][1]["id"],
+        "scroll_x": 640,
+        "scroll_y": 210,
+        "zoom_x": 1.5,
+        "row_height": 26,
+        "playhead_tick": 1920,
+        "audition_mode": "ai",
+        "ai_singer_id": 6000,
+    }
+    unauth_utatan = tmp_path / "unauth.utatan"
+    assert (
+        client.post(
+            "/api/project/save-utatan",
+            headers=AUTH_HEADERS,
+            json={"project": demo, "output_path": str(unauth_utatan)},
+        ).status_code
+        == 403
+    )
+
+    local_utatan = tmp_path / "my_song.utatan"
+    authorize_save_path(str(local_utatan))
+    r_save = client.post(
+        "/api/project/save-utatan",
+        headers=AUTH_HEADERS,
+        json={"project": demo, "output_path": str(local_utatan)},
+    )
+    assert r_save.status_code == 200
+    assert local_utatan.is_file()
+    saved_json = json.loads(local_utatan.read_text(encoding="utf-8"))
+    assert saved_json["schema_version"] == "2.1"
+    assert saved_json["source_path"] is None
+    assert saved_json["editor_state"]["scroll_x"] == 640
+
+    # Re-opening authorized local .utatan retains source_path for direct Ctrl+S overwrite
+    authorize_open_path(str(local_utatan), allow_in_place_save=True)
+    r_open = client.post(
+        "/api/project/open-path",
+        headers=AUTH_HEADERS,
+        json={"file_path": str(local_utatan)},
+    )
+    assert r_open.status_code == 200
+    opened = r_open.json()
+    assert opened["source_path"] == str(local_utatan.resolve())
+    assert opened["editor_state"]["zoom_x"] == 1.5
+
+    # 4. Session autosave round-trip & clear (strips source_path for restart safety)
+    r_empty = client.get("/api/session/autosave", headers=AUTH_HEADERS)
+    assert r_empty.status_code == 200
+    assert r_empty.json()["has_autosave"] is False
+
+    r_put = client.post("/api/session/autosave", headers=AUTH_HEADERS, json=opened)
+    assert r_put.status_code == 200
+    assert r_put.json()["saved"] is True
+
+    r_get = client.get("/api/session/autosave", headers=AUTH_HEADERS)
+    assert r_get.status_code == 200
+    auto_body = r_get.json()
+    assert auto_body["has_autosave"] is True
+    assert auto_body["project"]["source_path"] is None
+    assert auto_body["project"]["can_in_place_patch"] is False
+    assert auto_body["project"]["editor_state"]["scroll_x"] == 640
+
+    r_del = client.delete("/api/session/autosave", headers=AUTH_HEADERS)
+    assert r_del.status_code == 200
+    assert client.get("/api/session/autosave", headers=AUTH_HEADERS).json()["has_autosave"] is False
     clear_authorized_paths()

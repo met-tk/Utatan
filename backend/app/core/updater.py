@@ -27,6 +27,7 @@ import socket
 import stat
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -90,6 +91,7 @@ TRUSTED_CDNS = {
 MAX_PACKAGE_BYTES = 512 * 1024 * 1024  # 512 MiB (covers embedded VOICEVOX s0.vvm runtime)
 MAX_UNZIPPED_BYTES = 1280 * 1024 * 1024
 MAX_METADATA_BYTES = 2 * 1024 * 1024
+STREAM_STALL_TIMEOUT = 45.0
 NUMBER_RE = r"(?:0|[1-9][0-9]{0,5})"
 SEMVER_RE = rf"{NUMBER_RE}\.{NUMBER_RE}\.{NUMBER_RE}"
 EXPECTED_SETUP_DESCRIPTIONS = {"Utatan 安装程序", "Utatan Setup"}
@@ -201,11 +203,14 @@ class _TrustedRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         address = urllib.parse.urlsplit(newurl)
         original = urllib.parse.urlsplit(req.full_url) if req else None
+        # Allow same-host HTTPS port-443 redirects on built-in mirrors (covers proxied GitHub CDN 302s)
         same_mirror = bool(
             original
             and f"https://{original.netloc}" in MIRRORS
             and address.netloc == original.netloc
-            and address.path.startswith(f"/{RELEASES_URL}/")
+            and address.port in (None, 443)
+            and not address.username
+            and not address.password
         )
         tagged_manifest = bool(
             req
@@ -251,19 +256,19 @@ class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_PublicHTTPSConnection, req)
 
 
-def _open_url(url: str, version: Optional[str] = None):
+def _open_url(url: str, version: Optional[str] = None, timeout: Optional[float] = None):
     ver = version or get_version()
     req = urllib.request.Request(
         url,
         headers={"User-Agent": f"Utatan/{ver}", "Accept-Encoding": "identity"},
     )
     mirror = f"https://{urllib.parse.urlsplit(url).netloc}" in MIRRORS
-    timeout = 6 if url in MIRROR_LISTS else 9 if mirror else 15
+    effective_timeout = timeout if timeout is not None else (6 if url in MIRROR_LISTS else 9 if mirror else 15)
     handlers: list[Any] = [_TrustedRedirect()]
     if mirror and not urllib.request.getproxies():
         handlers.append(_PublicHTTPSHandler())
     opener = urllib.request.build_opener(*handlers)
-    resp = opener.open(req, timeout=timeout)
+    resp = opener.open(req, timeout=effective_timeout)
     if resp.status != 200:
         resp.close()
         raise ValueError("更新服务器未返回完整响应")
@@ -661,18 +666,54 @@ class UpdateManager:
             "update": dict(self._release) if self._release else None,
         }
 
+    def _read_prior_failure(self, storage: Path) -> Optional[str]:
+        """Surface any recorded failure written by apply-update.ps1 during a prior update attempt."""
+        failed_path = storage / ".updates" / "failed"
+        if not os.path.lexists(failed_path):
+            return None
+        try:
+            _assert_private_path(storage / ".updates", expect_dir=True)
+            _assert_private_path(failed_path, expect_dir=False)
+            if failed_path.stat().st_size > 16384:
+                return None
+            text = failed_path.read_text(encoding="utf-8", errors="replace").strip()
+            return text[:600] if text else None
+        except (OSError, ValueError):
+            return None
+
+    def _clear_prior_failure(self, storage: Path) -> None:
+        updates_dir = storage / ".updates"
+        failed_path = updates_dir / "failed"
+        if os.path.lexists(failed_path):
+            try:
+                _assert_private_path(updates_dir, expect_dir=True)
+                _assert_private_path(failed_path, expect_dir=False)
+                failed_path.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                pass
+
     def get_status(self) -> dict[str, Any]:
-        mode, _, can_auto, dist_err = self._detect_safe()
+        mode, storage, can_auto, dist_err = self._detect_safe()
+        prior_err = None
+        if can_auto and dist_err is None:
+            with self._lock:
+                is_idle = self._phase == "idle" and self._error is None
+            if is_idle:
+                prior_err = self._read_prior_failure(storage)
         with self._lock:
+            if prior_err and self._phase == "idle" and self._error is None:
+                self._error = f"上次自动更新未完成：{prior_err}"
             return self._status_unlocked(mode, can_auto, dist_err)
 
     def check(self, use_mirrors: bool = False) -> dict[str, Any]:
-        mode, _, can_auto, dist_err = self._detect_safe()
+        mode, storage, can_auto, dist_err = self._detect_safe()
         if dist_err:
             with self._lock:
                 self._phase = "error"
                 self._error = dist_err
                 return self._status_unlocked(mode, can_auto, dist_err)
+        if can_auto:
+            self._clear_prior_failure(storage)
 
         cancel_ev = threading.Event()
         job_id = uuid.uuid4().hex[:12]
@@ -777,6 +818,7 @@ class UpdateManager:
         dest_part: Optional[Path] = None
         stage_dir: Optional[Path] = None
         replaced_dest = False
+        handoff_committed = False
         try:
             if os.path.lexists(storage):
                 _assert_private_path(storage, expect_dir=True)
@@ -806,11 +848,11 @@ class UpdateManager:
                 try:
                     hasher = hashlib.sha256()
                     received = 0
-                    with _open_url(url) as resp, dest_part.open("wb") as fh:
+                    with _open_url(url, timeout=STREAM_STALL_TIMEOUT) as resp, dest_part.open("wb") as fh:
                         while True:
                             if cancel_ev.is_set():
                                 raise InterruptedError()
-                            chunk = resp.read(256 * 1024)
+                            chunk = resp.read(64 * 1024)
                             if not chunk:
                                 break
                             received += len(chunk)
@@ -857,26 +899,22 @@ class UpdateManager:
             dest_part = None
             replaced_dest = True
 
+            self._clear_prior_failure(storage)
+
             if mode == "installed":
                 verify_setup_pe(dest, release["version"])
-                with self._lock:
-                    if self._active_job_id != job_id or cancel_ev.is_set():
-                        raise InterruptedError()
-                    self._downloaded_path = dest
-                    self._phase = "installing"
-                subprocess.Popen(
-                    [
-                        str(dest),
-                        "/VERYSILENT",
-                        "/SUPPRESSMSGBOXES",
-                        "/NORESTART",
-                        "/CLOSEAPPLICATIONS",
-                        "/AUTORELAUNCH",
-                    ],
-                    creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
-                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-                    close_fds=True,
+                self._spawn_and_handshake_helper(
+                    mode="installed",
+                    version=release["version"],
+                    storage=storage,
+                    update_dir=update_dir,
+                    dest=dest,
+                    installer_path=dest,
+                    stage_dir=None,
+                    job_id=job_id,
+                    cancel_ev=cancel_ev,
                 )
+                handoff_committed = True
             else:
                 _assert_private_path(get_app_root(), expect_dir=True)
                 entries = validate_portable_zip(dest, release["version"])
@@ -908,40 +946,21 @@ class UpdateManager:
                                     raise ValueError("便携更新包实际解压体积超出安全上限")
                                 out.write(buf)
 
-                apply_script = self._find_apply_script()
-                _assert_private_path(apply_script, expect_dir=False)
-                with self._lock:
-                    if self._active_job_id != job_id or cancel_ev.is_set():
-                        raise InterruptedError()
-                    self._downloaded_path = dest
-                    self._phase = "installing"
-                subprocess.Popen(
-                    [
-                        str(Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-WindowStyle",
-                        "Hidden",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-File",
-                        str(apply_script),
-                        "-WaitPid",
-                        str(os.getpid()),
-                        "-StageDir",
-                        str(stage_dir),
-                        "-TargetDir",
-                        str(get_app_root()),
-                        "-ExeName",
-                        "Utatan.exe",
-                    ],
-                    creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
-                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-                    close_fds=True,
+                self._spawn_and_handshake_helper(
+                    mode="portable",
+                    version=release["version"],
+                    storage=storage,
+                    update_dir=update_dir,
+                    dest=dest,
+                    installer_path=None,
+                    stage_dir=stage_dir,
+                    job_id=job_id,
+                    cancel_ev=cancel_ev,
                 )
+                handoff_committed = True
 
             if self._shutdown_cb is not None:
-                threading.Timer(0.6, self._shutdown_cb).start()
+                threading.Timer(0.8, self._shutdown_cb).start()
 
         except InterruptedError:
             if dest_part and os.path.lexists(dest_part):
@@ -949,17 +968,19 @@ class UpdateManager:
                     dest_part.unlink()
                 except OSError:
                     pass
-            if replaced_dest and dest and os.path.lexists(dest):
-                try:
-                    dest.unlink()
-                except OSError:
-                    pass
-            self._safe_remove_dir(stage_dir)
-            with self._lock:
-                if self._active_job_id == job_id:
-                    self._active_job_id = None
-                    self._phase = "available" if self._release else "idle"
-                    self._received_bytes = 0
+            if not handoff_committed:
+                with self._lock:
+                    owns_job = self._active_job_id == job_id
+                    if owns_job:
+                        self._active_job_id = None
+                        self._phase = "available" if self._release else "idle"
+                        self._received_bytes = 0
+                if owns_job and replaced_dest and dest and os.path.lexists(dest):
+                    try:
+                        dest.unlink()
+                    except OSError:
+                        pass
+                self._safe_remove_dir(stage_dir)
         except Exception as exc:
             logger.exception("Update failed")
             if dest_part and os.path.lexists(dest_part):
@@ -967,17 +988,136 @@ class UpdateManager:
                     dest_part.unlink()
                 except OSError:
                     pass
-            if replaced_dest and dest and os.path.lexists(dest):
+            if not handoff_committed:
+                with self._lock:
+                    owns_job = self._active_job_id == job_id
+                    if owns_job:
+                        self._active_job_id = None
+                        self._phase = "error"
+                        self._error = str(exc) or "应用更新失败"
+                if owns_job and replaced_dest and dest and os.path.lexists(dest):
+                    try:
+                        dest.unlink()
+                    except OSError:
+                        pass
+                self._safe_remove_dir(stage_dir)
+
+    def _spawn_and_handshake_helper(
+        self,
+        *,
+        mode: str,
+        version: str,
+        storage: Path,
+        update_dir: Path,
+        dest: Path,
+        installer_path: Optional[Path],
+        stage_dir: Optional[Path],
+        job_id: str,
+        cancel_ev: threading.Event,
+    ) -> None:
+        """Copy apply-update.ps1 with UTF-8 BOM to update_dir, launch it, and complete ready/running handshake."""
+        apply_src = self._find_apply_script()
+        _assert_private_path(apply_src, expect_dir=False)
+
+        script_copy = update_dir / "apply-update.ps1"
+        if os.path.lexists(script_copy):
+            _assert_private_path(script_copy, expect_dir=False)
+        raw_script = apply_src.read_bytes()
+        if not raw_script.startswith(b"\xef\xbb\xbf"):
+            raw_script = b"\xef\xbb\xbf" + raw_script
+        script_copy.write_bytes(raw_script)
+
+        ready_file = update_dir / "ready"
+        running_file = update_dir / "running"
+        for marker in (ready_file, running_file):
+            if os.path.lexists(marker):
+                _assert_private_path(marker, expect_dir=False)
+                marker.unlink(missing_ok=True)
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "UTATAN_UPDATER_MODE": mode,
+                "UTATAN_UPDATER_PID": str(os.getpid()),
+                "UTATAN_UPDATER_VERSION": version,
+                "UTATAN_UPDATER_APP_DIR": str(get_app_root()),
+                "UTATAN_UPDATER_STORAGE_DIR": str(storage),
+                "UTATAN_UPDATER_UPDATE_DIR": str(update_dir),
+                "UTATAN_UPDATER_INSTALLER": str(installer_path) if installer_path else "",
+                "UTATAN_UPDATER_NEW_DIR": str(stage_dir) if stage_dir else "",
+                "UTATAN_UPDATER_READY": str(ready_file),
+                "UTATAN_UPDATER_RUNNING": str(running_file),
+            }
+        )
+
+        ps_exe = str(Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        creation_flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+        proc = subprocess.Popen(
+            [
+                ps_exe,
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script_copy),
+            ],
+            env=env,
+            creationflags=creation_flags,
+            close_fds=True,
+        )
+
+        # Handshake step 1: wait up to 15s for helper to write its PID into ready_file
+        deadline = time.monotonic() + 15.0
+        helper_ready = False
+        while time.monotonic() < deadline:
+            if cancel_ev.is_set():
                 try:
-                    dest.unlink()
+                    proc.terminate()
                 except OSError:
                     pass
-            self._safe_remove_dir(stage_dir)
-            with self._lock:
-                if self._active_job_id == job_id:
-                    self._active_job_id = None
-                    self._phase = "error"
-                    self._error = str(exc) or "应用更新失败"
+                raise InterruptedError()
+            if ready_file.is_file():
+                try:
+                    _assert_private_path(ready_file, expect_dir=False)
+                    pid_text = ready_file.read_text(encoding="utf-8").strip()
+                    if pid_text.isdigit() and int(pid_text) == proc.pid and proc.poll() is None:
+                        helper_ready = True
+                        break
+                except (OSError, ValueError):
+                    pass
+            if proc.poll() is not None:
+                raise ValueError(f"更新辅助进程异常退出（退出码 {proc.returncode}），请检查安全软件拦截或手动安装")
+            time.sleep(0.1)
+
+        if not helper_ready:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            raise ValueError("更新辅助进程启动超时，请检查系统 PowerShell 策略或前往发布页手动安装")
+
+        # Irreversible handoff point: atomically lock phase='installing' BEFORE writing running_file
+        with self._lock:
+            if self._active_job_id != job_id or cancel_ev.is_set():
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                raise InterruptedError()
+            self._downloaded_path = dest
+            self._phase = "installing"
+
+        # Handshake step 2: signal helper to wait for our exit and execute installation + relaunch
+        tmp_running = update_dir / f"running.{os.getpid()}.tmp"
+        tmp_running.write_text(str(os.getpid()), encoding="ascii")
+        os.replace(tmp_running, running_file)
 
     def _find_apply_script(self) -> Path:
         for cand in (
@@ -987,7 +1127,7 @@ class UpdateManager:
         ):
             if cand.is_file():
                 return cand
-        raise FileNotFoundError("缺少便携版更新脚本 apply-update.ps1")
+        raise FileNotFoundError("缺少自动更新辅助脚本 apply-update.ps1")
 
     def open_release_page(self) -> str:
         with self._lock:

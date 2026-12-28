@@ -228,3 +228,128 @@ def test_update_api_status_and_dev_mode_guard():
     # Dev mode refuses auto-download overwrite cleanly (400)
     r_dl = client.post("/api/update/download", headers=AUTH_HEADERS, json={"use_mirrors": False})
     assert r_dl.status_code == 400
+
+
+def test_trusted_redirect_allows_same_mirror_cdn_and_blocks_untrusted():
+    import urllib.request
+
+    handler = updater._TrustedRedirect()
+    mirror_req = urllib.request.Request(
+        f"https://hk.gh-proxy.org/{updater.RELEASES_URL}/download/v1.0.2/Utatan-1.0.2-setup-win-x64.exe"
+    )
+    # Mirror proxying GitHub CDN 302 on same HTTPS mirror host MUST succeed
+    redir = handler.redirect_request(
+        mirror_req,
+        None,
+        302,
+        "Found",
+        {},
+        "https://hk.gh-proxy.org/https://release-assets.githubusercontent.com/github-production-release-asset/123",
+    )
+    assert redir is not None
+    assert redir.full_url.startswith("https://hk.gh-proxy.org/")
+
+    # Official GitHub CDN target MUST succeed
+    cdn_redir = handler.redirect_request(
+        mirror_req,
+        None,
+        302,
+        "Found",
+        {},
+        "https://release-assets.githubusercontent.com/asset.exe",
+    )
+    assert cdn_redir is not None
+
+    # Untrusted cross-host, HTTP downgrade, non-443 port, and userinfo MUST be blocked
+    for evil in (
+        "https://evil.example/payload.exe",
+        "http://hk.gh-proxy.org/payload.exe",
+        "https://hk.gh-proxy.org:8443/payload.exe",
+        "https://user:pass@hk.gh-proxy.org/payload.exe",
+    ):
+        with pytest.raises(ValueError):
+            handler.redirect_request(mirror_req, None, 302, "Found", {}, evil)
+
+
+def test_prior_failure_marker_surfaced_and_cleared(tmp_path: Path, monkeypatch):
+    mgr = updater.UpdateManager()
+    storage = tmp_path / "storage"
+    updates_dir = storage / ".updates"
+    updates_dir.mkdir(parents=True)
+    failed = updates_dir / "failed"
+    failed.write_text("安装程序返回异常退出码（5）", encoding="utf-8")
+
+    monkeypatch.setattr(mgr, "_detect_safe", lambda: ("installed", storage, True, None))
+    st = mgr.get_status()
+    assert st["error"] is not None
+    assert "上次自动更新未完成" in st["error"]
+    assert "退出码（5）" in st["error"]
+
+    # Starting a new check clears stale prior failure marker
+    monkeypatch.setattr(updater, "check_latest", lambda **kwargs: None)
+    st2 = mgr.check(use_mirrors=False)
+    assert not failed.exists()
+    assert st2["phase"] == "up-to-date"
+    assert st2["error"] is None
+
+
+def test_spawn_and_handshake_helper_writes_bom_and_completes_handshake(tmp_path: Path, monkeypatch):
+    import threading
+
+    mgr = updater.UpdateManager()
+    app_dir = tmp_path / "app"
+    storage = tmp_path / "storage"
+    update_dir = storage / ".updates"
+    app_dir.mkdir()
+    update_dir.mkdir(parents=True)
+    src_script = app_dir / "apply-update.ps1"
+    src_script.write_text("# test helper\n", encoding="utf-8")
+    installer_exe = update_dir / "Utatan-1.0.2-setup-win-x64.exe"
+    installer_exe.write_bytes(b"MZ")
+
+    captured: dict[str, object] = {}
+
+    class FakeProc:
+        pid = 42424
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs["env"]
+        ready_path = Path(kwargs["env"]["UTATAN_UPDATER_READY"])
+        ready_path.write_text(str(FakeProc.pid), encoding="ascii")
+        return FakeProc()
+
+    monkeypatch.setattr(mgr, "_find_apply_script", lambda: src_script)
+    monkeypatch.setattr(updater, "get_app_root", lambda: app_dir)
+    monkeypatch.setattr(updater.subprocess, "Popen", fake_popen)
+
+    mgr._active_job_id = "job-test-1"
+    mgr._phase = "verifying"
+    mgr._spawn_and_handshake_helper(
+        mode="installed",
+        version="1.0.2",
+        storage=storage,
+        update_dir=update_dir,
+        dest=installer_exe,
+        installer_path=installer_exe,
+        stage_dir=None,
+        job_id="job-test-1",
+        cancel_ev=threading.Event(),
+    )
+
+    copied = update_dir / "apply-update.ps1"
+    assert copied.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert (update_dir / "running").is_file()
+    assert mgr._phase == "installing"
+    assert mgr._downloaded_path == installer_exe
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert env["UTATAN_UPDATER_MODE"] == "installed"
+    assert env["UTATAN_UPDATER_VERSION"] == "1.0.2"
+    assert env["UTATAN_UPDATER_INSTALLER"] == str(installer_exe)

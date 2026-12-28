@@ -1,4 +1,5 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
+import type { BackingAudioMeta } from "../audio/synth";
 import {
   TRACK_COLORS,
   type AuditionMode,
@@ -6,12 +7,17 @@ import {
   type TrackItem,
 } from "../types";
 import {
+  IconAudioTrack,
   IconDuplicate,
   IconEye,
   IconEyeOff,
+  IconOffset,
   IconPlus,
+  IconReplace,
+  IconSnapPlayhead,
   IconTrash,
   IconVoiceWave,
+  IconWaveform,
 } from "./Icons";
 
 interface TrackDockProps {
@@ -21,6 +27,20 @@ interface TrackDockProps {
   builtinSingers: BuiltinSingerInfo[];
   defaultAiSingerId: number;
   showGhostsGlobal: boolean;
+  ticksPerBeat: number;
+  gridTicks: number;
+  backingMeta: BackingAudioMeta | null;
+  backingVolume: number;
+  backingMuted: boolean;
+  backingOffsetMs: number;
+  onImportBackingClick: () => void;
+  onClearBacking: () => void;
+  onToggleBackingMute: () => void;
+  onChangeBackingVolume: (volume: number) => void;
+  onChangeBackingOffsetMs: (nextMs: number) => void;
+  onAlignBackingToPlayhead: () => void;
+  onShiftTrackTicks: (index: number, deltaTicks: number) => void;
+  onAlignTrackToPlayhead: (index: number) => void;
   onSelectTrack: (index: number) => void;
   onAddTrack: () => void;
   onDuplicateTrack: (index: number) => void;
@@ -35,6 +55,25 @@ interface TrackDockProps {
   onToggleGhostsGlobal: () => void;
 }
 
+function formatDuration(sec: number): string {
+  const safe = Math.max(0, Math.round(sec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function formatOffsetMs(ms: number): string {
+  const rounded = Math.round(ms);
+  return `${rounded >= 0 ? "+" : ""}${rounded}ms`;
+}
+
+function gridStepLabel(gridTicks: number): string {
+  if (gridTicks >= 480) return "1/4";
+  if (gridTicks >= 240) return "1/8";
+  if (gridTicks >= 120) return "1/16";
+  return "1/32";
+}
+
 export const TrackDock: React.FC<TrackDockProps> = ({
   tracks,
   activeTrackIndex,
@@ -42,6 +81,20 @@ export const TrackDock: React.FC<TrackDockProps> = ({
   builtinSingers,
   defaultAiSingerId,
   showGhostsGlobal,
+  ticksPerBeat,
+  gridTicks,
+  backingMeta,
+  backingVolume,
+  backingMuted,
+  backingOffsetMs,
+  onImportBackingClick,
+  onClearBacking,
+  onToggleBackingMute,
+  onChangeBackingVolume,
+  onChangeBackingOffsetMs,
+  onAlignBackingToPlayhead,
+  onShiftTrackTicks,
+  onAlignTrackToPlayhead,
   onSelectTrack,
   onAddTrack,
   onDuplicateTrack,
@@ -57,13 +110,37 @@ export const TrackDock: React.FC<TrackDockProps> = ({
 }) => {
   const [editingIdx, setEditingIdx] = useState<number | null>(null);
   const [draftName, setDraftName] = useState<string>("");
+  const [offsetEditing, setOffsetEditing] = useState<boolean>(false);
+  const [offsetDraft, setOffsetDraft] = useState<string>("0");
+
+  useEffect(() => {
+    if (!offsetEditing) {
+      setOffsetDraft(String(Math.round(backingOffsetMs)));
+    }
+  }, [backingOffsetMs, offsetEditing]);
 
   const hasSolo = tracks.some((t) => t.solo);
+  const beatStep = Math.max(60, Math.round(ticksPerBeat || 480));
+  const gridStep = gridTicks > 0 ? gridTicks : 60;
+  const gridShort = gridStepLabel(gridStep);
 
   const commitRename = (idx: number) => {
     const trimmed = draftName.trim();
     if (trimmed) onRenameTrack(idx, trimmed);
     setEditingIdx(null);
+  };
+
+  const commitOffsetDraft = () => {
+    setOffsetEditing(false);
+    const cleaned = offsetDraft.trim().replace(/ms$/i, "");
+    if (!cleaned) {
+      onChangeBackingOffsetMs(0);
+      return;
+    }
+    const parsed = Number(cleaned);
+    if (Number.isFinite(parsed)) {
+      onChangeBackingOffsetMs(Math.round(parsed));
+    }
   };
 
   return (
@@ -74,6 +151,15 @@ export const TrackDock: React.FC<TrackDockProps> = ({
         </span>
 
         <div className="track-dock-actions">
+          <button
+            className={`icon-btn ${backingMeta ? "active" : ""}`}
+            aria-label="Import Backing Audio"
+            data-tip={backingMeta ? `替换伴奏：${backingMeta.name}` : "导入伴奏音频"}
+            onClick={onImportBackingClick}
+          >
+            <IconAudioTrack size={13} />
+          </button>
+
           <button
             className={`icon-btn ${showGhostsGlobal ? "active" : ""}`}
             aria-label="Toggle Ghost Notes"
@@ -95,6 +181,185 @@ export const TrackDock: React.FC<TrackDockProps> = ({
       </div>
 
       <div className="track-dock-list">
+        {/* Independent Top Backing / Instrumental Track Card */}
+        {backingMeta ? (
+          <div
+            className={`track-card backing-card ${backingMuted ? "muted-state" : ""}`}
+            aria-label="Backing Track"
+          >
+            <div className="track-color-bar backing-bar" />
+            <div className="track-card-body">
+              <div className="track-card-top">
+                <IconWaveform size={12} className="backing-wave-ico" />
+                <span
+                  className="track-card-name"
+                  data-tip={`${backingMeta.name}（${formatDuration(backingMeta.durationSec)}，也可直接在卷帘波形轨左右拖动对齐）`}
+                >
+                  {backingMeta.name}
+                </span>
+                <span className="track-card-notes">
+                  {formatDuration(backingMeta.durationSec)}
+                </span>
+              </div>
+
+              <div className="track-card-controls">
+                <button
+                  className={`ms-btn mute ${backingMuted ? "on" : ""}`}
+                  aria-label="Mute Backing"
+                  data-tip={backingMuted ? "取消伴奏静音" : "静音伴奏轨"}
+                  onClick={onToggleBackingMute}
+                >
+                  M
+                </button>
+
+                <input
+                  type="range"
+                  className="track-vol-slider backing-vol-slider"
+                  aria-label="Backing Volume"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={backingVolume}
+                  data-tip={`伴奏音量 ${Math.round(backingVolume * 100)}%`}
+                  onChange={(e) => onChangeBackingVolume(Number(e.target.value))}
+                />
+
+                <button
+                  className="track-mini-btn"
+                  aria-label="Replace Backing Audio"
+                  data-tip="替换伴奏音频"
+                  onClick={onImportBackingClick}
+                >
+                  <IconReplace size={11} />
+                </button>
+
+                <button
+                  className="track-mini-btn danger"
+                  aria-label="Remove Backing Audio"
+                  data-tip="移除伴奏轨"
+                  onClick={onClearBacking}
+                >
+                  <IconTrash size={11} />
+                </button>
+              </div>
+
+              <div
+                className="backing-align-row"
+                data-tip="毫秒级伴奏时间轴对齐（也可直接在卷帘顶部波形轨上左右拖动）"
+              >
+                <button
+                  className="align-step-btn"
+                  aria-label="Shift Backing -100ms"
+                  data-tip="伴奏提前 100ms"
+                  onClick={() => onChangeBackingOffsetMs(backingOffsetMs - 100)}
+                >
+                  -100
+                </button>
+                <button
+                  className="align-step-btn"
+                  aria-label="Shift Backing -10ms"
+                  data-tip="伴奏提前 10ms"
+                  onClick={() => onChangeBackingOffsetMs(backingOffsetMs - 10)}
+                >
+                  -10
+                </button>
+
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  className={`backing-offset-pill ${offsetEditing ? "editing" : ""} ${Math.round(backingOffsetMs) !== 0 ? "nonzero" : ""}`}
+                  aria-label="Backing Offset Milliseconds"
+                  data-tip="单击输入毫秒偏移（方向键微调）/ 双击或右键归零 0ms（也可直接拖动卷帘波形轨）"
+                  value={offsetEditing ? offsetDraft : formatOffsetMs(backingOffsetMs)}
+                  onFocus={(e) => {
+                    const raw = String(Math.round(backingOffsetMs));
+                    setOffsetDraft(raw);
+                    setOffsetEditing(true);
+                    const el = e.currentTarget;
+                    window.requestAnimationFrame(() => el.select());
+                  }}
+                  onChange={(e) => setOffsetDraft(e.target.value)}
+                  onBlur={commitOffsetDraft}
+                  onDoubleClick={(e) => {
+                    e.preventDefault();
+                    setOffsetEditing(false);
+                    setOffsetDraft("0");
+                    onChangeBackingOffsetMs(0);
+                    e.currentTarget.blur();
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setOffsetEditing(false);
+                    setOffsetDraft("0");
+                    onChangeBackingOffsetMs(0);
+                    e.currentTarget.blur();
+                  }}
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (e.key === "Enter") {
+                      commitOffsetDraft();
+                      e.currentTarget.blur();
+                    } else if (e.key === "Escape") {
+                      setOffsetEditing(false);
+                      setOffsetDraft(String(Math.round(backingOffsetMs)));
+                      e.currentTarget.blur();
+                    } else if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      const step = e.shiftKey ? 10 : 1;
+                      const next = Math.round((Number(offsetDraft) || 0) + step);
+                      setOffsetDraft(String(next));
+                      onChangeBackingOffsetMs(next);
+                    } else if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      const step = e.shiftKey ? 10 : 1;
+                      const next = Math.round((Number(offsetDraft) || 0) - step);
+                      setOffsetDraft(String(next));
+                      onChangeBackingOffsetMs(next);
+                    }
+                  }}
+                />
+
+                <button
+                  className="align-step-btn"
+                  aria-label="Shift Backing +10ms"
+                  data-tip="伴奏延后 10ms"
+                  onClick={() => onChangeBackingOffsetMs(backingOffsetMs + 10)}
+                >
+                  +10
+                </button>
+                <button
+                  className="align-step-btn"
+                  aria-label="Shift Backing +100ms"
+                  data-tip="伴奏延后 100ms"
+                  onClick={() => onChangeBackingOffsetMs(backingOffsetMs + 100)}
+                >
+                  +100
+                </button>
+
+                <button
+                  className="align-step-btn snap"
+                  aria-label="Align Backing to Playhead"
+                  data-tip="将伴奏起点对齐至当前播放头"
+                  onClick={onAlignBackingToPlayhead}
+                >
+                  <IconSnapPlayhead size={11} />
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <button
+            className="backing-empty-card"
+            aria-label="Import Backing Audio"
+            data-tip="点击导入伴奏 / 参考音频（支持 .wav / .mp3 / .ogg / .flac / .m4a，亦可直接拖入窗口）"
+            onClick={onImportBackingClick}
+          >
+            <IconWaveform size={15} className="backing-wave-ico" />
+            <IconPlus size={12} />
+          </button>
+        )}
+
+        {/* Vocal Tracks */}
         {tracks.map((trk, idx) => {
           const isActive = idx === activeTrackIndex;
           const color = trk.color || TRACK_COLORS[idx % TRACK_COLORS.length];
@@ -103,6 +368,7 @@ export const TrackDock: React.FC<TrackDockProps> = ({
           const dimmedBySolo = hasSolo && !trk.solo;
           const isAudible = hasSolo ? trk.solo : !trk.muted;
           const filledCount = trk.notes.filter((n) => Boolean((n.custom_lyric || n.lyric || "").trim())).length;
+          const hasNotes = trk.notes.length > 0;
 
           return (
             <div
@@ -213,6 +479,56 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                     onClick={() => onDeleteTrack(idx)}
                   >
                     <IconTrash size={11} />
+                  </button>
+                </div>
+
+                {/* Manual Multi-Track Timeline Alignment Micro-Strip */}
+                <div className="track-align-row" onClick={(e) => e.stopPropagation()}>
+                  <IconOffset size={11} className="track-align-ico" />
+                  <button
+                    className="align-step-btn"
+                    aria-label="Shift Track Left 1 Beat"
+                    data-tip={`整轨音符与槽位左移 1 拍（-${beatStep}t）`}
+                    disabled={!hasNotes}
+                    onClick={() => onShiftTrackTicks(idx, -beatStep)}
+                  >
+                    -1B
+                  </button>
+                  <button
+                    className="align-step-btn"
+                    aria-label="Shift Track Left 1 Grid"
+                    data-tip={`整轨音符与槽位左移 1 格（-${gridStep}t）`}
+                    disabled={!hasNotes}
+                    onClick={() => onShiftTrackTicks(idx, -gridStep)}
+                  >
+                    -{gridShort}
+                  </button>
+                  <button
+                    className="align-step-btn snap"
+                    aria-label="Align Track to Playhead"
+                    data-tip="将本轨首音符对齐至当前播放头"
+                    disabled={!hasNotes}
+                    onClick={() => onAlignTrackToPlayhead(idx)}
+                  >
+                    <IconSnapPlayhead size={11} />
+                  </button>
+                  <button
+                    className="align-step-btn"
+                    aria-label="Shift Track Right 1 Grid"
+                    data-tip={`整轨音符与槽位右移 1 格（+${gridStep}t）`}
+                    disabled={!hasNotes}
+                    onClick={() => onShiftTrackTicks(idx, gridStep)}
+                  >
+                    +{gridShort}
+                  </button>
+                  <button
+                    className="align-step-btn"
+                    aria-label="Shift Track Right 1 Beat"
+                    data-tip={`整轨音符与槽位右移 1 拍（+${beatStep}t）`}
+                    disabled={!hasNotes}
+                    onClick={() => onShiftTrackTicks(idx, beatStep)}
+                  >
+                    +1B
                   </button>
                 </div>
 

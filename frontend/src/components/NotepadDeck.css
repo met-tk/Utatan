@@ -1,0 +1,461 @@
+/* Floating Studio Sticky Note Window (NotepadDeck) */
+
+.sticky-note-window {
+  position: fixed;
+  z-index: 95;
+  display: flex;
+  flex-direction: column;
+  border-radius: 13px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--bg-glass-strong) 92%, var(--bg-deck));
+  backdrop-filter: blur(22px) saturate(1.16);
+  -webkit-backdrop-filter: blur(22px) saturate(1.16);
+  border: 1px solid color-mix(in srgb, var(--border-strong) 82%, color-mix(in srgb, var(--accent) 24%, transparent));
+  box-shadow:
+    0 22px 54px rgba(0, 0, 0, 0.56),
+    0 6px 18px rgba(0, 0, 0, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+  transition:
+    opacity 180ms ease,
+    background-color 180ms ease,
+    border-color 150ms ease,
+    box-shadow 180ms ease;
+  animation: sticky-note-pop 140ms cubic-bezier(0.2, 0.85, 0.25, 1);
+}
+
+@keyframes sticky-note-pop {
+  from {
+    opacity: 0;
+    transform: translateY(5px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.sticky-note-window:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border-strong));
+}
+
+.sticky-note-window.is-interacting {
+  transition: none;
+  will-change: left, top, width, height;
+}
+
+.sticky-note-window.is-dragging {
+  border-color: color-mix(in srgb, var(--accent) 52%, var(--border-strong));
+  box-shadow:
+    0 28px 66px rgba(0, 0, 0, 0.68),
+    0 8px 22px rgba(0, 0, 0, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, 0.11);
+}
+
+.sticky-note-window.is-collapsed {
+  height: auto;
+}
+
+/* Semi-Transparent Floating Mode: see piano roll behind, brighten on hover */
+.sticky-note-window.is-translucent {
+  opacity: 0.46;
+  background: color-mix(in srgb, var(--bg-glass) 64%, transparent);
+  backdrop-filter: blur(8px) saturate(1.06);
+  -webkit-backdrop-filter: blur(8px) saturate(1.06);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.sticky-note-window.is-translucent:focus-within {
+  opacity: 0.76;
+}
+
+.sticky-note-window.is-translucent:hover,
+.sticky-note-window.is-translucent.is-interacting {
+  opacity: 0.9;
+  background: color-mix(in srgb, var(--bg-glass) 82%, transparent);
+  backdrop-filter: blur(14px) saturate(1.12);
+  -webkit-backdrop-filter: blur(14px) saturate(1.12);
+}
+
+/* Soft Sticky-Note Top Accent Ribbon */
+.sticky-note-ribbon {
+  height: 3px;
+  min-height: 3px;
+  width: 100%;
+  flex-shrink: 0;
+  background: linear-gradient(
+    90deg,
+    var(--accent) 0%,
+    color-mix(in srgb, var(--accent) 68%, var(--amber, #f59e0b)) 65%,
+    color-mix(in srgb, var(--accent) 34%, transparent) 100%
+  );
+  opacity: 0.88;
+}
+
+/* Compact Draggable Title & Pure-Icon Control Bar */
+.sticky-note-topbar {
+  height: 35px;
+  min-height: 35px;
+  padding: 0 7px 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-shrink: 0;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  background: color-mix(in srgb, var(--accent) 4.5%, rgba(255, 255, 255, 0.018));
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.sticky-note-window.is-collapsed .sticky-note-topbar {
+  border-bottom: none;
+}
+
+.sticky-note-window.is-dragging .sticky-note-topbar {
+  cursor: grabbing;
+}
+
+.sticky-note-drag-zone {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+}
+
+.sticky-note-grip {
+  color: var(--text-dim);
+  opacity: 0.55;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  transition: opacity 120ms ease, color 120ms ease;
+}
+
+.sticky-note-topbar:hover .sticky-note-grip {
+  opacity: 0.92;
+  color: var(--text-muted);
+}
+
+.sticky-note-brand {
+  width: 21px;
+  height: 21px;
+  border-radius: 6px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent);
+}
+
+.sticky-note-collapsed-crumb {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+  pointer-events: none;
+}
+
+.sticky-note-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.sticky-note-sep {
+  width: 1px;
+  height: 12px;
+  margin: 0 2px;
+  background: var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.sticky-note-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 115ms ease, background-color 115ms ease, border-color 115ms ease;
+}
+
+.sticky-note-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.085);
+}
+
+.sticky-note-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.sticky-note-btn.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+.sticky-note-btn.flash-ok {
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 16%, transparent);
+  border-color: color-mix(in srgb, var(--success) 42%, transparent);
+}
+
+.sticky-note-btn.close:hover:not(:disabled) {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 15%, transparent);
+}
+
+/* Multi-Page Tab Strip & Live Line:Char Micro-Badge */
+.sticky-note-tabstrip {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-shrink: 0;
+  background: rgba(0, 0, 0, 0.16);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.sticky-note-tabs {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.sticky-note-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.sticky-note-tab {
+  position: relative;
+  height: 20px;
+  max-width: 102px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.032);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  user-select: none;
+  transition: color 110ms ease, background-color 110ms ease, border-color 110ms ease;
+}
+
+.sticky-note-tab:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.sticky-note-tab.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+.sticky-note-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sticky-note-tab-input {
+  width: 66px;
+  height: 16px;
+  padding: 0 4px;
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.52);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 10px;
+  outline: none;
+  user-select: text;
+}
+
+.sticky-note-stat {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-dim);
+  flex-shrink: 0;
+  letter-spacing: 0.02em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.028);
+}
+
+/* Pure Plain-Text Editor Surface */
+.sticky-note-body {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.sticky-note-textarea {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  resize: none;
+  border: none;
+  outline: none;
+  padding: 12px 14px 24px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: "Yu Gothic UI", "Hiragino Kaku Gothic ProN", "Microsoft YaHei", var(--font-ui);
+  font-size: 13px;
+  line-height: 1.82;
+  letter-spacing: 0.015em;
+  tab-size: 2;
+  user-select: text;
+}
+
+.sticky-note-textarea::placeholder {
+  color: var(--text-dim);
+  opacity: 0.42;
+}
+
+.sticky-note-textarea::selection {
+  background: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+/* Subtle Multi-Edge & Corner Resize Handles */
+.sticky-note-resize-e {
+  position: absolute;
+  top: 38px;
+  right: 0;
+  bottom: 16px;
+  width: 6px;
+  cursor: ew-resize;
+  touch-action: none;
+  z-index: 3;
+}
+
+.sticky-note-resize-s {
+  position: absolute;
+  left: 10px;
+  right: 16px;
+  bottom: 0;
+  height: 6px;
+  cursor: ns-resize;
+  touch-action: none;
+  z-index: 3;
+}
+
+.sticky-note-resize-se {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+  touch-action: none;
+  z-index: 4;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  padding: 3px;
+  color: var(--text-dim);
+  opacity: 0.48;
+  transition: opacity 130ms ease, color 130ms ease;
+}
+
+.sticky-note-resize-se:hover,
+.sticky-note-window.is-resizing .sticky-note-resize-se {
+  color: var(--accent);
+  opacity: 0.95;
+}
+
+/* Daylight / Light Theme Overrides (All 4 Light Palettes: daylight, paper, mist, sakura) */
+[data-theme-mode="light"] .sticky-note-window {
+  background: color-mix(in srgb, var(--bg-glass-strong) 92%, var(--bg-deck));
+  border-color: color-mix(in srgb, var(--border-strong) 78%, color-mix(in srgb, var(--accent) 22%, transparent));
+  box-shadow:
+    0 20px 46px rgba(15, 23, 42, 0.16),
+    0 4px 14px rgba(15, 23, 42, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.88);
+}
+
+[data-theme-mode="light"] .sticky-note-window.is-dragging {
+  box-shadow:
+    0 26px 58px rgba(15, 23, 42, 0.22),
+    0 6px 18px rgba(15, 23, 42, 0.11),
+    inset 0 1px 0 rgba(255, 255, 255, 0.94);
+}
+
+[data-theme-mode="light"] .sticky-note-window.is-translucent {
+  background: color-mix(in srgb, var(--bg-deck) 62%, transparent);
+  box-shadow:
+    0 12px 30px rgba(15, 23, 42, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.75);
+}
+
+[data-theme-mode="light"] .sticky-note-window.is-translucent:hover,
+[data-theme-mode="light"] .sticky-note-window.is-translucent.is-interacting {
+  background: color-mix(in srgb, var(--bg-deck) 84%, transparent);
+}
+
+[data-theme-mode="light"] .sticky-note-topbar {
+  background: color-mix(in srgb, var(--accent) 5%, rgba(255, 255, 255, 0.42));
+}
+
+[data-theme-mode="light"] .sticky-note-btn:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.075);
+}
+
+[data-theme-mode="light"] .sticky-note-tabstrip {
+  background: rgba(15, 23, 42, 0.032);
+}
+
+[data-theme-mode="light"] .sticky-note-tab {
+  background: rgba(15, 23, 42, 0.045);
+}
+
+[data-theme-mode="light"] .sticky-note-tab:hover {
+  background: rgba(15, 23, 42, 0.085);
+}
+
+[data-theme-mode="light"] .sticky-note-tab-input {
+  background: #ffffff;
+  color: var(--text-primary);
+}
+
+[data-theme-mode="light"] .sticky-note-stat {
+  background: rgba(15, 23, 42, 0.045);
+}

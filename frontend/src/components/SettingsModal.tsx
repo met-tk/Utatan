@@ -40,10 +40,14 @@ interface SettingsModalProps {
   updateState: UpdateState | null;
   loadedUtau: LoadedVoicebankInfo | null;
   backingName: string | null;
+  backingOffsetMs?: number;
+  backingMuted?: boolean;
   onChange: (next: StudioSettings) => void;
   onPickUtauFolder: () => void;
   onLoadBackingFile: (file: File) => void;
   onClearBacking: () => void;
+  onToggleBackingMute?: () => void;
+  onChangeBackingOffsetMs?: (nextMs: number) => void;
   onCheckUpdates: () => void;
   onOpenUpdateDialog: () => void;
   onOpenReleasePage: () => void;
@@ -64,10 +68,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   updateState,
   loadedUtau,
   backingName,
+  backingOffsetMs = 0,
+  backingMuted = false,
   onChange,
   onPickUtauFolder,
   onLoadBackingFile,
   onClearBacking,
+  onToggleBackingMute,
+  onChangeBackingOffsetMs,
   onCheckUpdates,
   onOpenUpdateDialog,
   onOpenReleasePage,
@@ -388,20 +396,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
               {backingName && (
-                <div className="slider-row">
-                  <span className="settings-hint" style={{ maxWidth: 160, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {backingName}
-                  </span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    value={settings.backingVolume}
-                    onChange={(e) => onChange({ ...settings, backingVolume: Number(e.target.value) })}
-                  />
-                  <span className="slider-val">{Math.round(settings.backingVolume * 100)}%</span>
-                </div>
+                <>
+                  <div className="slider-row">
+                    <span className="settings-hint" style={{ maxWidth: 160, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {backingName}
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={settings.backingVolume}
+                      onChange={(e) => onChange({ ...settings, backingVolume: Number(e.target.value) })}
+                    />
+                    <span className="slider-val">{Math.round(settings.backingVolume * 100)}%</span>
+                  </div>
+                  <div className="settings-row-head">
+                    <span className="settings-hint">
+                      时间轴偏移：{backingOffsetMs >= 0 ? `+${Math.round(backingOffsetMs)}` : Math.round(backingOffsetMs)}ms
+                    </span>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      {onToggleBackingMute && (
+                        <button
+                          className={`ms-btn mute ${backingMuted ? "on" : ""}`}
+                          aria-label="Mute Backing"
+                          data-tip={backingMuted ? "取消伴奏静音" : "静音伴奏轨"}
+                          onClick={onToggleBackingMute}
+                        >
+                          M
+                        </button>
+                      )}
+                      {onChangeBackingOffsetMs && Math.round(backingOffsetMs) !== 0 && (
+                        <button
+                          className="icon-btn"
+                          aria-label="Reset Backing Offset"
+                          data-tip="归零伴奏时间偏移 (0ms)"
+                          onClick={() => onChangeBackingOffsetMs(0)}
+                        >
+                          <IconRefresh size={12} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </>
               )}
             </div>
           </div>
@@ -541,7 +578,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="settings-row-head">
                 <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                   <span className="settings-label">
-                    当前版本 v{updateState?.current_version ?? "1.0.5"}
+                    当前版本 v{updateState?.current_version ?? "1.0.6"}
                     {updateState ? ` · ${modeLabel(updateState.mode)}` : ""}
                   </span>
                   <span className="settings-hint">

@@ -132,6 +132,8 @@ export interface EditorState {
   playhead_tick: number;
   audition_mode: string | null;
   ai_singer_id: number | null;
+  backing_offset_ms?: number;
+  backing_muted?: boolean;
 }
 
 export interface ExtendedFormatInfo {

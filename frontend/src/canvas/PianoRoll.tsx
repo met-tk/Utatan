@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { audioEngine } from "../audio/synth";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { audioEngine, TempoTimeline, type BackingAudioMeta } from "../audio/synth";
 import {
   IconCheck,
   IconGlue,
@@ -16,8 +16,14 @@ import type {
   PhraseSlot,
   SectionItem,
   SlotAlignmentDetail,
+  TempoPoint,
   ThemePalette,
 } from "../types";
+import {
+  MIN_NOTE_TICKS,
+  quantizeFloor,
+  resolveMonophonicOverlap,
+} from "../utils/noteOverlap";
 
 interface GhostTrackLayer {
   id: string;
@@ -35,6 +41,10 @@ interface PianoRollProps {
   slotReports: Record<string, SlotAlignmentDetail>;
   activeSlotId: string | null;
   ticksPerBeat: number;
+  tempos?: TempoPoint[];
+  backingMeta?: BackingAudioMeta | null;
+  backingOffsetMs?: number;
+  backingMuted?: boolean;
   engineMeta: EngineMeta;
   themePalette: ThemePalette;
   gridOpacity: number;
@@ -68,8 +78,14 @@ interface PianoRollProps {
   onHoverNote: (note: NoteItem | null) => void;
   onSeekPlayhead: (tick: number) => void;
   onChangePlayRange: (range: { start: number; end: number }, enableRange?: boolean) => void;
+  onChangeBackingOffsetMs?: (nextMs: number) => void;
   onPreviewNote: (note: NoteItem, overridePitch?: number, immediate?: boolean) => void;
   onPreviewKeyboardKey: (pitch: number) => void;
+  onStartNoteSustain?: (note: NoteItem, overridePitch?: number) => void;
+  onUpdateNoteSustainPitch?: (note: NoteItem, nextPitch: number) => void;
+  onStartPitchSustain?: (pitch: number) => void;
+  onUpdatePitchSustain?: (pitch: number) => void;
+  onStopSustain?: () => void;
   onCommitNotes: (nextNotes: NoteItem[]) => void;
   onCommitStructure: (nextSections: SectionItem[], nextSlots: PhraseSlot[]) => void;
   onChangeSlotSlurSpan: (slotId: string, moraId: string, span: number) => void;
@@ -87,10 +103,14 @@ const RULER_H = 22;
 const SECTION_H = 22;
 const SLOT_H = 28;
 const HEADER_H = RULER_H + SECTION_H + SLOT_H; // 72px unified multi-lane timeline header
+const WAVE_LANE_H = 34; // 34px seamless backing audio waveform lane below slots when loaded
 const VELOCITY_H = 74;
 const MIN_PITCH = 36;
 const MAX_PITCH = 96;
 const BLACK_KEYS = new Set([1, 3, 6, 8, 10]);
+
+// Crisp custom studio stylus SVG cursor for Draw tool (hotspot accurately pinned to nib tip at 2, 22)
+const DRAW_PEN_CURSOR = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M2 22L4.6 14.4L16.3 2.7C17.2 1.8 18.7 1.8 19.6 2.7L21.3 4.4C22.2 5.3 22.2 6.8 21.3 7.7L9.6 19.4L2 22Z' fill='%23ffffff' stroke='%230f172a' stroke-width='1.6' stroke-linejoin='round'/%3E%3Cpath d='M13.8 5.2L18.8 10.2' stroke='%230f172a' stroke-width='1.5'/%3E%3Cpath d='M4.6 14.4L9.6 19.4' stroke='%230f172a' stroke-width='1.4'/%3E%3Cpath d='M2 22L4.9 15.2L8.8 19.1L2 22Z' fill='%232dd4bf'/%3E%3C/svg%3E") 2 22, crosshair`;
 
 /** Exact real-piano vertical key bounds [topY, botY] for any white-key MIDI pitch. */
 function getWhiteKeyBounds(
@@ -156,7 +176,9 @@ type DragMode =
       kind: "resize_right";
       noteId: string;
       startClientX: number;
+      originStart: number;
       originLength: number;
+      maxEndTick: number | null;
     }
   | {
       kind: "resize_left";
@@ -164,6 +186,7 @@ type DragMode =
       startClientX: number;
       originStart: number;
       originEnd: number;
+      minStartTick: number;
     }
   | {
       kind: "slur";
@@ -175,9 +198,23 @@ type DragMode =
     }
   | {
       kind: "draw";
+      draftId: string;
+      anchorTick: number;
       startTick: number;
       pitch: number;
       currentEndTick: number;
+    }
+  | {
+      kind: "keyboard";
+      lastPitch: number;
+    }
+  | {
+      kind: "wave_offset";
+      anchorSec: number;
+      originOffsetMs: number;
+      currentOffsetMs: number;
+      guideX: number;
+      moved: boolean;
     }
   | {
       kind: "marquee";
@@ -220,6 +257,54 @@ function shadeHex(hex: string, delta: number): string {
   return `rgb(${r}, ${g}, ${b})`;
 }
 
+function createDraftNote(
+  id: string,
+  startPos: number,
+  length: number,
+  pitch: number,
+  slotId: string | null
+): NoteItem {
+  const safeStart = Math.max(0, Math.round(startPos));
+  const safeLen = Math.max(MIN_NOTE_TICKS, Math.round(length));
+  return {
+    id,
+    start_pos: safeStart,
+    length: safeLen,
+    original_length: safeLen,
+    key_number: pitch,
+    velocity: 88,
+    lyric: "",
+    phoneme: null,
+    custom_lyric: null,
+    custom_phoneme: null,
+    is_slur: false,
+    is_sokuon_trimmed: false,
+    is_skipped: false,
+    locked: false,
+    slot_id: slotId,
+    token_id: null,
+    mora_id: null,
+    surface: null,
+    reading_candidates: [],
+    source_track_index: null,
+    source_part_index: null,
+    source_note_index: null,
+  };
+}
+
+function formatOffsetMs(ms: number): string {
+  const rounded = Math.round(ms);
+  if (rounded === 0) return "0ms";
+  return `${rounded > 0 ? "+" : ""}${rounded}ms`;
+}
+
+function defaultCursorForTool(tool: EditTool): string {
+  if (tool === "draw") return DRAW_PEN_CURSOR;
+  if (tool === "split" || tool === "slot_slice") return "crosshair";
+  if (tool === "merge") return "copy";
+  return "default";
+}
+
 export const PianoRoll: React.FC<PianoRollProps> = ({
   notes,
   ghostTracks = [],
@@ -228,6 +313,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   slotReports,
   activeSlotId,
   ticksPerBeat,
+  tempos,
+  backingMeta = null,
+  backingOffsetMs = 0,
+  backingMuted = false,
   engineMeta,
   themePalette,
   gridOpacity,
@@ -255,8 +344,14 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   onHoverNote,
   onSeekPlayhead,
   onChangePlayRange,
+  onChangeBackingOffsetMs,
   onPreviewNote,
   onPreviewKeyboardKey,
+  onStartNoteSustain,
+  onUpdateNoteSustainPitch,
+  onStartPitchSustain,
+  onUpdatePitchSustain,
+  onStopSustain,
   onCommitNotes,
   onCommitStructure,
   onChangeSlotSlurSpan,
@@ -279,6 +374,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const [previewSlots, setPreviewSlots] = useState<PhraseSlot[] | null>(null);
   const [previewSections, setPreviewSections] = useState<SectionItem[] | null>(null);
   const [previewRange, setPreviewRange] = useState<{ start: number; end: number } | null>(null);
+  const [previewBackingOffsetMs, setPreviewBackingOffsetMs] = useState<number | null>(null);
   const [pressedKey, setPressedKey] = useState<number | null>(null);
   const [bubble, setBubble] = useState<ContextBubbleState | null>(null);
   const [inlineEdit, setInlineEdit] = useState<InlineEditState | null>(null);
@@ -286,11 +382,52 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const [hoveredGhost, setHoveredGhost] = useState<{ trackIndex: number; noteId: string } | null>(null);
 
   const dragRef = useRef<DragMode>({ kind: "none" });
+  const sustainActiveRef = useRef<boolean>(false);
+  const latestPreviewNotesRef = useRef<NoteItem[] | null>(null);
+  const latestPreviewRangeRef = useRef<{ start: number; end: number } | null>(null);
+  const latestPreviewSlotsRef = useRef<PhraseSlot[] | null>(null);
+  const latestPreviewSectionsRef = useRef<SectionItem[] | null>(null);
   const liveZoomXRef = useRef<number>(zoomX);
   const liveRowHeightRef = useRef<number>(rowHeight);
   const liveScrollXRef = useRef<number>(scrollX);
   const liveScrollYRef = useRef<number>(scrollY);
   const lastFocusSeqRef = useRef<number>(-1);
+
+  const setPreviewNotesSynced = useCallback((next: NoteItem[] | null) => {
+    latestPreviewNotesRef.current = next;
+    setPreviewNotes(next);
+  }, []);
+
+  const setPreviewRangeSynced = useCallback((next: { start: number; end: number } | null) => {
+    latestPreviewRangeRef.current = next;
+    setPreviewRange(next);
+  }, []);
+
+  const setPreviewSlotsSynced = useCallback((next: PhraseSlot[] | null) => {
+    latestPreviewSlotsRef.current = next;
+    setPreviewSlots(next);
+  }, []);
+
+  const setPreviewSectionsSynced = useCallback((next: SectionItem[] | null) => {
+    latestPreviewSectionsRef.current = next;
+    setPreviewSections(next);
+  }, []);
+
+  const stopSustainSafely = useCallback(() => {
+    if (sustainActiveRef.current) {
+      sustainActiveRef.current = false;
+      onStopSustain?.();
+    }
+  }, [onStopSustain]);
+
+  useEffect(() => {
+    return () => {
+      if (sustainActiveRef.current) {
+        sustainActiveRef.current = false;
+        onStopSustain?.();
+      }
+    };
+  }, [onStopSustain]);
 
   useEffect(() => {
     liveZoomXRef.current = zoomX;
@@ -305,6 +442,48 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     liveScrollYRef.current = scrollY;
   }, [scrollY]);
 
+  useEffect(() => {
+    if (canvasRef.current && dragRef.current.kind === "none") {
+      canvasRef.current.style.cursor = defaultCursorForTool(tool);
+    }
+  }, [tool]);
+
+  const hasBackingWave = Boolean(backingMeta);
+  const effectiveHeaderH = HEADER_H + (hasBackingWave ? WAVE_LANE_H : 0);
+  const effectiveBackingOffsetMs = previewBackingOffsetMs ?? backingOffsetMs;
+
+  const tempoTimeline = useMemo(
+    () =>
+      new TempoTimeline(
+        tempos && tempos.length > 0 ? tempos : [{ position: 0, bpm: 120 }],
+        ticksPerBeat
+      ),
+    [tempos, ticksPerBeat]
+  );
+
+  const openingBpm = useMemo(() => {
+    if (!tempos || tempos.length === 0) return 120;
+    const sorted = [...tempos].sort((a, b) => a.position - b.position);
+    const b = sorted[0]?.bpm;
+    return Number.isFinite(b) ? Math.max(20, Math.min(400, b)) : 120;
+  }, [tempos]);
+
+  const tickToSecSigned = useCallback(
+    (tick: number) => {
+      if (tick >= 0) return tempoTimeline.tickToSec(tick);
+      return (tick * 60) / (openingBpm * tempoTimeline.tpb);
+    },
+    [tempoTimeline, openingBpm]
+  );
+
+  const secToTickSigned = useCallback(
+    (sec: number) => {
+      if (sec >= 0) return tempoTimeline.secToTick(sec);
+      return (sec * openingBpm * tempoTimeline.tpb) / 60;
+    },
+    [tempoTimeline, openingBpm]
+  );
+
   const activeNotes = previewNotes ?? notes;
   const activeSlots = previewSlots ?? slots;
   const activeSections = previewSections ?? sections;
@@ -314,8 +493,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const velPaneH = showVelocity ? VELOCITY_H : 0;
   const rollBottom = viewport.height - velPaneH;
 
-  const latestLayoutRef = useRef({ pxPerTick, rowHeight, rollBottom });
-  latestLayoutRef.current = { pxPerTick, rowHeight, rollBottom };
+  const latestLayoutRef = useRef({ pxPerTick, rowHeight, rollBottom, effectiveHeaderH });
+  latestLayoutRef.current = { pxPerTick, rowHeight, rollBottom, effectiveHeaderH };
 
   const tickToX = useCallback(
     (tick: number) => KEY_WIDTH + tick * pxPerTick - scrollX,
@@ -328,25 +507,30 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   );
 
   const pitchToY = useCallback(
-    (pitch: number) => HEADER_H + (MAX_PITCH - pitch) * rowHeight - scrollY,
-    [rowHeight, scrollY]
+    (pitch: number) => effectiveHeaderH + (MAX_PITCH - pitch) * rowHeight - scrollY,
+    [effectiveHeaderH, rowHeight, scrollY]
   );
 
   const yToPitch = useCallback(
     (y: number) => {
-      const row = Math.floor((y - HEADER_H + scrollY) / rowHeight);
+      const row = Math.floor((y - effectiveHeaderH + scrollY) / rowHeight);
       return Math.max(MIN_PITCH, Math.min(MAX_PITCH, MAX_PITCH - row));
     },
-    [rowHeight, scrollY]
+    [effectiveHeaderH, rowHeight, scrollY]
   );
 
   // Smoothly scroll viewport ONLY when a new focusTickTrigger.seq arrives (never re-fires on zoom/resize!)
   useEffect(() => {
     if (!focusTickTrigger || focusTickTrigger.seq === lastFocusSeqRef.current) return;
     lastFocusSeqRef.current = focusTickTrigger.seq;
-    const { pxPerTick: curPxPerTick, rowHeight: curRowH, rollBottom: curRollBottom } = latestLayoutRef.current;
+    const {
+      pxPerTick: curPxPerTick,
+      rowHeight: curRowH,
+      rollBottom: curRollBottom,
+      effectiveHeaderH: curHeaderH,
+    } = latestLayoutRef.current;
     const totalRows = MAX_PITCH - MIN_PITCH + 1;
-    const maxScrollY = Math.max(0, totalRows * curRowH - (curRollBottom - HEADER_H));
+    const maxScrollY = Math.max(0, totalRows * curRowH - (curRollBottom - curHeaderH));
     if (typeof focusTickTrigger.scrollX === "number") {
       const nextX = Math.max(0, focusTickTrigger.scrollX);
       liveScrollXRef.current = nextX;
@@ -363,22 +547,25 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       setScrollY(nextY);
     } else if (typeof focusTickTrigger.pitch === "number") {
       const centerPitch = Math.min(MAX_PITCH - 4, Math.max(MIN_PITCH + 6, Math.round(focusTickTrigger.pitch + 3)));
-      const nextY = Math.max(0, Math.min(maxScrollY, (MAX_PITCH - centerPitch) * curRowH - (curRollBottom - HEADER_H) * 0.28));
+      const nextY = Math.max(
+        0,
+        Math.min(maxScrollY, (MAX_PITCH - centerPitch) * curRowH - (curRollBottom - curHeaderH) * 0.28)
+      );
       liveScrollYRef.current = nextY;
       setScrollY(nextY);
     }
   }, [focusTickTrigger]);
 
-  // Clamp scrollY gently when viewport height or velocity lane visibility shrinks scrollable bounds
+  // Clamp scrollY gently when viewport height, backing lane, or velocity lane visibility shrinks scrollable bounds
   useEffect(() => {
     const totalRows = MAX_PITCH - MIN_PITCH + 1;
-    const maxScrollY = Math.max(0, totalRows * rowHeight - (rollBottom - HEADER_H));
+    const maxScrollY = Math.max(0, totalRows * rowHeight - (rollBottom - effectiveHeaderH));
     setScrollY((prev) => {
       const clamped = Math.max(0, Math.min(maxScrollY, prev));
       if (clamped !== prev) liveScrollYRef.current = clamped;
       return clamped;
     });
-  }, [rollBottom, rowHeight]);
+  }, [rollBottom, rowHeight, effectiveHeaderH]);
 
   // Report viewport scroll position for .utatan / autosave editor_state persistence
   useEffect(() => {
@@ -397,6 +584,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     pxPerTick,
     rowHeight,
     rollBottom,
+    effectiveHeaderH,
     accent: engineMeta.accent,
     isLight: themePalette.isLight,
     noteRadius,
@@ -409,6 +597,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     pxPerTick,
     rowHeight,
     rollBottom,
+    effectiveHeaderH,
     accent: engineMeta.accent,
     isLight: themePalette.isLight,
     noteRadius,
@@ -441,7 +630,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     if (playing) {
       ctx.save();
       ctx.beginPath();
-      ctx.rect(KEY_WIDTH, HEADER_H, W - KEY_WIDTH, st.rollBottom - HEADER_H);
+      ctx.rect(KEY_WIDTH, st.effectiveHeaderH, W - KEY_WIDTH, st.rollBottom - st.effectiveHeaderH);
       ctx.clip();
       let soundingPitch: number | null = null;
       for (let i = 0; i < st.activeNotes.length; i++) {
@@ -451,9 +640,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         if (soundingPitch === null) soundingPitch = n.key_number;
         const nx = KEY_WIDTH + n.start_pos * st.pxPerTick - st.scrollX;
         const nw = Math.max(10, n.length * st.pxPerTick);
-        const ny = HEADER_H + (MAX_PITCH - n.key_number) * st.rowHeight - st.scrollY + 1.5;
+        const ny = st.effectiveHeaderH + (MAX_PITCH - n.key_number) * st.rowHeight - st.scrollY + 1.5;
         const nh = st.rowHeight - 3;
-        if (nx + nw < KEY_WIDTH || nx > W || ny + nh < HEADER_H || ny > st.rollBottom) continue;
+        if (nx + nw < KEY_WIDTH || nx > W || ny + nh < st.effectiveHeaderH || ny > st.rollBottom) continue;
         ctx.fillStyle = st.isLight ? "rgba(255,255,255,0.34)" : "rgba(255,255,255,0.28)";
         ctx.strokeStyle = st.isLight ? "#0f172a" : "#ffffff";
         ctx.lineWidth = 1.6;
@@ -465,15 +654,17 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       ctx.restore();
 
       if (soundingPitch !== null) {
-        const ky = HEADER_H + (MAX_PITCH - soundingPitch) * st.rowHeight - st.scrollY;
-        if (ky + st.rowHeight >= HEADER_H && ky <= st.rollBottom) {
+        const ky = st.effectiveHeaderH + (MAX_PITCH - soundingPitch) * st.rowHeight - st.scrollY;
+        const clampedTop = Math.max(st.effectiveHeaderH, ky);
+        const clampedBot = Math.min(st.rollBottom, ky + st.rowHeight);
+        if (clampedBot > clampedTop) {
           ctx.fillStyle = `${st.accent}48`;
-          ctx.fillRect(0, Math.max(HEADER_H, ky), KEY_WIDTH - 1, st.rowHeight);
+          ctx.fillRect(0, clampedTop, KEY_WIDTH - 1, clampedBot - clampedTop);
         }
       }
     }
 
-    // Playhead vertical laser line + ruler cap
+    // Playhead vertical laser line (sweeps through waveform lane & roll) + ruler cap
     if (phX >= KEY_WIDTH && phX <= W) {
       ctx.strokeStyle = st.accent;
       ctx.lineWidth = 1.6;
@@ -514,7 +705,20 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   useEffect(() => {
     const t = isPlaying ? audioEngine.getCurrentTick() : playheadTick;
     drawPlayheadOverlay(t, isPlaying);
-  }, [playheadTick, isPlaying, viewport, scrollX, scrollY, pxPerTick, rowHeight, rollBottom, engineMeta.accent, themePalette.isLight, drawPlayheadOverlay]);
+  }, [
+    playheadTick,
+    isPlaying,
+    viewport,
+    scrollX,
+    scrollY,
+    pxPerTick,
+    rowHeight,
+    rollBottom,
+    effectiveHeaderH,
+    engineMeta.accent,
+    themePalette.isLight,
+    drawPlayheadOverlay,
+  ]);
 
   // Observe container resize
   useEffect(() => {
@@ -535,7 +739,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   // Hit-testing helpers
   const hitTestNote = useCallback(
     (x: number, y: number) => {
-      if (x < KEY_WIDTH || y < HEADER_H || y > rollBottom) return null;
+      if (x < KEY_WIDTH || y < effectiveHeaderH || y > rollBottom) return null;
       for (let i = activeNotes.length - 1; i >= 0; i--) {
         const n = activeNotes[i];
         const nx = tickToX(n.start_pos);
@@ -568,13 +772,13 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
       return null;
     },
-    [activeNotes, tickToX, pxPerTick, pitchToY, rowHeight, rollBottom, selectedNoteIds]
+    [activeNotes, effectiveHeaderH, tickToX, pxPerTick, pitchToY, rowHeight, rollBottom, selectedNoteIds]
   );
 
   // Hit-test translucent ghost notes from other visible tracks (click to switch track)
   const hitTestGhostNote = useCallback(
     (x: number, y: number) => {
-      if (ghostTracks.length === 0 || x < KEY_WIDTH || y < HEADER_H || y > rollBottom) return null;
+      if (ghostTracks.length === 0 || x < KEY_WIDTH || y < effectiveHeaderH || y > rollBottom) return null;
       for (let ti = ghostTracks.length - 1; ti >= 0; ti--) {
         const gt = ghostTracks[ti];
         for (let gi = gt.notes.length - 1; gi >= 0; gi--) {
@@ -591,12 +795,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
       return null;
     },
-    [ghostTracks, tickToX, pxPerTick, pitchToY, rowHeight, rollBottom]
+    [ghostTracks, effectiveHeaderH, tickToX, pxPerTick, pitchToY, rowHeight, rollBottom]
   );
 
   const hitTestSlot = useCallback(
     (x: number, y: number) => {
-      if (x < KEY_WIDTH || y < RULER_H + SECTION_H || y > HEADER_H) return null;
+      if (x < KEY_WIDTH || y < RULER_H + SECTION_H || y >= HEADER_H) return null;
       for (const sl of activeSlots) {
         const x0 = tickToX(sl.start_tick);
         const x1 = tickToX(sl.end_tick);
@@ -643,7 +847,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
   const hitTestKeyboardPitch = useCallback(
     (x: number, y: number): number | null => {
-      if (x < 0 || x >= KEY_WIDTH || y < HEADER_H || y > rollBottom) return null;
+      if (x < 0 || x >= KEY_WIDTH || y < effectiveHeaderH || y > rollBottom) return null;
       const rowPitch = yToPitch(y);
       // Clicking left black-key zone on a black-key row plays the black key
       if (x <= BLACK_KEY_W && BLACK_KEYS.has(((rowPitch % 12) + 12) % 12)) {
@@ -657,7 +861,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
       return rowPitch;
     },
-    [rollBottom, yToPitch, pitchToY, rowHeight]
+    [effectiveHeaderH, rollBottom, yToPitch, pitchToY, rowHeight]
   );
 
   // Static High-DPI Studio Base Layer (NEVER re-runs on 60fps playhead ticks!)
@@ -693,13 +897,13 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     // 2. Main Piano Roll Clip Area
     ctx.save();
     ctx.beginPath();
-    ctx.rect(KEY_WIDTH, HEADER_H, W - KEY_WIDTH, rollBottom - HEADER_H);
+    ctx.rect(KEY_WIDTH, effectiveHeaderH, W - KEY_WIDTH, rollBottom - effectiveHeaderH);
     ctx.clip();
 
     // Pitch rows (Theme-aware, with E/F and B/C real-piano octave & half-octave grouping lines)
     for (let p = MIN_PITCH; p <= MAX_PITCH; p++) {
       const y = pitchToY(p);
-      if (y + rowHeight < HEADER_H || y > rollBottom) continue;
+      if (y + rowHeight < effectiveHeaderH || y > rollBottom) continue;
       const pc = p % 12;
       const isBlack = BLACK_KEYS.has(pc);
       ctx.fillStyle = isBlack ? themePalette.laneBlack : themePalette.laneWhite;
@@ -725,10 +929,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const veil = isLight ? "rgba(15,23,42,0.05)" : "rgba(0,0,0,0.24)";
       ctx.fillStyle = veil;
       if (rx0 > KEY_WIDTH) {
-        ctx.fillRect(KEY_WIDTH, HEADER_H, Math.min(W, rx0) - KEY_WIDTH, rollBottom - HEADER_H);
+        ctx.fillRect(KEY_WIDTH, effectiveHeaderH, Math.min(W, rx0) - KEY_WIDTH, rollBottom - effectiveHeaderH);
       }
       if (rx1 < W) {
-        ctx.fillRect(Math.max(KEY_WIDTH, rx1), HEADER_H, W - Math.max(KEY_WIDTH, rx1), rollBottom - HEADER_H);
+        ctx.fillRect(Math.max(KEY_WIDTH, rx1), effectiveHeaderH, W - Math.max(KEY_WIDTH, rx1), rollBottom - effectiveHeaderH);
       }
       ctx.save();
       ctx.strokeStyle = `${accent}70`;
@@ -736,13 +940,13 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       ctx.setLineDash([4, 4]);
       if (rx0 >= KEY_WIDTH && rx0 <= W) {
         ctx.beginPath();
-        ctx.moveTo(Math.round(rx0) + 0.5, HEADER_H);
+        ctx.moveTo(Math.round(rx0) + 0.5, effectiveHeaderH);
         ctx.lineTo(Math.round(rx0) + 0.5, rollBottom);
         ctx.stroke();
       }
       if (rx1 >= KEY_WIDTH && rx1 <= W) {
         ctx.beginPath();
-        ctx.moveTo(Math.round(rx1) + 0.5, HEADER_H);
+        ctx.moveTo(Math.round(rx1) + 0.5, effectiveHeaderH);
         ctx.lineTo(Math.round(rx1) + 0.5, rollBottom);
         ctx.stroke();
       }
@@ -755,20 +959,25 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const sx0 = tickToX(activeSlotObj.start_tick);
       const sx1 = tickToX(activeSlotObj.end_tick);
       if (sx1 >= KEY_WIDTH && sx0 <= W) {
-        const bandGrad = ctx.createLinearGradient(0, HEADER_H, 0, rollBottom);
+        const bandGrad = ctx.createLinearGradient(0, effectiveHeaderH, 0, rollBottom);
         bandGrad.addColorStop(0, `${accent}14`);
         bandGrad.addColorStop(0.5, `${accent}07`);
         bandGrad.addColorStop(1, `${accent}04`);
         ctx.fillStyle = bandGrad;
-        ctx.fillRect(Math.max(KEY_WIDTH, sx0), HEADER_H, Math.max(0, sx1 - Math.max(KEY_WIDTH, sx0)), rollBottom - HEADER_H);
+        ctx.fillRect(
+          Math.max(KEY_WIDTH, sx0),
+          effectiveHeaderH,
+          Math.max(0, sx1 - Math.max(KEY_WIDTH, sx0)),
+          rollBottom - effectiveHeaderH
+        );
 
         // Delicate spotlight side boundaries
         ctx.strokeStyle = `${accent}30`;
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.moveTo(Math.round(sx0) + 0.5, HEADER_H);
+        ctx.moveTo(Math.round(sx0) + 0.5, effectiveHeaderH);
         ctx.lineTo(Math.round(sx0) + 0.5, rollBottom);
-        ctx.moveTo(Math.round(sx1) + 0.5, HEADER_H);
+        ctx.moveTo(Math.round(sx1) + 0.5, effectiveHeaderH);
         ctx.lineTo(Math.round(sx1) + 0.5, rollBottom);
         ctx.stroke();
       }
@@ -791,7 +1000,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           : `rgba(${gridRgb},${gridAlpha(0.02)})`;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(x, HEADER_H);
+      ctx.moveTo(x, effectiveHeaderH);
       ctx.lineTo(x, rollBottom);
       ctx.stroke();
     }
@@ -866,7 +1075,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           const gnw = Math.max(8, gn.length * pxPerTick);
           const gny = pitchToY(gn.key_number) + 2;
           const gnh = Math.max(4, rowHeight - 4);
-          if (gnx + gnw < KEY_WIDTH || gnx > W || gny + gnh < HEADER_H || gny > rollBottom) continue;
+          if (gnx + gnw < KEY_WIDTH || gnx > W || gny + gnh < effectiveHeaderH || gny > rollBottom) continue;
 
           const isGhostHovered =
             hoveredGhost !== null &&
@@ -897,6 +1106,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     // Render sculpted glassmorphic notes
+    const activeDrawId = dragRef.current.kind === "draw" ? dragRef.current.draftId : null;
     for (let i = 0; i < activeNotes.length; i++) {
       const n = activeNotes[i];
       const nx = tickToX(n.start_pos);
@@ -904,20 +1114,29 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const ny = pitchToY(n.key_number) + 1.5;
       const nh = rowHeight - 3;
 
-      if (nx + nw < KEY_WIDTH || nx > W || ny + nh < HEADER_H || ny > rollBottom) continue;
+      if (nx + nw < KEY_WIDTH || nx > W || ny + nh < effectiveHeaderH || ny > rollBottom) continue;
 
       const isSelected = selectedNoteIds.has(n.id);
       const isHovered = hoveredNoteIds.has(n.id);
+      const isActiveDrawing = activeDrawId !== null && n.id === activeDrawId;
       const hasLyric = Boolean(n.lyric) && !n.is_skipped;
       const isActivePlay = false;
-      const dimmed = Boolean(spotlight && activeSlotId && n.slot_id !== activeSlotId && !isSelected);
+      const dimmed = Boolean(
+        spotlight && activeSlotId && n.slot_id !== activeSlotId && !isSelected && !isActiveDrawing
+      );
 
       ctx.save();
       ctx.globalAlpha = dimmed ? spotlightDim : 1;
       ctx.beginPath();
       ctx.roundRect(nx, ny, nw, nh, noteRadius);
 
-      if (!hasLyric) {
+      if (isActiveDrawing) {
+        ctx.fillStyle = `${accent}52`;
+        ctx.fill();
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      } else if (!hasLyric) {
         // Pre-allocated empty note capsule (subtle crystalline ghost outline)
         ctx.fillStyle = isLight
           ? isSelected
@@ -1076,21 +1295,38 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
     }
 
-    // Draw-mode ghost note
-    if (dragRef.current.kind === "draw") {
-      const { startTick, pitch, currentEndTick } = dragRef.current;
-      const s = Math.min(startTick, currentEndTick);
-      const len = Math.max(gridTicks || 120, Math.abs(currentEndTick - startTick));
-      const nx = tickToX(s);
-      const nw = len * pxPerTick;
-      const ny = pitchToY(pitch) + 1.5;
-      ctx.fillStyle = `${accent}50`;
-      ctx.strokeStyle = accent;
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.roundRect(nx, ny, nw, rowHeight - 3, 5);
-      ctx.fill();
-      ctx.stroke();
+    // Draw-mode hover quantization ghost preview box (100% WYSIWYG floor-snapped target cell)
+    if (
+      tool === "draw" &&
+      dragRef.current.kind === "none" &&
+      hoverPos &&
+      hoverPos.x >= KEY_WIDTH &&
+      hoverPos.y >= effectiveHeaderH &&
+      hoverPos.y <= rollBottom
+    ) {
+      const step = gridTicks > 0 ? gridTicks : 120;
+      const snapTick = quantizeFloor(xToTick(hoverPos.x), step);
+      const snapPitch = yToPitch(hoverPos.y);
+      const gx = tickToX(snapTick);
+      const gw = Math.max(10, step * pxPerTick);
+      const gy = pitchToY(snapPitch) + 1.5;
+      const gh = Math.max(4, rowHeight - 3);
+      if (gx + gw >= KEY_WIDTH && gx <= W && gy + gh >= effectiveHeaderH && gy <= rollBottom) {
+        ctx.save();
+        ctx.fillStyle = isLight ? `${accent}28` : `${accent}22`;
+        ctx.strokeStyle = `${accent}b8`;
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.roundRect(gx, gy, gw, gh, noteRadius);
+        ctx.fill();
+        ctx.stroke();
+        ctx.setLineDash([]);
+        // Crisp left landing edge anchor bar
+        ctx.fillStyle = accent;
+        ctx.fillRect(gx + 1, gy + 2, 2.5, Math.max(2, gh - 4));
+        ctx.restore();
+      }
     }
 
     // Split laser guide
@@ -1121,7 +1357,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       ctx.lineWidth = 1.4;
       ctx.setLineDash([4, 4]);
       ctx.beginPath();
-      ctx.moveTo(sx, HEADER_H);
+      ctx.moveTo(sx, effectiveHeaderH);
       ctx.lineTo(sx, rollBottom);
       ctx.stroke();
       ctx.setLineDash([]);
@@ -1402,18 +1638,203 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     ctx.stroke();
     ctx.restore();
 
+    // 4d. Backing Audio Waveform Lane (HEADER_H .. effectiveHeaderH) when backing audio is loaded
+    if (backingMeta) {
+      const waveTop = HEADER_H;
+      const waveMid = waveTop + WAVE_LANE_H / 2;
+      const originSec = effectiveBackingOffsetMs / 1000;
+      const blockStartX = tickToX(secToTickSigned(originSec));
+      const blockEndX = tickToX(secToTickSigned(originSec + backingMeta.durationSec));
+      const isDraggingWave = dragRef.current.kind === "wave_offset";
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(KEY_WIDTH, waveTop, W - KEY_WIDTH, WAVE_LANE_H);
+      ctx.clip();
+
+      // Subtle studio recessed track background
+      ctx.fillStyle = isLight ? "rgba(15, 23, 42, 0.035)" : "rgba(0, 0, 0, 0.24)";
+      ctx.fillRect(KEY_WIDTH, waveTop, W - KEY_WIDTH, WAVE_LANE_H);
+
+      // Subtle bar/beat reference lines through waveform lane for visual transient alignment
+      for (let t = Math.floor(startTickVis / ticksPerBeat) * ticksPerBeat; t <= endTickVis; t += ticksPerBeat) {
+        const bx = Math.round(tickToX(t)) + 0.5;
+        if (bx < KEY_WIDTH) continue;
+        const isBar = t % ticksPerBar === 0;
+        ctx.strokeStyle = isBar
+          ? `rgba(${gridRgb},${gridAlpha(0.11)})`
+          : `rgba(${gridRgb},${gridAlpha(0.04)})`;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(bx, waveTop);
+        ctx.lineTo(bx, effectiveHeaderH);
+        ctx.stroke();
+      }
+
+      // Center zero-crossing reference hairline
+      ctx.strokeStyle = `rgba(${gridRgb},${isLight ? 0.1 : 0.08})`;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(KEY_WIDTH, Math.round(waveMid) + 0.5);
+      ctx.lineTo(W, Math.round(waveMid) + 0.5);
+      ctx.stroke();
+
+      const drawLeft = Math.max(KEY_WIDTH, Math.floor(blockStartX));
+      const drawRight = Math.min(W, Math.ceil(blockEndX));
+
+      if (drawRight > drawLeft && backingMeta.peaks.length > 0 && backingMeta.peaksPerSec > 0) {
+        // Clip region tinted backing plate
+        ctx.fillStyle = backingMuted
+          ? isLight
+            ? "rgba(100, 116, 139, 0.09)"
+            : "rgba(148, 163, 184, 0.07)"
+          : isDraggingWave
+            ? `${accent}1e`
+            : `${accent}12`;
+        ctx.fillRect(drawLeft, waveTop + 2, drawRight - drawLeft, WAVE_LANE_H - 4);
+
+        // Top/bottom clip edge frame
+        ctx.strokeStyle = backingMuted
+          ? isLight
+            ? "rgba(100, 116, 139, 0.28)"
+            : "rgba(148, 163, 184, 0.22)"
+          : isDraggingWave
+            ? `${accent}b0`
+            : `${accent}48`;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(drawLeft, waveTop + 2.5);
+        ctx.lineTo(drawRight, waveTop + 2.5);
+        ctx.moveTo(drawLeft, effectiveHeaderH - 2.5);
+        ctx.lineTo(drawRight, effectiveHeaderH - 2.5);
+        ctx.stroke();
+
+        // Sample symmetric peak envelope column-by-column using TempoTimeline
+        const peaks = backingMeta.peaks;
+        const pps = backingMeta.peaksPerSec;
+        const maxPeakIdx = peaks.length - 1;
+        const maxHalfH = WAVE_LANE_H * 0.42;
+        const colCount = drawRight - drawLeft;
+        const amps = new Float32Array(colCount);
+
+        for (let ci = 0; ci < colCount; ci++) {
+          const px = drawLeft + ci;
+          const s0 = tempoTimeline.tickToSec(xToTick(px)) - originSec;
+          const s1 = tempoTimeline.tickToSec(xToTick(px + 1)) - originSec;
+          if (s1 < 0 || s0 > backingMeta.durationSec) {
+            amps[ci] = 0;
+            continue;
+          }
+          const i0 = Math.max(0, Math.min(maxPeakIdx, Math.floor(Math.max(0, s0) * pps)));
+          const i1 = Math.max(i0, Math.min(maxPeakIdx, Math.ceil(Math.max(0, s1) * pps)));
+          const span = i1 - i0;
+          const stride = span > 24 ? Math.ceil(span / 24) : 1;
+          let peak = 0;
+          for (let k = i0; k <= i1; k += stride) {
+            const v = peaks[k];
+            if (v > peak) peak = v;
+          }
+          if (peaks[i1] > peak) peak = peaks[i1];
+          amps[ci] = Math.max(0.7, Math.pow(Math.min(1, peak), 0.85) * maxHalfH);
+        }
+
+        // Filled symmetric waveform silhouette
+        ctx.beginPath();
+        ctx.moveTo(drawLeft + 0.5, waveMid - amps[0]);
+        for (let ci = 1; ci < colCount; ci++) {
+          ctx.lineTo(drawLeft + ci + 0.5, waveMid - amps[ci]);
+        }
+        for (let ci = colCount - 1; ci >= 0; ci--) {
+          ctx.lineTo(drawLeft + ci + 0.5, waveMid + amps[ci]);
+        }
+        ctx.closePath();
+
+        const waveGrad = ctx.createLinearGradient(0, waveTop + 2, 0, effectiveHeaderH - 2);
+        if (backingMuted) {
+          const mutedAlpha = isLight ? 0.3 : 0.25;
+          waveGrad.addColorStop(0, `rgba(148, 163, 184, ${mutedAlpha})`);
+          waveGrad.addColorStop(0.5, `rgba(148, 163, 184, ${mutedAlpha * 1.35})`);
+          waveGrad.addColorStop(1, `rgba(148, 163, 184, ${mutedAlpha})`);
+        } else {
+          waveGrad.addColorStop(0, `${accent}48`);
+          waveGrad.addColorStop(0.5, `${accent}88`);
+          waveGrad.addColorStop(1, `${accent}48`);
+        }
+        ctx.fillStyle = waveGrad;
+        ctx.fill();
+
+        // Crisp upper & lower envelope outline
+        ctx.strokeStyle = backingMuted
+          ? isLight
+            ? "rgba(100, 116, 139, 0.55)"
+            : "rgba(148, 163, 184, 0.48)"
+          : isDraggingWave
+            ? accent
+            : `${accent}cc`;
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.moveTo(drawLeft + 0.5, waveMid - amps[0]);
+        for (let ci = 1; ci < colCount; ci++) {
+          ctx.lineTo(drawLeft + ci + 0.5, waveMid - amps[ci]);
+        }
+        ctx.moveTo(drawLeft + 0.5, waveMid + amps[0]);
+        for (let ci = 1; ci < colCount; ci++) {
+          ctx.lineTo(drawLeft + ci + 0.5, waveMid + amps[ci]);
+        }
+        ctx.stroke();
+
+        // Start & End region boundary vertical markers
+        const boundaryColor = backingMuted
+          ? isLight
+            ? "rgba(100, 116, 139, 0.65)"
+            : "rgba(148, 163, 184, 0.55)"
+          : accent;
+        ctx.strokeStyle = boundaryColor;
+        ctx.lineWidth = 1.6;
+        if (blockStartX >= KEY_WIDTH && blockStartX <= W) {
+          const sx = Math.round(blockStartX) + 0.5;
+          ctx.beginPath();
+          ctx.moveTo(sx, waveTop + 2);
+          ctx.lineTo(sx, effectiveHeaderH - 2);
+          ctx.stroke();
+        } else if (blockStartX < KEY_WIDTH) {
+          // Subtle indicator at left viewport seam when negative offset trims leading audio
+          ctx.fillStyle = `${boundaryColor}`;
+          ctx.globalAlpha = 0.55;
+          ctx.fillRect(KEY_WIDTH, waveTop + 3, 2, WAVE_LANE_H - 6);
+          ctx.globalAlpha = 1;
+        }
+        if (blockEndX >= KEY_WIDTH && blockEndX <= W) {
+          const ex = Math.round(blockEndX) + 0.5;
+          ctx.beginPath();
+          ctx.moveTo(ex, waveTop + 2);
+          ctx.lineTo(ex, effectiveHeaderH - 2);
+          ctx.stroke();
+        }
+      }
+
+      // Bottom hairline border under waveform lane
+      ctx.strokeStyle = isLight ? "rgba(15,23,42,0.14)" : "rgba(255,255,255,0.08)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(KEY_WIDTH, effectiveHeaderH - 0.5);
+      ctx.lineTo(W, effectiveHeaderH - 0.5);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     // 5. Authentic Real-Piano Keyboard Strip (7 White + 5 Raised Black Keys Aligned to Pitch Lanes)
     ctx.save();
     ctx.beginPath();
-    ctx.rect(0, HEADER_H, KEY_WIDTH, rollBottom - HEADER_H);
+    ctx.rect(0, effectiveHeaderH, KEY_WIDTH, rollBottom - effectiveHeaderH);
     ctx.clip();
 
     ctx.fillStyle = themePalette.laneBlack;
-    ctx.fillRect(0, HEADER_H, KEY_WIDTH, rollBottom - HEADER_H);
+    ctx.fillRect(0, effectiveHeaderH, KEY_WIDTH, rollBottom - effectiveHeaderH);
 
     // Determine currently hovered pitch for subtle keyboard key feedback (live playback highlight is on overlay canvas)
     let highlightedPitch: number | null = pressedKey;
-    if (highlightedPitch === null && hoverPos && hoverPos.y >= HEADER_H && hoverPos.y <= rollBottom) {
+    if (highlightedPitch === null && hoverPos && hoverPos.y >= effectiveHeaderH && hoverPos.y <= rollBottom) {
       highlightedPitch =
         hoverPos.x < KEY_WIDTH ? hitTestKeyboardPitch(hoverPos.x, hoverPos.y) : yToPitch(hoverPos.y);
     }
@@ -1423,7 +1844,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const pc = p % 12;
       if (BLACK_KEYS.has(pc)) continue;
       const [topY, botY] = getWhiteKeyBounds(p, pitchToY, rowHeight);
-      if (botY < HEADER_H || topY > rollBottom) continue;
+      if (botY < effectiveHeaderH || topY > rollBottom) continue;
 
       const keyH = botY - topY;
       const isActiveKey = highlightedPitch === p;
@@ -1486,7 +1907,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     for (let p = MIN_PITCH; p <= MAX_PITCH; p++) {
       if (!BLACK_KEYS.has(p % 12)) continue;
       const y = pitchToY(p);
-      if (y + rowHeight < HEADER_H || y > rollBottom) continue;
+      if (y + rowHeight < effectiveHeaderH || y > rollBottom) continue;
       ctx.fillStyle = isLight ? "rgba(15,23,42,0.12)" : "rgba(0,0,0,0.42)";
       ctx.fillRect(KEY_WIDTH - 4, y, 3, rowHeight);
       // Subtle top/bottom hairline alignment tick right at the roll border
@@ -1499,7 +1920,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     for (let p = MIN_PITCH; p <= MAX_PITCH; p++) {
       if (!BLACK_KEYS.has(p % 12)) continue;
       const y = pitchToY(p);
-      if (y + rowHeight < HEADER_H || y > rollBottom) continue;
+      if (y + rowHeight < effectiveHeaderH || y > rollBottom) continue;
 
       const isActiveKey = highlightedPitch === p;
       const isPressed = pressedKey === p;
@@ -1542,7 +1963,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
     // Top-left header gutter — pure minimal geometric vector glyphs (zero English text!)
     ctx.fillStyle = themePalette.railBg;
-    ctx.fillRect(0, 0, KEY_WIDTH, HEADER_H);
+    ctx.fillRect(0, 0, KEY_WIDTH, effectiveHeaderH);
     ctx.strokeStyle = isLight ? "rgba(15,23,42,0.12)" : "rgba(255,255,255,0.06)";
     ctx.beginPath();
     ctx.moveTo(KEY_WIDTH - 0.5, 0);
@@ -1553,6 +1974,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     ctx.lineTo(KEY_WIDTH, RULER_H + SECTION_H - 0.5);
     ctx.moveTo(0, HEADER_H - 0.5);
     ctx.lineTo(KEY_WIDTH, HEADER_H - 0.5);
+    if (backingMeta) {
+      ctx.moveTo(0, effectiveHeaderH - 0.5);
+      ctx.lineTo(KEY_WIDTH, effectiveHeaderH - 0.5);
+    }
     ctx.stroke();
 
     ctx.strokeStyle = "#6c7587";
@@ -1594,6 +2019,75 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     ctx.lineTo(gx + 2.5, lyMid);
     ctx.stroke();
 
+    // Glyph 4 (Backing Waveform Lane gutter: pure 5-bar symmetric wave glyph + real-time ±XXXms micro readout)
+    if (backingMeta) {
+      const wy = HEADER_H + 10.5;
+      const bars = [2.2, 4.6, 6.2, 4.2, 2.2];
+      ctx.strokeStyle = backingMuted ? "#64748b" : accent;
+      ctx.lineWidth = 1.4;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      for (let bi = 0; bi < bars.length; bi++) {
+        const bx = gx + (bi - 2) * 3.6;
+        const bh = bars[bi];
+        ctx.moveTo(bx, wy - bh);
+        ctx.lineTo(bx, wy + bh);
+      }
+      ctx.stroke();
+      ctx.lineCap = "butt";
+
+      const msLabel = formatOffsetMs(effectiveBackingOffsetMs);
+      const isOffsetActive =
+        Math.round(effectiveBackingOffsetMs) !== 0 || dragRef.current.kind === "wave_offset";
+      ctx.fillStyle = backingMuted
+        ? "#64748b"
+        : isOffsetActive
+          ? accent
+          : isLight
+            ? "#475569"
+            : "#8c96a8";
+      ctx.font = `700 8.5px "JetBrains Mono", Consolas, monospace`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(msLabel, gx, HEADER_H + 25.5, KEY_WIDTH - 6);
+    }
+
+    // Live vertical alignment guide + offset readout pill across piano roll while dragging backing waveform
+    if (backingMeta && dragRef.current.kind === "wave_offset") {
+      const guideX = Math.round(Math.max(KEY_WIDTH, Math.min(W, dragRef.current.guideX))) + 0.5;
+      ctx.save();
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(guideX, HEADER_H);
+      ctx.lineTo(guideX, rollBottom);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const badgeText = formatOffsetMs(effectiveBackingOffsetMs);
+      ctx.font = `700 10.5px "JetBrains Mono", Consolas, monospace`;
+      const textW = ctx.measureText(badgeText).width;
+      const pillW = Math.ceil(textW + 14);
+      const pillH = 20;
+      const pillX = Math.max(KEY_WIDTH + 6, Math.min(W - pillW - 6, guideX + 8));
+      const pillY = effectiveHeaderH + 6;
+
+      ctx.fillStyle = isLight ? "rgba(15, 23, 42, 0.9)" : "rgba(10, 14, 22, 0.92)";
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.roundRect(pillX, pillY, pillW, pillH, 5);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = "#f8fafc";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(badgeText, pillX + pillW / 2, pillY + pillH / 2 + 0.5);
+      ctx.restore();
+    }
+
     ctx.restore();
   }, [
     viewport,
@@ -1604,6 +2098,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     slotReports,
     activeSlotId,
     ticksPerBeat,
+    backingMeta,
+    effectiveBackingOffsetMs,
+    backingMuted,
+    effectiveHeaderH,
+    tempoTimeline,
+    secToTickSigned,
     engineMeta,
     themePalette,
     gridOpacity,
@@ -1656,9 +2156,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         is_slur: false,
         source_note_index: null,
       };
-      const next = notes
-        .flatMap((item) => (item.id === note.id ? [noteA, noteB] : [item]))
-        .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number);
+      const next = resolveMonophonicOverlap(
+        notes.flatMap((item) => (item.id === note.id ? [noteA, noteB] : [item])),
+        new Set([noteA.id, noteB.id])
+      );
       onCommitNotes(next);
       onSelectNotes(new Set([noteA.id, noteB.id]));
     },
@@ -1676,9 +2177,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         length: endTick - curr.start_pos,
         original_length: endTick - curr.start_pos,
       };
-      const next = notes
-        .filter((_, idx) => idx !== noteIndex + 1)
-        .map((n, idx) => (idx === noteIndex ? merged : n));
+      const next = resolveMonophonicOverlap(
+        notes
+          .filter((_, idx) => idx !== noteIndex + 1)
+          .map((n, idx) => (idx === noteIndex ? merged : n)),
+        new Set([merged.id])
+      );
       onCommitNotes(next);
       onSelectNotes(new Set([merged.id]));
     },
@@ -1730,12 +2234,30 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     // Velocity lane painting
     if (showVelocity && y > rollBottom && x >= KEY_WIDTH) {
       dragRef.current = { kind: "velocity" };
-      setPreviewNotes(paintVelocityAt(x, y, activeNotes));
+      setPreviewNotesSynced(paintVelocityAt(x, y, activeNotes));
+      return;
+    }
+
+    // Backing Audio Waveform Lane direct drag alignment (left mouse button)
+    if (hasBackingWave && y >= HEADER_H && y < effectiveHeaderH && x >= KEY_WIDTH) {
+      if (e.button === 0) {
+        const rawTick = (x - KEY_WIDTH + scrollX) / pxPerTick;
+        const anchorSec = tickToSecSigned(rawTick);
+        dragRef.current = {
+          kind: "wave_offset",
+          anchorSec,
+          originOffsetMs: backingOffsetMs,
+          currentOffsetMs: backingOffsetMs,
+          guideX: x,
+          moved: false,
+        };
+        if (canvasRef.current) canvasRef.current.style.cursor = "grabbing";
+      }
       return;
     }
 
     // Slot lane interactions
-    if (y >= RULER_H + SECTION_H && y <= HEADER_H && x >= KEY_WIDTH) {
+    if (y >= RULER_H + SECTION_H && y < HEADER_H && x >= KEY_WIDTH) {
       const hitSl = hitTestSlot(x, y);
       if (e.button === 2 && hitSl) {
         onSelectSlot(hitSl.slot.id);
@@ -1774,7 +2296,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       if (e.shiftKey) {
         const anchor = quantize(xToTick(x), gridTicks || 120);
         dragRef.current = { kind: "range_create", anchorTick: anchor };
-        setPreviewRange({ start: anchor, end: anchor + (gridTicks || 240) });
+        setPreviewRangeSynced({ start: anchor, end: anchor + (gridTicks || 240) });
         return;
       }
       const rangeHit = hitTestPlayRange(x, y);
@@ -1799,13 +2321,26 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       return;
     }
 
-    // Authentic piano key audition (default Japanese vowel "あ" via active AI/UTAU voicebank)
-    if (x < KEY_WIDTH && y >= HEADER_H && y <= rollBottom) {
-      const kp = hitTestKeyboardPitch(x, y);
-      if (kp !== null) {
-        setPressedKey(kp);
-        onPreviewKeyboardKey(kp);
+    // Authentic piano key sustained audition + vertical glissando
+    if (x < KEY_WIDTH && y >= effectiveHeaderH && y <= rollBottom) {
+      if (e.button === 0) {
+        const kp = hitTestKeyboardPitch(x, y);
+        if (kp !== null) {
+          setPressedKey(kp);
+          dragRef.current = { kind: "keyboard", lastPitch: kp };
+          if (onStartPitchSustain) {
+            sustainActiveRef.current = true;
+            onStartPitchSustain(kp);
+          } else {
+            onPreviewKeyboardKey(kp);
+          }
+        }
       }
+      return;
+    }
+
+    // Ignore clicks in top-left gutter or outside active roll bounds
+    if (x < KEY_WIDTH || y < effectiveHeaderH || y > rollBottom) {
       return;
     }
 
@@ -1866,14 +2401,28 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
     if (tool === "draw") {
       const pitch = yToPitch(y);
-      const startTick = quantize(xToTick(x), gridTicks || 120);
-      onPreviewKeyboardKey(pitch);
+      const step = gridTicks > 0 ? gridTicks : 120;
+      const startTick = quantizeFloor(xToTick(x), step);
+      const initialEnd = startTick + step;
+      const draftId = `n_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const draftNote = createDraftNote(draftId, startTick, step, pitch, activeSlotId);
+
+      if (onStartPitchSustain) {
+        sustainActiveRef.current = true;
+        onStartPitchSustain(pitch);
+      } else {
+        onPreviewKeyboardKey(pitch);
+      }
+
       dragRef.current = {
         kind: "draw",
+        draftId,
+        anchorTick: startTick,
         startTick,
         pitch,
-        currentEndTick: startTick + (gridTicks || 240),
+        currentEndTick: initialEnd,
       };
+      setPreviewNotesSynced(resolveMonophonicOverlap([...notes, draftNote], new Set([draftId])));
       return;
     }
 
@@ -1908,23 +2457,42 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
       if (hit.zone === "resize_right") {
         onSelectNotes(new Set([hit.note.id]));
+        let maxEndTick: number | null = null;
+        for (const other of notes) {
+          if (other.id === hit.note.id) continue;
+          if (other.start_pos >= hit.note.start_pos + MIN_NOTE_TICKS) {
+            if (maxEndTick === null || other.start_pos < maxEndTick) {
+              maxEndTick = other.start_pos;
+            }
+          }
+        }
         dragRef.current = {
           kind: "resize_right",
           noteId: hit.note.id,
           startClientX: e.clientX,
+          originStart: hit.note.start_pos,
           originLength: hit.note.length,
+          maxEndTick,
         };
         return;
       }
 
       if (hit.zone === "resize_left") {
         onSelectNotes(new Set([hit.note.id]));
+        let prevMaxEnd = 0;
+        for (const other of notes) {
+          if (other.id === hit.note.id) continue;
+          if (other.start_pos < hit.note.start_pos) {
+            prevMaxEnd = Math.max(prevMaxEnd, other.start_pos + other.length);
+          }
+        }
         dragRef.current = {
           kind: "resize_left",
           noteId: hit.note.id,
           startClientX: e.clientX,
           originStart: hit.note.start_pos,
           originEnd: hit.note.start_pos + hit.note.length,
+          minStartTick: Math.min(prevMaxEnd, hit.note.start_pos),
         };
         return;
       }
@@ -1940,7 +2508,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         nextSel = new Set([hit.note.id]);
       }
       onSelectNotes(nextSel);
-      onPreviewNote(hit.note, hit.note.key_number, true);
+      if (onStartNoteSustain) {
+        sustainActiveRef.current = true;
+        onStartNoteSustain(hit.note, hit.note.key_number);
+      } else {
+        onPreviewNote(hit.note, hit.note.key_number, true);
+      }
 
       const origins = new Map<string, { start_pos: number; key_number: number }>();
       for (const n of notes) {
@@ -1971,10 +2544,13 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     dragRef.current = { kind: "marquee", x0: x, y0: y, x1: x, y1: y };
   };
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+  const processPointerMove = (
+    clientX: number,
+    clientY: number,
+    x: number,
+    y: number,
+    shiftKey: boolean
+  ) => {
     setHoverPos({ x, y });
 
     const drag = dragRef.current;
@@ -1994,11 +2570,14 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         const hitRange = hitTestPlayRange(x, y);
         const hitSl = hitTestSlot(x, y);
         const hitSec = hitTestSection(x, y);
+        const inWaveLane = hasBackingWave && x >= KEY_WIDTH && y >= HEADER_H && y < effectiveHeaderH;
         if (hitRange === "left" || hitRange === "right") {
           canvasRef.current.style.cursor = "ew-resize";
         } else if (hitRange === "body") {
           canvasRef.current.style.cursor = "grab";
-        } else if (x < KEY_WIDTH && y >= HEADER_H && y <= rollBottom) {
+        } else if (inWaveLane) {
+          canvasRef.current.style.cursor = "ew-resize";
+        } else if (x < KEY_WIDTH && y >= effectiveHeaderH && y <= rollBottom) {
           canvasRef.current.style.cursor = "pointer";
         } else if (showVelocity && y > rollBottom && x >= KEY_WIDTH) {
           canvasRef.current.style.cursor = "ns-resize";
@@ -2011,7 +2590,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         } else if (tool === "split" || tool === "slot_slice") {
           canvasRef.current.style.cursor = "crosshair";
         } else if (tool === "draw") {
-          canvasRef.current.style.cursor = "cell";
+          canvasRef.current.style.cursor = DRAW_PEN_CURSOR;
         } else if (tool === "merge") {
           canvasRef.current.style.cursor = "copy";
         } else if (
@@ -2034,10 +2613,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     if (drag.kind === "pan") {
-      const dx = e.clientX - drag.startClientX;
-      const dy = e.clientY - drag.startClientY;
+      const dx = clientX - drag.startClientX;
+      const dy = clientY - drag.startClientY;
       const totalRows = MAX_PITCH - MIN_PITCH + 1;
-      const maxScrollY = Math.max(0, totalRows * rowHeight - (rollBottom - HEADER_H));
+      const maxScrollY = Math.max(0, totalRows * rowHeight - (rollBottom - effectiveHeaderH));
       const nextX = Math.max(0, drag.originScrollX - dx);
       const nextY = Math.max(0, Math.min(maxScrollY, drag.originScrollY - dy));
       liveScrollXRef.current = nextX;
@@ -2048,8 +2627,46 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       return;
     }
 
+    if (drag.kind === "wave_offset") {
+      const rawTick = (x - KEY_WIDTH + scrollX) / pxPerTick;
+      const curSec = tickToSecSigned(rawTick);
+      let nextMs = Math.round(drag.originOffsetMs + (curSec - drag.anchorSec) * 1000);
+      if (shiftKey) {
+        const step = gridTicks > 0 ? gridTicks : Math.max(60, Math.round(ticksPerBeat / 4));
+        const rawOriginTick = secToTickSigned(nextMs / 1000);
+        const snappedTick = Math.round(rawOriginTick / step) * step;
+        nextMs = Math.round(tickToSecSigned(snappedTick) * 1000);
+      }
+      nextMs = Math.max(-600000, Math.min(600000, nextMs));
+      drag.currentOffsetMs = nextMs;
+      drag.guideX = Math.max(KEY_WIDTH, Math.min(viewport.width, x));
+      drag.moved = true;
+      setPreviewBackingOffsetMs(nextMs);
+      if (canvasRef.current) canvasRef.current.style.cursor = "grabbing";
+      return;
+    }
+
+    if (drag.kind === "keyboard") {
+      const clampedX = Math.max(0, Math.min(KEY_WIDTH - 1, x));
+      const clampedY = Math.max(effectiveHeaderH, Math.min(rollBottom, y));
+      const kp = hitTestKeyboardPitch(clampedX, clampedY);
+      if (kp !== null && kp !== drag.lastPitch) {
+        drag.lastPitch = kp;
+        setPressedKey(kp);
+        if (onUpdatePitchSustain) {
+          onUpdatePitchSustain(kp);
+        } else if (onStartPitchSustain) {
+          sustainActiveRef.current = true;
+          onStartPitchSustain(kp);
+        } else {
+          onPreviewKeyboardKey(kp);
+        }
+      }
+      return;
+    }
+
     if (drag.kind === "velocity") {
-      setPreviewNotes((prev) => paintVelocityAt(x, y, prev ?? notes));
+      setPreviewNotesSynced(paintVelocityAt(x, y, latestPreviewNotesRef.current ?? notes));
       return;
     }
 
@@ -2062,7 +2679,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const step = gridTicks > 0 ? gridTicks : 120;
       const tick = quantize(xToTick(x), step);
       const nextStart = Math.max(0, Math.min(drag.originEnd - Math.max(120, step), tick));
-      setPreviewRange({ start: nextStart, end: drag.originEnd });
+      setPreviewRangeSynced({ start: nextStart, end: drag.originEnd });
       return;
     }
 
@@ -2070,14 +2687,14 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const step = gridTicks > 0 ? gridTicks : 120;
       const tick = quantize(xToTick(x), step);
       const nextEnd = Math.max(drag.originStart + Math.max(120, step), tick);
-      setPreviewRange({ start: drag.originStart, end: nextEnd });
+      setPreviewRangeSynced({ start: drag.originStart, end: nextEnd });
       return;
     }
 
     if (drag.kind === "range_move") {
       const step = gridTicks > 0 ? gridTicks : 120;
       const nextStart = Math.max(0, quantize(xToTick(x) - drag.offsetTick, step));
-      setPreviewRange({ start: nextStart, end: nextStart + drag.span });
+      setPreviewRangeSynced({ start: nextStart, end: nextStart + drag.span });
       return;
     }
 
@@ -2086,13 +2703,13 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const curTick = quantize(xToTick(x), step);
       const s = Math.min(drag.anchorTick, curTick);
       const eTick = Math.max(s + Math.max(120, step), Math.max(drag.anchorTick, curTick));
-      setPreviewRange({ start: s, end: eTick });
+      setPreviewRangeSynced({ start: s, end: eTick });
       return;
     }
 
     if (drag.kind === "slot_edge") {
       const tick = quantize(xToTick(x), gridTicks || 120);
-      setPreviewSlots(
+      setPreviewSlotsSynced(
         slots.map((sl) => {
           if (sl.id !== drag.slotId) return sl;
           if (drag.edge === "left") return { ...sl, start_tick: Math.min(sl.end_tick - 120, Math.max(0, tick)) };
@@ -2104,7 +2721,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
     if (drag.kind === "section_edge") {
       const tick = quantize(xToTick(x), gridTicks || 120);
-      setPreviewSections(
+      setPreviewSectionsSynced(
         sections.map((sec) => {
           if (sec.id !== drag.sectionId) return sec;
           if (drag.edge === "left") return { ...sec, start_tick: Math.min(sec.end_tick - 240, Math.max(0, tick)) };
@@ -2115,9 +2732,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     if (drag.kind === "move") {
-      const dtRaw = (e.clientX - drag.startClientX) / pxPerTick;
+      const dtRaw = (clientX - drag.startClientX) / pxPerTick;
       const dt = gridTicks > 0 ? Math.round(dtRaw / gridTicks) * gridTicks : Math.round(dtRaw);
-      const dp = -Math.round((e.clientY - drag.startClientY) / rowHeight);
+      const dp = -Math.round((clientY - drag.startClientY) / rowHeight);
 
       const anchorOrigin = drag.originNotes.get(drag.anchorNoteId);
       if (anchorOrigin) {
@@ -2125,7 +2742,13 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         if (previewPitch !== drag.lastPreviewPitch) {
           const anchorNote = notes.find((n) => n.id === drag.anchorNoteId);
           if (anchorNote) {
-            onPreviewNote(anchorNote, previewPitch, false);
+            if (onUpdateNoteSustainPitch) {
+              onUpdateNoteSustainPitch(anchorNote, previewPitch);
+            } else {
+              onPreviewNote(anchorNote, previewPitch, false);
+            }
+          } else if (onUpdatePitchSustain) {
+            onUpdatePitchSustain(previewPitch);
           } else {
             audioEngine.triggerPreview(previewPitch, 0.18, 0.65, auditionMode, "あ");
           }
@@ -2133,48 +2756,55 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         }
       }
 
-      setPreviewNotes(
-        notes.map((n) => {
-          const orig = drag.originNotes.get(n.id);
-          if (!orig) return n;
-          return {
-            ...n,
-            start_pos: Math.max(0, orig.start_pos + dt),
-            key_number: Math.max(MIN_PITCH, Math.min(MAX_PITCH, orig.key_number + dp)),
-          };
-        })
-      );
+      const movedIds = new Set(drag.originNotes.keys());
+      const moved = notes.map((n) => {
+        const orig = drag.originNotes.get(n.id);
+        if (!orig) return n;
+        return {
+          ...n,
+          start_pos: Math.max(0, orig.start_pos + dt),
+          key_number: Math.max(MIN_PITCH, Math.min(MAX_PITCH, orig.key_number + dp)),
+        };
+      });
+      setPreviewNotesSynced(resolveMonophonicOverlap(moved, movedIds));
       return;
     }
 
     if (drag.kind === "resize_right") {
-      const dtRaw = (e.clientX - drag.startClientX) / pxPerTick;
-      const minLen = gridTicks > 0 ? Math.min(gridTicks, 60) : 30;
-      const targetLen =
+      const dtRaw = (clientX - drag.startClientX) / pxPerTick;
+      const minLen = gridTicks > 0 ? Math.min(gridTicks, 60) : MIN_NOTE_TICKS;
+      const rawLen =
         gridTicks > 0
           ? Math.max(minLen, Math.round((drag.originLength + dtRaw) / gridTicks) * gridTicks)
-          : Math.max(30, Math.round(drag.originLength + dtRaw));
-      setPreviewNotes(
-        notes.map((n) =>
-          n.id === drag.noteId ? { ...n, length: targetLen, original_length: targetLen } : n
-        )
+          : Math.max(MIN_NOTE_TICKS, Math.round(drag.originLength + dtRaw));
+      const maxAllowed =
+        drag.maxEndTick !== null ? Math.max(MIN_NOTE_TICKS, drag.maxEndTick - drag.originStart) : Infinity;
+      const clampedLen = Math.max(Math.min(minLen, maxAllowed), Math.min(rawLen, maxAllowed));
+      const updated = notes.map((n) =>
+        n.id === drag.noteId ? { ...n, length: clampedLen, original_length: clampedLen } : n
       );
+      setPreviewNotesSynced(resolveMonophonicOverlap(updated, new Set([drag.noteId])));
       return;
     }
 
     if (drag.kind === "resize_left") {
-      const dtRaw = (e.clientX - drag.startClientX) / pxPerTick;
-      const minLen = gridTicks > 0 ? Math.min(gridTicks, 60) : 30;
-      const rawStart = Math.max(0, drag.originStart + dtRaw);
-      const nextStart = Math.min(drag.originEnd - minLen, quantize(rawStart, gridTicks));
-      const nextLen = drag.originEnd - nextStart;
-      setPreviewNotes(
-        notes.map((n) =>
-          n.id === drag.noteId
-            ? { ...n, start_pos: nextStart, length: nextLen, original_length: nextLen }
-            : n
-        )
+      const dtRaw = (clientX - drag.startClientX) / pxPerTick;
+      const minLen = gridTicks > 0 ? Math.min(gridTicks, 60) : MIN_NOTE_TICKS;
+      const effectiveMinLen = Math.max(MIN_NOTE_TICKS, Math.min(minLen, drag.originEnd - drag.originStart));
+      const maxStart = drag.originEnd - effectiveMinLen;
+      const rawStart = Math.max(drag.minStartTick, drag.originStart + dtRaw);
+      const snappedStart = quantize(rawStart, gridTicks);
+      const nextStart =
+        drag.minStartTick <= maxStart
+          ? Math.max(drag.minStartTick, Math.min(maxStart, snappedStart))
+          : drag.originStart;
+      const nextLen = Math.max(MIN_NOTE_TICKS, drag.originEnd - nextStart);
+      const updated = notes.map((n) =>
+        n.id === drag.noteId
+          ? { ...n, start_pos: nextStart, length: nextLen, original_length: nextLen }
+          : n
       );
+      setPreviewNotesSynced(resolveMonophonicOverlap(updated, new Set([drag.noteId])));
       return;
     }
 
@@ -2195,8 +2825,36 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     if (drag.kind === "draw") {
-      drag.currentEndTick = quantize(xToTick(x), gridTicks || 120);
-      setHoverPos({ x, y });
+      const step = gridTicks > 0 ? gridTicks : 120;
+      const rawTick = xToTick(x);
+      let nextStart: number;
+      let nextEnd: number;
+      if (rawTick >= drag.anchorTick) {
+        nextStart = drag.anchorTick;
+        nextEnd = Math.max(drag.anchorTick + step, Math.ceil(rawTick / step) * step);
+      } else {
+        nextStart = quantizeFloor(rawTick, step);
+        nextEnd = drag.anchorTick + step;
+      }
+
+      const nextPitch = yToPitch(Math.max(effectiveHeaderH, Math.min(rollBottom, y)));
+      if (nextPitch !== drag.pitch) {
+        drag.pitch = nextPitch;
+        if (onUpdatePitchSustain) {
+          onUpdatePitchSustain(nextPitch);
+        }
+      }
+
+      drag.startTick = nextStart;
+      drag.currentEndTick = nextEnd;
+      const draftNote = createDraftNote(
+        drag.draftId,
+        nextStart,
+        Math.max(step, nextEnd - nextStart),
+        drag.pitch,
+        activeSlotId
+      );
+      setPreviewNotesSynced(resolveMonophonicOverlap([...notes, draftNote], new Set([drag.draftId])));
       return;
     }
 
@@ -2220,54 +2878,86 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
   };
 
-  const handleMouseUp = () => {
+  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    processPointerMove(e.clientX, e.clientY, x, y, e.shiftKey);
+  };
+
+  const finishInteraction = () => {
     setPressedKey(null);
+    stopSustainSafely();
+
     const drag = dragRef.current;
+    if (drag.kind === "none") return;
     dragRef.current = { kind: "none" };
-    if (drag.kind === "pan") {
-      if (canvasRef.current) canvasRef.current.style.cursor = "default";
+
+    if (canvasRef.current) {
+      canvasRef.current.style.cursor = defaultCursorForTool(tool);
+    }
+
+    if (drag.kind === "pan" || drag.kind === "keyboard") {
+      return;
+    }
+
+    if (drag.kind === "wave_offset") {
+      setPreviewBackingOffsetMs(null);
+      if (drag.moved) {
+        onChangeBackingOffsetMs?.(drag.currentOffsetMs);
+      }
       return;
     }
 
     if (
-      (drag.kind === "range_left" ||
-        drag.kind === "range_right" ||
-        drag.kind === "range_move" ||
-        drag.kind === "range_create") &&
-      previewRange
+      drag.kind === "range_left" ||
+      drag.kind === "range_right" ||
+      drag.kind === "range_move" ||
+      drag.kind === "range_create"
     ) {
-      const committed = previewRange;
-      setPreviewRange(null);
-      onChangePlayRange(committed, true);
+      const committed = latestPreviewRangeRef.current;
+      setPreviewRangeSynced(null);
+      if (committed) {
+        onChangePlayRange(committed, true);
+      }
       return;
     }
 
     if (
-      (drag.kind === "move" ||
-        drag.kind === "resize_right" ||
-        drag.kind === "resize_left" ||
-        drag.kind === "velocity") &&
-      previewNotes
+      drag.kind === "move" ||
+      drag.kind === "resize_right" ||
+      drag.kind === "resize_left" ||
+      drag.kind === "velocity"
     ) {
-      const sorted = [...previewNotes].sort(
-        (a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number
-      );
-      setPreviewNotes(null);
-      onCommitNotes(sorted);
+      const pending = latestPreviewNotesRef.current;
+      setPreviewNotesSynced(null);
+      if (pending) {
+        const priorityIds =
+          drag.kind === "move"
+            ? new Set(drag.originNotes.keys())
+            : drag.kind === "resize_right" || drag.kind === "resize_left"
+              ? new Set([drag.noteId])
+              : undefined;
+        onCommitNotes(resolveMonophonicOverlap(pending, priorityIds));
+      }
       return;
     }
 
-    if (drag.kind === "slot_edge" && previewSlots) {
-      const committed = previewSlots;
-      setPreviewSlots(null);
-      onCommitStructure(sections, committed);
+    if (drag.kind === "slot_edge") {
+      const committed = latestPreviewSlotsRef.current;
+      setPreviewSlotsSynced(null);
+      if (committed) {
+        onCommitStructure(sections, committed);
+      }
       return;
     }
 
-    if (drag.kind === "section_edge" && previewSections) {
-      const committed = previewSections;
-      setPreviewSections(null);
-      onCommitStructure(committed, slots);
+    if (drag.kind === "section_edge") {
+      const committed = latestPreviewSectionsRef.current;
+      setPreviewSectionsSynced(null);
+      if (committed) {
+        onCommitStructure(committed, slots);
+      }
       return;
     }
 
@@ -2279,44 +2969,68 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     if (drag.kind === "draw") {
+      const step = gridTicks > 0 ? gridTicks : 120;
       const start = Math.min(drag.startTick, drag.currentEndTick);
-      const len = Math.max(gridTicks || 240, Math.abs(drag.currentEndTick - drag.startTick));
-      const created: NoteItem = {
-        id: `n_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-        start_pos: start,
-        length: len,
-        original_length: len,
-        key_number: drag.pitch,
-        velocity: 88,
-        lyric: "",
-        phoneme: null,
-        custom_lyric: null,
-        custom_phoneme: null,
-        is_slur: false,
-        is_sokuon_trimmed: false,
-        is_skipped: false,
-        locked: false,
-        slot_id: activeSlotId,
-        token_id: null,
-        mora_id: null,
-        surface: null,
-        reading_candidates: [],
-        source_track_index: null,
-        source_part_index: null,
-        source_note_index: null,
-      };
-      const next = [...notes, created].sort(
-        (a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number
-      );
+      const len = Math.max(step, Math.abs(drag.currentEndTick - drag.startTick));
+      const created = createDraftNote(drag.draftId, start, len, drag.pitch, activeSlotId);
+      setPreviewNotesSynced(null);
+      const next = resolveMonophonicOverlap([...notes, created], new Set([created.id]));
       onCommitNotes(next);
       onSelectNotes(new Set([created.id]));
     }
   };
 
+  // Global window pointer/blur guards ensure drags finish and sustained notes NEVER stick when leaving canvas or switching windows
+  const pointerMoveHandlerRef = useRef(processPointerMove);
+  pointerMoveHandlerRef.current = processPointerMove;
+  const finishInteractionRef = useRef(finishInteraction);
+  finishInteractionRef.current = finishInteraction;
+
+  useEffect(() => {
+    const onWindowMouseMove = (ev: MouseEvent) => {
+      if (dragRef.current.kind === "none") return;
+      const canvas = canvasRef.current;
+      if (!canvas || ev.target === canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      pointerMoveHandlerRef.current(
+        ev.clientX,
+        ev.clientY,
+        ev.clientX - rect.left,
+        ev.clientY - rect.top,
+        ev.shiftKey
+      );
+    };
+    const onWindowMouseUp = () => {
+      if (dragRef.current.kind !== "none" || sustainActiveRef.current) {
+        finishInteractionRef.current();
+      }
+    };
+    const onWindowBlur = () => {
+      if (dragRef.current.kind !== "none" || sustainActiveRef.current) {
+        finishInteractionRef.current();
+      }
+    };
+    window.addEventListener("mousemove", onWindowMouseMove);
+    window.addEventListener("mouseup", onWindowMouseUp);
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("mousemove", onWindowMouseMove);
+      window.removeEventListener("mouseup", onWindowMouseUp);
+      window.removeEventListener("blur", onWindowBlur);
+    };
+  }, []);
+
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
+
+    // Double-click backing waveform lane (or its left offset gutter) resets alignment offset to 0 ms
+    if (hasBackingWave && y >= HEADER_H && y < effectiveHeaderH) {
+      setPreviewBackingOffsetMs(null);
+      onChangeBackingOffsetMs?.(0);
+      return;
+    }
 
     // Double-click a phrase slot pill to instantly loop-audition that phrase!
     const hitSl = hitTestSlot(x, y);
@@ -2325,7 +3039,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       return;
     }
 
-    if (x < KEY_WIDTH || y < HEADER_H || y > rollBottom) return;
+    if (x < KEY_WIDTH || y < effectiveHeaderH || y > rollBottom) return;
     const hit = hitTestNote(x, y);
     if (hit) {
       // Double-click note opens inline lyric & phoneme editor (VOCALOID/SynthV style!)
@@ -2339,38 +3053,20 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       return;
     }
 
-    // Double-click empty grid lane inserts a new note cleanly
+    // Double-click empty grid lane inserts a new floor-quantized, non-overlapping note cleanly
     const pitch = yToPitch(y);
-    const startTick = quantize(xToTick(x), gridTicks || 240);
+    const step = gridTicks > 0 ? gridTicks : 120;
+    const startTick = quantizeFloor(xToTick(x), step);
     const len = gridTicks > 0 ? Math.max(gridTicks, 240) : 240;
     onPreviewKeyboardKey(pitch);
-    const created: NoteItem = {
-      id: `n_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-      start_pos: startTick,
-      length: len,
-      original_length: len,
-      key_number: pitch,
-      velocity: 88,
-      lyric: "",
-      phoneme: null,
-      custom_lyric: null,
-      custom_phoneme: null,
-      is_slur: false,
-      is_sokuon_trimmed: false,
-      is_skipped: false,
-      locked: false,
-      slot_id: activeSlotId,
-      token_id: null,
-      mora_id: null,
-      surface: null,
-      reading_candidates: [],
-      source_track_index: null,
-      source_part_index: null,
-      source_note_index: null,
-    };
-    const next = [...notes, created].sort(
-      (a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number
+    const created = createDraftNote(
+      `n_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      startTick,
+      len,
+      pitch,
+      activeSlotId
     );
+    const next = resolveMonophonicOverlap([...notes, created], new Set([created.id]));
     onCommitNotes(next);
     onSelectNotes(new Set([created.id]));
   };
@@ -2411,11 +3107,11 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const step = curH >= 36 ? 4 : curH >= 20 ? 3 : 2;
       const nextH = Math.max(8, Math.min(72, curH + (rawDelta < 0 ? step : -step)));
       if (nextH !== curH) {
-        const cursorY = rect ? e.clientY - rect.top : HEADER_H + (rollBottom - HEADER_H) / 2;
-        const relY = Math.max(0, Math.min(rollBottom - HEADER_H, cursorY - HEADER_H));
+        const cursorY = rect ? e.clientY - rect.top : effectiveHeaderH + (rollBottom - effectiveHeaderH) / 2;
+        const relY = Math.max(0, Math.min(rollBottom - effectiveHeaderH, cursorY - effectiveHeaderH));
         const pitchRowFloat = (relY + curScrollY) / curH;
         const totalRows = MAX_PITCH - MIN_PITCH + 1;
-        const maxScrollY = Math.max(0, totalRows * nextH - (rollBottom - HEADER_H));
+        const maxScrollY = Math.max(0, totalRows * nextH - (rollBottom - effectiveHeaderH));
         const nextScrollY = Math.max(0, Math.min(maxScrollY, pitchRowFloat * nextH - relY));
         liveRowHeightRef.current = nextH;
         liveScrollYRef.current = nextScrollY;
@@ -2457,7 +3153,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     // 4. Vertical pitch scroll: standard Wheel
     const curH = liveRowHeightRef.current;
     const totalRows = MAX_PITCH - MIN_PITCH + 1;
-    const maxScrollY = Math.max(0, totalRows * curH - (rollBottom - HEADER_H));
+    const maxScrollY = Math.max(0, totalRows * curH - (rollBottom - effectiveHeaderH));
     const nextY = Math.max(0, Math.min(maxScrollY, liveScrollYRef.current + e.deltaY * 0.65));
     liveScrollYRef.current = nextY;
     setScrollY(nextY);
@@ -2479,6 +3175,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       data-zoom-x={zoomX.toFixed(2)}
       data-scroll-x={Math.round(scrollX)}
       data-scroll-y={Math.round(scrollY)}
+      data-header-h={effectiveHeaderH}
+      data-backing-offset-ms={Math.round(effectiveBackingOffsetMs)}
       onContextMenu={(e) => e.preventDefault()}
     >
       <canvas
@@ -2486,14 +3184,14 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         className="piano-roll-canvas"
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
-        onMouseUp={handleMouseUp}
+        onMouseUp={finishInteraction}
         onAuxClick={(e) => {
           if (e.button === 1) e.preventDefault();
         }}
         onMouseLeave={() => {
           onHoverNote(null);
           setHoveredGhost(null);
-          if (dragRef.current.kind !== "none") handleMouseUp();
+          setHoverPos(null);
         }}
         onDoubleClick={handleDoubleClick}
       />

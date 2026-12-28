@@ -17,6 +17,7 @@ import {
   type VocalRulesConfig,
 } from "../types";
 import {
+  IconAudioTrack,
   IconCheck,
   IconClipboard,
   IconExport,
@@ -65,10 +66,13 @@ interface MicroHeaderProps {
   builtinReady: boolean;
   builtinSingers: BuiltinSingerInfo[];
   loadedUtau: LoadedVoicebankInfo | null;
+  backingName: string | null;
+  backingOffsetMs: number;
   canInPlacePatch: boolean;
   flash: { key: FlashKey; ok: boolean } | null;
   keymap: ResolvedKeymap;
   onImportClick: () => void;
+  onImportBackingClick: () => void;
   onSaveKroll: () => void;
   onSaveInPlace: () => void;
   onExportEngine: (engine: EngineType) => void;
@@ -148,10 +152,13 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   builtinReady,
   builtinSingers,
   loadedUtau,
+  backingName,
+  backingOffsetMs,
   canInPlacePatch,
   flash,
   keymap,
   onImportClick,
+  onImportBackingClick,
   onSaveKroll,
   onSaveInPlace,
   onExportEngine,
@@ -262,6 +269,19 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
             onClick={onImportClick}
           >
             {flash?.key === "import" && flash.ok ? <IconCheck /> : <IconImport />}
+          </button>
+
+          <button
+            className={`icon-btn ${backingName ? "active" : ""}`}
+            aria-label="Import Backing Audio"
+            data-tip={
+              backingName
+                ? `伴奏：${backingName}（偏移 ${backingOffsetMs >= 0 ? `+${Math.round(backingOffsetMs)}` : Math.round(backingOffsetMs)}ms，点击替换）`
+                : "导入伴奏音频（.wav / .mp3 / .ogg / .flac / .m4a）"
+            }
+            onClick={onImportBackingClick}
+          >
+            <IconAudioTrack />
           </button>
 
           <button

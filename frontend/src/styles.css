@@ -2210,7 +2210,7 @@ body,
 
 /* Studio Multi-Track Dock (Left Collapsible DAW Track Panel) */
 .track-dock {
-  width: 222px;
+  width: 244px;
   flex-shrink: 0;
   background: var(--bg-rail);
   border-right: 1px solid var(--border-hairline);
@@ -2492,6 +2492,200 @@ body,
   background: rgba(15, 23, 42, 0.08);
 }
 
+/* Backing / Instrumental Audio Track Card & Manual Timeline Alignment Controls */
+.backing-empty-card {
+  width: 100%;
+  height: 36px;
+  border-radius: 9px;
+  border: 1px dashed color-mix(in srgb, var(--amber) 38%, var(--border-subtle));
+  background: color-mix(in srgb, var(--amber) 5%, transparent);
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 130ms ease, background 130ms ease, color 130ms ease;
+}
+
+.backing-empty-card:hover {
+  border-color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 11%, transparent);
+  color: var(--amber);
+}
+
+.backing-card {
+  --trk-color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 38%, var(--border-hairline));
+  background: color-mix(in srgb, var(--amber) 7%, rgba(255, 255, 255, 0.02));
+  cursor: default;
+}
+
+.backing-card:hover {
+  border-color: color-mix(in srgb, var(--amber) 58%, transparent);
+  background: color-mix(in srgb, var(--amber) 10%, rgba(255, 255, 255, 0.025));
+}
+
+.backing-bar {
+  background: var(--amber);
+  cursor: default;
+}
+
+.backing-bar:hover {
+  width: 5px;
+}
+
+.backing-wave-ico {
+  color: var(--amber);
+  flex-shrink: 0;
+}
+
+.backing-vol-slider {
+  accent-color: var(--amber);
+}
+
+.backing-align-row,
+.track-align-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.track-align-ico {
+  color: var(--text-dim);
+  flex-shrink: 0;
+  margin-right: 1px;
+}
+
+.align-step-btn {
+  height: 19px;
+  min-width: 24px;
+  padding: 0 3px;
+  border-radius: 4px;
+  border: 1px solid var(--border-hairline);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all 100ms ease;
+}
+
+.track-align-row .align-step-btn {
+  flex: 1;
+  min-width: 0;
+}
+
+.align-step-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+  border-color: color-mix(in srgb, var(--trk-color) 54%, transparent);
+  background: color-mix(in srgb, var(--trk-color) 14%, transparent);
+}
+
+.align-step-btn.snap {
+  flex: 0 0 21px;
+  min-width: 21px;
+  color: var(--trk-color);
+  border-color: color-mix(in srgb, var(--trk-color) 32%, var(--border-hairline));
+}
+
+.align-step-btn.snap:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--trk-color) 20%, transparent);
+  border-color: var(--trk-color);
+  color: var(--trk-color);
+}
+
+.align-step-btn:disabled {
+  opacity: 0.28;
+  cursor: default;
+}
+
+.backing-offset-pill,
+.backing-offset-input {
+  flex: 1;
+  min-width: 44px;
+  height: 19px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(0, 0, 0, 0.34);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  outline: none;
+}
+
+.backing-offset-pill {
+  cursor: text;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: all 100ms ease;
+}
+
+.backing-offset-pill:hover {
+  border-color: var(--amber);
+  color: var(--text-primary);
+}
+
+.backing-offset-pill.nonzero {
+  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 48%, transparent);
+  background: color-mix(in srgb, var(--amber) 12%, rgba(0, 0, 0, 0.28));
+}
+
+.backing-offset-pill.editing,
+.backing-offset-pill:focus {
+  color: var(--text-primary);
+  border-color: var(--amber);
+  user-select: text;
+}
+
+[data-theme-mode="light"] .backing-empty-card {
+  background: color-mix(in srgb, var(--amber) 6%, rgba(255, 255, 255, 0.65));
+}
+
+[data-theme-mode="light"] .backing-empty-card:hover {
+  background: color-mix(in srgb, var(--amber) 13%, #ffffff);
+}
+
+[data-theme-mode="light"] .backing-card {
+  background: color-mix(in srgb, var(--amber) 7%, rgba(255, 255, 255, 0.85));
+}
+
+[data-theme-mode="light"] .backing-card:hover {
+  background: color-mix(in srgb, var(--amber) 11%, #ffffff);
+}
+
+[data-theme-mode="light"] .align-step-btn {
+  background: rgba(15, 23, 42, 0.035);
+}
+
+[data-theme-mode="light"] .backing-offset-pill,
+[data-theme-mode="light"] .backing-offset-input {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: var(--text-primary);
+}
+
+[data-theme-mode="light"] .backing-offset-pill.nonzero {
+  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 52%, transparent);
+  background: color-mix(in srgb, var(--amber) 10%, #ffffff);
+}
+
 /* Settings Modal: Extensible Shortcut Customizer */
 .shortcut-toolbar {
   display: flex;
@@ -2653,175 +2847,4 @@ body,
 
 [data-theme-mode="light"] .shortcut-row:hover {
   background: rgba(15, 23, 42, 0.055);
-}
-
-/* Studio Lyrics Book / Free-Text Notepad Dock */
-.notepad-deck {
-  width: 292px;
-  flex-shrink: 0;
-  background: var(--bg-deck);
-  border-left: 1px solid var(--border-hairline);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.notepad-header {
-  height: 72px;
-  flex-shrink: 0;
-  display: flex;
-  flex-direction: column;
-  border-bottom: 1px solid var(--border-hairline);
-  background: var(--bg-rail);
-}
-
-.notepad-bar {
-  height: 44px;
-  padding: 0 8px 0 12px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  border-bottom: 1px solid var(--border-hairline);
-}
-
-.notepad-brand {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  color: var(--accent);
-  background: var(--accent-soft);
-}
-
-.notepad-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.notepad-tab-strip {
-  height: 28px;
-  padding: 0 8px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  background: var(--bg-void);
-}
-
-.notepad-tabs {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.notepad-tabs::-webkit-scrollbar {
-  display: none;
-}
-
-.notepad-tab {
-  position: relative;
-  height: 20px;
-  max-width: 96px;
-  padding: 0 7px;
-  border-radius: 5px;
-  border: 1px solid transparent;
-  background: rgba(255, 255, 255, 0.03);
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  cursor: pointer;
-  flex-shrink: 0;
-  user-select: none;
-  transition: all 110ms ease;
-}
-
-.notepad-tab:hover {
-  color: var(--text-primary);
-  background: rgba(255, 255, 255, 0.06);
-}
-
-.notepad-tab.active {
-  color: var(--accent);
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 44%, transparent);
-}
-
-.notepad-tab-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.notepad-tab-input {
-  width: 64px;
-  height: 16px;
-  padding: 0 3px;
-  border: 1px solid var(--accent);
-  border-radius: 3px;
-  background: rgba(0, 0, 0, 0.5);
-  color: var(--text-primary);
-  font-family: var(--font-ui);
-  font-size: 10px;
-  outline: none;
-}
-
-.notepad-stat-pill {
-  font-family: var(--font-mono);
-  font-size: 9.5px;
-  font-weight: 600;
-  color: var(--text-dim);
-  flex-shrink: 0;
-  letter-spacing: 0.02em;
-}
-
-.notepad-body {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.notepad-textarea {
-  flex: 1;
-  width: 100%;
-  height: 100%;
-  resize: none;
-  border: none;
-  outline: none;
-  padding: 14px 15px 32px;
-  background: transparent;
-  color: var(--text-primary);
-  font-family: "Yu Gothic UI", "Hiragino Kaku Gothic ProN", "Microsoft YaHei", var(--font-ui);
-  font-size: 13px;
-  line-height: 1.85;
-  letter-spacing: 0.015em;
-  tab-size: 2;
-}
-
-.notepad-textarea::placeholder {
-  color: var(--text-dim);
-  opacity: 0.45;
-}
-
-[data-theme-mode="light"] .notepad-tab {
-  background: rgba(15, 23, 42, 0.04);
-}
-
-[data-theme-mode="light"] .notepad-tab:hover {
-  background: rgba(15, 23, 42, 0.08);
-}
-
-[data-theme-mode="light"] .notepad-tab-input {
-  background: #ffffff;
-  color: var(--text-primary);
 }

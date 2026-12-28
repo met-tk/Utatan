@@ -477,3 +477,66 @@ export const IconNotebook: React.FC<IconProps> = ({ size = 15, className }) => (
     <path d="M11.5 16h3" />
   </svg>
 );
+
+export const IconAlignLeft: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M5 5v14" />
+    <path d="M19 12H9" />
+    <path d="m13 8-4 4 4 4" />
+  </svg>
+);
+
+export const IconAlignRight: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M19 5v14" />
+    <path d="M5 12h10" />
+    <path d="m11 8 4 4-4 4" />
+  </svg>
+);
+
+export const IconSnapPlayhead: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M12 3.5v17" />
+    <polygon points="9,3.5 15,3.5 12,7" fill="currentColor" stroke="none" />
+    <path d="M3.5 12.5h5.5" />
+    <path d="m6.8 10 2.4 2.5-2.4 2.5" />
+    <path d="M20.5 12.5H15" />
+    <path d="m17.2 10-2.4 2.5 2.4 2.5" />
+  </svg>
+);
+
+export const IconVolumeMute: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M11 5 6.5 9H3.5v6h3L11 19V5Z" />
+    <path d="m15.5 9.5 5 5" />
+    <path d="m20.5 9.5-5 5" />
+  </svg>
+);
+
+export const IconWaveform: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M2.5 12h2" />
+    <path d="M6.5 9v6" />
+    <path d="M10 5v14" />
+    <path d="M14 7v10" />
+    <path d="M17.5 9.5v5" />
+    <path d="M20.5 12h1" />
+  </svg>
+);
+
+export const IconOffset: React.FC<IconProps> = ({ size = 12, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M4 12h16" />
+    <path d="M7.5 8.5 4 12l3.5 3.5" />
+    <path d="M16.5 8.5 20 12l-3.5 3.5" />
+  </svg>
+);
+
+export const IconReplace: React.FC<IconProps> = ({ size = 12, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="m16.5 3.5 3.5 3.5-3.5 3.5" />
+    <path d="M4 11V9.5A2.5 2.5 0 0 1 6.5 7H20" />
+    <path d="m7.5 20.5-3.5-3.5 3.5-3.5" />
+    <path d="M20 13v1.5a2.5 2.5 0 0 1-2.5 2.5H4" />
+  </svg>
+);

@@ -152,6 +152,8 @@ class EditorState(BaseModel):
     show_velocity: Optional[bool] = None
     playhead_tick: int = Field(default=0, ge=0)
     saved_at: Optional[str] = None
+    backing_offset_ms: float = Field(default=0.0, ge=-600000.0, le=600000.0)
+    backing_muted: bool = False
 
 
 class NotepadPage(BaseModel):

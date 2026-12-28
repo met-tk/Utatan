@@ -26,8 +26,14 @@ import {
   saveUtatanApi,
   triggerDownload,
 } from "./api";
-import { audioEngine } from "./audio/synth";
+import {
+  TempoTimeline,
+  audioEngine,
+  type BackingAudioMeta,
+  type SustainedPreviewParams,
+} from "./audio/synth";
 import { PianoRoll } from "./canvas/PianoRoll";
+import { MIN_NOTE_TICKS, resolveMonophonicOverlap } from "./utils/noteOverlap";
 import {
   IconGlue,
   IconImport,
@@ -88,6 +94,40 @@ const GRID_STEPS = [480, 240, 120, 60, 0];
 const MAX_HISTORY = 60;
 const ROMAN = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"];
 const SETTINGS_STORAGE_KEY = "utatan_settings_v1";
+const BACKING_AUDIO_EXTS = new Set([".wav", ".mp3", ".ogg", ".flac", ".m4a"]);
+
+function isBackingAudioFile(filename: string): boolean {
+  const dot = filename.lastIndexOf(".");
+  if (dot < 0) return false;
+  return BACKING_AUDIO_EXTS.has(filename.slice(dot).toLowerCase());
+}
+
+function makePitchTemplateNote(pitch: number): NoteItem {
+  return {
+    id: "__sustain_pitch__",
+    start_pos: 0,
+    length: 1920,
+    key_number: pitch,
+    velocity: 96,
+    lyric: "あ",
+    phoneme: null,
+    custom_lyric: null,
+    custom_phoneme: null,
+    is_slur: false,
+    is_sokuon_trimmed: false,
+    is_skipped: false,
+    locked: false,
+    slot_id: null,
+    token_id: null,
+    mora_id: null,
+    surface: null,
+    reading_candidates: [],
+    source_track_index: null,
+    source_part_index: null,
+    source_note_index: null,
+    original_length: 1920,
+  };
+}
 
 function loadPersistedSettings(): StudioSettings {
   try {
@@ -209,14 +249,19 @@ export const App: React.FC = () => {
   const [updateDialogOpen, setUpdateDialogOpen] = useState<boolean>(false);
   const [isSynthesizing, setIsSynthesizing] = useState<boolean>(false);
   const [loadedUtau, setLoadedUtau] = useState<LoadedVoicebankInfo | null>(null);
-  const [backingName, setBackingName] = useState<string | null>(null);
+  const [backingMeta, setBackingMeta] = useState<BackingAudioMeta | null>(null);
+  const [backingOffsetMs, setBackingOffsetMs] = useState<number>(0);
+  const [backingMuted, setBackingMuted] = useState<boolean>(false);
+  const backingName = backingMeta?.name ?? null;
 
   const [undoStack, setUndoStack] = useState<TrackItem[]>([]);
   const [redoStack, setRedoStack] = useState<TrackItem[]>([]);
 
   const copiedNotesRef = useRef<NoteItem[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const backingFileInputRef = useRef<HTMLInputElement | null>(null);
   const alignSeqRef = useRef<number>(0);
+  const bgAlignSeqMapRef = useRef<Map<string, number>>(new Map());
   const playSeqRef = useRef<number>(0);
   const dragPreviewTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -393,6 +438,12 @@ export const App: React.FC = () => {
         const restoredTick = Math.max(0, savedState.playhead_tick ?? 0);
         setPlayheadTick(restoredTick);
         audioEngine.setCurrentTick(restoredTick);
+        setBackingOffsetMs(
+          typeof savedState.backing_offset_ms === "number" && Number.isFinite(savedState.backing_offset_ms)
+            ? Math.round(savedState.backing_offset_ms)
+            : 0
+        );
+        setBackingMuted(Boolean(savedState.backing_muted));
       } else {
         const initialTick =
           trk && trk.notes.length > 0
@@ -400,6 +451,8 @@ export const App: React.FC = () => {
             : 0;
         setPlayheadTick(initialTick);
         audioEngine.setCurrentTick(initialTick);
+        setBackingOffsetMs(0);
+        setBackingMuted(false);
       }
 
       if (showImportFlash) triggerFlash("import", true);
@@ -726,6 +779,99 @@ export const App: React.FC = () => {
     [updateTracksList]
   );
 
+  const handleShiftTrackTicks = useCallback(
+    (trackIdx: number, deltaTicks: number) => {
+      if (!project || trackIdx < 0 || trackIdx >= project.tracks.length || deltaTicks === 0) return;
+      const trk = project.tracks[trackIdx];
+      if (!trk || (trk.notes.length === 0 && trk.slots.length === 0 && trk.sections.length === 0)) {
+        return;
+      }
+
+      const minStart =
+        trk.notes.length > 0
+          ? Math.min(...trk.notes.map((n) => n.start_pos))
+          : trk.slots.length > 0
+            ? Math.min(...trk.slots.map((s) => s.start_tick))
+            : Math.min(...trk.sections.map((s) => s.start_tick));
+      const effectiveDelta = Math.max(-minStart, Math.round(deltaTicks));
+      if (effectiveDelta === 0) return;
+
+      const updated: TrackItem = {
+        ...cloneTrack(trk),
+        notes: trk.notes
+          .map((n) => ({ ...n, start_pos: Math.max(0, n.start_pos + effectiveDelta) }))
+          .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number),
+        slots: trk.slots.map((sl) => {
+          const nextStart = Math.max(0, sl.start_tick + effectiveDelta);
+          const nextEnd = Math.max(nextStart + 60, sl.end_tick + effectiveDelta);
+          return { ...sl, start_tick: nextStart, end_tick: nextEnd };
+        }),
+        sections: trk.sections.map((sec) => {
+          const nextStart = Math.max(0, sec.start_tick + effectiveDelta);
+          const nextEnd = Math.max(nextStart + 60, sec.end_tick + effectiveDelta);
+          return { ...sec, start_tick: nextStart, end_tick: nextEnd };
+        }),
+      };
+
+      const isActiveTrack = trackIdx === project.active_track_index;
+      if (isActiveTrack) {
+        setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), cloneTrack(trk)]);
+        setRedoStack([]);
+      }
+
+      const nextTracks = project.tracks.map((t, i) => (i === trackIdx ? updated : t));
+      const nextProj: KanaProject = { ...project, tracks: nextTracks };
+      setProject(nextProj);
+      audioEngine.updateTrackMix(nextTracks);
+
+      if (isActiveTrack) {
+        bgAlignSeqMapRef.current.set(updated.id, (bgAlignSeqMapRef.current.get(updated.id) ?? 0) + 1);
+        void runSlotAlignment(updated, nextProj.rules, trackIdx);
+      } else {
+        const targetTrackId = updated.id;
+        const seq = (bgAlignSeqMapRef.current.get(targetTrackId) ?? 0) + 1;
+        bgAlignSeqMapRef.current.set(targetTrackId, seq);
+        void alignSlotsApi({
+          notes: updated.notes,
+          sections: updated.sections,
+          slots: updated.slots,
+          rules: nextProj.rules,
+        })
+          .then((res) => {
+            if (bgAlignSeqMapRef.current.get(targetTrackId) !== seq) return;
+            setProject((prev) => {
+              if (!prev || !prev.tracks.some((t) => t.id === targetTrackId)) return prev;
+              return {
+                ...prev,
+                tracks: prev.tracks.map((t) =>
+                  t.id === targetTrackId
+                    ? { ...t, notes: res.notes, sections: res.sections, slots: res.slots }
+                    : t
+                ),
+              };
+            });
+          })
+          .catch(() => {});
+      }
+    },
+    [project, runSlotAlignment]
+  );
+
+  const handleAlignTrackToPlayhead = useCallback(
+    (trackIdx: number) => {
+      if (!project || trackIdx < 0 || trackIdx >= project.tracks.length) return;
+      const trk = project.tracks[trackIdx];
+      if (!trk || trk.notes.length === 0) return;
+      const firstNoteStart = Math.min(...trk.notes.map((n) => n.start_pos));
+      const targetTick = Math.max(0, Math.round(audioEngine.getCurrentTick()));
+      const delta = targetTick - firstNoteStart;
+      if (delta !== 0) {
+        handleShiftTrackTicks(trackIdx, delta);
+      }
+    },
+    [project, handleShiftTrackTicks]
+  );
+
   const buildProjectSnapshot = useCallback(
     (base: KanaProject): KanaProject => ({
       ...base,
@@ -739,9 +885,19 @@ export const App: React.FC = () => {
         playhead_tick: Math.round(audioEngine.getCurrentTick()),
         audition_mode: settings.auditionMode,
         ai_singer_id: settings.aiSingerId,
+        backing_offset_ms: Math.round(backingOffsetMs),
+        backing_muted: backingMuted,
       },
     }),
-    [activeSlotId, zoomX, rowHeight, settings.auditionMode, settings.aiSingerId]
+    [
+      activeSlotId,
+      zoomX,
+      rowHeight,
+      settings.auditionMode,
+      settings.aiSingerId,
+      backingOffsetMs,
+      backingMuted,
+    ]
   );
 
   useEffect(() => {
@@ -840,6 +996,11 @@ export const App: React.FC = () => {
     builtinStatus?.frame_rate,
     isPlaying,
   ]);
+
+  // Real-time live backing volume & mute sync during playback
+  useEffect(() => {
+    audioEngine.setBackingMix(settings.backingVolume, backingMuted);
+  }, [settings.backingVolume, backingMuted]);
 
   // Automatic debounced session autosave (.utatan snapshot) for seamless resume across restarts
   useEffect(() => {
@@ -1149,6 +1310,145 @@ export const App: React.FC = () => {
     [settings.auditionMode, builtinStatus?.ready, loadedUtau, handlePreviewNote]
   );
 
+  // Sustained voice audition builders (hold note / draw note / hold piano key -> continuous singing)
+  const buildNoteSustainedParams = useCallback(
+    (note: NoteItem, overridePitch?: number, overrideTrack?: TrackItem): SustainedPreviewParams => {
+      const sourceTrack = overrideTrack ?? activeTrack;
+      const pitch = overridePitch ?? note.key_number;
+      const velNorm = Math.max(0.2, Math.min(1, (note.velocity || 86) / 127));
+      const rawLyric = (note.custom_lyric || note.lyric || "").trim();
+      const hasLyric = Boolean(rawLyric) && !note.is_skipped;
+
+      let resolvedLyric = hasLyric ? rawLyric : "あ";
+      let cacheLyric = resolvedLyric;
+      if (hasLyric && (note.is_slur || rawLyric === "-" || rawLyric === "ー") && sourceTrack) {
+        const idx = sourceTrack.notes.findIndex((n) => n.id === note.id);
+        let headLyric = "あ";
+        for (let k = idx - 1; k >= 0; k--) {
+          const cand = sourceTrack.notes[k];
+          const candLyr = (cand.custom_lyric || cand.lyric || "").trim();
+          if (!cand.is_slur && candLyr && candLyr !== "-" && candLyr !== "ー") {
+            headLyric = candLyr;
+            break;
+          }
+        }
+        resolvedLyric = headLyric;
+        cacheLyric = `slur:${headLyric}`;
+      }
+
+      const sustainNotes: NoteItem[] = [
+        {
+          ...note,
+          start_pos: 0,
+          length: 1920,
+          key_number: pitch,
+          lyric: resolvedLyric,
+          custom_lyric: null,
+          is_slur: false,
+          is_skipped: false,
+        },
+      ];
+
+      const effectiveTrackSingerId = sourceTrack?.singer_id ?? settings.aiSingerId;
+
+      if (settings.auditionMode === "ai" && builtinStatus?.ready) {
+        const leadFrames = builtinStatus.lead_in_frames ?? 15;
+        const frameRate = builtinStatus.frame_rate ?? 93.75;
+        const trimSec = Math.max(0, leadFrames / frameRate - 0.015);
+        return {
+          midi: pitch,
+          velocityNorm: velNorm,
+          mode: "ai",
+          lyric: resolvedLyric,
+          rendered: {
+            cacheKey: `sustain:ai:${effectiveTrackSingerId}:${pitch}:${cacheLyric}`,
+            trimStartSec: trimSec,
+            fetchWav: () =>
+              renderBuiltinSingerWavApi({
+                singer_id: effectiveTrackSingerId,
+                notes: sustainNotes,
+                tempos: [{ position: 0, bpm: 120 }],
+                ticks_per_beat: 480,
+              }),
+          },
+        };
+      }
+
+      if (settings.auditionMode === "utau" && loadedUtau) {
+        return {
+          midi: pitch,
+          velocityNorm: velNorm,
+          mode: "utau",
+          lyric: resolvedLyric,
+          rendered: {
+            cacheKey: `sustain:utau:${loadedUtau.voicebank_id}:${pitch}:${cacheLyric}`,
+            trimStartSec: 0,
+            fetchWav: () =>
+              renderUtauWavApi({
+                voicebank_id: loadedUtau.voicebank_id,
+                notes: sustainNotes,
+                tempos: [{ position: 0, bpm: 120 }],
+                ticks_per_beat: 480,
+              }),
+          },
+        };
+      }
+
+      const effectiveMode: AuditionMode =
+        settings.auditionMode === "ai" || settings.auditionMode === "utau"
+          ? "vocal"
+          : settings.auditionMode;
+
+      return {
+        midi: pitch,
+        velocityNorm: velNorm,
+        mode: effectiveMode,
+        lyric: resolvedLyric,
+      };
+    },
+    [
+      activeTrack,
+      settings.auditionMode,
+      settings.aiSingerId,
+      builtinStatus?.ready,
+      builtinStatus?.lead_in_frames,
+      builtinStatus?.frame_rate,
+      loadedUtau,
+    ]
+  );
+
+  const handleStartNoteSustain = useCallback(
+    (note: NoteItem, overridePitch?: number, overrideTrack?: TrackItem) => {
+      audioEngine.startSustainedPreview(buildNoteSustainedParams(note, overridePitch, overrideTrack));
+    },
+    [buildNoteSustainedParams]
+  );
+
+  const handleUpdateNoteSustainPitch = useCallback(
+    (note: NoteItem, nextPitch: number, overrideTrack?: TrackItem) => {
+      audioEngine.updateSustainedPreviewPitch(buildNoteSustainedParams(note, nextPitch, overrideTrack));
+    },
+    [buildNoteSustainedParams]
+  );
+
+  const handleStartPitchSustain = useCallback(
+    (pitch: number) => {
+      audioEngine.startSustainedPreview(buildNoteSustainedParams(makePitchTemplateNote(pitch), pitch));
+    },
+    [buildNoteSustainedParams]
+  );
+
+  const handleUpdatePitchSustain = useCallback(
+    (pitch: number) => {
+      audioEngine.updateSustainedPreviewPitch(buildNoteSustainedParams(makePitchTemplateNote(pitch), pitch));
+    },
+    [buildNoteSustainedParams]
+  );
+
+  const handleStopSustain = useCallback(() => {
+    audioEngine.stopSustainedPreview();
+  }, []);
+
   // Real-time chunked streaming multi-track playback (0ms cached pause/resume, live M/S/Volume, full Tempo Map)
   const startAudition = useCallback(
     async (
@@ -1157,6 +1457,7 @@ export const App: React.FC = () => {
       overrideLoop?: boolean
     ) => {
       if (!project || project.tracks.length === 0) return;
+      audioEngine.stopSustainedPreview();
       const mySeq = ++playSeqRef.current;
       setIsPlaying(true);
 
@@ -1186,6 +1487,8 @@ export const App: React.FC = () => {
         aiLeadInSec,
         utauVoicebankId: loadedUtau?.voicebank_id ?? null,
         backingVolume: settings.backingVolume,
+        backingOffsetMs,
+        backingMuted,
         fetchAiChunk:
           builtinStatus?.ready
             ? (singerId, notes, signal) =>
@@ -1232,6 +1535,8 @@ export const App: React.FC = () => {
       settings.auditionMode,
       settings.backingVolume,
       settings.aiSingerId,
+      backingOffsetMs,
+      backingMuted,
       builtinStatus?.ready,
       builtinStatus?.lead_in_frames,
       builtinStatus?.frame_rate,
@@ -1257,18 +1562,23 @@ export const App: React.FC = () => {
       void startAudition(startAt, activePlayRange, loopEnabled);
       return;
     }
-    const maxNoteEnd =
+    let maxTimelineEnd =
       project?.tracks.reduce(
         (acc, t) => t.notes.reduce((m, n) => Math.max(m, n.start_pos + n.length), acc),
         0
       ) ?? 0;
-    const startAt = curTick >= maxNoteEnd && maxNoteEnd > 0 ? 0 : curTick;
+    if (backingMeta && project) {
+      const tl = new TempoTimeline(project.tempos, project.ticks_per_beat);
+      const backingEndSec = Math.max(0, backingOffsetMs / 1000 + backingMeta.durationSec);
+      maxTimelineEnd = Math.max(maxTimelineEnd, Math.ceil(tl.secToTick(backingEndSec)));
+    }
+    const startAt = curTick >= maxTimelineEnd && maxTimelineEnd > 0 ? 0 : curTick;
     if (startAt !== curTick) {
       setPlayheadTick(startAt);
       audioEngine.setCurrentTick(startAt);
     }
     void startAudition(startAt, null, loopEnabled);
-  }, [isPlaying, activePlayRange, loopEnabled, project, startAudition]);
+  }, [isPlaying, activePlayRange, loopEnabled, project, backingMeta, backingOffsetMs, startAudition]);
 
   const handleToggleRange = useCallback(() => {
     if (rangeEnabled) {
@@ -1325,19 +1635,53 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const handleLoadBackingFile = useCallback(async (file: File) => {
-    try {
-      const name = await audioEngine.loadBackingAudio(file);
-      setBackingName(name);
-    } catch {
-      // Unsupported audio format
-    }
+  const handleImportBackingClick = useCallback(() => {
+    backingFileInputRef.current?.click();
   }, []);
+
+  const handleLoadBackingFile = useCallback(
+    async (file: File) => {
+      try {
+        const name = await audioEngine.loadBackingAudio(file);
+        const meta = audioEngine.getBackingMeta();
+        setBackingMeta(meta);
+        setBackingMuted(false);
+        audioEngine.setBackingMix(settings.backingVolume, false);
+        setTrackDockOpen(true);
+        showToast(`已载入伴奏音频：${name}`, "ok");
+      } catch (err) {
+        showToast(
+          `载入伴奏失败：${err instanceof Error ? err.message : "不支持的音频格式或解码失败"}`,
+          "error"
+        );
+      }
+    },
+    [settings.backingVolume, showToast]
+  );
 
   const handleClearBacking = useCallback(() => {
     audioEngine.clearBackingAudio();
-    setBackingName(null);
+    setBackingMeta(null);
+    setBackingOffsetMs(0);
+    setBackingMuted(false);
+    showToast("已移除伴奏音轨", "info");
+  }, [showToast]);
+
+  const handleChangeBackingOffsetMs = useCallback((nextMs: number) => {
+    if (!Number.isFinite(nextMs)) return;
+    setBackingOffsetMs(Math.max(-600000, Math.min(600000, Math.round(nextMs))));
   }, []);
+
+  const handleToggleBackingMute = useCallback(() => {
+    setBackingMuted((v) => !v);
+  }, []);
+
+  const handleAlignBackingToPlayhead = useCallback(() => {
+    if (!project || !backingMeta) return;
+    const tl = new TempoTimeline(project.tempos, project.ticks_per_beat);
+    const curTick = Math.max(0, audioEngine.getCurrentTick());
+    handleChangeBackingOffsetMs(Math.round(tl.tickToSec(curTick) * 1000));
+  }, [project, backingMeta, handleChangeBackingOffsetMs]);
 
   // Slot & section editing actions
   const handleSelectSlot = useCallback(
@@ -1878,11 +2222,12 @@ export const App: React.FC = () => {
           start_pos: n.start_pos + offset,
           source_note_index: null,
         }));
+        const pastedIds = new Set(pasted.map((n) => n.id));
         mutateTrack((t) => ({
           ...t,
-          notes: [...t.notes, ...pasted].sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number),
+          notes: resolveMonophonicOverlap([...t.notes, ...pasted], pastedIds),
         }));
-        setSelectedNoteIds(new Set(pasted.map((n) => n.id)));
+        setSelectedNoteIds(pastedIds);
       },
       "note.duplicate": () => {
         if (!activeTrack || selectedNoteIds.size === 0) return;
@@ -1896,11 +2241,12 @@ export const App: React.FC = () => {
           start_pos: n.start_pos + span,
           source_note_index: null,
         }));
+        const dupedIds = new Set(duped.map((n) => n.id));
         mutateTrack((t) => ({
           ...t,
-          notes: [...t.notes, ...duped].sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number),
+          notes: resolveMonophonicOverlap([...t.notes, ...duped], dupedIds),
         }));
-        setSelectedNoteIds(new Set(duped.map((n) => n.id)));
+        setSelectedNoteIds(dupedIds);
       },
       "note.delete": () => {
         if (selectedNoteIds.size === 0) return;
@@ -1985,33 +2331,41 @@ export const App: React.FC = () => {
       "note.nudgeLeft": () => {
         if (selectedNoteIds.size === 0) return;
         const step = gridTicks > 0 ? gridTicks : 60;
+        const movedIds = new Set(selectedNoteIds);
         mutateTrack((t) => ({
           ...t,
-          notes: t.notes
-            .map((n) => (selectedNoteIds.has(n.id) ? { ...n, start_pos: Math.max(0, n.start_pos - step) } : n))
-            .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number),
+          notes: resolveMonophonicOverlap(
+            t.notes.map((n) => (movedIds.has(n.id) ? { ...n, start_pos: Math.max(0, n.start_pos - step) } : n)),
+            movedIds
+          ),
         }));
       },
       "note.nudgeRight": () => {
         if (selectedNoteIds.size === 0) return;
         const step = gridTicks > 0 ? gridTicks : 60;
+        const movedIds = new Set(selectedNoteIds);
         mutateTrack((t) => ({
           ...t,
-          notes: t.notes
-            .map((n) => (selectedNoteIds.has(n.id) ? { ...n, start_pos: Math.max(0, n.start_pos + step) } : n))
-            .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number),
+          notes: resolveMonophonicOverlap(
+            t.notes.map((n) => (movedIds.has(n.id) ? { ...n, start_pos: Math.max(0, n.start_pos + step) } : n)),
+            movedIds
+          ),
         }));
       },
       "note.lengthen": () => {
         if (selectedNoteIds.size === 0) return;
         const step = gridTicks > 0 ? gridTicks : 60;
+        const resizedIds = new Set(selectedNoteIds);
         mutateTrack((t) => ({
           ...t,
-          notes: t.notes.map((n) => {
-            if (!selectedNoteIds.has(n.id)) return n;
-            const nextLen = n.length + step;
-            return { ...n, length: nextLen, original_length: nextLen };
-          }),
+          notes: resolveMonophonicOverlap(
+            t.notes.map((n) => {
+              if (!resizedIds.has(n.id)) return n;
+              const nextLen = n.length + step;
+              return { ...n, length: nextLen, original_length: nextLen };
+            }),
+            resizedIds
+          ),
         }));
       },
       "note.shorten": () => {
@@ -2021,7 +2375,7 @@ export const App: React.FC = () => {
           ...t,
           notes: t.notes.map((n) => {
             if (!selectedNoteIds.has(n.id)) return n;
-            const nextLen = Math.max(30, n.length - step);
+            const nextLen = Math.max(MIN_NOTE_TICKS, n.length - step);
             return { ...n, length: nextLen, original_length: nextLen };
           }),
         }));
@@ -2029,16 +2383,18 @@ export const App: React.FC = () => {
       "note.quantize": () => {
         if (selectedNoteIds.size === 0) return;
         const step = gridTicks > 0 ? gridTicks : 120;
+        const qIds = new Set(selectedNoteIds);
         mutateTrack((t) => ({
           ...t,
-          notes: t.notes
-            .map((n) => {
-              if (!selectedNoteIds.has(n.id)) return n;
+          notes: resolveMonophonicOverlap(
+            t.notes.map((n) => {
+              if (!qIds.has(n.id)) return n;
               const qStart = Math.max(0, Math.round(n.start_pos / step) * step);
-              const qLen = Math.max(30, Math.round(n.length / step) * step || step);
+              const qLen = Math.max(MIN_NOTE_TICKS, Math.round(n.length / step) * step || step);
               return { ...n, start_pos: qStart, length: qLen, original_length: qLen };
-            })
-            .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number),
+            }),
+            qIds
+          ),
         }));
         showToast("已将选中音符量化对齐至当前网格", "info");
       },
@@ -2084,13 +2440,16 @@ export const App: React.FC = () => {
         if (orderedSel.length < 2) return;
         const head = orderedSel[0];
         const maxEnd = Math.max(...orderedSel.map((n) => n.start_pos + n.length));
-        const mergedLen = Math.max(30, maxEnd - head.start_pos);
+        const mergedLen = Math.max(MIN_NOTE_TICKS, maxEnd - head.start_pos);
         const dropIds = new Set(orderedSel.slice(1).map((n) => n.id));
         mutateTrack((t) => ({
           ...t,
-          notes: t.notes
-            .filter((n) => !dropIds.has(n.id))
-            .map((n) => (n.id === head.id ? { ...n, length: mergedLen, original_length: mergedLen } : n)),
+          notes: resolveMonophonicOverlap(
+            t.notes
+              .filter((n) => !dropIds.has(n.id))
+              .map((n) => (n.id === head.id ? { ...n, length: mergedLen, original_length: mergedLen } : n)),
+            new Set([head.id])
+          ),
         }));
         setSelectedNoteIds(new Set([head.id]));
       },
@@ -2230,8 +2589,11 @@ export const App: React.FC = () => {
         }
         e.preventDefault();
         setIsDraggingFile(false);
-        const f = e.dataTransfer.files[0];
-        if (f) void handleFileSelected(f);
+        const files = Array.from(e.dataTransfer.files);
+        const audioFile = files.find((item) => isBackingAudioFile(item.name));
+        const projFile = files.find((item) => !isBackingAudioFile(item.name));
+        if (projFile) void handleFileSelected(projFile);
+        if (audioFile) void handleLoadBackingFile(audioFile);
       }}
     >
       <input
@@ -2242,6 +2604,19 @@ export const App: React.FC = () => {
         onChange={(e) => {
           const f = e.target.files?.[0];
           if (f) void handleFileSelected(f);
+          e.target.value = "";
+        }}
+      />
+
+      <input
+        ref={backingFileInputRef}
+        type="file"
+        accept=".wav,.mp3,.ogg,.flac,.m4a"
+        data-backing-input="true"
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void handleLoadBackingFile(f);
           e.target.value = "";
         }}
       />
@@ -2279,10 +2654,13 @@ export const App: React.FC = () => {
         builtinReady={Boolean(builtinStatus?.ready)}
         builtinSingers={builtinStatus?.singers ?? []}
         loadedUtau={loadedUtau}
+        backingName={backingName}
+        backingOffsetMs={backingOffsetMs}
         canInPlacePatch={Boolean(project?.can_in_place_patch)}
         flash={flash}
         keymap={keymap}
         onImportClick={() => void handleImportClick()}
+        onImportBackingClick={handleImportBackingClick}
         onSaveKroll={() => void handleSaveKroll()}
         onSaveInPlace={() => void handleSaveInPlace()}
         onExportEngine={(eng) => void handleExportEngine(eng)}
@@ -2472,6 +2850,22 @@ export const App: React.FC = () => {
             builtinSingers={builtinStatus?.singers ?? []}
             defaultAiSingerId={settings.aiSingerId}
             showGhostsGlobal={showGhostsGlobal}
+            ticksPerBeat={project.ticks_per_beat}
+            gridTicks={gridTicks}
+            backingMeta={backingMeta}
+            backingVolume={settings.backingVolume}
+            backingMuted={backingMuted}
+            backingOffsetMs={backingOffsetMs}
+            onImportBackingClick={handleImportBackingClick}
+            onClearBacking={handleClearBacking}
+            onToggleBackingMute={handleToggleBackingMute}
+            onChangeBackingVolume={(vol) =>
+              setSettings((prev) => ({ ...prev, backingVolume: vol }))
+            }
+            onChangeBackingOffsetMs={handleChangeBackingOffsetMs}
+            onAlignBackingToPlayhead={handleAlignBackingToPlayhead}
+            onShiftTrackTicks={handleShiftTrackTicks}
+            onAlignTrackToPlayhead={handleAlignTrackToPlayhead}
             onSelectTrack={handleSelectTrack}
             onAddTrack={handleAddTrack}
             onDuplicateTrack={handleDuplicateTrack}
@@ -2496,6 +2890,10 @@ export const App: React.FC = () => {
             slotReports={report?.slot_reports ?? {}}
             activeSlotId={activeSlotId}
             ticksPerBeat={project?.ticks_per_beat ?? 480}
+            tempos={project?.tempos ?? [{ position: 0, bpm: 128 }]}
+            backingMeta={backingMeta}
+            backingOffsetMs={backingOffsetMs}
+            backingMuted={backingMuted}
             engineMeta={engineMeta}
             themePalette={themePalette}
             gridOpacity={settings.gridOpacity}
@@ -2535,8 +2933,14 @@ export const App: React.FC = () => {
               }
             }}
             onChangePlayRange={handleChangePlayRange}
+            onChangeBackingOffsetMs={handleChangeBackingOffsetMs}
             onPreviewNote={handlePreviewNote}
             onPreviewKeyboardKey={handlePreviewKeyboardKey}
+            onStartNoteSustain={handleStartNoteSustain}
+            onUpdateNoteSustainPitch={handleUpdateNoteSustainPitch}
+            onStartPitchSustain={handleStartPitchSustain}
+            onUpdatePitchSustain={handleUpdatePitchSustain}
+            onStopSustain={handleStopSustain}
             onCommitNotes={(nextNotes) => {
               mutateTrack((t) => ({ ...t, notes: nextNotes }));
             }}
@@ -2572,19 +2976,6 @@ export const App: React.FC = () => {
             onRowHeightChange={setRowHeight}
           />
         </div>
-
-        {notepadOpen && (
-          <NotepadDeck
-            pages={notepadPages}
-            activePageId={activeNotepadPageId}
-            onSelectPage={setActiveNotepadPageId}
-            onAddPage={handleAddNotepadPage}
-            onRenamePage={handleRenameNotepadPage}
-            onChangeContent={handleUpdateNotepadContent}
-            onDeleteOrClearPage={handleDeleteOrClearNotepadPage}
-            onClose={() => setNotepadOpen(false)}
-          />
-        )}
 
         {deckOpen && (
           <SlotDeck
@@ -2655,6 +3046,19 @@ export const App: React.FC = () => {
         )}
       </main>
 
+      {notepadOpen && (
+        <NotepadDeck
+          pages={notepadPages}
+          activePageId={activeNotepadPageId}
+          onSelectPage={setActiveNotepadPageId}
+          onAddPage={handleAddNotepadPage}
+          onRenamePage={handleRenameNotepadPage}
+          onChangeContent={handleUpdateNotepadContent}
+          onDeleteOrClearPage={handleDeleteOrClearNotepadPage}
+          onClose={() => setNotepadOpen(false)}
+        />
+      )}
+
       {settingsOpen && (
         <SettingsModal
           settings={settings}
@@ -2662,10 +3066,14 @@ export const App: React.FC = () => {
           updateState={updateState}
           loadedUtau={loadedUtau}
           backingName={backingName}
+          backingOffsetMs={backingOffsetMs}
+          backingMuted={backingMuted}
           onChange={setSettings}
           onPickUtauFolder={() => void handlePickUtauFolder()}
           onLoadBackingFile={(file) => void handleLoadBackingFile(file)}
           onClearBacking={handleClearBacking}
+          onToggleBackingMute={handleToggleBackingMute}
+          onChangeBackingOffsetMs={handleChangeBackingOffsetMs}
           onCheckUpdates={() => void handleCheckUpdates(true)}
           onOpenUpdateDialog={() => {
             setSettingsOpen(false);

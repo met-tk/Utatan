@@ -1,14 +1,16 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { NotepadPage } from "../types";
 import {
   IconCheck,
   IconClipboard,
   IconExport,
+  IconGrip,
   IconNotebook,
   IconPlus,
   IconTrash,
   IconWinClose,
 } from "./Icons";
+import "./NotepadDeck.css";
 
 interface NotepadDeckProps {
   pages: NotepadPage[];
@@ -21,6 +23,204 @@ interface NotepadDeckProps {
   onClose: () => void;
 }
 
+interface StickyNoteState {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  collapsed: boolean;
+  translucent: boolean;
+}
+
+type ResizeAxis = "e" | "s" | "se";
+
+const STORAGE_KEY = "utatan_sticky_note_v1";
+const MIN_WIDTH = 240;
+const MAX_WIDTH = 680;
+const MIN_HEIGHT = 180;
+const MAX_HEIGHT = 680;
+const DEFAULT_WIDTH = 320;
+const DEFAULT_HEIGHT = 380;
+const COLLAPSED_HEIGHT = 38;
+const VIEWPORT_MARGIN = 12;
+const TOP_SAFE_MARGIN = 44;
+
+function clamp(val: number, min: number, max: number): number {
+  if (max < min) return min;
+  return Math.max(min, Math.min(max, val));
+}
+
+function getViewportSize(): { vw: number; vh: number } {
+  if (typeof window === "undefined") return { vw: 1280, vh: 720 };
+  return {
+    vw: Math.max(320, window.innerWidth || 1280),
+    vh: Math.max(240, window.innerHeight || 720),
+  };
+}
+
+function clampGeometry(state: StickyNoteState, vw: number, vh: number): StickyNoteState {
+  const maxAllowedW = Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, vw - VIEWPORT_MARGIN * 2));
+  const maxAllowedH = Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, vh - TOP_SAFE_MARGIN - VIEWPORT_MARGIN));
+  const width = clamp(Math.round(state.width), MIN_WIDTH, maxAllowedW);
+  const height = clamp(Math.round(state.height), MIN_HEIGHT, maxAllowedH);
+  const visibleH = state.collapsed ? COLLAPSED_HEIGHT : height;
+
+  const minX = VIEWPORT_MARGIN;
+  const maxX = Math.max(minX, vw - width - VIEWPORT_MARGIN);
+  const minY = Math.min(TOP_SAFE_MARGIN, Math.max(VIEWPORT_MARGIN, vh - visibleH - VIEWPORT_MARGIN));
+  const maxY = Math.max(minY, vh - visibleH - VIEWPORT_MARGIN);
+
+  return {
+    ...state,
+    x: clamp(Math.round(state.x), minX, maxX),
+    y: clamp(Math.round(state.y), minY, maxY),
+    width,
+    height,
+  };
+}
+
+function computeDefaultState(): StickyNoteState {
+  const { vw, vh } = getViewportSize();
+  // Position near bottom-right inner area without occluding left piano keyboard or open SlotDeck
+  let rightInset = 28;
+  if (typeof document !== "undefined") {
+    const slotDeck = document.querySelector<HTMLElement>(".slot-deck");
+    const deckWidth = slotDeck ? slotDeck.getBoundingClientRect().width : 0;
+    if (deckWidth > 0 && vw - deckWidth - DEFAULT_WIDTH >= 160) {
+      rightInset = Math.round(deckWidth) + 20;
+    }
+  }
+  const initial: StickyNoteState = {
+    x: vw - DEFAULT_WIDTH - rightInset,
+    y: vh - DEFAULT_HEIGHT - 24,
+    width: DEFAULT_WIDTH,
+    height: DEFAULT_HEIGHT,
+    collapsed: false,
+    translucent: false,
+  };
+  return clampGeometry(initial, vw, vh);
+}
+
+function loadStickyState(): StickyNoteState {
+  const fallback = computeDefaultState();
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<StickyNoteState>;
+    const merged: StickyNoteState = {
+      x: typeof parsed.x === "number" && Number.isFinite(parsed.x) ? parsed.x : fallback.x,
+      y: typeof parsed.y === "number" && Number.isFinite(parsed.y) ? parsed.y : fallback.y,
+      width:
+        typeof parsed.width === "number" && Number.isFinite(parsed.width)
+          ? parsed.width
+          : fallback.width,
+      height:
+        typeof parsed.height === "number" && Number.isFinite(parsed.height)
+          ? parsed.height
+          : fallback.height,
+      collapsed: typeof parsed.collapsed === "boolean" ? parsed.collapsed : false,
+      translucent: typeof parsed.translucent === "boolean" ? parsed.translucent : false,
+    };
+    const { vw, vh } = getViewportSize();
+    return clampGeometry(merged, vw, vh);
+  } catch {
+    return fallback;
+  }
+}
+
+function persistStickyState(state: StickyNoteState): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota / privacy errors
+  }
+}
+
+function isProjectSaveCombo(e: React.KeyboardEvent): boolean {
+  return (
+    (e.ctrlKey || e.metaKey) &&
+    !e.altKey &&
+    !e.shiftKey &&
+    (e.code === "KeyS" || e.key.toLowerCase() === "s")
+  );
+}
+
+const IconTranslucent: React.FC<{ size?: number; active?: boolean }> = ({
+  size = 13.5,
+  active = false,
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={1.65}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <rect
+      x="3.8"
+      y="3.8"
+      width="11.2"
+      height="11.2"
+      rx="2.2"
+      strokeDasharray={active ? undefined : "2.4 2.2"}
+      opacity={active ? 0.52 : 0.72}
+    />
+    <rect
+      x="9"
+      y="9"
+      width="11.2"
+      height="11.2"
+      rx="2.2"
+      fill={active ? "currentColor" : "none"}
+      fillOpacity={active ? 0.22 : 0}
+    />
+  </svg>
+);
+
+const IconRollToggle: React.FC<{ size?: number; collapsed?: boolean }> = ({
+  size = 13.5,
+  collapsed = false,
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={1.65}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <path d="M5 6.5h14" />
+    <path
+      d="m8 16 4-4.2L16 16"
+      style={{
+        transformOrigin: "12px 14px",
+        transform: collapsed ? "rotate(180deg)" : "rotate(0deg)",
+        transition: "transform 160ms ease",
+      }}
+    />
+  </svg>
+);
+
+const IconCornerGrip: React.FC = () => (
+  <svg
+    width={10}
+    height={10}
+    viewBox="0 0 10 10"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={1.35}
+    strokeLinecap="round"
+  >
+    <path d="M8.8 3.2 3.2 8.8" />
+    <path d="M8.8 6.8 6.8 8.8" />
+  </svg>
+);
+
 export const NotepadDeck: React.FC<NotepadDeckProps> = ({
   pages,
   activePageId,
@@ -31,21 +231,60 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
   onDeleteOrClearPage,
   onClose,
 }) => {
+  const [winState, setWinState] = useState<StickyNoteState>(() => loadStickyState());
+  const [isDragging, setIsDragging] = useState<boolean>(false);
+  const [isResizing, setIsResizing] = useState<boolean>(false);
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState<string>("");
   const [copied, setCopied] = useState<boolean>(false);
+
+  const stateRef = useRef<StickyNoteState>(winState);
+  stateRef.current = winState;
+
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const tabsRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const activeCleanupRef = useRef<(() => void) | null>(null);
 
   const activePage = useMemo(
     () => pages.find((p) => p.id === activePageId) ?? pages[0] ?? null,
     [pages, activePageId]
   );
 
+  const activePageIndex = useMemo(
+    () => (activePage ? pages.findIndex((p) => p.id === activePage.id) : 0),
+    [pages, activePage]
+  );
+
   useEffect(() => {
     return () => {
+      activeCleanupRef.current?.();
+      activeCleanupRef.current = null;
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      persistStickyState(stateRef.current);
     };
+  }, []);
+
+  // Re-clamp floating window inside viewport whenever host window resizes
+  useEffect(() => {
+    const onResize = () => {
+      const { vw, vh } = getViewportSize();
+      setWinState((prev) => {
+        const clamped = clampGeometry(prev, vw, vh);
+        if (
+          clamped.x === prev.x &&
+          clamped.y === prev.y &&
+          clamped.width === prev.width &&
+          clamped.height === prev.height
+        ) {
+          return prev;
+        }
+        persistStickyState(clamped);
+        return clamped;
+      });
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
   }, []);
 
   const stats = useMemo(() => {
@@ -54,6 +293,200 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
     const lines = text.length === 0 ? 0 : text.split(/\r?\n/).length;
     return { lines, chars };
   }, [activePage?.content]);
+
+  const toggleCollapsed = useCallback(() => {
+    setWinState((prev) => {
+      const { vw, vh } = getViewportSize();
+      const next = clampGeometry({ ...prev, collapsed: !prev.collapsed }, vw, vh);
+      persistStickyState(next);
+      return next;
+    });
+  }, []);
+
+  const toggleTranslucent = useCallback(() => {
+    setWinState((prev) => {
+      const next: StickyNoteState = { ...prev, translucent: !prev.translucent };
+      persistStickyState(next);
+      return next;
+    });
+  }, []);
+
+  // Drag handlers on topbar (Pointer Events + setPointerCapture + window fallback for WebView2 smoothness)
+  const handleDragPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, input, textarea, [data-no-drag='true']")) return;
+
+    activeCleanupRef.current?.();
+    const captureEl = e.currentTarget;
+    const pointerId = e.pointerId;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const originX = stateRef.current.x;
+    const originY = stateRef.current.y;
+
+    let captured = false;
+    try {
+      captureEl.setPointerCapture(pointerId);
+      captured = true;
+    } catch {
+      // Ignore synthetic capture failures; window listeners still track pointer smoothly
+    }
+
+    setIsDragging(true);
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      const { vw, vh } = getViewportSize();
+      setWinState((prev) =>
+        clampGeometry({ ...prev, x: originX + dx, y: originY + dy }, vw, vh)
+      );
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+      window.removeEventListener("blur", onBlur);
+      if (captured) {
+        captureEl.removeEventListener("lostpointercapture", onLostCapture);
+      }
+      if (activeCleanupRef.current === cleanup) {
+        activeCleanupRef.current = null;
+      }
+      if (captured) {
+        try {
+          if (captureEl.hasPointerCapture(pointerId)) {
+            captureEl.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // Ignore release errors
+        }
+      }
+      setIsDragging(false);
+      persistStickyState(stateRef.current);
+    };
+
+    const onEnd = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
+    };
+
+    const onLostCapture = (ev: Event) => {
+      if ((ev as PointerEvent).pointerId !== pointerId) return;
+      cleanup();
+    };
+
+    const onBlur = () => cleanup();
+
+    activeCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
+    window.addEventListener("blur", onBlur);
+    if (captured) {
+      captureEl.addEventListener("lostpointercapture", onLostCapture);
+    }
+  };
+
+  const handleTopbarDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, input, textarea, [data-no-drag='true']")) return;
+    toggleCollapsed();
+  };
+
+  // Resize handlers for right edge, bottom edge, and bottom-right corner
+  const startResize = (axis: ResizeAxis) => (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+
+    activeCleanupRef.current?.();
+    const captureEl = e.currentTarget;
+    const pointerId = e.pointerId;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const originWidth = stateRef.current.width;
+    const originHeight = stateRef.current.height;
+
+    let captured = false;
+    try {
+      captureEl.setPointerCapture(pointerId);
+      captured = true;
+    } catch {
+      // Ignore synthetic capture failures; window listeners still track pointer smoothly
+    }
+
+    setIsResizing(true);
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      const { vw, vh } = getViewportSize();
+
+      setWinState((prev) => {
+        const maxW = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, vw - VIEWPORT_MARGIN - prev.x));
+        const maxH = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, vh - VIEWPORT_MARGIN - prev.y));
+        const nextWidth =
+          axis === "e" || axis === "se"
+            ? clamp(Math.round(originWidth + dx), MIN_WIDTH, maxW)
+            : prev.width;
+        const nextHeight =
+          axis === "s" || axis === "se"
+            ? clamp(Math.round(originHeight + dy), MIN_HEIGHT, maxH)
+            : prev.height;
+        if (nextWidth === prev.width && nextHeight === prev.height) return prev;
+        return { ...prev, width: nextWidth, height: nextHeight };
+      });
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+      window.removeEventListener("blur", onBlur);
+      if (captured) {
+        captureEl.removeEventListener("lostpointercapture", onLostCapture);
+      }
+      if (activeCleanupRef.current === cleanup) {
+        activeCleanupRef.current = null;
+      }
+      if (captured) {
+        try {
+          if (captureEl.hasPointerCapture(pointerId)) {
+            captureEl.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // Ignore release errors
+        }
+      }
+      setIsResizing(false);
+      persistStickyState(stateRef.current);
+    };
+
+    const onEnd = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
+    };
+
+    const onLostCapture = (ev: Event) => {
+      if ((ev as PointerEvent).pointerId !== pointerId) return;
+      cleanup();
+    };
+
+    const onBlur = () => cleanup();
+
+    activeCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
+    window.addEventListener("blur", onBlur);
+    if (captured) {
+      captureEl.addEventListener("lostpointercapture", onLostCapture);
+    }
+  };
 
   const handleCopy = async () => {
     if (!activePage || !activePage.content) return;
@@ -69,7 +502,8 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
 
   const handleExportTxt = () => {
     if (!activePage) return;
-    const safeTitle = (activePage.title || "notes").replace(/[\\/:*?"<>|]+/g, "_").trim() || "notes";
+    const safeTitle =
+      (activePage.title || "notes").replace(/[\\/:*?"<>|]+/g, "_").trim() || "notes";
     const blob = new Blob([activePage.content], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -78,7 +512,7 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const commitRename = (pageId: string) => {
@@ -87,7 +521,11 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
     setEditingTabId(null);
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+  const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (!isProjectSaveCombo(e)) {
+      e.stopPropagation();
+      e.nativeEvent.stopPropagation();
+    }
     if (!activePage) return;
     if (e.key === "Tab") {
       e.preventDefault();
@@ -105,125 +543,240 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
     }
   };
 
+  const handleTabsWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    const el = tabsRef.current;
+    if (!el || el.scrollWidth <= el.clientWidth) return;
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      el.scrollLeft += e.deltaY;
+    }
+  };
+
+  const activeTitleDisplay =
+    activePage?.title || String(Math.max(0, activePageIndex) + 1).padStart(2, "0");
+
+  const windowClass = [
+    "sticky-note-window",
+    winState.collapsed ? "is-collapsed" : "",
+    winState.translucent ? "is-translucent" : "",
+    isDragging ? "is-dragging" : "",
+    isResizing ? "is-resizing" : "",
+    isDragging || isResizing ? "is-interacting" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
   return (
-    <aside className="notepad-deck" aria-label="Lyrics Notepad">
-      {/* 72px Dual-Row Header Aligned with PianoRoll (44px + 28px) & SlotDeck */}
-      <div className="notepad-header">
-        <div className="notepad-bar">
-          <div className="notepad-brand" data-tip="歌词本 / 自由文本笔记（随工程自动保存）">
-            <IconNotebook size={14} />
-          </div>
+    <aside
+      className={windowClass}
+      aria-label="Lyrics Notepad"
+      style={{
+        left: `${winState.x}px`,
+        top: `${winState.y}px`,
+        width: `${winState.width}px`,
+        height: winState.collapsed ? undefined : `${winState.height}px`,
+      }}
+    >
+      <div className="sticky-note-ribbon" aria-hidden="true" />
 
-          <div className="notepad-actions">
-            <button
-              className="icon-btn"
-              aria-label="New Note Page"
-              data-tip="新建笔记页"
-              onClick={onAddPage}
-            >
-              <IconPlus size={14} />
-            </button>
-            <button
-              className={`icon-btn ${copied ? "flash-ok" : ""}`}
-              aria-label="Copy Note"
-              data-tip="复制当前页全文"
-              disabled={!activePage?.content}
-              onClick={() => void handleCopy()}
-            >
-              {copied ? <IconCheck size={14} /> : <IconClipboard size={14} />}
-            </button>
-            <button
-              className="icon-btn"
-              aria-label="Export Txt"
-              data-tip="导出当前页为 .txt 文本"
-              disabled={!activePage?.content}
-              onClick={handleExportTxt}
-            >
-              <IconExport size={14} />
-            </button>
-            <button
-              className="icon-btn"
-              aria-label="Delete Or Clear Note"
-              data-tip={pages.length > 1 ? "删除当前笔记页" : "清空当前笔记内容"}
-              disabled={pages.length <= 1 && !activePage?.content}
-              onClick={() => activePage && onDeleteOrClearPage(activePage.id)}
-            >
-              <IconTrash size={14} />
-            </button>
-            <button
-              className="icon-btn"
-              aria-label="Close Notepad"
-              data-tip="收起歌词本 / 笔记本"
-              onClick={onClose}
-            >
-              <IconWinClose size={13} />
-            </button>
-          </div>
-        </div>
-
-        <div className="notepad-tab-strip">
-          <div className="notepad-tabs">
-            {pages.map((page, idx) => {
-              const isActive = activePage?.id === page.id;
-              const isEditing = editingTabId === page.id;
-              return (
-                <div
-                  key={page.id}
-                  className={`notepad-tab ${isActive ? "active" : ""}`}
-                  data-tip="单击切换，双击重命名"
-                  onClick={() => onSelectPage(page.id)}
-                  onDoubleClick={(e) => {
-                    e.stopPropagation();
-                    setEditingTabId(page.id);
-                    setEditingTitle(page.title || String(idx + 1).padStart(2, "0"));
-                  }}
-                >
-                  {isEditing ? (
-                    <input
-                      className="notepad-tab-input"
-                      autoFocus
-                      value={editingTitle}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) => setEditingTitle(e.target.value)}
-                      onBlur={() => commitRename(page.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") commitRename(page.id);
-                        else if (e.key === "Escape") setEditingTabId(null);
-                      }}
-                    />
-                  ) : (
-                    <span className="notepad-tab-label">
-                      {page.title || String(idx + 1).padStart(2, "0")}
-                    </span>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-
-          <span
-            className="notepad-stat-pill"
-            data-tip={`行数 ${stats.lines} · 字数 ${stats.chars}`}
-          >
-            {stats.lines}:{stats.chars}
+      <div
+        className="sticky-note-topbar"
+        onPointerDown={handleDragPointerDown}
+        onDoubleClick={handleTopbarDoubleClick}
+      >
+        <div
+          className="sticky-note-drag-zone"
+          data-tip="拖动移动便签 · 双击卷起或展开（随工程自动保存）"
+        >
+          <span className="sticky-note-grip" aria-hidden="true">
+            <IconGrip size={12} />
           </span>
+          <span className="sticky-note-brand" aria-hidden="true">
+            <IconNotebook size={13} />
+          </span>
+          {winState.collapsed && (
+            <span className="sticky-note-collapsed-crumb">
+              {activeTitleDisplay}
+            </span>
+          )}
+        </div>
+
+        <div className="sticky-note-actions" data-no-drag="true">
+          <button
+            type="button"
+            className="sticky-note-btn"
+            aria-label="New Note Page"
+            data-tip="新建笔记页"
+            onClick={() => {
+              if (winState.collapsed) toggleCollapsed();
+              onAddPage();
+            }}
+          >
+            <IconPlus size={13.5} />
+          </button>
+          <button
+            type="button"
+            className={`sticky-note-btn ${copied ? "flash-ok" : ""}`}
+            aria-label="Copy Note"
+            data-tip="复制当前页全文"
+            disabled={!activePage?.content}
+            onClick={() => void handleCopy()}
+          >
+            {copied ? <IconCheck size={13.5} /> : <IconClipboard size={13.5} />}
+          </button>
+          <button
+            type="button"
+            className="sticky-note-btn"
+            aria-label="Export Txt"
+            data-tip="导出当前页为 .txt"
+            disabled={!activePage?.content}
+            onClick={handleExportTxt}
+          >
+            <IconExport size={13.5} />
+          </button>
+          <button
+            type="button"
+            className="sticky-note-btn"
+            aria-label="Delete Or Clear Note"
+            data-tip={pages.length > 1 ? "删除当前笔记页" : "清空当前笔记内容"}
+            disabled={pages.length <= 1 && !activePage?.content}
+            onClick={() => activePage && onDeleteOrClearPage(activePage.id)}
+          >
+            <IconTrash size={13.5} />
+          </button>
+
+          <span className="sticky-note-sep" aria-hidden="true" />
+
+          <button
+            type="button"
+            className={`sticky-note-btn ${winState.translucent ? "active" : ""}`}
+            aria-label="Toggle Translucent Sticky Note"
+            aria-pressed={winState.translucent}
+            data-tip={
+              winState.translucent
+                ? "关闭半透明悬浮模式"
+                : "开启半透明悬浮模式（鼠标移入自动提亮）"
+            }
+            onClick={toggleTranslucent}
+          >
+            <IconTranslucent size={13.5} active={winState.translucent} />
+          </button>
+          <button
+            type="button"
+            className={`sticky-note-btn ${winState.collapsed ? "active" : ""}`}
+            aria-label={winState.collapsed ? "Expand Sticky Note" : "Collapse Sticky Note"}
+            aria-pressed={winState.collapsed}
+            data-tip={winState.collapsed ? "展开便签" : "卷起便签"}
+            onClick={toggleCollapsed}
+          >
+            <IconRollToggle size={13.5} collapsed={winState.collapsed} />
+          </button>
+          <button
+            type="button"
+            className="sticky-note-btn close"
+            aria-label="Close Notepad"
+            data-tip="关闭悬浮便签"
+            onClick={onClose}
+          >
+            <IconWinClose size={12.5} />
+          </button>
         </div>
       </div>
 
-      {/* Pure Immersive Free-Text Editor Surface */}
-      <div className="notepad-body">
-        {activePage && (
-          <textarea
-            ref={textareaRef}
-            className="notepad-textarea"
-            spellCheck={false}
-            value={activePage.content}
-            placeholder="..."
-            onChange={(e) => onChangeContent(activePage.id, e.target.value)}
-            onKeyDown={handleKeyDown}
+      {!winState.collapsed && (
+        <>
+          <div className="sticky-note-tabstrip">
+            <div ref={tabsRef} className="sticky-note-tabs" onWheel={handleTabsWheel}>
+              {pages.map((page, idx) => {
+                const isActive = activePage?.id === page.id;
+                const isEditing = editingTabId === page.id;
+                return (
+                  <div
+                    key={page.id}
+                    className={`sticky-note-tab ${isActive ? "active" : ""}`}
+                    data-tip="单击切换，双击重命名"
+                    onClick={() => onSelectPage(page.id)}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      setEditingTabId(page.id);
+                      setEditingTitle(page.title || String(idx + 1).padStart(2, "0"));
+                    }}
+                  >
+                    {isEditing ? (
+                      <input
+                        className="sticky-note-tab-input"
+                        autoFocus
+                        value={editingTitle}
+                        onClick={(e) => e.stopPropagation()}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onChange={(e) => setEditingTitle(e.target.value)}
+                        onBlur={() => commitRename(page.id)}
+                        onKeyDown={(e) => {
+                          if (!isProjectSaveCombo(e)) {
+                            e.stopPropagation();
+                            e.nativeEvent.stopPropagation();
+                          }
+                          if (e.nativeEvent.isComposing) return;
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            commitRename(page.id);
+                          } else if (e.key === "Escape") {
+                            e.preventDefault();
+                            setEditingTabId(null);
+                          }
+                        }}
+                      />
+                    ) : (
+                      <span className="sticky-note-tab-label">
+                        {page.title || String(idx + 1).padStart(2, "0")}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <span
+              className="sticky-note-stat"
+              data-tip={`行数 ${stats.lines} · 字数 ${stats.chars}`}
+            >
+              {stats.lines}:{stats.chars}
+            </span>
+          </div>
+
+          <div className="sticky-note-body">
+            {activePage && (
+              <textarea
+                ref={textareaRef}
+                className="sticky-note-textarea"
+                spellCheck={false}
+                value={activePage.content}
+                placeholder="..."
+                onChange={(e) => onChangeContent(activePage.id, e.target.value)}
+                onKeyDown={handleTextareaKeyDown}
+              />
+            )}
+          </div>
+
+          <div
+            className="sticky-note-resize-e"
+            aria-hidden="true"
+            onPointerDown={startResize("e")}
           />
-        )}
-      </div>
+          <div
+            className="sticky-note-resize-s"
+            aria-hidden="true"
+            onPointerDown={startResize("s")}
+          />
+          <div
+            className="sticky-note-resize-se"
+            aria-label="Resize Sticky Note"
+            data-tip="拖动调整便签大小"
+            onPointerDown={startResize("se")}
+          >
+            <IconCornerGrip />
+          </div>
+        </>
+      )}
     </aside>
   );
 };

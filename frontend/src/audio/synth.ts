@@ -233,6 +233,25 @@ function buildTrackPhraseChunks(
   });
 }
 
+export interface BackingAudioMeta {
+  name: string;
+  durationSec: number;
+  peaks: Float32Array;
+  peaksPerSec: number;
+}
+
+export interface SustainedPreviewParams {
+  midi: number;
+  velocityNorm?: number;
+  mode: AuditionMode;
+  lyric: string;
+  rendered?: {
+    cacheKey: string;
+    fetchWav: () => Promise<ArrayBuffer>;
+    trimStartSec?: number;
+  };
+}
+
 export interface MultiTrackPlaybackParams {
   tracks: TrackItem[];
   tempos: TempoPoint[];
@@ -246,6 +265,8 @@ export interface MultiTrackPlaybackParams {
   aiLeadInSec: number;
   utauVoicebankId?: string | null;
   backingVolume: number;
+  backingOffsetMs?: number;
+  backingMuted?: boolean;
   fetchAiChunk?: (singerId: number, notes: NoteItem[], signal: AbortSignal) => Promise<ArrayBuffer>;
   fetchUtauChunk?: (voicebankId: string, notes: NoteItem[], signal: AbortSignal) => Promise<ArrayBuffer>;
   onBufferingChange?: (buffering: boolean) => void;
@@ -268,6 +289,42 @@ const MAX_PREVIEW_CACHE = 96;
 const MAX_CHUNK_CACHE = 256;
 const LOOKAHEAD_INTERVAL_MS = 50;
 const LOOKAHEAD_WINDOW_SEC = 0.28;
+const BACKING_PEAKS_PER_SEC = 200;
+
+const FADE_CURVE_SAMPLES = 32;
+const FADE_IN_CURVE = new Float32Array(FADE_CURVE_SAMPLES);
+const FADE_OUT_CURVE = new Float32Array(FADE_CURVE_SAMPLES);
+for (let i = 0; i < FADE_CURVE_SAMPLES; i++) {
+  const t = i / (FADE_CURVE_SAMPLES - 1);
+  FADE_IN_CURVE[i] = Math.sin(t * Math.PI * 0.5);
+  FADE_OUT_CURVE[i] = Math.cos(t * Math.PI * 0.5);
+}
+FADE_IN_CURVE[0] = 0;
+FADE_IN_CURVE[FADE_CURVE_SAMPLES - 1] = 1;
+FADE_OUT_CURVE[0] = 1;
+FADE_OUT_CURVE[FADE_CURVE_SAMPLES - 1] = 0;
+
+interface SustainedSynthRig {
+  masterGain: GainNode;
+  sources: AudioScheduledSourceNode[];
+  allNodes: AudioNode[];
+  pitchTargets: Array<{ param: AudioParam; multiplier: number }>;
+  vibGain?: GainNode;
+  filterParam?: AudioParam;
+  filterRatio?: number;
+  startedAt: number;
+  kind: "piano" | "vocal" | "hybrid" | "bed";
+  vowel: JapaneseVowel;
+  released: boolean;
+}
+
+interface SustainedLoopRig {
+  masterGain: GainNode;
+  activeSources: Set<AudioBufferSourceNode>;
+  activeNodes: Set<AudioNode>;
+  timerId: number | null;
+  released: boolean;
+}
 
 export class StudioAudioEngine {
   private ctx: AudioContext | null = null;
@@ -276,6 +333,9 @@ export class StudioAudioEngine {
   private noiseBuffer: AudioBuffer | null = null;
   private backingBuffer: AudioBuffer | null = null;
   private backingName: string | null = null;
+  private backingMeta: BackingAudioMeta | null = null;
+  private backingGain: GainNode | null = null;
+  private liveBackingMix: { volume: number; muted: boolean } | null = null;
 
   private rafId: number | null = null;
   private lookaheadTimer: number | null = null;
@@ -291,6 +351,17 @@ export class StudioAudioEngine {
   private prewarmAbort: AbortController | null = null;
   private playSeq = 0;
   private previewSeq = 0;
+  private sustainSeq = 0;
+  private sustainActive = false;
+  private sustainMidi: number | null = null;
+  private sustainMode: AuditionMode | null = null;
+  private sustainLyric = "";
+  private sustainCacheKey: string | null = null;
+  private sustainSynthRig: SustainedSynthRig | null = null;
+  private sustainLoopRig: SustainedLoopRig | null = null;
+  private sustainFetchTimer: number | null = null;
+  private sustainCleanupTimers: Set<number> = new Set();
+  private backingLoadSeq = 0;
   private isPlaying = false;
   private currentTick = 0;
   private activeTimeline: TempoTimeline | null = null;
@@ -382,21 +453,862 @@ export class StudioAudioEngine {
     }
   }
 
+  private computeBackingMeta(name: string, buf: AudioBuffer): BackingAudioMeta {
+    const peaksPerSec = BACKING_PEAKS_PER_SEC;
+    const durationSec = Number.isFinite(buf.duration) ? Math.max(0, buf.duration) : 0;
+    const totalBins = Math.max(1, Math.ceil(durationSec * peaksPerSec));
+    const peaks = new Float32Array(totalBins);
+    const totalSamples = buf.length;
+    if (totalSamples > 0 && buf.numberOfChannels > 0) {
+      const samplesPerBin = buf.sampleRate / peaksPerSec;
+      for (let ch = 0; ch < buf.numberOfChannels; ch++) {
+        const data = buf.getChannelData(ch);
+        for (let bin = 0; bin < totalBins; bin++) {
+          const start = Math.floor(bin * samplesPerBin);
+          if (start >= totalSamples) break;
+          const end = Math.min(totalSamples, Math.max(start + 1, Math.floor((bin + 1) * samplesPerBin)));
+          let maxAbs = peaks[bin];
+          for (let i = start; i < end; i++) {
+            const v = Math.abs(data[i]);
+            if (v > maxAbs) maxAbs = v;
+          }
+          peaks[bin] = maxAbs > 1 ? 1 : maxAbs;
+        }
+      }
+    }
+    return { name, durationSec, peaks, peaksPerSec };
+  }
+
+  private computeBackingGainValue(volume: number, muted: boolean): number {
+    if (muted) return 0.0;
+    const safeVol = Number.isFinite(volume) ? Math.max(0, Math.min(2, volume)) : 0.0;
+    return safeVol * 1.4;
+  }
+
   public async loadBackingAudio(file: File): Promise<string> {
+    const loadSeq = ++this.backingLoadSeq;
     const ctx = this.ensureContext();
     const arr = await file.arrayBuffer();
-    this.backingBuffer = await ctx.decodeAudioData(arr.slice(0));
+    if (this.backingLoadSeq !== loadSeq) return this.backingName ?? file.name;
+    const decoded = await ctx.decodeAudioData(arr.slice(0));
+    if (this.backingLoadSeq !== loadSeq) return this.backingName ?? file.name;
+    this.backingBuffer = decoded;
     this.backingName = file.name;
+    this.backingMeta = this.computeBackingMeta(file.name, decoded);
     return file.name;
   }
 
   public clearBackingAudio(): void {
+    this.backingLoadSeq++;
     this.backingBuffer = null;
     this.backingName = null;
+    this.backingMeta = null;
+    if (this.backingGain && this.ctx) {
+      this.backingGain.gain.setTargetAtTime(0.0, this.ctx.currentTime, 0.015);
+    }
   }
 
   public getBackingName(): string | null {
     return this.backingName;
+  }
+
+  public getBackingMeta(): BackingAudioMeta | null {
+    return this.backingMeta;
+  }
+
+  /** Live click-free backing track volume / mute control during playback. */
+  public setBackingMix(volume: number, muted: boolean): void {
+    this.liveBackingMix = { volume, muted };
+    if (!this.ctx || !this.backingGain) return;
+    const target = this.computeBackingGainValue(volume, muted);
+    this.backingGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.015);
+  }
+
+  private putCachedPreview(key: string, buf: AudioBuffer): void {
+    this.previewCache.delete(key);
+    this.previewCache.set(key, buf);
+    if (this.previewCache.size > MAX_PREVIEW_CACHE) {
+      const oldestKey = this.previewCache.keys().next().value;
+      if (oldestKey !== undefined) this.previewCache.delete(oldestKey);
+    }
+  }
+
+  private clearSustainFetchTimer(): void {
+    if (this.sustainFetchTimer !== null) {
+      window.clearTimeout(this.sustainFetchTimer);
+      this.sustainFetchTimer = null;
+    }
+  }
+
+  private rampGainToZero(param: AudioParam, now: number, fadeSec: number): void {
+    try {
+      const extParam = param as AudioParam & {
+        cancelAndHoldAtTime?: (cancelTime: number) => AudioParam;
+      };
+      if (typeof extParam.cancelAndHoldAtTime === "function") {
+        extParam.cancelAndHoldAtTime(now);
+      } else {
+        param.cancelScheduledValues(now);
+        param.setValueAtTime(Math.max(0.0001, param.value), now);
+      }
+      param.linearRampToValueAtTime(0.0001, now + fadeSec);
+    } catch {
+      // Ignore AudioParam edge cases
+    }
+  }
+
+  private releaseSynthRig(rig: SustainedSynthRig, fadeSec: number): void {
+    if (rig.released) return;
+    rig.released = true;
+    const ctx = this.ctx;
+    if (ctx) {
+      const now = ctx.currentTime;
+      this.rampGainToZero(rig.masterGain.gain, now, fadeSec);
+      const stopAt = now + fadeSec + 0.014;
+      for (const src of rig.sources) {
+        try {
+          src.stop(stopAt);
+        } catch {
+          // Already stopped
+        }
+      }
+    }
+    const timer = window.setTimeout(() => {
+      this.sustainCleanupTimers.delete(timer);
+      for (const src of rig.sources) {
+        try {
+          src.stop();
+        } catch {
+          // Already stopped
+        }
+      }
+      for (const node of rig.allNodes) {
+        try {
+          node.disconnect();
+        } catch {
+          // Already disconnected
+        }
+      }
+    }, Math.ceil((fadeSec + 0.045) * 1000));
+    this.sustainCleanupTimers.add(timer);
+  }
+
+  private releaseLoopRig(rig: SustainedLoopRig, fadeSec: number): void {
+    if (rig.released) return;
+    rig.released = true;
+    if (rig.timerId !== null) {
+      window.clearInterval(rig.timerId);
+      rig.timerId = null;
+    }
+    const ctx = this.ctx;
+    if (ctx) {
+      const now = ctx.currentTime;
+      this.rampGainToZero(rig.masterGain.gain, now, fadeSec);
+      const stopAt = now + fadeSec + 0.014;
+      for (const src of rig.activeSources) {
+        try {
+          src.stop(stopAt);
+        } catch {
+          try {
+            src.stop();
+          } catch {
+            // Already stopped
+          }
+        }
+      }
+    }
+    const timer = window.setTimeout(() => {
+      this.sustainCleanupTimers.delete(timer);
+      for (const src of rig.activeSources) {
+        try {
+          src.stop();
+        } catch {
+          // Already stopped
+        }
+      }
+      for (const node of rig.activeNodes) {
+        try {
+          node.disconnect();
+        } catch {
+          // Already disconnected
+        }
+      }
+      try {
+        rig.masterGain.disconnect();
+      } catch {
+        // Already disconnected
+      }
+      rig.activeSources.clear();
+      rig.activeNodes.clear();
+    }, Math.ceil((fadeSec + 0.05) * 1000));
+    this.sustainCleanupTimers.add(timer);
+  }
+
+  private createSustainedSynthRig(
+    ctx: AudioContext,
+    bus: AudioNode,
+    midi: number,
+    velocityNorm: number,
+    kind: "piano" | "vocal" | "hybrid" | "bed",
+    lyric: string
+  ): SustainedSynthRig {
+    const now = ctx.currentTime;
+    const freq = midiToFreq(midi);
+    const vel = Math.max(0.08, Math.min(1, velocityNorm || 0.8));
+    const vowel = detectVowelFromLyric(lyric, "a");
+    const consonantBurst = kind !== "bed" && hasConsonantAttack(lyric);
+
+    const masterGain = ctx.createGain();
+    masterGain.gain.setValueAtTime(1.0, now);
+    masterGain.connect(bus);
+
+    const sources: AudioScheduledSourceNode[] = [];
+    const allNodes: AudioNode[] = [masterGain];
+    const pitchTargets: Array<{ param: AudioParam; multiplier: number }> = [];
+    let vibGainOut: GainNode | undefined;
+    let filterParamOut: AudioParam | undefined;
+    let filterRatioOut: number | undefined;
+
+    if (kind === "piano" || kind === "hybrid") {
+      const pianoVel = kind === "hybrid" ? vel * 0.4 : vel;
+      const filter = ctx.createBiquadFilter();
+      filter.type = "lowpass";
+      const openHz = Math.min(5400, freq * (4.5 + pianoVel * 3.0));
+      const sustainHz = Math.max(520, Math.min(5400, freq * 2.4));
+      filter.frequency.setValueAtTime(openHz, now);
+      filter.frequency.exponentialRampToValueAtTime(sustainHz, now + 0.24);
+      filterParamOut = filter.frequency;
+      filterRatioOut = 2.4;
+
+      const oscMain = ctx.createOscillator();
+      oscMain.type = "triangle";
+      oscMain.frequency.setValueAtTime(freq, now);
+
+      const oscHarm = ctx.createOscillator();
+      oscHarm.type = "sine";
+      oscHarm.frequency.setValueAtTime(freq * 2, now);
+
+      const harmGain = ctx.createGain();
+      harmGain.gain.setValueAtTime(0.22 * pianoVel, now);
+      harmGain.gain.exponentialRampToValueAtTime(Math.max(0.025, 0.07 * pianoVel), now + 0.24);
+
+      const env = ctx.createGain();
+      const peak = Math.max(0.04, pianoVel) * 0.62;
+      env.gain.setValueAtTime(0.0001, now);
+      env.gain.linearRampToValueAtTime(peak, now + 0.009);
+      env.gain.exponentialRampToValueAtTime(peak * 0.48, now + 0.34);
+
+      oscMain.connect(filter);
+      oscHarm.connect(harmGain);
+      harmGain.connect(filter);
+      filter.connect(env);
+      env.connect(masterGain);
+
+      oscMain.start(now);
+      oscHarm.start(now);
+
+      sources.push(oscMain, oscHarm);
+      allNodes.push(oscMain, oscHarm, harmGain, filter, env);
+      pitchTargets.push(
+        { param: oscMain.frequency, multiplier: 1 },
+        { param: oscHarm.frequency, multiplier: 2 }
+      );
+    }
+
+    if (kind === "vocal" || kind === "hybrid" || kind === "bed") {
+      const vocalScale = kind === "bed" ? 0.38 : kind === "hybrid" ? 0.85 : 1.0;
+      const glottal = ctx.createOscillator();
+      glottal.type = "sawtooth";
+      glottal.frequency.setValueAtTime(freq, now);
+
+      const vib = ctx.createOscillator();
+      vib.type = "sine";
+      vib.frequency.setValueAtTime(5.4, now);
+      const vibGain = ctx.createGain();
+      vibGain.gain.setValueAtTime(0.0, now);
+      vibGain.gain.setValueAtTime(0.0, now + 0.22);
+      vibGain.gain.linearRampToValueAtTime(freq * 0.0075, now + 0.52);
+      vib.connect(vibGain);
+      vibGain.connect(glottal.frequency);
+      vibGainOut = vibGain;
+
+      const tilt = ctx.createBiquadFilter();
+      tilt.type = "lowpass";
+      tilt.frequency.setValueAtTime(kind === "bed" ? 2900 : 3600, now);
+      glottal.connect(tilt);
+
+      const noteEnv = ctx.createGain();
+      const peak = Math.max(0.06, vel) * 0.55 * vocalScale;
+      const attackSec = kind === "bed" ? 0.01 : 0.02;
+      noteEnv.gain.setValueAtTime(0.0001, now);
+      noteEnv.gain.linearRampToValueAtTime(peak, now + attackSec);
+      noteEnv.gain.setTargetAtTime(peak * 0.92, now + attackSec, 0.08);
+      noteEnv.connect(masterGain);
+
+      allNodes.push(glottal, vib, vibGain, tilt, noteEnv);
+      sources.push(glottal, vib);
+      pitchTargets.push({ param: glottal.frequency, multiplier: 1 });
+
+      for (const [fHz, qVal, gainWeight] of VOWEL_FORMANTS[vowel]) {
+        const bp = ctx.createBiquadFilter();
+        bp.type = "bandpass";
+        bp.frequency.setValueAtTime(fHz, now);
+        bp.Q.setValueAtTime(qVal, now);
+        const fg = ctx.createGain();
+        fg.gain.setValueAtTime(gainWeight, now);
+        tilt.connect(bp);
+        bp.connect(fg);
+        fg.connect(noteEnv);
+        allNodes.push(bp, fg);
+      }
+
+      if (consonantBurst && this.noiseBuffer) {
+        const nSrc = ctx.createBufferSource();
+        nSrc.buffer = this.noiseBuffer;
+        const nFilter = ctx.createBiquadFilter();
+        nFilter.type = "bandpass";
+        nFilter.frequency.setValueAtTime(2400, now);
+        nFilter.Q.setValueAtTime(1.8, now);
+        const nGain = ctx.createGain();
+        nGain.gain.setValueAtTime(peak * 0.24, now);
+        nGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.032);
+        nSrc.connect(nFilter);
+        nFilter.connect(nGain);
+        nGain.connect(masterGain);
+        nSrc.start(now);
+        sources.push(nSrc);
+        allNodes.push(nSrc, nFilter, nGain);
+      }
+
+      glottal.start(now);
+      vib.start(now);
+    }
+
+    return {
+      masterGain,
+      sources,
+      allNodes,
+      pitchTargets,
+      vibGain: vibGainOut,
+      filterParam: filterParamOut,
+      filterRatio: filterRatioOut,
+      startedAt: now,
+      kind,
+      vowel,
+      released: false,
+    };
+  }
+
+  private bendSustainedSynthRig(rig: SustainedSynthRig, midi: number): void {
+    if (!this.ctx || rig.released) return;
+    const now = this.ctx.currentTime;
+    const newFreq = midiToFreq(midi);
+    for (const target of rig.pitchTargets) {
+      target.param.setTargetAtTime(newFreq * target.multiplier, now, 0.015);
+    }
+    if (rig.filterParam && rig.filterRatio) {
+      const extParam = rig.filterParam as AudioParam & {
+        cancelAndHoldAtTime?: (cancelTime: number) => AudioParam;
+      };
+      try {
+        if (typeof extParam.cancelAndHoldAtTime === "function") {
+          extParam.cancelAndHoldAtTime(now);
+        } else {
+          rig.filterParam.cancelScheduledValues(now);
+        }
+      } catch {
+        // Ignore
+      }
+      rig.filterParam.setTargetAtTime(
+        Math.max(520, Math.min(5400, newFreq * rig.filterRatio)),
+        now,
+        0.02
+      );
+    }
+    if (rig.vibGain && now >= rig.startedAt + 0.52) {
+      rig.vibGain.gain.setTargetAtTime(newFreq * 0.0075, now, 0.03);
+    }
+  }
+
+  private analyzeLoopRegion(
+    buf: AudioBuffer,
+    trimStartSec: number
+  ): {
+    safeTrimStart: number;
+    loopStart: number;
+    loopEnd: number;
+    xfadeSec: number;
+    canLoop: boolean;
+  } {
+    const dur = buf.duration;
+    const safeTrimStart = Math.max(0, Math.min(Math.max(0, dur - 0.08), trimStartSec));
+    const sr = buf.sampleRate;
+    const ch0 = buf.getChannelData(0);
+    const startSample = Math.min(ch0.length, Math.floor(safeTrimStart * sr));
+    const frameSize = Math.max(64, Math.floor(sr * 0.01));
+
+    let globalPeak = 0;
+    const framePeaks: number[] = [];
+    for (let pos = startSample; pos < ch0.length; pos += frameSize) {
+      const end = Math.min(ch0.length, pos + frameSize);
+      let p = 0;
+      for (let i = pos; i < end; i++) {
+        const a = Math.abs(ch0[i]);
+        if (a > p) p = a;
+      }
+      framePeaks.push(p);
+      if (p > globalPeak) globalPeak = p;
+    }
+
+    let activeStart = safeTrimStart;
+    let activeEnd = dur;
+    if (globalPeak > 1e-4 && framePeaks.length > 4) {
+      const startThresh = globalPeak * 0.08;
+      const endThresh = globalPeak * 0.14;
+      let firstIdx = 0;
+      while (firstIdx < framePeaks.length && framePeaks[firstIdx] < startThresh) {
+        firstIdx++;
+      }
+      let lastIdx = framePeaks.length - 1;
+      while (lastIdx > firstIdx && framePeaks[lastIdx] < endThresh) {
+        lastIdx--;
+      }
+      if (lastIdx > firstIdx + 3) {
+        activeStart = safeTrimStart + (firstIdx * frameSize) / sr;
+        activeEnd = Math.min(dur, safeTrimStart + ((lastIdx + 1) * frameSize) / sr);
+      }
+    }
+
+    const activeSpan = activeEnd - activeStart;
+    if (activeSpan < 0.1) {
+      return {
+        safeTrimStart,
+        loopStart: safeTrimStart,
+        loopEnd: dur,
+        xfadeSec: 0.02,
+        canLoop: false,
+      };
+    }
+
+    const startRatio = activeSpan >= 0.35 ? 0.42 : 0.32;
+    const endRatio = activeSpan >= 0.35 ? 0.78 : 0.84;
+    let loopStart = activeStart + activeSpan * startRatio;
+    let loopEnd = activeStart + activeSpan * endRatio;
+    let loopLen = loopEnd - loopStart;
+    if (loopLen < 0.06) {
+      return {
+        safeTrimStart,
+        loopStart: safeTrimStart,
+        loopEnd: dur,
+        xfadeSec: 0.02,
+        canLoop: false,
+      };
+    }
+
+    const snapToZeroCrossing = (sec: number): number => {
+      const center = Math.max(1, Math.min(ch0.length - 2, Math.floor(sec * sr)));
+      const searchRadius = Math.min(Math.floor(sr * 0.006), center - 1, ch0.length - 2 - center);
+      let bestIdx = center;
+      let bestDist = searchRadius + 1;
+      for (let offset = -searchRadius; offset <= searchRadius; offset++) {
+        const idx = center + offset;
+        if (ch0[idx - 1] <= 0 && ch0[idx] > 0) {
+          const dist = Math.abs(offset);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = idx;
+          }
+        }
+      }
+      return bestIdx / sr;
+    };
+
+    loopStart = snapToZeroCrossing(loopStart);
+    loopEnd = snapToZeroCrossing(loopEnd);
+    loopLen = loopEnd - loopStart;
+
+    const xfadeSec = Math.max(0.015, Math.min(0.06, loopLen * 0.36));
+    if (loopLen < 0.05 || loopEnd <= safeTrimStart + xfadeSec + 0.01) {
+      return {
+        safeTrimStart,
+        loopStart: safeTrimStart,
+        loopEnd: dur,
+        xfadeSec: 0.02,
+        canLoop: false,
+      };
+    }
+
+    return {
+      safeTrimStart,
+      loopStart,
+      loopEnd,
+      xfadeSec,
+      canLoop: true,
+    };
+  }
+
+  private startSustainedBufferLoop(
+    ctx: AudioContext,
+    bus: AudioNode,
+    buf: AudioBuffer,
+    trimStartSec: number,
+    velocityNorm: number,
+    fadeInSec: number
+  ): SustainedLoopRig {
+    const region = this.analyzeLoopRegion(buf, trimStartSec);
+    const now = ctx.currentTime;
+    const peak = Math.max(0.25, Math.min(1.5, (velocityNorm || 0.82) * 1.45));
+
+    const masterGain = ctx.createGain();
+    masterGain.gain.setValueAtTime(0.0001, now);
+    masterGain.gain.linearRampToValueAtTime(peak, now + Math.max(0.006, fadeInSec));
+    masterGain.connect(bus);
+
+    const rig: SustainedLoopRig = {
+      masterGain,
+      activeSources: new Set(),
+      activeNodes: new Set([masterGain]),
+      timerId: null,
+      released: false,
+    };
+
+    if (!region.canLoop) {
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const playDur = Math.max(0.05, buf.duration - region.safeTrimStart);
+      src.connect(masterGain);
+      src.start(now, region.safeTrimStart, playDur);
+      rig.activeSources.add(src);
+      rig.activeNodes.add(src);
+      src.onended = () => {
+        rig.activeSources.delete(src);
+        rig.activeNodes.delete(src);
+        try {
+          src.disconnect();
+        } catch {
+          // Ignore
+        }
+      };
+      return rig;
+    }
+
+    const { safeTrimStart, loopStart, loopEnd, xfadeSec } = region;
+    const loopLen = loopEnd - loopStart;
+    const headDur = Math.max(xfadeSec + 0.01, loopEnd - safeTrimStart);
+
+    // 1. Initial onset + vowel body up to loopEnd, fading out over final xfadeSec
+    const headSrc = ctx.createBufferSource();
+    headSrc.buffer = buf;
+    const headGain = ctx.createGain();
+    headGain.gain.setValueAtTime(1.0, now);
+    headGain.gain.setValueCurveAtTime(FADE_OUT_CURVE, now + headDur - xfadeSec, xfadeSec);
+    headSrc.connect(headGain);
+    headGain.connect(masterGain);
+    headSrc.start(now, safeTrimStart, Math.min(buf.duration - safeTrimStart, headDur + 0.005));
+    rig.activeSources.add(headSrc);
+    rig.activeNodes.add(headSrc);
+    rig.activeNodes.add(headGain);
+    headSrc.onended = () => {
+      rig.activeSources.delete(headSrc);
+      rig.activeNodes.delete(headSrc);
+      rig.activeNodes.delete(headGain);
+      try {
+        headSrc.disconnect();
+        headGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+
+    // 2. Seamless equal-power overlapping crossfade grains across [loopStart, loopEnd]
+    const loopStep = loopLen - xfadeSec;
+    let nextGrainTime = now + headDur - xfadeSec;
+    const lookaheadSec = Math.max(0.28, loopStep * 0.9);
+
+    const scheduleLoopGrain = (when: number) => {
+      if (rig.released) return;
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0, when);
+      g.gain.setValueCurveAtTime(FADE_IN_CURVE, when, xfadeSec);
+      g.gain.setValueCurveAtTime(FADE_OUT_CURVE, when + loopLen - xfadeSec, xfadeSec);
+      src.connect(g);
+      g.connect(masterGain);
+      const maxDur = Math.max(0.01, Math.min(buf.duration - loopStart, loopLen + 0.005));
+      src.start(when, loopStart, maxDur);
+      rig.activeSources.add(src);
+      rig.activeNodes.add(src);
+      rig.activeNodes.add(g);
+      src.onended = () => {
+        rig.activeSources.delete(src);
+        rig.activeNodes.delete(src);
+        rig.activeNodes.delete(g);
+        try {
+          src.disconnect();
+          g.disconnect();
+        } catch {
+          // Ignore
+        }
+      };
+    };
+
+    const pump = () => {
+      if (rig.released) return;
+      const cur = ctx.currentTime;
+      if (nextGrainTime < cur + 0.005) {
+        nextGrainTime = cur + 0.005;
+      }
+      while (nextGrainTime < cur + lookaheadSec) {
+        scheduleLoopGrain(nextGrainTime);
+        nextGrainTime += loopStep;
+      }
+    };
+
+    pump();
+    rig.timerId = window.setInterval(pump, 50);
+    return rig;
+  }
+
+  private fetchAndCrossfadeRenderedSustain(
+    params: SustainedPreviewParams,
+    mySeq: number,
+    delayMs: number
+  ): void {
+    const rendered = params.rendered;
+    if (!rendered) return;
+    const vel = params.velocityNorm ?? 0.82;
+    const trim = rendered.trimStartSec ?? 0;
+
+    const execute = async () => {
+      if (!this.sustainActive || this.sustainSeq !== mySeq) return;
+      try {
+        const ctx = this.ensureContext();
+        const raw = await rendered.fetchWav();
+        if (!this.sustainActive || this.sustainSeq !== mySeq) return;
+        const decoded = await ctx.decodeAudioData(raw.slice(0));
+        if (!this.sustainActive || this.sustainSeq !== mySeq) return;
+
+        this.putCachedPreview(rendered.cacheKey, decoded);
+        const bus = this.getBusInput();
+        if (this.sustainSynthRig) {
+          this.releaseSynthRig(this.sustainSynthRig, 0.035);
+          this.sustainSynthRig = null;
+        }
+        if (this.sustainLoopRig) {
+          this.releaseLoopRig(this.sustainLoopRig, 0.035);
+          this.sustainLoopRig = null;
+        }
+        this.sustainLoopRig = this.startSustainedBufferLoop(ctx, bus, decoded, trim, vel, 0.035);
+      } catch {
+        // Keep the soft transition formant bed singing smoothly as graceful fallback
+        if (
+          this.sustainActive &&
+          this.sustainSeq === mySeq &&
+          this.sustainSynthRig &&
+          this.sustainSynthRig.kind === "bed" &&
+          this.ctx
+        ) {
+          this.sustainSynthRig.masterGain.gain.setTargetAtTime(1.8, this.ctx.currentTime, 0.04);
+        }
+      }
+    };
+
+    this.clearSustainFetchTimer();
+    if (delayMs > 0) {
+      this.sustainFetchTimer = window.setTimeout(() => {
+        this.sustainFetchTimer = null;
+        void execute();
+      }, delayMs);
+    } else {
+      void execute();
+    }
+  }
+
+  /**
+   * Begin sustained real-time audition while holding a note, drawing a note, or pressing a piano key.
+   * Plays indefinitely without click or stuck notes until stopSustainedPreview() is invoked.
+   */
+  public startSustainedPreview(params: SustainedPreviewParams): void {
+    this.previewSeq++;
+    this.stopActivePreview();
+    this.clearSustainFetchTimer();
+
+    const mySeq = ++this.sustainSeq;
+    this.sustainActive = true;
+    this.sustainMidi = params.midi;
+    this.sustainMode = params.mode;
+    this.sustainLyric = params.lyric;
+    this.sustainCacheKey = params.rendered?.cacheKey ?? null;
+
+    if (this.sustainSynthRig) {
+      this.releaseSynthRig(this.sustainSynthRig, 0.025);
+      this.sustainSynthRig = null;
+    }
+    if (this.sustainLoopRig) {
+      this.releaseLoopRig(this.sustainLoopRig, 0.025);
+      this.sustainLoopRig = null;
+    }
+
+    const ctx = this.ensureContext();
+    const bus = this.getBusInput();
+    const vel = params.velocityNorm ?? 0.82;
+
+    if ((params.mode === "ai" || params.mode === "utau") && params.rendered) {
+      const cached = this.previewCache.get(params.rendered.cacheKey);
+      if (cached) {
+        this.putCachedPreview(params.rendered.cacheKey, cached);
+        this.sustainLoopRig = this.startSustainedBufferLoop(
+          ctx,
+          bus,
+          cached,
+          params.rendered.trimStartSec ?? 0,
+          vel,
+          0.008
+        );
+        return;
+      }
+      // Cold-start: instant (<2ms) soft same-vowel formant bed while real vocal renders
+      this.sustainSynthRig = this.createSustainedSynthRig(ctx, bus, params.midi, vel, "bed", params.lyric);
+      this.fetchAndCrossfadeRenderedSustain(params, mySeq, 0);
+      return;
+    }
+
+    const synthKind: "piano" | "vocal" | "hybrid" =
+      params.mode === "vocal"
+        ? "vocal"
+        : params.mode === "hybrid" || params.mode === "ai" || params.mode === "utau"
+          ? "hybrid"
+          : "piano";
+    this.sustainSynthRig = this.createSustainedSynthRig(ctx, bus, params.midi, vel, synthKind, params.lyric);
+  }
+
+  /** Smoothly bend or transition the active sustained preview to a new pitch while dragging. */
+  public updateSustainedPreviewPitch(params: SustainedPreviewParams): void {
+    if (!this.sustainActive) {
+      this.startSustainedPreview(params);
+      return;
+    }
+    const nextCacheKey = params.rendered?.cacheKey ?? null;
+    if (
+      this.sustainMidi === params.midi &&
+      this.sustainMode === params.mode &&
+      this.sustainLyric === params.lyric &&
+      this.sustainCacheKey === nextCacheKey
+    ) {
+      return;
+    }
+
+    const ctx = this.ensureContext();
+    const bus = this.getBusInput();
+    const vel = params.velocityNorm ?? 0.82;
+
+    if ((params.mode === "ai" || params.mode === "utau") && params.rendered) {
+      const mySeq = ++this.sustainSeq;
+      this.sustainMidi = params.midi;
+      this.sustainMode = params.mode;
+      this.sustainLyric = params.lyric;
+      this.sustainCacheKey = nextCacheKey;
+      this.clearSustainFetchTimer();
+
+      const cached = this.previewCache.get(params.rendered.cacheKey);
+      if (cached) {
+        this.putCachedPreview(params.rendered.cacheKey, cached);
+        if (this.sustainSynthRig) {
+          this.releaseSynthRig(this.sustainSynthRig, 0.028);
+          this.sustainSynthRig = null;
+        }
+        if (this.sustainLoopRig) {
+          this.releaseLoopRig(this.sustainLoopRig, 0.028);
+          this.sustainLoopRig = null;
+        }
+        this.sustainLoopRig = this.startSustainedBufferLoop(
+          ctx,
+          bus,
+          cached,
+          params.rendered.trimStartSec ?? 0,
+          vel,
+          0.016
+        );
+        return;
+      }
+
+      // Cache miss while dragging: fade out previous buffer loop, smoothly glide/spawn formant bed,
+      // and request the new pitch vocal once drag settles briefly (65ms debounce prevents backend flooding).
+      if (this.sustainLoopRig) {
+        this.releaseLoopRig(this.sustainLoopRig, 0.032);
+        this.sustainLoopRig = null;
+      }
+      const nextVowel = detectVowelFromLyric(params.lyric, "a");
+      if (
+        this.sustainSynthRig &&
+        !this.sustainSynthRig.released &&
+        this.sustainSynthRig.kind === "bed" &&
+        this.sustainSynthRig.vowel === nextVowel
+      ) {
+        this.bendSustainedSynthRig(this.sustainSynthRig, params.midi);
+      } else {
+        if (this.sustainSynthRig) {
+          this.releaseSynthRig(this.sustainSynthRig, 0.025);
+          this.sustainSynthRig = null;
+        }
+        this.sustainSynthRig = this.createSustainedSynthRig(ctx, bus, params.midi, vel, "bed", params.lyric);
+      }
+      this.fetchAndCrossfadeRenderedSustain(params, mySeq, 65);
+      return;
+    }
+
+    const synthKind: "piano" | "vocal" | "hybrid" =
+      params.mode === "vocal"
+        ? "vocal"
+        : params.mode === "hybrid" || params.mode === "ai" || params.mode === "utau"
+          ? "hybrid"
+          : "piano";
+    const nextVowel = detectVowelFromLyric(params.lyric, "a");
+
+    this.sustainMidi = params.midi;
+    this.sustainMode = params.mode;
+    this.sustainLyric = params.lyric;
+    this.sustainCacheKey = null;
+
+    if (this.sustainLoopRig) {
+      this.releaseLoopRig(this.sustainLoopRig, 0.03);
+      this.sustainLoopRig = null;
+    }
+
+    if (
+      this.sustainSynthRig &&
+      !this.sustainSynthRig.released &&
+      this.sustainSynthRig.kind === synthKind &&
+      (synthKind === "piano" || this.sustainSynthRig.vowel === nextVowel)
+    ) {
+      this.bendSustainedSynthRig(this.sustainSynthRig, params.midi);
+    } else {
+      if (this.sustainSynthRig) {
+        this.releaseSynthRig(this.sustainSynthRig, 0.028);
+        this.sustainSynthRig = null;
+      }
+      this.sustainSynthRig = this.createSustainedSynthRig(ctx, bus, params.midi, vel, synthKind, params.lyric);
+    }
+  }
+
+  /** Immediately release all sustained preview nodes (40ms click-free fadeout) and cancel pending fetches. */
+  public stopSustainedPreview(): void {
+    this.sustainSeq++;
+    this.sustainActive = false;
+    this.sustainMidi = null;
+    this.sustainMode = null;
+    this.sustainLyric = "";
+    this.sustainCacheKey = null;
+    this.clearSustainFetchTimer();
+    if (this.sustainSynthRig) {
+      this.releaseSynthRig(this.sustainSynthRig, 0.04);
+      this.sustainSynthRig = null;
+    }
+    if (this.sustainLoopRig) {
+      this.releaseLoopRig(this.sustainLoopRig, 0.04);
+      this.sustainLoopRig = null;
+    }
   }
 
   public stopActivePreview(): void {
@@ -458,11 +1370,7 @@ export class StudioAudioEngine {
       const decoded = await ctx.decodeAudioData(raw.slice(0));
       if (this.previewSeq !== mySeq) return;
 
-      this.previewCache.set(params.cacheKey, decoded);
-      if (this.previewCache.size > MAX_PREVIEW_CACHE) {
-        const oldestKey = this.previewCache.keys().next().value;
-        if (oldestKey !== undefined) this.previewCache.delete(oldestKey);
-      }
+      this.putCachedPreview(params.cacheKey, decoded);
       this.playDecodedPreview(decoded, trim, vel);
     } catch {
       if (this.previewSeq !== mySeq) return;
@@ -814,14 +1722,21 @@ export class StudioAudioEngine {
         : activeRange.start
       : params.fromTick;
 
+    const backingOriginSec =
+      typeof params.backingOffsetMs === "number" && Number.isFinite(params.backingOffsetMs)
+        ? params.backingOffsetMs / 1000
+        : 0;
     const allMaxEndTick = singingTracks.reduce(
       (acc, trk) =>
         trk.notes.reduce((m, n) => Math.max(m, n.start_pos + n.length), acc),
       timeline.tpb * 4
     );
+    const backingEndTick = this.backingBuffer
+      ? timeline.secToTick(Math.max(0, backingOriginSec + this.backingBuffer.duration))
+      : 0;
     const endTick = activeRange
       ? activeRange.end
-      : Math.max(allMaxEndTick + timeline.tpb, startFromTick + timeline.tpb);
+      : Math.max(allMaxEndTick + timeline.tpb, backingEndTick, startFromTick + timeline.tpb);
 
     const startSec = timeline.tickToSec(startFromTick);
     const endSec = Math.max(startSec + 0.1, timeline.tickToSec(endTick));
@@ -886,20 +1801,50 @@ export class StudioAudioEngine {
     this.startAudioTime = now;
     this.startSec = startSec;
     this.isPlaying = true;
+    this.liveBackingMix = {
+      volume: params.backingVolume,
+      muted: Boolean(params.backingMuted),
+    };
     this.emitPlayhead(startFromTick, true);
 
-    // 1. Synchronized Backing / Guide Audio Track
-    if (this.backingBuffer && params.backingVolume > 0.01) {
-      const bSrc = ctx.createBufferSource();
-      bSrc.buffer = this.backingBuffer;
-      const bGain = ctx.createGain();
-      bGain.gain.setValueAtTime(params.backingVolume * 1.4, now);
-      bSrc.connect(bGain);
-      bGain.connect(bus);
-      const offsetSec = Math.max(0, startSec);
+    // 1. Synchronized Backing / Guide Audio Track with millisecond timeline alignment
+    this.backingGain = null;
+    if (this.backingBuffer) {
       const playDurSec = Math.max(0.05, endSec - startSec);
-      if (offsetSec < this.backingBuffer.duration) {
-        bSrc.start(now, offsetSec, Math.min(playDurSec, this.backingBuffer.duration - offsetSec));
+      const samplePos = startSec - backingOriginSec;
+      let startWhen: number | null = null;
+      let bufferOffset = 0;
+      let playLen = 0;
+
+      if (samplePos >= 0) {
+        if (samplePos < this.backingBuffer.duration) {
+          startWhen = now;
+          bufferOffset = samplePos;
+          playLen = Math.min(playDurSec, this.backingBuffer.duration - samplePos);
+        }
+      } else {
+        const delaySec = -samplePos;
+        const remainingWindow = playDurSec + samplePos;
+        if (remainingWindow > 0.005) {
+          startWhen = now + delaySec;
+          bufferOffset = 0;
+          playLen = Math.min(remainingWindow, this.backingBuffer.duration);
+        }
+      }
+
+      if (startWhen !== null && playLen > 0.005) {
+        const bSrc = ctx.createBufferSource();
+        bSrc.buffer = this.backingBuffer;
+        const bGain = ctx.createGain();
+        const initGain = this.computeBackingGainValue(
+          params.backingVolume,
+          Boolean(params.backingMuted)
+        );
+        bGain.gain.setValueAtTime(initGain, now);
+        bSrc.connect(bGain);
+        bGain.connect(bus);
+        bSrc.start(startWhen, bufferOffset, playLen);
+        this.backingGain = bGain;
         this.scheduledNodes.push(bSrc, bGain);
       }
     }
@@ -1068,7 +2013,13 @@ export class StudioAudioEngine {
       if (curSongSec >= endSec) {
         if (params.loop) {
           const loopStart = activeRange ? activeRange.start : 0;
-          void this.startPlayback({ ...params, fromTick: loopStart });
+          const liveMix = this.liveBackingMix;
+          void this.startPlayback({
+            ...params,
+            fromTick: loopStart,
+            backingVolume: liveMix ? liveMix.volume : params.backingVolume,
+            backingMuted: liveMix ? liveMix.muted : params.backingMuted,
+          });
           return;
         }
         const resetTick = activeRange ? activeRange.start : startFromTick;
@@ -1135,6 +2086,9 @@ export class StudioAudioEngine {
   public stop(notifyPlayhead = true): number {
     this.playSeq++;
     this.isPlaying = false;
+    this.backingGain = null;
+    this.liveBackingMix = null;
+    this.stopSustainedPreview();
     if (this.playbackAbort) {
       this.playbackAbort.abort();
       this.playbackAbort = null;

@@ -154,6 +154,14 @@ class EditorState(BaseModel):
     saved_at: Optional[str] = None
 
 
+class NotepadPage(BaseModel):
+    """Free-form plain-text lyric draft or memo page stored inside a Utatan project."""
+    id: str
+    title: str = "01"
+    content: str = ""
+    updated_at: Optional[str] = None
+
+
 class KanaProject(BaseModel):
     schema_version: str = "2.1"
     project_id: str
@@ -170,6 +178,7 @@ class KanaProject(BaseModel):
     active_track_index: int = 0
     rules: VocalRulesConfig = Field(default_factory=VocalRulesConfig)
     editor_state: Optional[EditorState] = None
+    notepad_pages: list[NotepadPage] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 

@@ -45,6 +45,7 @@ import {
   IconZoomOut,
 } from "./components/Icons";
 import { MicroHeader, type FlashKey } from "./components/MicroHeader";
+import { NotepadDeck } from "./components/NotepadDeck";
 import { SettingsModal } from "./components/SettingsModal";
 import { SlotDeck } from "./components/SlotDeck";
 import { StudioTooltip } from "./components/StudioTooltip";
@@ -73,6 +74,7 @@ import {
   type LoadedVoicebankInfo,
   type MoraUnit,
   type NoteItem,
+  type NotepadPage,
   type PhraseSlot,
   type SectionItem,
   type StructuredAlignmentReport,
@@ -171,6 +173,8 @@ export const App: React.FC = () => {
   const [showVelocity, setShowVelocity] = useState<boolean>(false);
   const [spotlight, setSpotlight] = useState<boolean>(false);
   const [deckOpen, setDeckOpen] = useState<boolean>(true);
+  const [notepadOpen, setNotepadOpen] = useState<boolean>(false);
+  const [activeNotepadPageId, setActiveNotepadPageId] = useState<string>("np_1");
   const [trackDockOpen, setTrackDockOpen] = useState<boolean>(false);
   const [showGhostsGlobal, setShowGhostsGlobal] = useState<boolean>(true);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
@@ -360,12 +364,18 @@ export const App: React.FC = () => {
         color: t.color || TRACK_COLORS[i % TRACK_COLORS.length],
         show_ghost: t.show_ghost !== false,
       }));
+      const normalizedPages: NotepadPage[] =
+        Array.isArray(proj.notepad_pages) && proj.notepad_pages.length > 0
+          ? proj.notepad_pages
+          : [{ id: "np_1", title: "01", content: "" }];
       const normalizedProj: KanaProject = {
         ...proj,
         tracks: normalizedTracks,
         active_track_index: safeIdx,
+        notepad_pages: normalizedPages,
       };
       setProject(normalizedProj);
+      setActiveNotepadPageId(normalizedPages[0].id);
       if (normalizedTracks.length > 1) {
         setTrackDockOpen(true);
       }
@@ -379,7 +389,7 @@ export const App: React.FC = () => {
       const trk = normalizedProj.tracks[safeIdx];
       if (savedState) {
         if (typeof savedState.zoom_x === "number") setZoomX(Math.max(0.1, Math.min(12.0, savedState.zoom_x)));
-        if (typeof savedState.row_height === "number") setRowHeight(Math.max(14, Math.min(48, savedState.row_height)));
+        if (typeof savedState.row_height === "number") setRowHeight(Math.max(8, Math.min(72, savedState.row_height)));
         const restoredTick = Math.max(0, savedState.playhead_tick ?? 0);
         setPlayheadTick(restoredTick);
         audioEngine.setCurrentTick(restoredTick);
@@ -434,7 +444,7 @@ export const App: React.FC = () => {
   }, [applyLoadedProject, showToast]);
 
   const handleSelectTrack = useCallback(
-    (idx: number) => {
+    (idx: number, opts?: { selectNoteId?: string; slotId?: string }) => {
       if (!project || idx < 0 || idx >= project.tracks.length || idx === project.active_track_index) {
         return;
       }
@@ -443,11 +453,15 @@ export const App: React.FC = () => {
       setProject(nextProj);
       setUndoStack([]);
       setRedoStack([]);
-      setSelectedNoteIds(new Set());
+      setSelectedNoteIds(opts?.selectNoteId ? new Set([opts.selectNoteId]) : new Set());
       setCustomRange(null);
       setRangeEnabled(false);
-      setActiveSlotId(trk.slots[0]?.id ?? null);
-      focusTrackNotes(trk, null);
+      const preferredSlot =
+        opts?.slotId && trk.slots.some((s) => s.id === opts.slotId)
+          ? opts.slotId
+          : (trk.slots[0]?.id ?? null);
+      setActiveSlotId(preferredSlot);
+      // Preserve PianoRoll horizontal & vertical scroll position intact on track switches
       if (trk.notes.length > 0 || trk.slots.length > 0) {
         void runSlotAlignment(trk, nextProj.rules, idx);
       } else {
@@ -455,7 +469,75 @@ export const App: React.FC = () => {
         setReport(null);
       }
     },
-    [project, focusTrackNotes, runSlotAlignment]
+    [project, runSlotAlignment]
+  );
+
+  // Notepad / Lyrics Book free-text multi-page operations (persisted in .utatan & autosave)
+  const notepadPages = useMemo<NotepadPage[]>(() => {
+    if (project?.notepad_pages && project.notepad_pages.length > 0) {
+      return project.notepad_pages;
+    }
+    return [{ id: "np_1", title: "01", content: "" }];
+  }, [project?.notepad_pages]);
+
+  const updateNotepadPages = useCallback((updater: (pages: NotepadPage[]) => NotepadPage[]) => {
+    setProject((prev) => {
+      if (!prev) return prev;
+      const base =
+        prev.notepad_pages && prev.notepad_pages.length > 0
+          ? prev.notepad_pages
+          : [{ id: "np_1", title: "01", content: "" }];
+      const next = updater(base);
+      return {
+        ...prev,
+        notepad_pages: next.length > 0 ? next : [{ id: "np_1", title: "01", content: "" }],
+      };
+    });
+  }, []);
+
+  const handleAddNotepadPage = useCallback(() => {
+    const id = `np_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+    const nextNum = String(notepadPages.length + 1).padStart(2, "0");
+    updateNotepadPages((pages) => [
+      ...pages,
+      { id, title: nextNum, content: "", updated_at: new Date().toISOString() },
+    ]);
+    setActiveNotepadPageId(id);
+  }, [notepadPages.length, updateNotepadPages]);
+
+  const handleRenameNotepadPage = useCallback(
+    (pageId: string, title: string) => {
+      updateNotepadPages((pages) =>
+        pages.map((p) => (p.id === pageId ? { ...p, title, updated_at: new Date().toISOString() } : p))
+      );
+    },
+    [updateNotepadPages]
+  );
+
+  const handleUpdateNotepadContent = useCallback(
+    (pageId: string, content: string) => {
+      updateNotepadPages((pages) =>
+        pages.map((p) => (p.id === pageId ? { ...p, content, updated_at: new Date().toISOString() } : p))
+      );
+    },
+    [updateNotepadPages]
+  );
+
+  const handleDeleteOrClearNotepadPage = useCallback(
+    (pageId: string) => {
+      if (notepadPages.length <= 1) {
+        updateNotepadPages((pages) =>
+          pages.map((p) => (p.id === pageId ? { ...p, content: "", updated_at: new Date().toISOString() } : p))
+        );
+        return;
+      }
+      const idx = notepadPages.findIndex((p) => p.id === pageId);
+      const remaining = notepadPages.filter((p) => p.id !== pageId);
+      const nextActive = remaining[Math.max(0, idx - 1)] ?? remaining[0];
+      updateNotepadPages(() => remaining);
+      if (nextActive) setActiveNotepadPageId(nextActive.id);
+    },
+    [notepadPages, updateNotepadPages]
   );
 
   // Full DAW Multi-Track Operations (Add / Duplicate / Delete / Rename / Mute / Solo / Volume / Color / Singer / Ghost)
@@ -910,12 +992,13 @@ export const App: React.FC = () => {
 
   // Sing a clicked/dragged lyric note with the real active voicebank (AI singer / UTAU)
   const handlePreviewNote = useCallback(
-    (note: NoteItem, overridePitch?: number, immediate = true) => {
+    (note: NoteItem, overridePitch?: number, immediate = true, overrideTrack?: TrackItem) => {
       if (dragPreviewTimerRef.current !== null) {
         window.clearTimeout(dragPreviewTimerRef.current);
         dragPreviewTimerRef.current = null;
       }
 
+      const sourceTrack = overrideTrack ?? activeTrack;
       const pitch = overridePitch ?? note.key_number;
       const velNorm = Math.max(0.2, Math.min(1, (note.velocity || 86) / 127));
       const rawLyric = (note.custom_lyric || note.lyric || "").trim();
@@ -933,11 +1016,11 @@ export const App: React.FC = () => {
         },
       ];
       let cacheLyric = rawLyric;
-      if (hasLyric && (note.is_slur || rawLyric === "-" || rawLyric === "ー") && activeTrack) {
-        const idx = activeTrack.notes.findIndex((n) => n.id === note.id);
+      if (hasLyric && (note.is_slur || rawLyric === "-" || rawLyric === "ー") && sourceTrack) {
+        const idx = sourceTrack.notes.findIndex((n) => n.id === note.id);
         let headLyric = "あ";
         for (let k = idx - 1; k >= 0; k--) {
-          const cand = activeTrack.notes[k];
+          const cand = sourceTrack.notes[k];
           const candLyr = (cand.custom_lyric || cand.lyric || "").trim();
           if (!cand.is_slur && candLyr && candLyr !== "-" && candLyr !== "ー") {
             headLyric = candLyr;
@@ -959,7 +1042,7 @@ export const App: React.FC = () => {
         ];
       }
 
-      const effectiveTrackSingerId = activeTrack?.singer_id ?? settings.aiSingerId;
+      const effectiveTrackSingerId = sourceTrack?.singer_id ?? settings.aiSingerId;
       const run = () => {
         if (hasLyric && settings.auditionMode === "ai" && builtinStatus?.ready) {
           const leadFrames = builtinStatus.lead_in_frames ?? 15;
@@ -1760,6 +1843,7 @@ export const App: React.FC = () => {
 
       "view.toggleTrackDock": () => setTrackDockOpen((v) => !v),
       "view.toggleDeck": () => setDeckOpen((v) => !v),
+      "view.toggleNotepad": () => setNotepadOpen((v) => !v),
       "view.toggleVelocity": () => setShowVelocity((v) => !v),
       "view.toggleSpotlight": () => setSpotlight((v) => !v),
       "view.togglePhonemes": () => setShowPhonemes((v) => !v),
@@ -2086,23 +2170,30 @@ export const App: React.FC = () => {
     return set;
   }, [hoveredMoraId, report]);
 
-  // Translucent ghost notes for all other visible tracks in multi-track projects
+  // Translucent ghost notes for all other visible tracks in multi-track projects (preserving exact trackIndex)
   const ghostTracks = useMemo(() => {
     if (!project || !showGhostsGlobal || project.tracks.length <= 1) return [];
     return project.tracks
-      .filter(
-        (t, idx) =>
-          idx !== project.active_track_index &&
-          t.show_ghost !== false &&
-          t.notes.length > 0
-      )
-      .map((t, i) => ({
+      .map((t, idx) => ({
         id: t.id,
+        trackIndex: idx,
         name: t.name,
-        color: t.color || TRACK_COLORS[i % TRACK_COLORS.length],
+        color: t.color || TRACK_COLORS[idx % TRACK_COLORS.length],
         notes: t.notes,
-      }));
+        visible: idx !== project.active_track_index && t.show_ghost !== false && t.notes.length > 0,
+      }))
+      .filter((item) => item.visible)
+      .map(({ id, trackIndex, name, color, notes }) => ({ id, trackIndex, name, color, notes }));
   }, [project, showGhostsGlobal]);
+
+  const handleSelectGhostTrack = useCallback(
+    (trackIndex: number, note: NoteItem) => {
+      const targetTrk = project?.tracks[trackIndex];
+      handleSelectTrack(trackIndex, { selectNoteId: note.id, slotId: note.slot_id ?? undefined });
+      handlePreviewNote(note, note.key_number, true, targetTrk);
+    },
+    [project?.tracks, handleSelectTrack, handlePreviewNote]
+  );
 
   return (
     <div
@@ -2182,6 +2273,7 @@ export const App: React.FC = () => {
         isSynthesizing={isSynthesizing}
         showPhonemes={showPhonemes}
         deckOpen={deckOpen}
+        notepadOpen={notepadOpen}
         auditionMode={settings.auditionMode}
         aiSingerId={settings.aiSingerId}
         builtinReady={Boolean(builtinStatus?.ready)}
@@ -2222,6 +2314,7 @@ export const App: React.FC = () => {
         onRulesChange={handleRulesChange}
         onTogglePhonemes={() => setShowPhonemes((v) => !v)}
         onToggleDeck={() => setDeckOpen((v) => !v)}
+        onToggleNotepad={() => setNotepadOpen((v) => !v)}
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
@@ -2426,6 +2519,7 @@ export const App: React.FC = () => {
               viewportRef.current = vp;
             }}
             onSelectSlot={(id) => handleSelectSlot(id, false)}
+            onSelectGhostTrack={handleSelectGhostTrack}
             onPlaySlotLoop={handlePlaySlotLoop}
             onSelectNotes={setSelectedNoteIds}
             onHoverNote={(n) => setHoveredNoteMoraId(n?.mora_id ?? null)}
@@ -2478,6 +2572,19 @@ export const App: React.FC = () => {
             onRowHeightChange={setRowHeight}
           />
         </div>
+
+        {notepadOpen && (
+          <NotepadDeck
+            pages={notepadPages}
+            activePageId={activeNotepadPageId}
+            onSelectPage={setActiveNotepadPageId}
+            onAddPage={handleAddNotepadPage}
+            onRenamePage={handleRenameNotepadPage}
+            onChangeContent={handleUpdateNotepadContent}
+            onDeleteOrClearPage={handleDeleteOrClearNotepadPage}
+            onClose={() => setNotepadOpen(false)}
+          />
+        )}
 
         {deckOpen && (
           <SlotDeck

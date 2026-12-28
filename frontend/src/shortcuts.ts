@@ -43,6 +43,7 @@ export type ShortcutActionId =
   | "project.redo"
   | "view.toggleTrackDock"
   | "view.toggleDeck"
+  | "view.toggleNotepad"
   | "view.toggleVelocity"
   | "view.toggleSpotlight"
   | "view.togglePhonemes";
@@ -115,6 +116,7 @@ export const SHORTCUT_ACTIONS: readonly ShortcutActionDef[] = [
   // Workspace Views
   { id: "view.toggleTrackDock", category: "view", label: "展开 / 收起多轨轨道台", defaultKey: "T" },
   { id: "view.toggleDeck", category: "view", label: "展开 / 收起乐句槽位栏", defaultKey: "B" },
+  { id: "view.toggleNotepad", category: "view", label: "展开 / 收起歌词本 / 笔记本", defaultKey: "N" },
   { id: "view.toggleVelocity", category: "view", label: "展开 / 收起力度轨", defaultKey: "V" },
   { id: "view.toggleSpotlight", category: "view", label: "当前乐句聚光灯开关", defaultKey: "F" },
   { id: "view.togglePhonemes", category: "view", label: "显示 / 隐藏音素标注", defaultKey: "H" },

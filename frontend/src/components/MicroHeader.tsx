@@ -26,6 +26,7 @@ import {
   IconMagnet,
   IconMetronome,
   IconNewFile,
+  IconNotebook,
   IconPhoneme,
   IconPlay,
   IconRangeLock,
@@ -58,6 +59,7 @@ interface MicroHeaderProps {
   isSynthesizing: boolean;
   showPhonemes: boolean;
   deckOpen: boolean;
+  notepadOpen: boolean;
   auditionMode: AuditionMode;
   aiSingerId: number;
   builtinReady: boolean;
@@ -86,6 +88,7 @@ interface MicroHeaderProps {
   onRulesChange: (next: VocalRulesConfig) => void;
   onTogglePhonemes: () => void;
   onToggleDeck: () => void;
+  onToggleNotepad: () => void;
   onOpenSettings: () => void;
 }
 
@@ -139,6 +142,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   isSynthesizing,
   showPhonemes,
   deckOpen,
+  notepadOpen,
   auditionMode,
   aiSingerId,
   builtinReady,
@@ -167,6 +171,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   onRulesChange,
   onTogglePhonemes,
   onToggleDeck,
+  onToggleNotepad,
   onOpenSettings,
 }) => {
   const [exportOpen, setExportOpen] = useState(false);
@@ -710,6 +715,16 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
             onClick={onOpenSettings}
           >
             <IconSettings />
+          </button>
+
+          <button
+            className={`icon-btn ${notepadOpen ? "active" : ""}`}
+            aria-label="Lyrics Notepad"
+            data-tip="展开 / 收起歌词本 / 笔记本"
+            data-kbd={keymap["view.toggleNotepad"] ? formatShortcutLabel(keymap["view.toggleNotepad"]) : undefined}
+            onClick={onToggleNotepad}
+          >
+            <IconNotebook />
           </button>
 
           <button

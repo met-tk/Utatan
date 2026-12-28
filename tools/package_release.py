@@ -329,10 +329,9 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     notes = (
         f"Utatan {version} 正式发行版\n\n"
-        "- 重构 Windows 自动更新交接架构（完整对齐 OnKyou）：彻底修复此前 Windows 下 `DETACHED_PROCESS | CREATE_NO_WINDOW` 冲突导致 PowerShell 更新助手静默秒退（退出码 0）的缺陷；改为两段式短命启动器 + 独立脱钩 Worker 守护进程 + 随机 ready 令牌原子重命名为 running 的双向握手协议\n"
-        "- 强化更新进程防竞态与自愈能力：Worker 就绪前锁定父进程内核句柄防 PID 复用，持 `worker.lock` 互斥锁防止并发触发与误删活跃更新目录；Inno Setup 静默安装改用单字符串参数 + 精确进程退出等待；便携版升级升级为先全量备份再替换的两段式事务回滚\n"
-        "- 优化异常中断恢复提示：启动时自动检测上次更新失败或残留 `running` 中断状态并推迟静默自动检查，确保错误原因与日志路径明确呈现给用户，同时永久保护未恢复的 `rollback` 备份目录\n"
-        "- 新增真实 Windows PowerShell 双阶段握手端到端自动化测试（含空格与中文路径真机验证），包含 v1.0.3 全部低延迟流式多轨播放、60fps 双层钢琴卷帘与可扩展 34 项自定义快捷键能力"
+        "- 精准围绕鼠标中心缩放：彻底修复 `Ctrl + 滚轮`（横向缩放）与 `Ctrl + Shift + 滚轮`（纵向缩放）被历史焦点回跳覆盖的缺陷，引入实时视口锚点并兼容 Windows `Shift + 滚轮` 横向增量，多步连续缩放严格锚定光标所在 Tick 与音高行\n"
+        "- 多轨视口原地零跳动与点击幽灵音符切轨：切换任意音轨时完全保留钢琴卷帘横向与纵向滚动位置；悬停他轨半透明幽灵音符实时高亮提示，单击即可原地无缝切至对应轨道、选中该音符并用目标轨道歌手即时试听\n"
+        "- 新增沉浸式多页歌词本 / 笔记本：顶栏纯图标入口（支持快捷键 `N` 开关，可在设置中自定义），提供多页签、双击重命名、纯图标复制/导出 `.txt`/清空与实时行数/字数统计，随 `.utatan` 工程与 `autosave.utatan` 自动保存恢复"
     )
     manifest = {
         "tag_name": tag,

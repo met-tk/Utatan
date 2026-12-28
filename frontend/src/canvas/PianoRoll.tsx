@@ -21,6 +21,7 @@ import type {
 
 interface GhostTrackLayer {
   id: string;
+  trackIndex: number;
   name: string;
   color: string;
   notes: NoteItem[];
@@ -61,6 +62,7 @@ interface PianoRollProps {
   } | null;
   onViewportChange?: (viewport: { scrollX: number; scrollY: number }) => void;
   onSelectSlot: (slotId: string | null) => void;
+  onSelectGhostTrack?: (trackIndex: number, note: NoteItem) => void;
   onPlaySlotLoop: (slot: PhraseSlot) => void;
   onSelectNotes: (ids: Set<string>) => void;
   onHoverNote: (note: NoteItem | null) => void;
@@ -247,6 +249,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   focusTickTrigger,
   onViewportChange,
   onSelectSlot,
+  onSelectGhostTrack,
   onPlaySlotLoop,
   onSelectNotes,
   onHoverNote,
@@ -280,8 +283,28 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const [bubble, setBubble] = useState<ContextBubbleState | null>(null);
   const [inlineEdit, setInlineEdit] = useState<InlineEditState | null>(null);
   const [slotMenu, setSlotMenu] = useState<SlotContextState | null>(null);
+  const [hoveredGhost, setHoveredGhost] = useState<{ trackIndex: number; noteId: string } | null>(null);
 
   const dragRef = useRef<DragMode>({ kind: "none" });
+  const liveZoomXRef = useRef<number>(zoomX);
+  const liveRowHeightRef = useRef<number>(rowHeight);
+  const liveScrollXRef = useRef<number>(scrollX);
+  const liveScrollYRef = useRef<number>(scrollY);
+  const lastFocusSeqRef = useRef<number>(-1);
+
+  useEffect(() => {
+    liveZoomXRef.current = zoomX;
+  }, [zoomX]);
+  useEffect(() => {
+    liveRowHeightRef.current = rowHeight;
+  }, [rowHeight]);
+  useEffect(() => {
+    liveScrollXRef.current = scrollX;
+  }, [scrollX]);
+  useEffect(() => {
+    liveScrollYRef.current = scrollY;
+  }, [scrollY]);
+
   const activeNotes = previewNotes ?? notes;
   const activeSlots = previewSlots ?? slots;
   const activeSections = previewSections ?? sections;
@@ -290,6 +313,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const pxPerTick = 0.16 * zoomX;
   const velPaneH = showVelocity ? VELOCITY_H : 0;
   const rollBottom = viewport.height - velPaneH;
+
+  const latestLayoutRef = useRef({ pxPerTick, rowHeight, rollBottom });
+  latestLayoutRef.current = { pxPerTick, rowHeight, rollBottom };
 
   const tickToX = useCallback(
     (tick: number) => KEY_WIDTH + tick * pxPerTick - scrollX,
@@ -314,22 +340,45 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     [rowHeight, scrollY]
   );
 
-  // Smoothly scroll viewport to a focused slot, track first note, or restored .utatan viewport
+  // Smoothly scroll viewport ONLY when a new focusTickTrigger.seq arrives (never re-fires on zoom/resize!)
   useEffect(() => {
-    if (!focusTickTrigger) return;
+    if (!focusTickTrigger || focusTickTrigger.seq === lastFocusSeqRef.current) return;
+    lastFocusSeqRef.current = focusTickTrigger.seq;
+    const { pxPerTick: curPxPerTick, rowHeight: curRowH, rollBottom: curRollBottom } = latestLayoutRef.current;
+    const totalRows = MAX_PITCH - MIN_PITCH + 1;
+    const maxScrollY = Math.max(0, totalRows * curRowH - (curRollBottom - HEADER_H));
     if (typeof focusTickTrigger.scrollX === "number") {
-      setScrollX(Math.max(0, focusTickTrigger.scrollX));
+      const nextX = Math.max(0, focusTickTrigger.scrollX);
+      liveScrollXRef.current = nextX;
+      setScrollX(nextX);
     } else if (typeof focusTickTrigger.tick === "number") {
-      const targetX = focusTickTrigger.tick * pxPerTick;
-      setScrollX(Math.max(0, targetX - 96));
+      const targetX = focusTickTrigger.tick * curPxPerTick;
+      const nextX = Math.max(0, targetX - 96);
+      liveScrollXRef.current = nextX;
+      setScrollX(nextX);
     }
     if (typeof focusTickTrigger.scrollY === "number") {
-      setScrollY(Math.max(0, focusTickTrigger.scrollY));
+      const nextY = Math.max(0, Math.min(maxScrollY, focusTickTrigger.scrollY));
+      liveScrollYRef.current = nextY;
+      setScrollY(nextY);
     } else if (typeof focusTickTrigger.pitch === "number") {
       const centerPitch = Math.min(MAX_PITCH - 4, Math.max(MIN_PITCH + 6, Math.round(focusTickTrigger.pitch + 3)));
-      setScrollY(Math.max(0, (MAX_PITCH - centerPitch) * rowHeight - (rollBottom - HEADER_H) * 0.28));
+      const nextY = Math.max(0, Math.min(maxScrollY, (MAX_PITCH - centerPitch) * curRowH - (curRollBottom - HEADER_H) * 0.28));
+      liveScrollYRef.current = nextY;
+      setScrollY(nextY);
     }
-  }, [focusTickTrigger, pxPerTick, rowHeight, rollBottom]);
+  }, [focusTickTrigger]);
+
+  // Clamp scrollY gently when viewport height or velocity lane visibility shrinks scrollable bounds
+  useEffect(() => {
+    const totalRows = MAX_PITCH - MIN_PITCH + 1;
+    const maxScrollY = Math.max(0, totalRows * rowHeight - (rollBottom - HEADER_H));
+    setScrollY((prev) => {
+      const clamped = Math.max(0, Math.min(maxScrollY, prev));
+      if (clamped !== prev) liveScrollYRef.current = clamped;
+      return clamped;
+    });
+  }, [rollBottom, rowHeight]);
 
   // Report viewport scroll position for .utatan / autosave editor_state persistence
   useEffect(() => {
@@ -339,17 +388,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }, 250);
     return () => window.clearTimeout(timer);
   }, [scrollX, scrollY, onViewportChange]);
-
-  // Center pitch vertically on initial project load
-  const prevNoteCountRef = useRef(0);
-  useEffect(() => {
-    if (notes.length > 0 && prevNoteCountRef.current === 0) {
-      const avg = notes.reduce((s, n) => s + n.key_number, 0) / notes.length;
-      const centerPitch = Math.min(MAX_PITCH - 4, Math.max(MIN_PITCH + 6, Math.round(avg + 4)));
-      setScrollY(Math.max(0, (MAX_PITCH - centerPitch) * rowHeight - (rollBottom - HEADER_H) * 0.28));
-    }
-    prevNoteCountRef.current = notes.length;
-  }, [notes, rowHeight, rollBottom]);
 
   // Keep latest layout/theme/note refs for zero-re-render 60fps playhead overlay canvas
   const overlayStateRef = useRef({
@@ -531,6 +569,29 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       return null;
     },
     [activeNotes, tickToX, pxPerTick, pitchToY, rowHeight, rollBottom, selectedNoteIds]
+  );
+
+  // Hit-test translucent ghost notes from other visible tracks (click to switch track)
+  const hitTestGhostNote = useCallback(
+    (x: number, y: number) => {
+      if (ghostTracks.length === 0 || x < KEY_WIDTH || y < HEADER_H || y > rollBottom) return null;
+      for (let ti = ghostTracks.length - 1; ti >= 0; ti--) {
+        const gt = ghostTracks[ti];
+        for (let gi = gt.notes.length - 1; gi >= 0; gi--) {
+          const gn = gt.notes[gi];
+          if (gn.is_skipped) continue;
+          const gnx = tickToX(gn.start_pos);
+          const gnw = Math.max(8, gn.length * pxPerTick);
+          const gny = pitchToY(gn.key_number) + 2;
+          const gnh = Math.max(4, rowHeight - 4);
+          if (x >= gnx && x <= gnx + gnw && y >= gny && y <= gny + gnh) {
+            return { trackIndex: gt.trackIndex, note: gn };
+          }
+        }
+      }
+      return null;
+    },
+    [ghostTracks, tickToX, pxPerTick, pitchToY, rowHeight, rollBottom]
   );
 
   const hitTestSlot = useCallback(
@@ -807,19 +868,24 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           const gnh = Math.max(4, rowHeight - 4);
           if (gnx + gnw < KEY_WIDTH || gnx > W || gny + gnh < HEADER_H || gny > rollBottom) continue;
 
+          const isGhostHovered =
+            hoveredGhost !== null &&
+            hoveredGhost.trackIndex === gt.trackIndex &&
+            hoveredGhost.noteId === gn.id;
+
           ctx.save();
           ctx.beginPath();
           ctx.roundRect(gnx, gny, gnw, gnh, Math.max(2, noteRadius - 1));
           ctx.fillStyle = gColor;
-          ctx.globalAlpha = isLight ? 0.2 : 0.18;
+          ctx.globalAlpha = isGhostHovered ? (isLight ? 0.38 : 0.36) : isLight ? 0.2 : 0.18;
           ctx.fill();
           ctx.strokeStyle = gColor;
-          ctx.globalAlpha = isLight ? 0.45 : 0.36;
-          ctx.lineWidth = 1;
+          ctx.globalAlpha = isGhostHovered ? 0.88 : isLight ? 0.45 : 0.36;
+          ctx.lineWidth = isGhostHovered ? 1.4 : 1;
           ctx.stroke();
           if (gn.lyric && gnw >= 24) {
             ctx.fillStyle = isLight ? "#1e293b" : "#e2e8f0";
-            ctx.globalAlpha = isLight ? 0.48 : 0.38;
+            ctx.globalAlpha = isGhostHovered ? 0.82 : isLight ? 0.48 : 0.38;
             ctx.font = `500 10px "Yu Gothic UI", sans-serif`;
             ctx.textAlign = "left";
             ctx.textBaseline = "middle";
@@ -1550,6 +1616,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     spotlight,
     effectivePlayRange,
     pressedKey,
+    hoveredGhost,
     hoveredNoteIds,
     selectedNoteIds,
     scrollX,
@@ -1768,12 +1835,32 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     if (tool === "split") {
-      if (hit) splitNoteAt(hit.note, quantize(xToTick(x), gridTicks || 60));
+      if (hit) {
+        splitNoteAt(hit.note, quantize(xToTick(x), gridTicks || 60));
+        return;
+      }
+      if (e.button === 0 && onSelectGhostTrack) {
+        const ghostHit = hitTestGhostNote(x, y);
+        if (ghostHit) {
+          setHoveredGhost(null);
+          onSelectGhostTrack(ghostHit.trackIndex, ghostHit.note);
+        }
+      }
       return;
     }
 
     if (tool === "merge") {
-      if (hit) mergeWithNext(hit.index);
+      if (hit) {
+        mergeWithNext(hit.index);
+        return;
+      }
+      if (e.button === 0 && onSelectGhostTrack) {
+        const ghostHit = hitTestGhostNote(x, y);
+        if (ghostHit) {
+          setHoveredGhost(null);
+          onSelectGhostTrack(ghostHit.trackIndex, ghostHit.note);
+        }
+      }
       return;
     }
 
@@ -1870,6 +1957,16 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       return;
     }
 
+    // Clicking a translucent ghost note from another track switches directly to that track without moving scroll
+    if (e.button === 0 && onSelectGhostTrack) {
+      const ghostHit = hitTestGhostNote(x, y);
+      if (ghostHit) {
+        setHoveredGhost(null);
+        onSelectGhostTrack(ghostHit.trackIndex, ghostHit.note);
+        return;
+      }
+    }
+
     onSelectNotes(new Set());
     dragRef.current = { kind: "marquee", x0: x, y0: y, x1: x, y1: y };
   };
@@ -1884,6 +1981,15 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     if (drag.kind === "none") {
       const hit = hitTestNote(x, y);
       onHoverNote(hit ? hit.note : null);
+      const ghostHit =
+        !hit && tool !== "draw" && tool !== "slot_slice" && onSelectGhostTrack
+          ? hitTestGhostNote(x, y)
+          : null;
+      setHoveredGhost((prev) => {
+        if (!ghostHit) return prev ? null : prev;
+        if (prev && prev.trackIndex === ghostHit.trackIndex && prev.noteId === ghostHit.note.id) return prev;
+        return { trackIndex: ghostHit.trackIndex, noteId: ghostHit.note.id };
+      });
       if (canvasRef.current) {
         const hitRange = hitTestPlayRange(x, y);
         const hitSl = hitTestSlot(x, y);
@@ -1918,6 +2024,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           canvasRef.current.style.cursor = "pointer";
         } else if (hit) {
           canvasRef.current.style.cursor = "grab";
+        } else if (ghostHit) {
+          canvasRef.current.style.cursor = "pointer";
         } else {
           canvasRef.current.style.cursor = "default";
         }
@@ -1930,8 +2038,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const dy = e.clientY - drag.startClientY;
       const totalRows = MAX_PITCH - MIN_PITCH + 1;
       const maxScrollY = Math.max(0, totalRows * rowHeight - (rollBottom - HEADER_H));
-      setScrollX(Math.max(0, drag.originScrollX - dx));
-      setScrollY(Math.max(0, Math.min(maxScrollY, drag.originScrollY - dy)));
+      const nextX = Math.max(0, drag.originScrollX - dx);
+      const nextY = Math.max(0, Math.min(maxScrollY, drag.originScrollY - dy));
+      liveScrollXRef.current = nextX;
+      liveScrollYRef.current = nextY;
+      setScrollX(nextX);
+      setScrollY(nextY);
       if (canvasRef.current) canvasRef.current.style.cursor = "grabbing";
       return;
     }
@@ -2282,46 +2394,52 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     onCommitNotes(next);
   };
 
-  // Non-passive native wheel listener for smooth Ctrl+Wheel (H-zoom) and Ctrl+Shift+Wheel / Alt+Wheel (V-zoom)
+  // Non-passive native wheel listener for exact mouse-centered Ctrl+Wheel (H-zoom) and Ctrl+Shift+Wheel / Alt+Wheel (V-zoom)
   const wheelHandlerRef = useRef<(e: WheelEvent) => void>(() => {});
   wheelHandlerRef.current = (e: WheelEvent) => {
     e.preventDefault();
     const canvas = canvasRef.current;
     const rect = canvas?.getBoundingClientRect();
-    // On Windows Chromium/WebView2, Shift+Wheel frequently reports delta in deltaX with deltaY === 0
-    const rawDelta = e.deltaY !== 0 ? e.deltaY : e.deltaX;
+    // On Windows Chromium/WebView2, Shift+Wheel frequently reports wheel delta in deltaX with deltaY === 0
+    const rawDelta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
 
-    // 1. Vertical pitch zoom: Ctrl + Shift + Wheel OR Alt + Wheel (cursor-anchored, wide 8..72px range)
+    // 1. Vertical pitch zoom: Ctrl + Shift + Wheel OR Alt + Wheel (strictly anchored around mouse Y)
     if (((e.ctrlKey || e.metaKey) && e.shiftKey) || e.altKey) {
       if (rawDelta === 0) return;
-      const step = rowHeight >= 36 ? 4 : rowHeight >= 20 ? 3 : 2;
-      const nextH = Math.max(8, Math.min(72, rowHeight + (rawDelta < 0 ? step : -step)));
-      if (nextH !== rowHeight) {
-        if (rect) {
-          const cursorY = e.clientY - rect.top;
-          const relY = Math.max(0, cursorY - HEADER_H);
-          const pitchRowFloat = (relY + scrollY) / rowHeight;
-          const totalRows = MAX_PITCH - MIN_PITCH + 1;
-          const maxScrollY = Math.max(0, totalRows * nextH - (rollBottom - HEADER_H));
-          setScrollY(Math.max(0, Math.min(maxScrollY, pitchRowFloat * nextH - relY)));
-        }
+      const curH = liveRowHeightRef.current;
+      const curScrollY = liveScrollYRef.current;
+      const step = curH >= 36 ? 4 : curH >= 20 ? 3 : 2;
+      const nextH = Math.max(8, Math.min(72, curH + (rawDelta < 0 ? step : -step)));
+      if (nextH !== curH) {
+        const cursorY = rect ? e.clientY - rect.top : HEADER_H + (rollBottom - HEADER_H) / 2;
+        const relY = Math.max(0, Math.min(rollBottom - HEADER_H, cursorY - HEADER_H));
+        const pitchRowFloat = (relY + curScrollY) / curH;
+        const totalRows = MAX_PITCH - MIN_PITCH + 1;
+        const maxScrollY = Math.max(0, totalRows * nextH - (rollBottom - HEADER_H));
+        const nextScrollY = Math.max(0, Math.min(maxScrollY, pitchRowFloat * nextH - relY));
+        liveRowHeightRef.current = nextH;
+        liveScrollYRef.current = nextScrollY;
+        setScrollY(nextScrollY);
         onRowHeightChange(nextH);
       }
       return;
     }
 
-    // 2. Horizontal timeline zoom: Ctrl + Wheel (cursor-anchored, wide 0.10..12.0 range)
+    // 2. Horizontal timeline zoom: Ctrl + Wheel (strictly anchored around mouse X)
     if (e.ctrlKey || e.metaKey) {
       if (rawDelta === 0) return;
-      const factor = rawDelta < 0 ? 1.2 : 0.833;
-      const nextZoom = Math.max(0.1, Math.min(12.0, zoomX * factor));
-      if (nextZoom !== zoomX) {
-        if (rect) {
-          const cursorX = e.clientX - rect.left;
-          const relX = Math.max(0, cursorX - KEY_WIDTH);
-          const anchorTick = (relX + scrollX) / (0.16 * zoomX);
-          setScrollX(Math.max(0, anchorTick * (0.16 * nextZoom) - relX));
-        }
+      const curZoom = liveZoomXRef.current;
+      const curScrollX = liveScrollXRef.current;
+      const factor = rawDelta < 0 ? 1.2 : 1 / 1.2;
+      const nextZoom = Math.max(0.1, Math.min(12.0, curZoom * factor));
+      if (nextZoom !== curZoom) {
+        const cursorX = rect ? e.clientX - rect.left : KEY_WIDTH + (viewport.width - KEY_WIDTH) / 2;
+        const relX = Math.max(0, cursorX - KEY_WIDTH);
+        const anchorTick = (relX + curScrollX) / (0.16 * curZoom);
+        const nextScrollX = Math.max(0, anchorTick * (0.16 * nextZoom) - relX);
+        liveZoomXRef.current = nextZoom;
+        liveScrollXRef.current = nextScrollX;
+        setScrollX(nextScrollX);
         onZoomXChange(nextZoom);
       }
       return;
@@ -2330,14 +2448,19 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     // 3. Horizontal scroll: Shift + Wheel or horizontal trackpad swipe
     if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
       const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-      setScrollX((prev) => Math.max(0, prev + delta));
+      const nextX = Math.max(0, liveScrollXRef.current + delta);
+      liveScrollXRef.current = nextX;
+      setScrollX(nextX);
       return;
     }
 
     // 4. Vertical pitch scroll: standard Wheel
+    const curH = liveRowHeightRef.current;
     const totalRows = MAX_PITCH - MIN_PITCH + 1;
-    const maxScrollY = Math.max(0, totalRows * rowHeight - (rollBottom - HEADER_H));
-    setScrollY((prev) => Math.max(0, Math.min(maxScrollY, prev + e.deltaY * 0.65)));
+    const maxScrollY = Math.max(0, totalRows * curH - (rollBottom - HEADER_H));
+    const nextY = Math.max(0, Math.min(maxScrollY, liveScrollYRef.current + e.deltaY * 0.65));
+    liveScrollYRef.current = nextY;
+    setScrollY(nextY);
   };
 
   useEffect(() => {
@@ -2369,6 +2492,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         }}
         onMouseLeave={() => {
           onHoverNote(null);
+          setHoveredGhost(null);
           if (dragRef.current.kind !== "none") handleMouseUp();
         }}
         onDoubleClick={handleDoubleClick}

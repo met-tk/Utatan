@@ -308,7 +308,7 @@ def test_utatan_v21_save_extended_export_and_session_autosave(tmp_path: Path, mo
     assert r_ext_exp.status_code == 200
     assert len(r_ext_exp.content) > 100
 
-    # 3. Save .utatan 2.1 with editor_state to authorized local path
+    # 3. Save .utatan 2.1 with editor_state and notepad_pages to authorized local path
     demo["editor_state"] = {
         "active_slot_id": demo["tracks"][0]["slots"][1]["id"],
         "scroll_x": 640,
@@ -319,6 +319,10 @@ def test_utatan_v21_save_extended_export_and_session_autosave(tmp_path: Path, mo
         "audition_mode": "ai",
         "ai_singer_id": 6000,
     }
+    demo["notepad_pages"] = [
+        {"id": "np_1", "title": "Aメロ草稿", "content": "夜空の向こうへ\n手を伸ばして"},
+        {"id": "np_2", "title": "押韵备忘", "content": "光 / 未来 / 時代"},
+    ]
     unauth_utatan = tmp_path / "unauth.utatan"
     assert (
         client.post(
@@ -346,6 +350,9 @@ def test_utatan_v21_save_extended_export_and_session_autosave(tmp_path: Path, mo
     assert saved_json["tracks"][0]["color"] == "#FB7185"
     assert saved_json["tracks"][0]["singer_id"] == 6000
     assert saved_json["tracks"][0]["show_ghost"] is False
+    assert len(saved_json["notepad_pages"]) == 2
+    assert saved_json["notepad_pages"][0]["title"] == "Aメロ草稿"
+    assert "夜空の向こうへ" in saved_json["notepad_pages"][0]["content"]
 
     # Re-opening authorized local .utatan retains source_path for direct Ctrl+S overwrite
     authorize_open_path(str(local_utatan), allow_in_place_save=True)
@@ -375,6 +382,8 @@ def test_utatan_v21_save_extended_export_and_session_autosave(tmp_path: Path, mo
     assert auto_body["project"]["source_path"] is None
     assert auto_body["project"]["can_in_place_patch"] is False
     assert auto_body["project"]["editor_state"]["scroll_x"] == 640
+    assert len(auto_body["project"]["notepad_pages"]) == 2
+    assert auto_body["project"]["notepad_pages"][1]["title"] == "押韵备忘"
 
     r_del = client.delete("/api/session/autosave", headers=AUTH_HEADERS)
     assert r_del.status_code == 200

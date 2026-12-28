@@ -143,6 +143,13 @@ export interface ExtendedFormatInfo {
   in_place_patch: boolean;
 }
 
+export interface NotepadPage {
+  id: string;
+  title: string;
+  content: string;
+  updated_at?: string | null;
+}
+
 export interface KanaProject {
   schema_version: string;
   project_id: string;
@@ -157,6 +164,7 @@ export interface KanaProject {
   active_track_index: number;
   rules: VocalRulesConfig;
   editor_state?: EditorState | null;
+  notepad_pages?: NotepadPage[];
   metadata: Record<string, unknown>;
 }
 

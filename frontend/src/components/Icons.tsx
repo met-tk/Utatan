@@ -467,3 +467,13 @@ export const IconNewFile: React.FC<IconProps> = ({ size = 14, className }) => (
     <path d="M12 11.5v5M9.5 14h5" />
   </svg>
 );
+
+export const IconNotebook: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M6.5 4h11a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z" />
+    <path d="M8.5 4v16" />
+    <path d="M11.5 9h5" />
+    <path d="M11.5 12.5h5" />
+    <path d="M11.5 16h3" />
+  </svg>
+);

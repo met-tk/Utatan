@@ -1,0 +1,602 @@
+"""Comprehensive tests for trilingual (Japanese / Chinese / English) lyric analysis, alignment, and cross-engine export."""
+
+from __future__ import annotations
+
+import json
+import time
+import zipfile
+from pathlib import Path
+
+from app.adapters.format_hub import (
+    _language_output_options,
+    create_empty_project,
+    export_project_to_bytes,
+    import_project_from_bytes,
+)
+from app.core.models import (
+    ChoonStrategy,
+    EditorState,
+    EngineType,
+    KanaOutputMode,
+    KanaProject,
+    NoteItem,
+    SokuonStrategy,
+    TrackItem,
+    VocalRulesConfig,
+)
+from app.japanese.aligner import (
+    align_lyrics_to_notes,
+    align_slots_to_notes,
+    auto_detect_structure,
+    distribute_bulk_lyrics_to_slots,
+)
+from app.japanese.analyzer import analyze_japanese_lyrics, analyze_lyrics_by_language
+from app.japanese.multilang import (
+    ARPABET_VOWELS,
+    VALID_ARPABET_PHONEMES,
+    english_word_to_syllables_and_phonemes,
+    normalize_chinese_pinyin,
+    split_english_syllables,
+)
+
+
+def _make_notes(
+    count: int,
+    step: int = 480,
+    length: int = 480,
+    gap_at: dict[int, int] | None = None,
+) -> list[NoteItem]:
+    notes: list[NoteItem] = []
+    pos = 480
+    for i in range(count):
+        if gap_at and i in gap_at:
+            pos += gap_at[i]
+        notes.append(
+            NoteItem(
+                id=f"n_{i}",
+                start_pos=pos,
+                length=length,
+                original_length=length,
+                key_number=60 + (i % 7),
+                velocity=88,
+            )
+        )
+        pos += step
+    return notes
+
+
+def _make_project_with_notes(notes: list[NoteItem], lang: str, engine: EngineType) -> KanaProject:
+    proj = create_empty_project()
+    proj.name = f"Test_{lang}"
+    proj.rules = VocalRulesConfig(lyric_language=lang, target_engine=engine)  # type: ignore[arg-type]
+    secs, slots = auto_detect_structure(notes, phrase_gap_ticks=360, section_gap_ticks=1200, preserve_lyrics=False)
+    proj.tracks[0].notes = notes
+    proj.tracks[0].sections = secs
+    proj.tracks[0].slots = slots
+    return proj
+
+
+# ---------------------------------------------------------------------------
+# 1. Core model backward compatibility & trilingual metadata fields
+# ---------------------------------------------------------------------------
+
+def test_models_backward_compatibility_and_new_fields():
+    default_rules = VocalRulesConfig()
+    assert default_rules.lyric_language == "ja"
+
+    # Legacy .utatan payload lacking lyric_language / diffsinger_* fields must load cleanly
+    legacy_payload = {
+        "schema_version": "2.1",
+        "project_id": "legacy_001",
+        "name": "Legacy",
+        "tracks": [{"id": "trk_0", "index": 0, "name": "Vocal 1", "notes": []}],
+        "rules": {"target_engine": "v4", "kana_mode": "hiragana"},
+        "editor_state": {"audition_mode": "ai", "ai_singer_id": 3000},
+    }
+    proj = KanaProject.model_validate(legacy_payload)
+    assert proj.rules.lyric_language == "ja"
+    assert proj.tracks[0].diffsinger_bank_id is None
+    assert proj.tracks[0].diffsinger_speaker is None
+    assert proj.tracks[0].lyric_language is None
+    assert proj.editor_state is not None
+    assert proj.editor_state.diffsinger_bank_id is None
+    assert proj.editor_state.lyric_language is None
+
+    # Explicit multilingual + DiffSinger metadata round-trips cleanly
+    trk = TrackItem(
+        id="trk_zh",
+        index=0,
+        name="Mandarin Lead",
+        diffsinger_bank_id="qixuan",
+        diffsinger_speaker="normal",
+        lyric_language="zh",
+    )
+    es = EditorState(
+        diffsinger_bank_id="qixuan",
+        diffsinger_speaker="normal",
+        lyric_language="zh",
+    )
+    assert trk.diffsinger_bank_id == "qixuan"
+    assert trk.lyric_language == "zh"
+    assert es.diffsinger_speaker == "normal"
+    assert es.lyric_language == "zh"
+
+
+# ---------------------------------------------------------------------------
+# 2. Chinese Mandarin analyzer, polyphones, inline ruby & alignment
+# ---------------------------------------------------------------------------
+
+def test_chinese_pinyin_normalization_helper():
+    assert normalize_chinese_pinyin("你好") == ["ni", "hao"]
+    assert normalize_chinese_pinyin("绿色略微") == ["lv", "se", "lve", "wei"]
+    assert normalize_chinese_pinyin("音乐银行") == ["yin", "yue", "yin", "hang"]
+    assert normalize_chinese_pinyin("nǐ hǎo lüè") == ["ni", "hao", "lve"]
+    assert normalize_chinese_pinyin("ni3 hao3 lv4") == ["ni", "hao", "lv"]
+    assert normalize_chinese_pinyin("嗯") == ["en"]
+
+
+def test_chinese_single_char_alignment_and_modes():
+    notes = _make_notes(6)
+    rules_hanzi = VocalRulesConfig(lyric_language="zh", target_engine=EngineType.DIFFSINGER)
+    rep = align_lyrics_to_notes(notes, "你好，世界！", rules_hanzi)
+    assert [n.lyric for n in rep.notes[:4]] == ["你", "好", "世", "界"]
+    assert [n.phoneme for n in rep.notes[:4]] == ["ni", "hao", "shi", "jie"]
+    assert rep.notes[4].lyric == ""
+
+    # ROMAJI mode displays normalized pinyin instead of Hanzi
+    rules_romaji = VocalRulesConfig(
+        lyric_language="zh",
+        target_engine=EngineType.DIFFSINGER,
+        kana_mode=KanaOutputMode.ROMAJI,
+    )
+    rep_rom = align_lyrics_to_notes(notes, "绿色的光", rules_romaji)
+    assert [n.lyric for n in rep_rom.notes[:4]] == ["lv", "se", "de", "guang"]
+    assert [n.phoneme for n in rep_rom.notes[:4]] == ["lv", "se", "de", "guang"]
+
+    # Pure pinyin & mixed English word input separated by spaces
+    rep_mix = align_lyrics_to_notes(notes, "ni hao love 你好", rules_hanzi)
+    assert [n.lyric for n in rep_mix.notes[:5]] == ["ni", "hao", "love", "你", "好"]
+    assert [n.phoneme for n in rep_mix.notes[:5]] == ["ni", "hao", "love", "ni", "hao"]
+
+
+def test_chinese_polyphone_candidates_and_reading_override():
+    rules = VocalRulesConfig(lyric_language="zh", target_engine=EngineType.SYNTHV)
+    analysis = analyze_lyrics_by_language("银行旅行快乐音乐", rules)
+    assert len(analysis.tokens) == 8
+
+    # Contextual readings are ranked first while all heteronyms remain available as candidates
+    hang_tok = analysis.tokens[1]  # 行 in 银行
+    xing_tok = analysis.tokens[3]  # 行 in 旅行
+    le_tok = analysis.tokens[5]    # 乐 in 快乐
+    yue_tok = analysis.tokens[7]   # 乐 in 音乐
+
+    assert hang_tok.reading == "hang"
+    assert "xing" in hang_tok.candidates
+    assert xing_tok.reading == "xing"
+    assert "hang" in xing_tok.candidates
+    assert le_tok.reading == "le"
+    assert "yue" in le_tok.candidates
+    assert yue_tok.reading == "yue"
+    assert "le" in yue_tok.candidates
+
+    # Apply reading_overrides to flip 行 -> xing and 乐 -> yue
+    notes = _make_notes(8)
+    rep = align_lyrics_to_notes(
+        notes,
+        "银行旅行快乐音乐",
+        rules,
+        reading_overrides={hang_tok.id: "xing", le_tok.id: "yue"},
+    )
+    assert rep.notes[1].lyric == "行"
+    assert rep.notes[1].phoneme == "xing"
+    assert "hang" in rep.notes[1].reading_candidates
+    assert rep.notes[5].lyric == "乐"
+    assert rep.notes[5].phoneme == "yue"
+
+
+def test_chinese_inline_ruby_and_controls():
+    rules = VocalRulesConfig(
+        lyric_language="zh",
+        target_engine=EngineType.V4,
+        choon_strategy=ChoonStrategy.EXPAND_VOWEL,  # Must NOT expand to Japanese あ/い/う in zh mode!
+    )
+    notes = _make_notes(9)
+    # Inline ruby (both () and [], standalone & suffix-attached), slur (- and ー), skip (/), breath (<br>), parenthetical Hanzi
+    rep = align_lyrics_to_notes(notes, "乐(yue) 银行[hang] - ー / <br> 光（明）", rules)
+    assert rep.notes[0].lyric == "乐"
+    assert rep.notes[0].phoneme == "yue"
+    assert rep.notes[1].lyric == "银"
+    assert rep.notes[1].phoneme == "yin"
+    assert rep.notes[2].lyric == "行"
+    assert rep.notes[2].phoneme == "hang"
+    assert rep.notes[3].lyric == "-"
+    assert rep.notes[3].is_slur is True
+    assert rep.notes[4].lyric == "-"
+    assert rep.notes[4].is_slur is True
+    assert rep.notes[5].is_skipped is True
+    assert rep.notes[5].lyric == ""
+    assert rep.notes[6].lyric == "br"
+    assert rep.notes[7].lyric == "光"
+    assert rep.notes[7].phoneme == "guang"
+    assert rep.notes[8].lyric == "明"
+    assert rep.notes[8].phoneme == "ming"
+
+    # CeVIO slur symbol should be 'ー' in Chinese mode too
+    cevio_rules = VocalRulesConfig(lyric_language="zh", target_engine=EngineType.CEVIO)
+    rep_cevio = align_lyrics_to_notes(_make_notes(3), "风 - 吹", cevio_rules)
+    assert [n.lyric for n in rep_cevio.notes] == ["风", "ー", "吹"]
+    assert rep_cevio.notes[1].is_slur is True
+
+
+# ---------------------------------------------------------------------------
+# 3. English analyzer, syllable splitting, ARPABET G2P & alignment
+# ---------------------------------------------------------------------------
+
+def test_english_dictionary_and_manual_syllable_splitting():
+    assert split_english_syllables("melody") == ["mel", "o", "dy"]
+    assert split_english_syllables("hello") == ["hel", "lo"]
+    assert split_english_syllables("starlight") == ["star", "light"]
+    assert split_english_syllables("be-lieve") == ["be", "lieve"]
+
+    mel_pairs = english_word_to_syllables_and_phonemes("melody")
+    assert [s for s, _ in mel_pairs] == ["mel", "o", "dy"]
+    assert [p for _, p in mel_pairs] == ["m eh l", "ah", "d iy"]
+
+    bel_pairs = english_word_to_syllables_and_phonemes("be-lieve")
+    assert [s for s, _ in bel_pairs] == ["be", "lieve"]
+    assert [p for _, p in bel_pairs] == ["b ih", "l iy v"]
+
+
+def test_english_rule_based_syllables_and_arpabet_fallback_for_oov_words():
+    oov_words = [
+        "glimmering",
+        "astronaut",
+        "synthesizer",
+        "utatan",
+        "xylophonic",
+        "cyberpunk",
+        "blizzard",
+        "moonbeam",
+    ]
+    for word in oov_words:
+        pairs = english_word_to_syllables_and_phonemes(word)
+        assert len(pairs) >= 2, f"Expected multi-syllable split for {word}, got {pairs}"
+        for syl_text, arpabet in pairs:
+            assert syl_text.strip() != ""
+            phones = arpabet.split()
+            assert phones, f"Empty ARPABET for {word}/{syl_text}"
+            assert all(p in VALID_ARPABET_PHONEMES for p in phones), (
+                f"Invalid ARPABET in {word}/{syl_text}: {phones}"
+            )
+            assert any(p in ARPABET_VOWELS for p in phones), (
+                f"Missing vowel phoneme in {word}/{syl_text}: {phones}"
+            )
+
+
+def test_english_alignment_inline_ruby_controls_and_slots():
+    rules = VocalRulesConfig(
+        lyric_language="en",
+        target_engine=EngineType.SYNTHV,
+        choon_strategy=ChoonStrategy.EXPAND_VOWEL,  # Must NOT expand to Japanese vowels!
+    )
+    notes = _make_notes(11)
+    rep = align_lyrics_to_notes(
+        notes,
+        "Hello, melody! be-lieve - / <br> read(r eh d)",
+        rules,
+    )
+    assert [n.lyric for n in rep.notes[:7]] == ["Hel", "lo", "mel", "o", "dy", "be", "lieve"]
+    assert rep.notes[0].phoneme == "hh eh"
+    assert rep.notes[1].phoneme == "l ow"
+    assert rep.notes[2].phoneme == "m eh l"
+    assert rep.notes[3].phoneme == "ah"
+    assert rep.notes[4].phoneme == "d iy"
+    assert rep.notes[5].phoneme == "b ih"
+    assert rep.notes[6].phoneme == "l iy v"
+    assert rep.notes[7].lyric == "-"
+    assert rep.notes[7].is_slur is True
+    assert rep.notes[8].is_skipped is True
+    assert rep.notes[9].lyric == "br"
+    assert rep.notes[10].lyric == "read"
+    assert rep.notes[10].phoneme == "r eh d"
+
+    # Heteronym candidate switching via reading_overrides on 'read'
+    analysis = analyze_lyrics_by_language("read", rules)
+    read_tok = analysis.tokens[0]
+    assert "r iy d" in read_tok.candidates and "r eh d" in read_tok.candidates
+    rep_ov = align_lyrics_to_notes(_make_notes(1), "read", rules, reading_overrides={read_tok.id: "r eh d"})
+    assert rep_ov.notes[0].phoneme == "r eh d"
+
+    # Bulk fill + structured slots isolation in English mode
+    slot_notes = _make_notes(6, gap_at={3: 600})
+    secs, slots = auto_detect_structure(slot_notes, phrase_gap_ticks=360, preserve_lyrics=False)
+    assert len(slots) == 2
+    filled = distribute_bulk_lyrics_to_slots(slots, "melody\n...\nstarlight", rules=rules)
+    assert filled[0].lyric_text == "melody"
+    assert filled[1].lyric_text == "starlight"
+    srep = align_slots_to_notes(slot_notes, secs, filled, rules)
+    assert [n.lyric for n in srep.notes[:3]] == ["mel", "o", "dy"]
+    assert [n.lyric for n in srep.notes[3:5]] == ["star", "light"]
+
+
+# ---------------------------------------------------------------------------
+# 4. Japanese zero-regression verification
+# ---------------------------------------------------------------------------
+
+def test_japanese_zero_regression_via_unified_dispatcher():
+    rules = VocalRulesConfig(
+        lyric_language="ja",
+        target_engine=EngineType.V4,
+        sokuon_strategy=SokuonStrategy.SHORTEN_PREV,
+        choon_strategy=ChoonStrategy.EXPAND_VOWEL,
+    )
+    direct = analyze_japanese_lyrics("今日は空へ ずっと らー", rules)
+    dispatched = analyze_lyrics_by_language("今日は空へ ずっと らー", rules)
+    assert [m.kana for m in dispatched.morae] == [m.kana for m in direct.morae]
+    assert [m.display for m in dispatched.morae] == [m.display for m in direct.morae]
+    assert [t.reading for t in dispatched.tokens] == [t.reading for t in direct.tokens]
+
+    rep = align_lyrics_to_notes(_make_notes(10), "今日は空へ ずっと らー", rules)
+    assert [n.lyric for n in rep.notes[:10]] == ["きょ", "う", "わ", "そ", "ら", "え", "ず", "と", "ら", "あ"]
+    assert rep.notes[6].is_sokuon_trimmed is True
+
+
+def test_chinese_slot_alignment_with_override_and_custom_lyric():
+    notes = _make_notes(6, gap_at={3: 600})
+    secs, slots = auto_detect_structure(notes, phrase_gap_ticks=360, preserve_lyrics=False)
+    assert len(slots) == 2
+
+    rules_zh = VocalRulesConfig(lyric_language="zh", target_engine=EngineType.DIFFSINGER)
+    filled = distribute_bulk_lyrics_to_slots(slots, "银行\n...\n音乐光", rules=rules_zh)
+    assert filled[0].lyric_text == "银行"
+    assert filled[1].lyric_text == "音乐光"
+
+    # Override 行 in slot 0 using namespaced slot token id, and inline custom_lyric on note 5
+    filled[0].reading_overrides[f"{filled[0].id}_t_1"] = "xing"
+    notes[5].custom_lyric = "梦"
+
+    srep = align_slots_to_notes(notes, secs, filled, rules_zh)
+    assert [n.lyric for n in srep.notes[:2]] == ["银", "行"]
+    assert [n.phoneme for n in srep.notes[:2]] == ["yin", "xing"]
+    assert srep.notes[3].lyric == "音" and srep.notes[3].phoneme == "yin"
+    assert srep.notes[4].lyric == "乐" and srep.notes[4].phoneme == "yue"
+    assert srep.notes[5].lyric == "梦" and srep.notes[5].phoneme == "meng"
+
+
+# ---------------------------------------------------------------------------
+# 5. Cross-engine export round-trip for Chinese, English, and Japanese
+# ---------------------------------------------------------------------------
+
+def test_language_output_options_matrix():
+    assert _language_output_options(EngineType.SYNTHV, "ja")["language_override"] == "japanese"
+    assert _language_output_options(EngineType.SYNTHV, "zh")["language_override"] == "mandarin"
+    assert _language_output_options(EngineType.SYNTHV, "en")["language_override"] == "english"
+
+    assert _language_output_options(EngineType.ACE, "ja")["lyric_language"] == "JPN"
+    assert _language_output_options(EngineType.ACE, "zh")["lyric_language"] == "CHN"
+    assert _language_output_options(EngineType.ACE, "en")["lyric_language"] == "ENG"
+
+    assert _language_output_options(EngineType.DIFFSINGER, "ja")["dict_name"] == "japanese_dict_full"
+    assert _language_output_options(EngineType.DIFFSINGER, "zh")["dict_name"] == "opencpop-extension"
+
+    assert _language_output_options(EngineType.V4, "ja")["default_lang_id"] == 0
+    assert _language_output_options(EngineType.V4, "zh")["default_lang_id"] == 4
+    assert _language_output_options(EngineType.V4, "en")["default_lang_id"] == 1
+
+
+def test_chinese_cross_engine_export_roundtrip(tmp_path: Path):
+    base_notes = _make_notes(6)
+    rules_zh = VocalRulesConfig(lyric_language="zh", target_engine=EngineType.SYNTHV)
+    rep = align_lyrics_to_notes(base_notes, "你好乐(yue)绿行-", rules_zh)
+
+    for engine in [
+        EngineType.SYNTHV,
+        EngineType.ACE,
+        EngineType.DIFFSINGER,
+        EngineType.V4,
+        EngineType.V6,
+        EngineType.OPENUTAU,
+        EngineType.MIDI,
+    ]:
+        proj = _make_project_with_notes(rep.notes, "zh", engine)
+        raw, fname = export_project_to_bytes(proj, engine)
+        assert len(raw) > 50
+
+        if engine == EngineType.SYNTHV:
+            svp = json.loads(raw.rstrip(b"\x00").decode("utf-8"))
+            svp_notes = svp["tracks"][0]["mainGroup"]["notes"]
+            assert [n["lyrics"] for n in svp_notes[:5]] == ["你", "好", "乐", "绿", "行"]
+            assert svp_notes[5]["lyrics"] == "-"
+            db_cfg = svp["tracks"][0]["mainRef"]["database"]
+            assert db_cfg["languageOverride"] == "mandarin"
+        elif engine == EngineType.DIFFSINGER:
+            ds_items = json.loads(raw.decode("utf-8"))
+            assert ds_items and isinstance(ds_items, list)
+            ph_seq = ds_items[0]["ph_seq"]
+            # Must contain standard Chinese opencpop phonemes (e.g. n i, y ve, l v)
+            assert "n i" in ph_seq
+            assert "y ve" in ph_seq
+            assert "l v" in ph_seq
+        elif engine == EngineType.V4:
+            xml_text = raw.decode("utf-8")
+            assert "<bs>4</bs>" in xml_text
+            assert "<y><![CDATA[你]]></y>" in xml_text
+            assert "<y><![CDATA[乐]]></y>" in xml_text
+            # Must use Mandarin X-SAMPA (yE_r for yue), NOT Japanese X-SAMPA!
+            assert "<p><![CDATA[yE_r]]></p>" in xml_text
+            assert "<y><![CDATA[-]]></y>" in xml_text
+        elif engine == EngineType.V6:
+            vpr_path = tmp_path / fname
+            vpr_path.write_bytes(raw)
+            with zipfile.ZipFile(vpr_path) as zf:
+                seq = json.loads(zf.read("Project/sequence.json").decode("utf-8"))
+            vpr_notes = seq["tracks"][0]["parts"][0]["notes"]
+            assert vpr_notes[0]["langID"] == 4
+            assert vpr_notes[0]["lyric"] == "你"
+            assert vpr_notes[2]["lyric"] == "乐"
+            assert vpr_notes[2]["phoneme"] == "yE_r"
+            assert vpr_notes[5]["lyric"] == "-"
+
+        # Re-import round-trip check
+        reimp = import_project_from_bytes(fname, raw)
+        assert reimp.tracks and len(reimp.tracks[0].notes) == 6
+
+
+def test_english_cross_engine_export_roundtrip(tmp_path: Path):
+    base_notes = _make_notes(6)
+    rules_en = VocalRulesConfig(lyric_language="en", target_engine=EngineType.SYNTHV)
+    rep = align_lyrics_to_notes(base_notes, "Hello melody -", rules_en)
+    assert [n.lyric for n in rep.notes] == ["Hel", "lo", "mel", "o", "dy", "-"]
+
+    for engine in [
+        EngineType.SYNTHV,
+        EngineType.ACE,
+        EngineType.DIFFSINGER,
+        EngineType.V4,
+        EngineType.V6,
+        EngineType.OPENUTAU,
+        EngineType.MIDI,
+    ]:
+        proj = _make_project_with_notes(rep.notes, "en", engine)
+        raw, fname = export_project_to_bytes(proj, engine)
+        assert len(raw) > 50
+
+        if engine == EngineType.SYNTHV:
+            svp = json.loads(raw.rstrip(b"\x00").decode("utf-8"))
+            svp_notes = svp["tracks"][0]["mainGroup"]["notes"]
+            assert [n["lyrics"] for n in svp_notes] == ["Hel", "lo", "mel", "o", "dy", "-"]
+            db_cfg = svp["tracks"][0]["mainRef"]["database"]
+            assert db_cfg["languageOverride"] == "english"
+            assert db_cfg["phonesetOverride"] == "arpabet"
+        elif engine == EngineType.DIFFSINGER:
+            ds_items = json.loads(raw.decode("utf-8"))
+            assert ds_items and isinstance(ds_items, list)
+            ph_seq = ds_items[0]["ph_seq"]
+            assert "hh eh" in ph_seq
+            assert "m eh l" in ph_seq
+            assert "d iy" in ph_seq
+        elif engine == EngineType.V4:
+            xml_text = raw.decode("utf-8")
+            assert "<bs>1</bs>" in xml_text
+            assert "<y><![CDATA[Hel]]></y>" in xml_text
+            assert "<p><![CDATA[hh eh]]></p>" in xml_text
+            assert "<y><![CDATA[mel]]></y>" in xml_text
+            assert "<p><![CDATA[m eh l]]></p>" in xml_text
+            assert "<p><![CDATA[l a]]></p>" not in xml_text
+        elif engine == EngineType.V6:
+            vpr_path = tmp_path / fname
+            vpr_path.write_bytes(raw)
+            with zipfile.ZipFile(vpr_path) as zf:
+                seq = json.loads(zf.read("Project/sequence.json").decode("utf-8"))
+            vpr_notes = seq["tracks"][0]["parts"][0]["notes"]
+            assert vpr_notes[0]["langID"] == 1
+            assert vpr_notes[0]["lyric"] == "Hel"
+            assert vpr_notes[0]["phoneme"] == "hh eh"
+            assert vpr_notes[2]["lyric"] == "mel"
+            assert vpr_notes[2]["phoneme"] == "m eh l"
+            assert vpr_notes[5]["lyric"] == "-"
+
+        # Re-import round-trip check
+        reimp = import_project_from_bytes(fname, raw)
+        assert reimp.tracks and len(reimp.tracks[0].notes) == 6
+
+
+# ---------------------------------------------------------------------------
+# 6. Security & performance regression tests (O(N) parsing & VSQX CDATA safety)
+# ---------------------------------------------------------------------------
+
+def test_chinese_inline_ruby_variants_and_linear_time_on_6000_hanzi():
+    rules = VocalRulesConfig(lyric_language="zh", target_engine=EngineType.DIFFSINGER)
+
+    # All standard inline ruby forms must preserve exact semantics
+    res_single = analyze_lyrics_by_language("行(xing)", rules)
+    assert [(m.display, m.kana) for m in res_single.morae] == [("行", "xing")]
+
+    res_adjacent = analyze_lyrics_by_language("月(yue)光(guang)", rules)
+    assert [(m.display, m.kana) for m in res_adjacent.morae] == [("月", "yue"), ("光", "guang")]
+
+    res_multi = analyze_lyrics_by_language("你好世界(shi jie)", rules)
+    assert [(m.display, m.kana) for m in res_multi.morae] == [
+        ("你", "ni"),
+        ("好", "hao"),
+        ("世", "shi"),
+        ("界", "jie"),
+    ]
+
+    res_suffix = analyze_lyrics_by_language("长行(xing)", rules)
+    assert [m.display for m in res_suffix.morae] == ["长", "行"]
+    assert res_suffix.morae[0].kana in ("zhang", "chang")
+    assert "chang" in res_suffix.morae[0].reading_candidates
+    assert res_suffix.morae[1].kana == "xing"
+
+    # Linear O(N) performance on 6000-character plain & unclosed-paren adversarial inputs
+    long_plain = "你" * 6000
+    t0 = time.perf_counter()
+    res_plain = analyze_lyrics_by_language(long_plain, rules)
+    elapsed_plain = time.perf_counter() - t0
+    assert res_plain.total_morae == 6000
+    assert elapsed_plain < 2.0, f"6000-char Chinese analysis too slow: {elapsed_plain:.3f}s"
+
+    long_unclosed = ("你" * 6000) + "(" + ("a" * 2000)
+    t1 = time.perf_counter()
+    res_unclosed = analyze_lyrics_by_language(long_unclosed, rules)
+    elapsed_unclosed = time.perf_counter() - t1
+    assert res_unclosed.total_morae == 6001
+    assert elapsed_unclosed < 2.0, f"Unclosed-paren Chinese analysis too slow: {elapsed_unclosed:.3f}s"
+
+
+def test_english_long_unknown_words_remain_linear_and_valid_arpabet():
+    rules = VocalRulesConfig(lyric_language="en", target_engine=EngineType.SYNTHV)
+    long_words = [
+        "glimmering" * 200,
+        "bcdfg" * 600,
+        "a" * 3000,
+    ]
+    t0 = time.perf_counter()
+    for w in long_words:
+        pairs = english_word_to_syllables_and_phonemes(w)
+        assert pairs
+        for _, ph in pairs:
+            tokens = ph.split()
+            assert tokens
+            assert all(p in VALID_ARPABET_PHONEMES for p in tokens)
+            assert any(p in ARPABET_VOWELS for p in tokens)
+        res = analyze_lyrics_by_language(w + "(unclosed", rules)
+        assert res.total_morae >= 1
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0, f"Long English word analysis too slow: {elapsed:.3f}s"
+
+
+def test_vsqx_multilang_cdata_sanitizes_closing_marker_and_control_chars():
+    # English VSQX with adversarial ']]>' and XML 1.0 illegal control characters in lyric & phoneme
+    en_notes = _make_notes(2)
+    en_notes[0].lyric = "bad]]>\x00\x07\x0b\x0c\x1fword"
+    en_notes[0].phoneme = "b ae d ]]> \x01\x08\x1f"
+    en_notes[1].lyric = "\x00\x02\x1f"
+    en_notes[1].phoneme = "\x00\x07"
+    en_proj = _make_project_with_notes(en_notes, "en", EngineType.V4)
+
+    en_raw, en_fname = export_project_to_bytes(en_proj, EngineType.V4)
+    en_xml = en_raw.decode("utf-8")
+    assert "<bs>1</bs>" in en_xml
+    assert "\x00" not in en_xml and "\x07" not in en_xml and "\x1f" not in en_xml
+    assert "]] >" in en_xml
+    reimp_en = import_project_from_bytes(en_fname, en_raw)
+    assert reimp_en.tracks and len(reimp_en.tracks[0].notes) == 2
+    assert reimp_en.tracks[0].notes[1].lyric == "la"
+
+    # Chinese VSQX with adversarial ']]>' and control characters
+    zh_notes = _make_notes(2)
+    zh_notes[0].lyric = "测]]>\x00\x0b试"
+    zh_notes[0].phoneme = "ce]]>\x07"
+    zh_notes[1].lyric = "\x00\x1f"
+    zh_notes[1].phoneme = "\x00"
+    zh_proj = _make_project_with_notes(zh_notes, "zh", EngineType.V4)
+
+    zh_raw, zh_fname = export_project_to_bytes(zh_proj, EngineType.V4)
+    zh_xml = zh_raw.decode("utf-8")
+    assert "<bs>4</bs>" in zh_xml
+    assert "\x00" not in zh_xml and "\x0b" not in zh_xml and "\x1f" not in zh_xml
+    reimp_zh = import_project_from_bytes(zh_fname, zh_raw)
+    assert reimp_zh.tracks and len(reimp_zh.tracks[0].notes) == 2
+    assert reimp_zh.tracks[0].notes[1].lyric == "啊"

@@ -2,8 +2,10 @@ import React, { useEffect, useState } from "react";
 import type { BackingAudioMeta } from "../audio/synth";
 import {
   TRACK_COLORS,
+  formatLangBracket,
   type AuditionMode,
   type BuiltinSingerInfo,
+  type InstalledDiffSingerBank,
   type TrackItem,
 } from "../types";
 import {
@@ -19,13 +21,23 @@ import {
   IconVoiceWave,
   IconWaveform,
 } from "./Icons";
+import { LangBadgeGroup } from "./VoicebankHubModal";
+
+export interface TrackVoiceSelection {
+  singerId: number | null;
+  diffsingerBankId: string | null;
+  diffsingerSpeaker: string | null;
+}
 
 interface TrackDockProps {
   tracks: TrackItem[];
   activeTrackIndex: number;
   auditionMode: AuditionMode;
   builtinSingers: BuiltinSingerInfo[];
+  installedDiffSingers: InstalledDiffSingerBank[];
   defaultAiSingerId: number;
+  defaultDiffsingerBankId: string | null;
+  defaultDiffsingerSpeaker: string | null;
   showGhostsGlobal: boolean;
   ticksPerBeat: number;
   gridTicks: number;
@@ -50,7 +62,7 @@ interface TrackDockProps {
   onToggleSolo: (index: number) => void;
   onChangeVolume: (index: number, volume: number) => void;
   onCycleColor: (index: number) => void;
-  onChangeSinger: (index: number, singerId: number | null) => void;
+  onChangeTrackVoice: (index: number, selection: TrackVoiceSelection) => void;
   onToggleTrackGhost: (index: number) => void;
   onToggleGhostsGlobal: () => void;
 }
@@ -79,7 +91,10 @@ export const TrackDock: React.FC<TrackDockProps> = ({
   activeTrackIndex,
   auditionMode,
   builtinSingers,
+  installedDiffSingers,
   defaultAiSingerId,
+  defaultDiffsingerBankId,
+  defaultDiffsingerSpeaker,
   showGhostsGlobal,
   ticksPerBeat,
   gridTicks,
@@ -104,7 +119,7 @@ export const TrackDock: React.FC<TrackDockProps> = ({
   onToggleSolo,
   onChangeVolume,
   onCycleColor,
-  onChangeSinger,
+  onChangeTrackVoice,
   onToggleTrackGhost,
   onToggleGhostsGlobal,
 }) => {
@@ -532,29 +547,139 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                   </button>
                 </div>
 
-                {auditionMode === "ai" && builtinSingers.length > 0 && (
-                  <div className="track-singer-row" onClick={(e) => e.stopPropagation()}>
-                    <IconVoiceWave size={11} className="track-singer-ico" />
-                    <select
-                      className="track-singer-select"
-                      aria-label="Track AI Singer"
-                      value={trk.singer_id ?? ""}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        onChangeSinger(idx, raw === "" ? null : Number(raw));
-                      }}
-                    >
-                      <option value="">
-                        {builtinSingers.find((s) => s.id === defaultAiSingerId)?.character ?? "默认歌姬"}（全局）
-                      </option>
-                      {builtinSingers.map((sg) => (
-                        <option key={sg.id} value={sg.id}>
-                          {sg.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
+                {(builtinSingers.length > 0 || installedDiffSingers.length > 0) && (() => {
+                  const defaultDsBank = defaultDiffsingerBankId
+                    ? installedDiffSingers.find((b) => b.id === defaultDiffsingerBankId) ?? null
+                    : null;
+                  const defaultVvSinger =
+                    builtinSingers.find((s) => s.id === defaultAiSingerId) ?? builtinSingers[0] ?? null;
+
+                  const globalLabel =
+                    auditionMode === "diffsinger" && defaultDsBank
+                      ? `${defaultDsBank.name}${defaultDiffsingerSpeaker ? ` · ${defaultDiffsingerSpeaker}` : ""} ${formatLangBracket(defaultDsBank.languages)}`
+                      : `${defaultVvSinger?.character ?? "默认歌姬"} ${formatLangBracket(defaultVvSinger?.languages ?? ["ja"])}`;
+                  const globalLangs =
+                    auditionMode === "diffsinger" && defaultDsBank
+                      ? defaultDsBank.languages
+                      : defaultVvSinger?.languages ?? ["ja"];
+
+                  let selectValue = "";
+                  let resolvedLangs: string[] = globalLangs;
+                  let missingBankId: string | null = null;
+
+                  if (trk.diffsinger_bank_id) {
+                    const matchedBank = installedDiffSingers.find(
+                      (b) => b.id === trk.diffsinger_bank_id
+                    );
+                    if (matchedBank) {
+                      const spk =
+                        trk.diffsinger_speaker && matchedBank.speakers.includes(trk.diffsinger_speaker)
+                          ? trk.diffsinger_speaker
+                          : null;
+                      selectValue = spk
+                        ? `ds:${matchedBank.id}::${spk}`
+                        : `ds:${matchedBank.id}`;
+                      resolvedLangs = matchedBank.languages;
+                    } else {
+                      missingBankId = trk.diffsinger_bank_id;
+                      selectValue = `ds:${trk.diffsinger_bank_id}`;
+                      resolvedLangs = ["ja"];
+                    }
+                  } else if (typeof trk.singer_id === "number") {
+                    selectValue = `vv:${trk.singer_id}`;
+                    const matchedVv = builtinSingers.find((s) => s.id === trk.singer_id);
+                    resolvedLangs = matchedVv?.languages ?? ["ja"];
+                  }
+
+                  return (
+                    <div className="track-singer-row" onClick={(e) => e.stopPropagation()}>
+                      <IconVoiceWave size={11} className="track-singer-ico" />
+                      <select
+                        className="track-singer-select"
+                        aria-label="Track AI Singer"
+                        value={selectValue}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          if (!raw) {
+                            onChangeTrackVoice(idx, {
+                              singerId: null,
+                              diffsingerBankId: null,
+                              diffsingerSpeaker: null,
+                            });
+                            return;
+                          }
+                          if (raw.startsWith("ds:")) {
+                            const body = raw.slice(3);
+                            const sepIdx = body.indexOf("::");
+                            if (sepIdx >= 0) {
+                              onChangeTrackVoice(idx, {
+                                singerId: null,
+                                diffsingerBankId: body.slice(0, sepIdx),
+                                diffsingerSpeaker: body.slice(sepIdx + 2),
+                              });
+                            } else {
+                              onChangeTrackVoice(idx, {
+                                singerId: null,
+                                diffsingerBankId: body,
+                                diffsingerSpeaker: null,
+                              });
+                            }
+                            return;
+                          }
+                          if (raw.startsWith("vv:")) {
+                            const parsedId = Number(raw.slice(3));
+                            if (Number.isFinite(parsedId)) {
+                              onChangeTrackVoice(idx, {
+                                singerId: parsedId,
+                                diffsingerBankId: null,
+                                diffsingerSpeaker: null,
+                              });
+                            }
+                          }
+                        }}
+                      >
+                        <option value="">全局 · {globalLabel}</option>
+                        {missingBankId && (
+                          <option value={`ds:${missingBankId}`}>
+                            未下载 · {missingBankId}
+                          </option>
+                        )}
+                        {installedDiffSingers.length > 0 && (
+                          <optgroup label="DiffSinger 多语歌姬">
+                            {installedDiffSingers.map((bank) => {
+                              const tag = formatLangBracket(bank.languages);
+                              if (bank.speakers.length > 1) {
+                                return bank.speakers.map((spk) => (
+                                  <option
+                                    key={`${bank.id}::${spk}`}
+                                    value={`ds:${bank.id}::${spk}`}
+                                  >
+                                    {bank.name} · {spk} {tag}
+                                  </option>
+                                ));
+                              }
+                              return (
+                                <option key={bank.id} value={`ds:${bank.id}`}>
+                                  {bank.name} {tag}
+                                </option>
+                              );
+                            })}
+                          </optgroup>
+                        )}
+                        {builtinSingers.length > 0 && (
+                          <optgroup label="VOICEVOX 内置歌姬">
+                            {builtinSingers.map((sg) => (
+                              <option key={sg.id} value={`vv:${sg.id}`}>
+                                {sg.name} {formatLangBracket(sg.languages ?? ["ja"])}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                      <LangBadgeGroup languages={resolvedLangs} compact />
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           );

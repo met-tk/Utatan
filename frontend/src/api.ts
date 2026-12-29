@@ -2,8 +2,10 @@ import type {
   BuiltinSingerStatus,
   EngineType,
   ExtendedFormatInfo,
+  InstalledDiffSingerBank,
   KanaProject,
   LoadedVoicebankInfo,
+  LyricLanguage,
   NoteItem,
   NotepadPage,
   PhraseSlot,
@@ -15,6 +17,7 @@ import type {
   ThemePresetId,
   UpdateState,
   VocalRulesConfig,
+  VoicebankCatalogState,
 } from "./types";
 
 export interface NotepadWindowOpenOpts {
@@ -68,6 +71,7 @@ declare global {
         pick_open_file?: () => Promise<string | null>;
         pick_save_file?: (defaultName: string, ext: string) => Promise<string | null>;
         pick_voicebank_dir?: () => Promise<string | null>;
+        pick_diffsinger_archive?: () => Promise<string | null>;
         open_notepad_window?: (opts?: NotepadWindowOpenOpts) => Promise<boolean>;
         close_notepad_window?: () => Promise<boolean>;
         toggle_notepad_window?: (opts?: NotepadWindowOpenOpts) => Promise<boolean>;
@@ -538,4 +542,105 @@ export async function openUpdateReleaseApi(): Promise<{ url: string }> {
     headers: await authHeaders(),
   });
   return handleJson<{ url: string }>(res);
+}
+
+export interface ImportLocalDiffSingerResponse {
+  imported?: InstalledDiffSingerBank;
+  bank?: InstalledDiffSingerBank;
+  installed_bank?: InstalledDiffSingerBank;
+  catalog?: VoicebankCatalogState;
+  state?: VoicebankCatalogState;
+}
+
+export async function getVoicebankCatalogApi(): Promise<VoicebankCatalogState> {
+  const res = await fetch("/api/voicebank/catalog", {
+    method: "GET",
+    headers: await authHeaders(),
+  });
+  return handleJson<VoicebankCatalogState>(res);
+}
+
+export async function refreshVoicebankCatalogApi(
+  useMirrors = false
+): Promise<VoicebankCatalogState> {
+  const res = await fetch("/api/voicebank/catalog/refresh", {
+    method: "POST",
+    headers: await authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ use_mirrors: useMirrors }),
+  });
+  return handleJson<VoicebankCatalogState>(res);
+}
+
+export async function downloadVoicebanksApi(
+  bankIds: string[],
+  useMirrors = true
+): Promise<VoicebankCatalogState> {
+  const res = await fetch("/api/voicebank/download", {
+    method: "POST",
+    headers: await authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ bank_ids: bankIds, use_mirrors: useMirrors }),
+  });
+  return handleJson<VoicebankCatalogState>(res);
+}
+
+export async function cancelVoicebankDownloadApi(
+  bankId?: string | null
+): Promise<VoicebankCatalogState> {
+  const res = await fetch("/api/voicebank/download/cancel", {
+    method: "POST",
+    headers: await authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ bank_id: bankId ?? null }),
+  });
+  return handleJson<VoicebankCatalogState>(res);
+}
+
+export async function uninstallVoicebankApi(
+  bankId: string
+): Promise<ImportLocalDiffSingerResponse & Partial<VoicebankCatalogState>> {
+  const res = await fetch(`/api/voicebank/${encodeURIComponent(bankId)}`, {
+    method: "DELETE",
+    headers: await authHeaders(),
+  });
+  return handleJson<ImportLocalDiffSingerResponse & Partial<VoicebankCatalogState>>(res);
+}
+
+export async function importLocalDiffSingerApi(
+  path: string
+): Promise<ImportLocalDiffSingerResponse & Partial<VoicebankCatalogState>> {
+  const res = await fetch("/api/voicebank/diffsinger/import-local", {
+    method: "POST",
+    headers: await authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ path }),
+  });
+  return handleJson<ImportLocalDiffSingerResponse & Partial<VoicebankCatalogState>>(res);
+}
+
+export async function renderDiffSingerWavApi(
+  params: {
+    bank_id: string;
+    speaker?: string | null;
+    language: LyricLanguage;
+    notes: NoteItem[];
+    tempos: TempoPoint[];
+    ticks_per_beat: number;
+    fast_preview?: boolean;
+  },
+  signal?: AbortSignal
+): Promise<ArrayBuffer> {
+  const res = await fetch("/api/voicebank/diffsinger/render", {
+    method: "POST",
+    headers: await authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      bank_id: params.bank_id,
+      speaker: params.speaker ?? null,
+      language: params.language,
+      notes: params.notes,
+      tempos: params.tempos,
+      ticks_per_beat: params.ticks_per_beat,
+      fast_preview: Boolean(params.fast_preview),
+    }),
+    signal,
+  });
+  if (!res.ok) throw new Error(await extractErrorMessage(res));
+  return res.arrayBuffer();
 }

@@ -179,6 +179,10 @@ def _run_pyinstaller(version: str) -> Path:
         "sudachidict_core",
         "--collect-all",
         "voicevox_core",
+        "--collect-all",
+        "onnxruntime",
+        "--collect-all",
+        "numpy",
         *collect_extra_args,
         "--hidden-import",
         "uvicorn.logging",
@@ -206,6 +210,12 @@ def _run_pyinstaller(version: str) -> Path:
         "pytest",
         "--exclude-module",
         "IPython",
+        "--exclude-module",
+        "torch",
+        "--exclude-module",
+        "torchaudio",
+        "--exclude-module",
+        "torchvision",
         "--add-data",
         f"{ROOT / 'frontend' / 'dist'}{sep}frontend/dist",
         "--add-data",
@@ -241,7 +251,7 @@ def _run_pyinstaller(version: str) -> Path:
         shutil.rmtree(vv_dst)
     shutil.copytree(vv_src, vv_dst)
 
-    # Smoke-test frozen executable (frontend dist + SudachiPy + LibreSVIP + VOICEVOX s0.vvm)
+    # Smoke-test frozen executable (frontend dist + SudachiPy + LibreSVIP + VOICEVOX s0.vvm + DiffSinger ONNX + trilingual)
     print("Running frozen executable self-check ...")
     smoke_out = build_root / "self_check.txt"
     smoke_out.unlink(missing_ok=True)
@@ -329,8 +339,9 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     notes = (
         f"Utatan {version} 正式发行版\n\n"
-        "- 记事本 / 歌词本全面绑定工程生命周期：除 `.utatan` 原生工程内嵌保存多页记事本与当前停留在的页签（`active_notepad_page_id`）外，新增位于用户独立数据目录的工程关联记事本存储（`project_notepads.json`，不污染原工程目录），使 `.vsqx` / `.vpr` / `.ccs` / `.svp` / `.mid` / `.ustx` 等外部歌姬工程在编辑、原位回写（`Ctrl+S`）或本地导出后均可自动绑定专属歌词本，切换至其他工程时立即清空或切换为目标工程的内容，再次载入原工程时自动完整恢复\n"
-        "- 工程切换/重载零延迟强同步（`load_epoch`）：主窗口每次新建、导入、切换或重载工程时递增单调纪元并立即刷新独立歌词本悬浮窗与本地同步镜像，彻底杜绝同 `project_id` 副本重载拒收更新、旧工程防抖串写以及隐藏后再打开显示旧工程内容的问题"
+        "- 三语填词与跨引擎适配（日语 / 中文 / 英语）：新增普通话（pypinyin 多音字候选与内联注音）及英语（多音节切分与 ARPABET 音素推导）歌词分析与对齐引擎，支持日语、中文、英语一键切换并自动联动当前音轨重新对齐与多引擎导出\n"
+        "- 内置 DiffSinger ONNX 通用试听引擎与声库中心：打包版内置轻量化 onnxruntime 与 numpy（不预装体积庞大的声库模型或 PyTorch），支持在声库中心按需勾选下载精选多语种开源 DiffSinger 声库与共享声码器（支持官方源与镜像回退、实时进度与安全校验），并支持导入本地 .zip / .oudep 压缩包或已解压声库目录\n"
+        "- 歌姬语言标识与界面升级：顶栏试听声源切换升级为「日语 / 中文 / 英语」三语页签，在顶栏歌姬列表、多轨面板、设置面板与声库中心中清晰标注每位歌姬支持的语言徽章，支持多轨独立绑定 VOICEVOX 或已安装 DiffSinger 歌姬试听"
     )
     manifest = {
         "tag_name": tag,

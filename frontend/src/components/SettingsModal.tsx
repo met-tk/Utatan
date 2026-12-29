@@ -16,14 +16,17 @@ import {
 import {
   SECTION_COLORS,
   THEME_PALETTES,
-  type AuditionMode,
+  formatLangBracket,
   type BuiltinSingerStatus,
+  type InstalledDiffSingerBank,
   type LoadedVoicebankInfo,
+  type LyricLanguage,
   type StudioSettings,
   type ThemePresetId,
   type UpdateState,
 } from "../types";
 import {
+  IconDownload,
   IconExternalLaunch,
   IconFolder,
   IconRefresh,
@@ -31,13 +34,20 @@ import {
   IconWinClose,
 } from "./Icons";
 import { isUpdateBusy, modeLabel } from "./UpdateDialog";
+import { LangBadgeGroup, type HubLangFilter } from "./VoicebankHubModal";
 
 interface SettingsModalProps {
   settings: StudioSettings;
+  lyricLanguage: LyricLanguage;
   builtinStatus: BuiltinSingerStatus | null;
+  installedDiffSingers: InstalledDiffSingerBank[];
+  hasActiveDownloads: boolean;
   updateState: UpdateState | null;
   loadedUtau: LoadedVoicebankInfo | null;
   onChange: (next: StudioSettings) => void;
+  onSelectLyricLanguage: (lang: LyricLanguage) => void;
+  onSelectDiffSinger: (bankId: string, speaker?: string | null) => void;
+  onOpenVoicebankHub: (initialLang?: HubLangFilter) => void;
   onPickUtauFolder: () => void;
   onCheckUpdates: () => void;
   onOpenUpdateDialog: () => void;
@@ -45,20 +55,24 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
-const AUDITION_OPTIONS: Array<{ id: AuditionMode; label: string }> = [
-  { id: "ai", label: "内置 AI 歌姬" },
-  { id: "hybrid", label: "人声+电钢" },
-  { id: "vocal", label: "日语共振峰" },
-  { id: "piano", label: "纯净电钢" },
-  { id: "utau", label: "UTAU 声库" },
+const LANG_OPTIONS: Array<{ id: LyricLanguage; label: string }> = [
+  { id: "ja", label: "日语" },
+  { id: "zh", label: "中文" },
+  { id: "en", label: "英语" },
 ];
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
+  lyricLanguage,
   builtinStatus,
+  installedDiffSingers,
+  hasActiveDownloads,
   updateState,
   loadedUtau,
   onChange,
+  onSelectLyricLanguage,
+  onSelectDiffSinger,
+  onOpenVoicebankHub,
   onPickUtauFolder,
   onCheckUpdates,
   onOpenUpdateDialog,
@@ -270,23 +284,111 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         ) : tab === "audio" ? (
           <div className="settings-body">
             <div className="settings-section">
-              <div className="settings-label">当前试听声源</div>
-              <div className="audition-mode-grid">
-                {AUDITION_OPTIONS.map((opt) => (
+              <div className="settings-row-head">
+                <span className="settings-label">当前填词与试听语言</span>
+                <button
+                  className="action-pill accent"
+                  onClick={() => {
+                    onClose();
+                    onOpenVoicebankHub("all");
+                  }}
+                >
+                  <IconDownload size={13} />
+                  <span>
+                    声库中心
+                    {hasActiveDownloads
+                      ? "（下载中）"
+                      : installedDiffSingers.length > 0
+                        ? `（已装 ${installedDiffSingers.length}）`
+                        : ""}
+                  </span>
+                </button>
+              </div>
+              <div className="audition-lang-grid">
+                {LANG_OPTIONS.map((opt) => (
                   <button
                     key={opt.id}
-                    className={`mode-chip ${settings.auditionMode === opt.id ? "active" : ""}`}
-                    onClick={() => onChange({ ...settings, auditionMode: opt.id })}
+                    className={`mode-chip ${lyricLanguage === opt.id ? "active" : ""}`}
+                    onClick={() => onSelectLyricLanguage(opt.id)}
                   >
                     {opt.label}
                   </button>
                 ))}
               </div>
+              <div className="settings-hint">
+                切换语言将同步更新歌词识别对齐规则，并自动联动该语言下的已就绪 AI 歌姬。
+              </div>
             </div>
 
             <div className="settings-section">
               <div className="settings-row-head">
-                <span className="settings-label">内置 AI 日语歌声引擎（离线免外接）</span>
+                <span className="settings-label">DiffSinger 多语 AI 歌姬（中文 / 英语 / 日语）</span>
+                <span className={`builtin-badge ${installedDiffSingers.length > 0 ? "ready" : ""}`}>
+                  {installedDiffSingers.length > 0
+                    ? `已安装 ${installedDiffSingers.length} 款`
+                    : "未安装"}
+                </span>
+              </div>
+
+              {installedDiffSingers.length > 0 ? (
+                <div className="settings-ds-list">
+                  {installedDiffSingers.map((bank) => {
+                    const active =
+                      settings.auditionMode === "diffsinger" && settings.diffsingerBankId === bank.id;
+                    return (
+                      <div key={bank.id} className={`settings-ds-row ${active ? "active" : ""}`}>
+                        <div className="settings-ds-main">
+                          <span className="settings-ds-name">{bank.name}</span>
+                          <LangBadgeGroup languages={bank.languages} compact />
+                        </div>
+                        <div className="settings-ds-controls">
+                          {bank.speakers.length > 1 && (
+                            <select
+                              className="settings-select settings-ds-spk"
+                              aria-label={`${bank.name} Speaker`}
+                              value={
+                                active
+                                  ? settings.diffsingerSpeaker || bank.speakers[0]
+                                  : bank.speakers[0]
+                              }
+                              onChange={(e) => onSelectDiffSinger(bank.id, e.target.value)}
+                            >
+                              {bank.speakers.map((spk) => (
+                                <option key={spk} value={spk}>
+                                  {spk}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                          <button
+                            className={`action-pill ${active ? "accent" : ""}`}
+                            onClick={() =>
+                              onSelectDiffSinger(
+                                bank.id,
+                                bank.speakers.length > 0 ? bank.speakers[0] : null
+                              )
+                            }
+                          >
+                            {active ? "使用中" : "选用"}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="settings-hint">
+                  尚未安装 DiffSinger 声库；可在「声库中心」按需勾选下载绮萱、Alemon、CHiAKi、TIGER 等中/英/日开源歌姬，或导入本地 OpenUtau DiffSinger 声库。
+                </div>
+              )}
+            </div>
+
+            <div className="settings-section">
+              <div className="settings-row-head">
+                <div className="settings-label-with-badge">
+                  <span className="settings-label">内置 VOICEVOX 日语歌声引擎（离线免外接）</span>
+                  <LangBadgeGroup languages={selectedAiSinger?.languages ?? ["ja"]} compact />
+                </div>
                 <span className={`builtin-badge ${builtinStatus?.ready ? "ready" : ""}`}>
                   {builtinStatus?.ready
                     ? `已就绪 · ${builtinStatus.singers.length} 音色`
@@ -298,24 +400,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               {builtinStatus?.ready && builtinStatus.singers.length > 0 ? (
                 <>
-                  <select
-                    className="settings-select"
-                    aria-label="Builtin AI Singer"
-                    value={settings.aiSingerId}
-                    onChange={(e) =>
-                      onChange({
-                        ...settings,
-                        auditionMode: "ai",
-                        aiSingerId: Number(e.target.value),
-                      })
-                    }
-                  >
-                    {builtinStatus.singers.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="settings-singer-select-row">
+                    <select
+                      className="settings-select"
+                      aria-label="Builtin AI Singer"
+                      value={settings.aiSingerId}
+                      onChange={(e) =>
+                        onChange({
+                          ...settings,
+                          auditionMode: "ai",
+                          aiSingerId: Number(e.target.value),
+                        })
+                      }
+                    >
+                      {builtinStatus.singers.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name} {formatLangBracket(s.languages ?? ["ja"])}
+                        </option>
+                      ))}
+                    </select>
+                    {settings.auditionMode !== "ai" && (
+                      <button
+                        className="action-pill"
+                        onClick={() => onChange({ ...settings, auditionMode: "ai" })}
+                      >
+                        选用
+                      </button>
+                    )}
+                  </div>
                   <div className="settings-hint">
                     已集成 VOICEVOX Core 与 s0.vvm 离线歌唱模型，无需安装外部软件；公开发布所生成音频请按条款署名：{selectedAiSinger?.credit ?? "VOICEVOX"}。
                   </div>
@@ -323,7 +435,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               ) : (
                 <div className="settings-hint">
                   {builtinStatus?.error
-                    ? `内置模型不可用（${builtinStatus.error}），试听将自动回退至内置共振峰人声。`
+                    ? `内置模型不可用（${builtinStatus.error}），试听将自动静默保底。`
                     : "正在后台预热离线 ONNX 歌声模型，稍候即可使用真实 AI 日语歌姬试听。"}
                 </div>
               )}
@@ -332,23 +444,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="settings-section">
               <div className="settings-row-head">
                 <span className="settings-label">UTAU / OpenUtau 第三方声库（oto.ini）</span>
-                <button
-                  className="action-pill"
-                  disabled={!desktop}
-                  onClick={onPickUtauFolder}
-                  data-tip={desktop ? "选择本地 UTAU 日语声库目录" : "请在桌面客户端中使用本地声库目录选择"}
-                >
-                  <IconFolder size={13} />
-                  <span>导入声库目录</span>
-                </button>
+                <div style={{ display: "flex", gap: 6 }}>
+                  {loadedUtau && (
+                    <button
+                      className={`action-pill ${settings.auditionMode === "utau" ? "accent" : ""}`}
+                      onClick={() => onChange({ ...settings, auditionMode: "utau" })}
+                    >
+                      {settings.auditionMode === "utau" ? "使用中" : "选用"}
+                    </button>
+                  )}
+                  <button
+                    className="action-pill"
+                    disabled={!desktop}
+                    onClick={onPickUtauFolder}
+                    data-tip={desktop ? "选择本地 UTAU 日语声库目录" : "请在桌面客户端中使用本地声库目录选择"}
+                  >
+                    <IconFolder size={13} />
+                    <span>导入声库目录</span>
+                  </button>
+                </div>
               </div>
               <div className="settings-status-line">
                 <IconVoiceWave size={13} />
-                <span>
+                <span style={{ flex: 1 }}>
                   {loadedUtau
                     ? `已加载：${loadedUtau.name}（${loadedUtau.entry_count} 条音素采样）`
                     : "支持任意日语 CV / VCV 开源声库（如重音テト、波音リツ等）"}
                 </span>
+                {loadedUtau && <LangBadgeGroup languages={["ja"]} compact />}
               </div>
             </div>
           </div>

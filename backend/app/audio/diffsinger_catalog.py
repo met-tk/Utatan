@@ -1,0 +1,2088 @@
+"""Curated multilingual OpenUtau DiffSinger catalog and secure multi-mirror voicebank manager."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import socket
+import stat
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zipfile
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import yaml
+
+from app.core.runtime_paths import _is_reparse_or_symlink, get_version, get_voicebanks_dir
+from app.core.updater import (
+    MIRRORS as GITHUB_MIRRORS,
+    _PublicHTTPSConnection,
+    _PublicHTTPSHandler,
+    _WINDOWS_RESERVED_RE,
+    _assert_private_path,
+    _is_public_ip,
+    _mirror_apex,
+)
+
+logger = logging.getLogger("utatan.diffsinger_catalog")
+
+BANK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+REMOTE_CATALOG_URL = "https://raw.githubusercontent.com/met-tk/Utatan/main/voicebanks-catalog.json"
+DEFAULT_VOCODER_ID = "pc_nsf_hifigan"
+HF_MIRROR_PREFIX = "https://hf-mirror.com/"
+
+MAX_CATALOG_BYTES = 1 * 1024 * 1024  # 1 MiB
+MAX_TEXT_META_BYTES = 2 * 1024 * 1024  # 2 MiB bounded text metadata read
+MAX_YAML_BYTES = 4 * 1024 * 1024  # 4 MiB bounded YAML read
+MAX_DOWNLOAD_BYTES = 1536 * 1024 * 1024  # 1.5 GiB per archive
+MAX_EXTRACTED_BYTES = 2560 * 1024 * 1024  # 2.5 GiB uncompressed ceiling
+MAX_ZIP_ENTRIES = 12000
+MAX_NESTED_ZIP_DEPTH = 2
+MAX_NESTED_ARCHIVES = 16
+STREAM_TIMEOUT_SEC = 45.0
+METADATA_TIMEOUT_SEC = 12.0
+
+_EXCLUDED_ORT_PROVIDERS = {"AzureExecutionProvider"}
+_PREFERRED_ORT_ORDER = (
+    "DmlExecutionProvider",
+    "CUDAExecutionProvider",
+    "ROCMExecutionProvider",
+    "CoreMLExecutionProvider",
+    "CPUExecutionProvider",
+)
+
+
+class _YamlAliasError(ValueError):
+    """Raised when a YAML document contains forbidden aliases."""
+
+
+class _NoAliasSafeLoader(yaml.SafeLoader):
+    def compose_alias(self, anchor: Any) -> Any:
+        raise _YamlAliasError("YAML aliases are forbidden")
+
+    def compose_node(self, parent: Any, index: Any) -> Any:  # type: ignore[override]
+        if self.check_event(yaml.AliasEvent):
+            event = self.get_event()
+            return self.compose_alias(event.anchor)
+        return super().compose_node(parent, index)
+
+_BANK_META_FILE = ".utatan-bank.json"
+_ALLOWED_LANGUAGES = ("zh", "ja", "en")
+
+_TRUSTED_ORIGIN_HOSTS = {
+    "github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+    "huggingface.co",
+    "hf.co",
+    "hf-mirror.com",
+}
+_TRUSTED_ORIGIN_SUFFIXES = (
+    ".githubusercontent.com",
+    ".huggingface.co",
+    ".hf.co",
+    ".hf-mirror.com",
+)
+_BLOCKED_HOST_SUFFIXES = (
+    ".local",
+    ".internal",
+    ".localhost",
+    ".lan",
+    ".home",
+    ".arpa",
+)
+_MIRROR_HOSTS = {
+    (urllib.parse.urlsplit(base).hostname or "").lower()
+    for base in GITHUB_MIRRORS
+    if base
+}
+
+VOCODER_CATALOG: tuple[dict[str, Any], ...] = (
+    {
+        "id": "pc_nsf_hifigan",
+        "name": "PC-NSF-HiFiGAN (OpenVPI 44.1kHz)",
+        "author": "OpenVPI",
+        "version": "2025.02",
+        "size_bytes": 52638515,
+        "license_summary": "MIT / OpenVPI 共享声码器",
+        "homepage": "https://github.com/openvpi/vocoders",
+        "download_url": "https://github.com/openvpi/vocoders/releases/download/pc-nsf-hifigan-44.1k-hop512-128bin-2025.02/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02.zip",
+        "mirror_kind": "github",
+        "kind": "vocoder",
+    },
+    {
+        "id": "chiaki_vocoder",
+        "name": "Chiaki Vocoder (Apache-2.0)",
+        "author": "chiakich",
+        "version": "2026.12.2",
+        "size_bytes": 52743373,
+        "license_summary": "Apache-2.0 备选声码器",
+        "homepage": "https://github.com/chiakich/chiaki-vocoder",
+        "download_url": "https://github.com/chiakich/chiaki-vocoder/releases/download/v2026.12.2/chiaki_vocoder_2026.12.2.oudep",
+        "mirror_kind": "github",
+        "kind": "vocoder",
+    },
+)
+
+BUILTIN_SINGER_CATALOG: tuple[dict[str, Any], ...] = (
+    {
+        "id": "qixuan",
+        "name": "绮萱 (Qixuan v2.7.0)",
+        "author": "yqzhishen",
+        "languages": ["zh", "ja", "en"],
+        "primary_language": "zh",
+        "voice_style": "清澈甜美少女音，普通话/日语/英语三语自然流畅",
+        "size_bytes": 420707627,
+        "version": "2.7.0",
+        "license_summary": "开源声库，使用请署名作者并遵循发布页条款",
+        "homepage": "https://github.com/yqzhishen/qixuan-diffsinger",
+        "download_url": "https://github.com/yqzhishen/qixuan-diffsinger/releases/download/v2.7.0/Qixuan_v2.7.0_DiffSinger_OpenUtau.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": True,
+        "vocoder_id": DEFAULT_VOCODER_ID,
+    },
+    {
+        "id": "alemon",
+        "name": "Alemon (柠檬君 v3.5)",
+        "author": "tuskinekinase",
+        "languages": ["zh", "en", "ja"],
+        "primary_language": "zh",
+        "voice_style": "元气明快少年/中性声线，中英日三语通用",
+        "size_bytes": 526275584,
+        "version": "3.5",
+        "license_summary": "开源声库，请遵循发布页署名与非商用说明",
+        "homepage": "https://github.com/tuskinekinase/alemon_ds",
+        "download_url": "https://github.com/tuskinekinase/alemon_ds/releases/download/v3.5/Alemon_CN.EN.JP_v3.5.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": True,
+        "vocoder_id": DEFAULT_VOCODER_ID,
+    },
+    {
+        "id": "chiaki",
+        "name": "CHiAKi (千亚纪)",
+        "author": "chiakic",
+        "languages": ["ja", "zh", "en"],
+        "primary_language": "ja",
+        "voice_style": "柔和通透日系女声，日中英多语表现均衡",
+        "size_bytes": 451352979,
+        "version": "main",
+        "license_summary": "开源声库，请遵循 HuggingFace 仓库署名与使用协议",
+        "homepage": "https://huggingface.co/chiakic/chiaki-diffsinger",
+        "download_url": "https://huggingface.co/chiakic/chiaki-diffsinger/resolve/main/Chiaki.zip",
+        "mirror_kind": "huggingface",
+        "requires_vocoder": True,
+        "vocoder_id": DEFAULT_VOCODER_ID,
+    },
+    {
+        "id": "yining",
+        "name": "苡柠 (YiNing)",
+        "author": "oxygen-dioxide",
+        "languages": ["zh"],
+        "primary_language": "zh",
+        "voice_style": "温润细腻中文流行女声，吐字清晰饱满",
+        "size_bytes": 681049088,
+        "version": "2024.05.15",
+        "license_summary": "社区镜像分发，请遵循原作者署名与许可条款",
+        "homepage": "https://github.com/oxygen-dioxide/Yining-DiffSinger-mirror",
+        "download_url": "https://github.com/oxygen-dioxide/Yining-DiffSinger-mirror/releases/download/2024.05.15/yining-diffsinger-2024.05.15.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": True,
+        "vocoder_id": DEFAULT_VOCODER_ID,
+    },
+    {
+        "id": "ria",
+        "name": "Ria (狸安 v0.4)",
+        "author": "RibosomeK",
+        "languages": ["zh", "ja"],
+        "primary_language": "zh",
+        "voice_style": "磁性中低音女声，支持普通话/粤语/日语",
+        "size_bytes": 431174451,
+        "version": "0.4-tpse",
+        "license_summary": "开源声库，请遵循发布页署名与使用协议",
+        "homepage": "https://github.com/RibosomeK/RiaDiffSinger",
+        "download_url": "https://github.com/RibosomeK/RiaDiffSinger/releases/download/v0.4-tpse/Ria-v0.4-tpse.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": True,
+        "vocoder_id": DEFAULT_VOCODER_ID,
+    },
+    {
+        "id": "nishiren",
+        "name": "Nishiren Gard (西蓮ガルド v2.1)",
+        "author": "Gardanana",
+        "languages": ["en", "ja", "zh"],
+        "primary_language": "en",
+        "voice_style": "厚实饱满男声，英日中三语张力突出",
+        "size_bytes": 623799501,
+        "version": "2.1",
+        "license_summary": "开源声库，请遵循作者仓库署名与条款",
+        "homepage": "https://github.com/Gardanana/Nishiren-AI-Diffsinger",
+        "download_url": "https://github.com/Gardanana/Nishiren-AI-Diffsinger/releases/download/v2.1/Nishiren.Diffsinger.v2.1.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": True,
+        "vocoder_id": DEFAULT_VOCODER_ID,
+    },
+    {
+        "id": "tiger",
+        "name": "TIGER v106",
+        "author": "spicytigermeat",
+        "languages": ["en", "ja"],
+        "primary_language": "en",
+        "voice_style": "高能量摇滚/流行英语与日语女声",
+        "size_bytes": 555326669,
+        "version": "v106",
+        "license_summary": "开源声库，请遵循 spicytigermeat 发布条款",
+        "homepage": "https://github.com/spicytigermeat/tiger_diffsinger",
+        "download_url": "https://github.com/spicytigermeat/tiger_diffsinger/releases/download/v106/TIGER_DS_v106_PACK.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": True,
+        "vocoder_id": DEFAULT_VOCODER_ID,
+    },
+    {
+        "id": "canary",
+        "name": "Canary v106",
+        "author": "spicytigermeat",
+        "languages": ["en", "ja"],
+        "primary_language": "en",
+        "voice_style": "清亮高音英语与日语流行声线",
+        "size_bytes": 545153024,
+        "version": "v106",
+        "license_summary": "开源声库，请遵循 spicytigermeat 发布条款",
+        "homepage": "https://github.com/spicytigermeat/canary_diffsinger",
+        "download_url": "https://github.com/spicytigermeat/canary_diffsinger/releases/download/v106/Canary_DS_v106_PACK.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": True,
+        "vocoder_id": DEFAULT_VOCODER_ID,
+    },
+    {
+        "id": "pururu",
+        "name": "Pururu (Team BRAPA)",
+        "author": "Team-BRAPA",
+        "languages": ["en", "ja", "zh"],
+        "primary_language": "en",
+        "voice_style": "轻快甜美英日中三语流行声线",
+        "size_bytes": 353684685,
+        "version": "v110",
+        "license_summary": "Team BRAPA 开源声库，使用请署名",
+        "homepage": "https://github.com/Team-BRAPA/diffsinger-models",
+        "download_url": "https://github.com/Team-BRAPA/diffsinger-models/releases/download/i4/Pururu_DS_v110.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": True,
+        "vocoder_id": DEFAULT_VOCODER_ID,
+    },
+    {
+        "id": "kyoumishii",
+        "name": "Kyoumishii (Team BRAPA)",
+        "author": "Team-BRAPA",
+        "languages": ["en", "ja", "zh"],
+        "primary_language": "en",
+        "voice_style": "柔和抒情英日中三语女声",
+        "size_bytes": 361234432,
+        "version": "v120",
+        "license_summary": "Team BRAPA 开源声库，使用请署名",
+        "homepage": "https://github.com/Team-BRAPA/diffsinger-models",
+        "download_url": "https://github.com/Team-BRAPA/diffsinger-models/releases/download/i4/Kyoumishii_DS_v120.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": True,
+        "vocoder_id": DEFAULT_VOCODER_ID,
+    },
+    {
+        "id": "apollo",
+        "name": "Apollo (Team BRAPA)",
+        "author": "Team-BRAPA",
+        "languages": ["en"],
+        "primary_language": "en",
+        "voice_style": "沉稳清朗纯英语男声",
+        "size_bytes": 299892736,
+        "version": "v110",
+        "license_summary": "Team BRAPA 开源声库，使用请署名",
+        "homepage": "https://github.com/Team-BRAPA/diffsinger-models",
+        "download_url": "https://github.com/Team-BRAPA/diffsinger-models/releases/download/i4/Apollo_DS_v110.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": True,
+        "vocoder_id": DEFAULT_VOCODER_ID,
+    },
+)
+
+
+def validate_bank_id(bank_id: str) -> str:
+    """Strictly validate a voicebank or vocoder identifier against the safe whitelist."""
+    if not isinstance(bank_id, str) or not BANK_ID_RE.fullmatch(bank_id):
+        raise ValueError("声库标识格式非法")
+    return bank_id
+
+
+def normalize_lang_code(raw: str) -> Optional[str]:
+    low = (raw or "").strip().lower()
+    if not low:
+        return None
+    if low in ("zh", "zh-cn", "zh-tw", "cn", "chn", "cmn", "mandarin", "chinese", "yue", "cantonese"):
+        return "zh"
+    if low in ("ja", "jp", "jpn", "japanese"):
+        return "ja"
+    if low in ("en", "en-us", "en-gb", "eng", "english"):
+        return "en"
+    return None
+
+
+def _is_canonical_origin_host(host: str) -> bool:
+    """Only allow canonical upstream release origins (never proxy mirrors)."""
+    low = host.lower().rstrip(".")
+    if low in _TRUSTED_ORIGIN_HOSTS:
+        return True
+    return any(low.endswith(sfx) for sfx in _TRUSTED_ORIGIN_SUFFIXES)
+
+
+def _is_trusted_origin_host(host: str) -> bool:
+    low = host.lower().rstrip(".")
+    if _is_canonical_origin_host(low) or low in _MIRROR_HOSTS:
+        return True
+    return False
+
+
+def _assert_safe_local_file(path: Path) -> None:
+    """Verify a user-supplied local voicebank archive is a plain non-symlink regular file."""
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or _is_reparse_or_symlink(path):
+        raise ValueError("拒绝导入符号链接或重解析点文件")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("本地声库路径不是有效的常规文件")
+
+
+def _assert_safe_local_dir(path: Path) -> None:
+    """Verify a user-supplied local voicebank folder is a plain non-symlink directory."""
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or _is_reparse_or_symlink(path):
+        raise ValueError("拒绝导入符号链接或重解析点目录")
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("本地声库路径不是有效目录")
+
+
+def validate_public_download_url(
+    url: str,
+    *,
+    allow_any_public_cdn: bool = False,
+) -> urllib.parse.SplitResult:
+    """Validate an HTTPS download URL and block private/loopback/LAN SSRF targets."""
+    if not isinstance(url, str) or not url.strip() or len(url) > 2048:
+        raise ValueError("下载地址无效")
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.scheme != "https":
+        raise ValueError("声库下载仅允许 HTTPS 协议")
+    if parsed.username or parsed.password:
+        raise ValueError("下载地址不得包含凭据信息")
+    if parsed.port not in (None, 443):
+        raise ValueError("声库下载仅允许标准 443 端口")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or len(host) > 253:
+        raise ValueError("下载地址主机名无效")
+    if host == "localhost" or any(host.endswith(sfx) for sfx in _BLOCKED_HOST_SUFFIXES):
+        raise ValueError("禁止访问内网或本地主机地址")
+
+    # Reject literal non-public IP addresses immediately before DNS resolution
+    try:
+        is_pub = _is_public_ip(host)
+    except ValueError:
+        is_pub = None
+    if is_pub is False:
+        raise ValueError("禁止访问私有、环回或保留 IP 地址")
+
+    if not allow_any_public_cdn and not _is_trusted_origin_host(host):
+        raise ValueError(f"下载来源域名未在信任白名单内: {host}")
+
+    # Resolve host and verify every address is globally routable (anti-SSRF)
+    try:
+        addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"无法解析下载服务器域名: {host}") from exc
+    if not addresses or any(not _is_public_ip(item[4][0]) for item in addresses):
+        raise ValueError(f"目标域名解析到非公网地址，已拦截: {host}")
+    return parsed
+
+
+class _VoicebankRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow HTTPS 3xx redirects to public CDN targets only, validating every hop."""
+
+    max_redirections = 8
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        validate_public_download_url(newurl, allow_any_public_cdn=True)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_public_https(
+    url: str,
+    *,
+    timeout: float = STREAM_TIMEOUT_SEC,
+    allow_any_public_cdn: bool = False,
+):
+    validate_public_download_url(url, allow_any_public_cdn=allow_any_public_cdn)
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": f"Utatan/{get_version()}",
+            "Accept-Encoding": "identity",
+        },
+    )
+    handlers: list[Any] = [_VoicebankRedirectHandler()]
+    if not urllib.request.getproxies():
+        handlers.append(_PublicHTTPSHandler())
+    opener = urllib.request.build_opener(*handlers)
+    resp = opener.open(req, timeout=timeout)
+    if getattr(resp, "status", 200) != 200:
+        resp.close()
+        raise ValueError(f"下载服务器返回异常状态码: {getattr(resp, 'status', 'unknown')}")
+    return resp
+
+
+def build_candidate_urls(
+    download_url: str,
+    mirror_kind: str = "github",
+    use_mirrors: bool = True,
+) -> list[str]:
+    """Build ordered candidate URLs with direct source first and mirror fallback pool."""
+    urls = [download_url]
+    if not use_mirrors:
+        return urls
+    if mirror_kind == "huggingface":
+        if download_url.startswith("https://huggingface.co/"):
+            urls.append(HF_MIRROR_PREFIX + download_url[len("https://huggingface.co/") :])
+    elif mirror_kind == "github":
+        for prefix in GITHUB_MIRRORS:
+            clean = prefix.rstrip("/")
+            urls.append(f"{clean}/{download_url}")
+    return urls
+
+
+def _validate_zip_member_relpath(orig_name: str) -> str:
+    """Validate and normalize a ZIP member path to strictly prevent Zip Slip and invalid names."""
+    if not orig_name or orig_name.startswith(("/", "\\")):
+        raise ValueError("压缩包包含绝对路径条目")
+    if ":" in orig_name or "\x00" in orig_name:
+        raise ValueError("压缩包包含非法驱动器或空字符路径")
+    normalized = orig_name.replace("\\", "/")
+    parts = normalized.split("/")
+    clean_parts: list[str] = []
+    for part in parts:
+        if part in ("", ".", ".."):
+            raise ValueError(f"压缩包包含路径穿越或空路径段: {orig_name}")
+        if part.endswith((".", " ")) or any(ord(ch) < 32 for ch in part):
+            raise ValueError(f"压缩包包含非法文件名字符: {orig_name}")
+        if _WINDOWS_RESERVED_RE.match(part):
+            raise ValueError(f"压缩包包含系统保留设备名: {orig_name}")
+        clean_parts.append(part)
+    rel = "/".join(clean_parts)
+    if len(rel) > 240:
+        raise ValueError("压缩包内部路径过长")
+    return rel
+
+
+def safe_extract_zip(
+    zip_path: Path,
+    dest_dir: Path,
+    *,
+    cancel_ev: Optional[threading.Event] = None,
+    max_bytes: int = MAX_EXTRACTED_BYTES,
+    max_entries: int = MAX_ZIP_ENTRIES,
+) -> tuple[int, int]:
+    """Extract a ZIP/OUDEP archive safely with Zip Slip, symlink, encryption, and bomb checks.
+
+    Returns (extracted_bytes, entry_count).
+    """
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    _assert_private_path(dest_dir, expect_dir=True)
+    dest_root = dest_dir.resolve()
+
+    extracted_bytes = 0
+    entry_count = 0
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            if cancel_ev is not None and cancel_ev.is_set():
+                raise InterruptedError("下载已取消")
+            if info.is_dir():
+                continue
+            if info.flag_bits & 0x1:
+                raise ValueError("不支持加密压缩包")
+            mode = info.external_attr >> 16
+            fmt = stat.S_IFMT(mode)
+            if fmt not in (0, stat.S_IFREG):
+                raise ValueError("压缩包包含符号链接或非常规文件条目")
+            if info.external_attr & 0x400:
+                raise ValueError("压缩包包含重解析点条目")
+
+            rel = _validate_zip_member_relpath(info.filename)
+            entry_count += 1
+            if entry_count > max_entries:
+                raise ValueError("压缩包内文件数量超过安全上限")
+            if info.file_size > max_bytes:
+                raise ValueError("压缩包单文件声明体积超过安全上限")
+
+            target = (dest_dir / rel).resolve()
+            try:
+                target.relative_to(dest_root)
+            except ValueError as exc:
+                raise ValueError("压缩包路径逃逸目标目录") from exc
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Verify no intermediate directory became a symlink/reparse point
+            cur = target.parent
+            while cur != dest_root and cur != cur.parent:
+                if _is_reparse_or_symlink(cur):
+                    raise ValueError("解压路径包含非法符号链接目录")
+                cur = cur.parent
+
+            with zf.open(info, "r") as src, target.open("wb") as out:
+                while True:
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        raise InterruptedError("下载已取消")
+                    chunk = src.read(256 * 1024)
+                    if not chunk:
+                        break
+                    extracted_bytes += len(chunk)
+                    if extracted_bytes > max_bytes:
+                        raise ValueError("压缩包实际解压体积超过安全上限")
+                    out.write(chunk)
+
+    return extracted_bytes, entry_count
+
+
+def _safe_walk_no_symlinks(root: Path) -> list[Path]:
+    """Collect all regular files under root while rejecting symlinks/reparse points."""
+    root_resolved = root.resolve()
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
+        cur_dir = Path(dirpath)
+        if _is_reparse_or_symlink(cur_dir):
+            raise ValueError("声库目录包含符号链接或重解析点")
+        # Ignore macOS resource fork metadata folders
+        dirnames[:] = [d for d in dirnames if d != "__MACOSX"]
+        for d in dirnames:
+            sub = cur_dir / d
+            if _is_reparse_or_symlink(sub):
+                raise ValueError("声库子目录包含符号链接或重解析点")
+        for fn in filenames:
+            if fn.startswith("._"):
+                continue
+            fpath = cur_dir / fn
+            if _is_reparse_or_symlink(fpath):
+                raise ValueError("声库文件包含符号链接或重解析点")
+            files.append(fpath)
+    return files
+
+
+def _dir_has_onnx(directory: Path, max_depth: int = 2) -> bool:
+    base_depth = len(directory.parts)
+    for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
+        cur = Path(dirpath)
+        if _is_reparse_or_symlink(cur):
+            dirnames[:] = []
+            continue
+        dirnames[:] = [d for d in dirnames if d != "__MACOSX"]
+        if len(cur.parts) - base_depth > max_depth:
+            dirnames[:] = []
+            continue
+        if any(fn.lower().endswith(".onnx") for fn in filenames):
+            return True
+    return False
+
+
+def _is_singer_root(directory: Path) -> bool:
+    if not directory.is_dir() or _is_reparse_or_symlink(directory):
+        return False
+    has_dsconfig = (directory / "dsconfig.yaml").is_file() or (directory / "dsmain" / "dsconfig.yaml").is_file()
+    has_character = (directory / "character.yaml").is_file() or (directory / "character.txt").is_file()
+    has_acoustic = (
+        (directory / "acoustic.onnx").is_file()
+        or (directory / "dsmain" / "acoustic.onnx").is_file()
+        or (directory / "model.onnx").is_file()
+    )
+    if has_dsconfig and _dir_has_onnx(directory, max_depth=2):
+        return True
+    if has_character and has_dsconfig:
+        return True
+    if has_character and has_acoustic:
+        return True
+    return False
+
+
+def _locate_voicebank_root(search_root: Path) -> Optional[Path]:
+    """Locate the shallowest directory containing a valid DiffSinger voicebank."""
+    if _is_singer_root(search_root):
+        return search_root
+    candidates: list[tuple[int, int, Path]] = []
+    base_depth = len(search_root.parts)
+    for dirpath, dirnames, _ in os.walk(search_root, followlinks=False):
+        cur = Path(dirpath)
+        if _is_reparse_or_symlink(cur):
+            dirnames[:] = []
+            continue
+        dirnames[:] = sorted(d for d in dirnames if d != "__MACOSX")
+        depth = len(cur.parts) - base_depth
+        if depth > 4:
+            dirnames[:] = []
+            continue
+        if _is_singer_root(cur):
+            # Prefer directories that have both character.yaml/txt and dsconfig.yaml (outer singer folder)
+            has_char = 0 if ((cur / "character.yaml").is_file() or (cur / "character.txt").is_file()) else 1
+            candidates.append((depth, has_char, cur))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], str(item[2]).lower()))
+    return candidates[0][2]
+
+
+def _locate_vocoder_root(search_root: Path) -> Optional[Path]:
+    """Locate the shallowest directory containing a vocoder ONNX model (e.g. pc_nsf_hifigan)."""
+    candidates: list[tuple[int, int, Path]] = []
+    base_depth = len(search_root.parts)
+    for dirpath, dirnames, filenames in os.walk(search_root, followlinks=False):
+        cur = Path(dirpath)
+        if _is_reparse_or_symlink(cur):
+            dirnames[:] = []
+            continue
+        dirnames[:] = sorted(d for d in dirnames if d != "__MACOSX")
+        depth = len(cur.parts) - base_depth
+        if depth > 4:
+            dirnames[:] = []
+            continue
+        low_names = {fn.lower() for fn in filenames}
+        has_onnx = any(fn.endswith(".onnx") for fn in low_names)
+        if not has_onnx:
+            continue
+        has_yaml = 0 if ("vocoder.yaml" in low_names or "config.yaml" in low_names) else 1
+        candidates.append((has_yaml, depth, cur))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], str(item[2]).lower()))
+    return candidates[0][2]
+
+
+def _extract_archive_with_nesting(
+    archive_path: Path,
+    stage_dir: Path,
+    *,
+    kind: str,
+    cancel_ev: Optional[threading.Event] = None,
+    max_bytes: int = MAX_EXTRACTED_BYTES,
+    max_entries: int = MAX_ZIP_ENTRIES,
+    max_nested_archives: int = MAX_NESTED_ARCHIVES,
+) -> Path:
+    """Safely extract an archive and automatically unpack nested PACK.zip/.oudep archives."""
+    locator = _locate_vocoder_root if kind == "vocoder" else _locate_voicebank_root
+    remaining_bytes = max_bytes
+    remaining_entries = max_entries
+    unpacked_archives = 0
+
+    def _unpack_level(src_zip: Path, out_dir: Path, depth: int) -> Optional[Path]:
+        nonlocal remaining_bytes, remaining_entries, unpacked_archives
+        used_bytes, used_entries = safe_extract_zip(
+            src_zip,
+            out_dir,
+            cancel_ev=cancel_ev,
+            max_bytes=remaining_bytes,
+            max_entries=remaining_entries,
+        )
+        remaining_bytes = max(0, remaining_bytes - used_bytes)
+        remaining_entries = max(0, remaining_entries - used_entries)
+        found = locator(out_dir)
+        if found is not None:
+            return found
+        if depth >= MAX_NESTED_ZIP_DEPTH:
+            return None
+
+        nested_archives: list[Path] = []
+        for fpath in _safe_walk_no_symlinks(out_dir):
+            if fpath.suffix.lower() in (".zip", ".oudep"):
+                nested_archives.append(fpath)
+        # Prefer larger nested archives first (real voicebank zips vs tiny readme/vocoder zips)
+        nested_archives.sort(key=lambda p: p.stat().st_size, reverse=True)
+
+        for inner in nested_archives:
+            if cancel_ev is not None and cancel_ev.is_set():
+                raise InterruptedError("下载已取消")
+            if unpacked_archives >= max_nested_archives:
+                raise ValueError("嵌套压缩包数量超过安全上限")
+            unpacked_archives += 1
+            sub_out = stage_dir / f"nested_d{depth + 1}_{unpacked_archives}"
+            try:
+                inner_found = _unpack_level(inner, sub_out, depth + 1)
+                if inner_found is not None:
+                    return inner_found
+            except zipfile.BadZipFile:
+                continue
+        return None
+
+    level0 = stage_dir / "level0"
+    found_root = _unpack_level(archive_path, level0, 0)
+    if found_root is None:
+        if kind == "vocoder":
+            raise ValueError("压缩包中未检测到有效的 DiffSinger 声码器 ONNX 模型")
+        raise ValueError("压缩包中未检测到有效的 DiffSinger 声库结构（缺少 dsconfig.yaml 或 ONNX 模型）")
+    return found_root
+
+
+def _read_text_bounded(path: Path, max_bytes: int = MAX_TEXT_META_BYTES) -> Optional[str]:
+    if not path.is_file() or _is_reparse_or_symlink(path):
+        return None
+    try:
+        if path.stat().st_size > max_bytes:
+            return None
+        with path.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None
+        return raw.decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _read_yaml_safe(path: Path) -> Any:
+    text = _read_text_bounded(path, max_bytes=MAX_YAML_BYTES)
+    if text is None:
+        return None
+    try:
+        return yaml.load(text, Loader=_NoAliasSafeLoader)
+    except _YamlAliasError:
+        raise
+    except Exception:
+        return None
+
+
+def _read_character_meta(bank_dir: Path) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Read (name, author, default_phonemizer) from character.yaml or character.txt."""
+    name: Optional[str] = None
+    author: Optional[str] = None
+    phonemizer: Optional[str] = None
+
+    cy = _read_yaml_safe(bank_dir / "character.yaml")
+    if isinstance(cy, dict):
+        if isinstance(cy.get("name"), str) and cy["name"].strip():
+            name = cy["name"].strip()
+        if isinstance(cy.get("author"), str) and cy["author"].strip():
+            author = cy["author"].strip()
+        if isinstance(cy.get("default_phonemizer"), str) and cy["default_phonemizer"].strip():
+            phonemizer = cy["default_phonemizer"].strip()
+
+    ct_path = bank_dir / "character.txt"
+    if ct_path.is_file() and not _is_reparse_or_symlink(ct_path):
+        raw = ct_path.read_bytes()[:65536]
+        text = None
+        for enc in ("utf-8-sig", "utf-8", "cp932", "gbk"):
+            try:
+                text = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text:
+            for line in text.splitlines():
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip().lower()
+                v = v.strip()
+                if not v:
+                    continue
+                if k == "name" and not name:
+                    name = v
+                elif k == "author" and not author:
+                    author = v
+
+    return name, author, phonemizer
+
+
+def _discover_bank_languages(bank_dir: Path, phonemizer: Optional[str] = None) -> list[str]:
+    """Detect supported languages (zh/ja/en) from languages.json, dsdict-*.yaml, phonemes, and config."""
+    found: list[str] = []
+
+    def _add(code: Optional[str]) -> None:
+        if code in _ALLOWED_LANGUAGES and code not in found:
+            found.append(code)
+
+    # 1. Inspect languages.json anywhere in root or module subdirs (bounded <= 2 MiB)
+    for cand in (
+        bank_dir / "languages.json",
+        bank_dir / "dsmain" / "languages.json",
+        bank_dir / "dsdur" / "languages.json",
+    ):
+        raw_text = _read_text_bounded(cand, max_bytes=MAX_TEXT_META_BYTES)
+        if raw_text is not None:
+            try:
+                data = json.loads(raw_text)
+                if isinstance(data, dict):
+                    for k in data.keys():
+                        _add(normalize_lang_code(str(k)))
+                elif isinstance(data, list):
+                    for k in data:
+                        _add(normalize_lang_code(str(k)))
+            except Exception:
+                pass
+
+    # 2. Inspect dsdict-*.yaml filenames
+    for fpath in sorted(bank_dir.glob("dsdict-*.yaml")):
+        if fpath.is_file() and not _is_reparse_or_symlink(fpath):
+            tag = fpath.stem[len("dsdict-") :]
+            _add(normalize_lang_code(tag))
+            # Handle compound suffixes like zh-cn or en-us
+            if "-" in tag:
+                _add(normalize_lang_code(tag.split("-", 1)[0]))
+
+    # 3. Inspect dsconfig.yaml languages & phoneme prefix hints
+    for cfg_path in (
+        bank_dir / "dsconfig.yaml",
+        bank_dir / "dsmain" / "dsconfig.yaml",
+        bank_dir / "dsdur" / "dsconfig.yaml",
+    ):
+        cfg = _read_yaml_safe(cfg_path)
+        if not isinstance(cfg, dict):
+            continue
+        langs = cfg.get("languages")
+        if isinstance(langs, str):
+            lang_file = (cfg_path.parent / langs).resolve()
+            try:
+                lang_file.relative_to(bank_dir.resolve())
+                lang_text = _read_text_bounded(lang_file, max_bytes=MAX_TEXT_META_BYTES)
+                if lang_text is not None:
+                    data = json.loads(lang_text)
+                    if isinstance(data, dict):
+                        for k in data.keys():
+                            _add(normalize_lang_code(str(k)))
+            except Exception:
+                pass
+        elif isinstance(langs, list):
+            for item in langs:
+                _add(normalize_lang_code(str(item)))
+
+        ph_rel = cfg.get("phonemes")
+        if isinstance(ph_rel, str):
+            ph_path = (cfg_path.parent / ph_rel).resolve()
+            try:
+                ph_path.relative_to(bank_dir.resolve())
+                ph_text = _read_text_bounded(ph_path, max_bytes=MAX_TEXT_META_BYTES)
+                if ph_text is not None:
+                    for token in re.findall(r"\b([a-zA-Z]{2,3})/", ph_text):
+                        _add(normalize_lang_code(token))
+            except Exception:
+                pass
+
+    # 4. Inspect phonemes.txt / phonemes.json directly (bounded <= 2 MiB)
+    for ph_name in ("phonemes.txt", "phonemes.json"):
+        for sub in (bank_dir, bank_dir / "dsmain", bank_dir / "dsdur"):
+            p = sub / ph_name
+            text = _read_text_bounded(p, max_bytes=MAX_TEXT_META_BYTES)
+            if text is not None:
+                for token in re.findall(r"\b([a-zA-Z]{2,3})/", text):
+                    _add(normalize_lang_code(token))
+
+    # 5. Inspect default_phonemizer hint from character.yaml
+    if not found and phonemizer:
+        low = phonemizer.lower()
+        if "chinese" in low or "mandarin" in low or "cantonese" in low or "zh" in low:
+            _add("zh")
+        if "japanese" in low or "jp" in low or "ja" in low:
+            _add("ja")
+        if "english" in low or "en" in low:
+            _add("en")
+
+    return found or ["ja"]
+
+
+def _discover_bank_speakers(bank_dir: Path) -> list[str]:
+    """Scan dsconfig.yaml speakers list and .emb embedding files."""
+    speakers: list[str] = []
+
+    def _add(name: str) -> None:
+        clean = name.strip()
+        if clean and clean not in speakers:
+            speakers.append(clean)
+
+    for cfg_path in (bank_dir / "dsconfig.yaml", bank_dir / "dsmain" / "dsconfig.yaml"):
+        cfg = _read_yaml_safe(cfg_path)
+        if not isinstance(cfg, dict):
+            continue
+        raw_spks = cfg.get("speakers")
+        if isinstance(raw_spks, list):
+            for item in raw_spks:
+                if isinstance(item, str):
+                    _add(item)
+                elif isinstance(item, dict) and isinstance(item.get("name"), str):
+                    _add(item["name"])
+
+    for sub in (bank_dir, bank_dir / "dsmain", bank_dir / "dsdur", bank_dir / "dsvariance"):
+        if not sub.is_dir() or _is_reparse_or_symlink(sub):
+            continue
+        for emb in sorted(sub.glob("*.emb")):
+            if emb.is_file() and not _is_reparse_or_symlink(emb):
+                _add(emb.stem)
+
+    return speakers
+
+
+def _has_local_vocoder(bank_dir: Path) -> bool:
+    for sub in (bank_dir / "dsvocoder", bank_dir):
+        if not sub.is_dir() or _is_reparse_or_symlink(sub):
+            continue
+        if (sub / "vocoder.yaml").is_file() and _dir_has_onnx(sub, max_depth=1):
+            return True
+        for f in sub.glob("*.onnx"):
+            low = f.name.lower()
+            if "hifigan" in low or "vocoder" in low:
+                return True
+    return False
+
+
+def _compute_dir_size(root: Path) -> int:
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        cur = Path(dirpath)
+        if _is_reparse_or_symlink(cur):
+            dirnames[:] = []
+            continue
+        for fn in filenames:
+            fp = cur / fn
+            try:
+                if not _is_reparse_or_symlink(fp):
+                    total += fp.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def inspect_voicebank_dir(
+    bank_dir: Path,
+    bank_id: str,
+    *,
+    catalog_entry: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Inspect an installed DiffSinger voicebank directory and return normalized metadata."""
+    meta_file = bank_dir / _BANK_META_FILE
+    saved_meta: dict[str, Any] = {}
+    if meta_file.is_file() and not _is_reparse_or_symlink(meta_file):
+        try:
+            parsed = json.loads(meta_file.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                saved_meta = parsed
+        except Exception:
+            saved_meta = {}
+
+    char_name, char_author, phonemizer = _read_character_meta(bank_dir)
+    detected_langs = _discover_bank_languages(bank_dir, phonemizer=phonemizer)
+    speakers = _discover_bank_speakers(bank_dir)
+    local_voc = _has_local_vocoder(bank_dir)
+
+    source_entry = catalog_entry or {}
+    languages: list[str] = []
+    raw_langs = saved_meta.get("languages") or source_entry.get("languages") or detected_langs
+    if isinstance(raw_langs, list):
+        for lang in raw_langs:
+            norm = normalize_lang_code(str(lang))
+            if norm and norm not in languages:
+                languages.append(norm)
+    if not languages:
+        languages = detected_langs
+
+    primary_lang = (
+        normalize_lang_code(str(saved_meta.get("primary_language") or source_entry.get("primary_language") or ""))
+        or languages[0]
+    )
+    if primary_lang not in languages:
+        languages.insert(0, primary_lang)
+
+    is_local = bool(saved_meta.get("is_local", catalog_entry is None))
+    name = (
+        str(saved_meta.get("name") or "").strip()
+        or str(source_entry.get("name") or "").strip()
+        or char_name
+        or bank_id
+    )
+    author = (
+        str(saved_meta.get("author") or "").strip()
+        or str(source_entry.get("author") or "").strip()
+        or char_author
+        or ("本地导入" if is_local else "")
+    )
+    voice_style = (
+        str(saved_meta.get("voice_style") or "").strip()
+        or str(source_entry.get("voice_style") or "").strip()
+        or "本地 OpenUtau DiffSinger 声库"
+    )
+    version = (
+        str(saved_meta.get("version") or "").strip()
+        or str(source_entry.get("version") or "").strip()
+        or "local"
+    )
+    license_summary = (
+        str(saved_meta.get("license_summary") or "").strip()
+        or str(source_entry.get("license_summary") or "").strip()
+        or "本地导入声库，请遵循原作者使用协议"
+    )
+    size_bytes = saved_meta.get("size_bytes")
+    if not isinstance(size_bytes, int) or size_bytes <= 0:
+        size_bytes = _compute_dir_size(bank_dir)
+
+    return {
+        "id": bank_id,
+        "name": name,
+        "author": author,
+        "languages": languages,
+        "primary_language": primary_lang,
+        "voice_style": voice_style,
+        "version": version,
+        "license_summary": license_summary,
+        "speakers": speakers,
+        "requires_vocoder": not local_voc,
+        "has_local_vocoder": local_voc,
+        "is_local": is_local,
+        "size_bytes": size_bytes,
+    }
+
+
+def _slugify_bank_id(raw_name: str, existing_ids: set[str]) -> str:
+    ascii_part = re.sub(r"[^a-z0-9_-]+", "_", (raw_name or "").lower()).strip("_-")
+    if not ascii_part or not ascii_part[0].isalnum():
+        ascii_part = f"local_{uuid.uuid4().hex[:8]}"
+    base = ascii_part[:56]
+    cand = base
+    suffix = 2
+    while cand in existing_ids or not BANK_ID_RE.fullmatch(cand):
+        cand = f"{base[:50]}_{suffix}"
+        suffix += 1
+    return cand
+
+
+def _filter_local_ort_providers(raw_providers: list[str]) -> list[str]:
+    """Filter out cloud-only providers like AzureExecutionProvider and prioritize local backends."""
+    filtered = [str(p) for p in raw_providers if str(p) not in _EXCLUDED_ORT_PROVIDERS]
+    order_rank = {name: idx for idx, name in enumerate(_PREFERRED_ORT_ORDER)}
+    filtered.sort(key=lambda name: (order_rank.get(name, len(_PREFERRED_ORT_ORDER)), name))
+    return filtered
+
+
+def _get_onnx_runtime_status() -> tuple[bool, list[str]]:
+    try:
+        import numpy as _np  # noqa: F401
+        import onnxruntime as ort
+
+        providers = _filter_local_ort_providers([str(p) for p in ort.get_available_providers()])
+        return True, providers
+    except Exception:
+        return False, []
+
+
+def _validate_remote_catalog_payload(payload: Any) -> tuple[list[dict[str, Any]], Optional[list[dict[str, Any]]]]:
+    """Strictly validate remote voicebanks-catalog.json payload before accepting it."""
+    if not isinstance(payload, dict):
+        raise ValueError("远程目录格式不是有效的 JSON 对象")
+    raw_singers = payload.get("singers")
+    if not isinstance(raw_singers, list) or not raw_singers or len(raw_singers) > 200:
+        raise ValueError("远程目录缺少有效的声库列表")
+
+    singers: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in raw_singers:
+        if not isinstance(item, dict):
+            raise ValueError("声库条目必须是对象")
+        bid = validate_bank_id(str(item.get("id", "")))
+        if bid in seen_ids:
+            raise ValueError(f"远程目录包含重复声库 ID: {bid}")
+        seen_ids.add(bid)
+
+        name = str(item.get("name", "")).strip()
+        author = str(item.get("author", "")).strip()
+        voice_style = str(item.get("voice_style", "")).strip()
+        version = str(item.get("version", "")).strip()
+        license_summary = str(item.get("license_summary", "")).strip()
+        homepage = str(item.get("homepage", "")).strip()
+        download_url = str(item.get("download_url", "")).strip()
+        mirror_kind = str(item.get("mirror_kind", "github")).strip().lower()
+        size_bytes = item.get("size_bytes")
+
+        if not all((name, author, version, download_url)):
+            raise ValueError(f"远程声库 {bid} 缺少必要字段")
+        if mirror_kind not in ("github", "huggingface"):
+            raise ValueError(f"远程声库 {bid} mirror_kind 无效")
+        if type(size_bytes) is not int or not (0 < size_bytes <= MAX_DOWNLOAD_BYTES):
+            raise ValueError(f"远程声库 {bid} 体积字段无效")
+
+        parsed_dl = urllib.parse.urlsplit(download_url)
+        if (
+            parsed_dl.scheme != "https"
+            or parsed_dl.username
+            or parsed_dl.password
+            or parsed_dl.port not in (None, 443)
+            or not _is_canonical_origin_host(parsed_dl.hostname or "")
+        ):
+            raise ValueError(f"远程声库 {bid} 下载域名未在官方源站白名单内")
+        if homepage:
+            parsed_hp = urllib.parse.urlsplit(homepage)
+            if parsed_hp.scheme != "https" or parsed_hp.username or parsed_hp.password:
+                raise ValueError(f"远程声库 {bid} 主页链接必须为安全 HTTPS")
+
+        raw_langs = item.get("languages")
+        if not isinstance(raw_langs, list) or not raw_langs:
+            raise ValueError(f"远程声库 {bid} 缺少支持语言列表")
+        langs: list[str] = []
+        for lang in raw_langs:
+            norm = normalize_lang_code(str(lang))
+            if norm and norm not in langs:
+                langs.append(norm)
+        if not langs:
+            raise ValueError(f"远程声库 {bid} 无有效语言标签")
+
+        primary_lang = normalize_lang_code(str(item.get("primary_language", ""))) or langs[0]
+        if primary_lang not in langs:
+            langs.insert(0, primary_lang)
+
+        req_voc = item.get("requires_vocoder", True)
+        if isinstance(req_voc, str):
+            voc_id = validate_bank_id(req_voc)
+            requires_vocoder = True
+        else:
+            requires_vocoder = bool(req_voc)
+            raw_vid = item.get("vocoder_id")
+            voc_id = validate_bank_id(raw_vid) if isinstance(raw_vid, str) and raw_vid else DEFAULT_VOCODER_ID
+
+        singers.append(
+            {
+                "id": bid,
+                "name": name[:120],
+                "author": author[:80],
+                "languages": langs,
+                "primary_language": primary_lang,
+                "voice_style": voice_style[:240],
+                "size_bytes": size_bytes,
+                "version": version[:64],
+                "license_summary": license_summary[:240],
+                "homepage": homepage[:512],
+                "download_url": download_url,
+                "mirror_kind": mirror_kind,
+                "requires_vocoder": requires_vocoder,
+                "vocoder_id": voc_id if requires_vocoder else None,
+            }
+        )
+
+    vocoders: Optional[list[dict[str, Any]]] = None
+    raw_vocs = payload.get("vocoders")
+    if isinstance(raw_vocs, list) and raw_vocs:
+        vocoders = []
+        for v in raw_vocs[:16]:
+            if not isinstance(v, dict):
+                continue
+            vid = validate_bank_id(str(v.get("id", "")))
+            dl_url = str(v.get("download_url", "")).strip()
+            p_dl = urllib.parse.urlsplit(dl_url)
+            if (
+                p_dl.scheme != "https"
+                or p_dl.username
+                or p_dl.password
+                or p_dl.port not in (None, 443)
+                or not _is_canonical_origin_host(p_dl.hostname or "")
+            ):
+                continue
+            hp_url = str(v.get("homepage", "")).strip()
+            if hp_url:
+                p_hp = urllib.parse.urlsplit(hp_url)
+                if p_hp.scheme != "https" or p_hp.username or p_hp.password:
+                    continue
+            sz = v.get("size_bytes")
+            if type(sz) is not int or not (0 < sz <= MAX_DOWNLOAD_BYTES):
+                continue
+            vocoders.append(
+                {
+                    "id": vid,
+                    "name": str(v.get("name", vid)).strip()[:120],
+                    "author": str(v.get("author", "")).strip()[:80],
+                    "version": str(v.get("version", "")).strip()[:64],
+                    "size_bytes": sz,
+                    "license_summary": str(v.get("license_summary", "")).strip()[:240],
+                    "homepage": hp_url[:512],
+                    "download_url": dl_url,
+                    "mirror_kind": "huggingface" if str(v.get("mirror_kind", "")).lower() == "huggingface" else "github",
+                    "kind": "vocoder",
+                }
+            )
+        if not vocoders:
+            vocoders = None
+
+    return singers, vocoders
+
+
+class VoicebankManager:
+    """Thread-safe DiffSinger voicebank catalog, queued downloader, importer, and uninstaller."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._catalog: list[dict[str, Any]] = [dict(item) for item in BUILTIN_SINGER_CATALOG]
+        self._vocoders: list[dict[str, Any]] = [dict(item) for item in VOCODER_CATALOG]
+        self._catalog_source: str = "builtin"
+        self._last_refreshed_at: Optional[float] = None
+        self._last_error: Optional[str] = None
+
+        self._queue: list[tuple[str, bool]] = []  # (bank_id, use_mirrors)
+        self._downloads: dict[str, dict[str, Any]] = {}
+        self._active_bank_id: Optional[str] = None
+        self._active_cancel: Optional[threading.Event] = None
+        self._active_response: Optional[Any] = None
+        self._uninstalling: set[str] = set()
+        self._importing: set[str] = set()
+        self._worker_thread: Optional[threading.Thread] = None
+        self._wakeup = threading.Event()
+        self._on_bank_changed: Optional[Callable[[str], None]] = None
+
+    def set_bank_changed_callback(self, callback: Optional[Callable[[str], None]]) -> None:
+        self._on_bank_changed = callback
+
+    def _notify_bank_changed(self, bank_id: str) -> None:
+        cb = self._on_bank_changed
+        if cb is not None:
+            try:
+                cb(bank_id)
+            except Exception:
+                logger.debug("Bank changed callback failed for %s", bank_id, exc_info=True)
+            return
+        # Fallback lazy eviction so uninstall/reinstall always clears DiffSingerEngine sessions
+        try:
+            from app.audio.diffsinger_engine import diffsinger_engine
+
+            diffsinger_engine.evict_bank(bank_id)
+        except Exception:
+            pass
+
+    def _get_entry_unlocked(self, bank_id: str) -> tuple[Optional[dict[str, Any]], str]:
+        for v in self._vocoders:
+            if v["id"] == bank_id:
+                return dict(v), "vocoder"
+        for s in self._catalog:
+            if s["id"] == bank_id:
+                return dict(s), "singer"
+        return None, ""
+
+    def _is_vocoder_installed(self, vocoder_id: str = DEFAULT_VOCODER_ID) -> bool:
+        vb_root = get_voicebanks_dir(create=False)
+        if vb_root is None:
+            return False
+        vdir = vb_root / "vocoders" / vocoder_id
+        if not vdir.is_dir() or _is_reparse_or_symlink(vdir):
+            return False
+        return _locate_vocoder_root(vdir) is not None
+
+    def _any_vocoder_installed(self) -> Optional[str]:
+        vb_root = get_voicebanks_dir(create=False)
+        if vb_root is None:
+            return None
+        for v in self._vocoders:
+            if self._is_vocoder_installed(v["id"]):
+                return v["id"]
+        voc_root = vb_root / "vocoders"
+        if voc_root.is_dir() and not _is_reparse_or_symlink(voc_root):
+            for child in sorted(voc_root.iterdir()):
+                if child.is_dir() and BANK_ID_RE.fullmatch(child.name) and not _is_reparse_or_symlink(child):
+                    if _locate_vocoder_root(child) is not None:
+                        return child.name
+        return None
+
+    def get_installed_bank_dir(self, bank_id: str) -> Optional[Path]:
+        validate_bank_id(bank_id)
+        vb_root = get_voicebanks_dir(create=False)
+        if vb_root is None:
+            return None
+        singers_root = vb_root / "singers"
+        if not singers_root.is_dir() or _is_reparse_or_symlink(singers_root):
+            return None
+        target = singers_root / bank_id
+        if not target.is_dir() or _is_reparse_or_symlink(target):
+            return None
+        try:
+            target.resolve().relative_to(singers_root.resolve())
+        except ValueError:
+            return None
+        return target
+
+    def get_installed_vocoder_dir(self, preferred_id: str = DEFAULT_VOCODER_ID) -> Optional[Path]:
+        vb_root = get_voicebanks_dir(create=False)
+        if vb_root is None:
+            return None
+        voc_root = vb_root / "vocoders"
+        if not voc_root.is_dir() or _is_reparse_or_symlink(voc_root):
+            return None
+        order = [preferred_id] + [v["id"] for v in self._vocoders if v["id"] != preferred_id]
+        for vid in order:
+            cand = voc_root / vid
+            if cand.is_dir() and not _is_reparse_or_symlink(cand):
+                found = _locate_vocoder_root(cand)
+                if found is not None:
+                    return found
+        return None
+
+    def _scan_installed_singers(self, catalog_by_id: dict[str, dict[str, Any]], any_voc_ready: bool) -> list[dict[str, Any]]:
+        vb_root = get_voicebanks_dir(create=False)
+        if vb_root is None:
+            return []
+        singers_root = vb_root / "singers"
+        if not singers_root.is_dir() or _is_reparse_or_symlink(singers_root):
+            return []
+
+        installed: list[dict[str, Any]] = []
+        try:
+            entries = sorted(singers_root.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return []
+
+        for entry in entries:
+            if not entry.is_dir() or _is_reparse_or_symlink(entry):
+                continue
+            bid = entry.name
+            if not BANK_ID_RE.fullmatch(bid):
+                continue
+            if _locate_voicebank_root(entry) is None:
+                continue
+            try:
+                info = inspect_voicebank_dir(entry, bid, catalog_entry=catalog_by_id.get(bid))
+                info["vocoder_ready"] = bool(info.get("has_local_vocoder") or any_voc_ready or not info.get("requires_vocoder"))
+                installed.append(info)
+            except Exception:
+                logger.warning("Skipping unreadable voicebank directory: %s", bid, exc_info=True)
+                continue
+        return installed
+
+    def get_catalog_state(self) -> dict[str, Any]:
+        """Return full catalog, shared vocoder status, installed voicebanks, and live download progress."""
+        onnx_ready, onnx_providers = _get_onnx_runtime_status()
+        with self._lock:
+            catalog_snap = [dict(item) for item in self._catalog]
+            vocoders_snap = [dict(item) for item in self._vocoders]
+            downloads_snap = {k: dict(v) for k, v in self._downloads.items()}
+            active_id = self._active_bank_id
+            queue_ids = [bid for bid, _ in self._queue]
+            catalog_source = self._catalog_source
+            last_refreshed_at = self._last_refreshed_at
+            last_error = self._last_error
+
+        catalog_by_id = {c["id"]: c for c in catalog_snap}
+        voc_statuses: list[dict[str, Any]] = []
+        any_voc_installed = False
+        for v in vocoders_snap:
+            vid = v["id"]
+            is_inst = self._is_vocoder_installed(vid)
+            if is_inst:
+                any_voc_installed = True
+            dl = downloads_snap.get(vid)
+            voc_statuses.append(
+                {
+                    "id": vid,
+                    "name": v["name"],
+                    "author": v.get("author", ""),
+                    "installed": is_inst,
+                    "size_bytes": v["size_bytes"],
+                    "version": v["version"],
+                    "license_summary": v["license_summary"],
+                    "homepage": v.get("homepage", ""),
+                    "download_url": v.get("download_url", ""),
+                    "mirror_kind": v.get("mirror_kind", "github"),
+                    "status": dl["status"] if dl else ("completed" if is_inst else "idle"),
+                    "progress_percent": dl["progress_percent"] if dl else (100.0 if is_inst else 0.0),
+                    "received_bytes": dl["received_bytes"] if dl else (v["size_bytes"] if is_inst else 0),
+                    "total_bytes": dl["total_bytes"] if dl else v["size_bytes"],
+                    "error": dl.get("error") if dl else None,
+                }
+            )
+
+        primary_voc = next((v for v in voc_statuses if v["id"] == DEFAULT_VOCODER_ID), voc_statuses[0])
+        installed_banks = self._scan_installed_singers(catalog_by_id, any_voc_installed)
+        installed_by_id = {b["id"]: b for b in installed_banks}
+
+        enriched_catalog: list[dict[str, Any]] = []
+        for c in catalog_snap:
+            bid = c["id"]
+            inst = installed_by_id.get(bid)
+            dl = downloads_snap.get(bid)
+            entry = dict(c)
+            entry["installed"] = inst is not None
+            entry["is_local"] = False
+            entry["speakers"] = inst["speakers"] if inst else []
+            entry["download_state"] = dl["status"] if dl else ("completed" if inst else "idle")
+            entry["progress_percent"] = dl["progress_percent"] if dl else (100.0 if inst else 0.0)
+            enriched_catalog.append(entry)
+
+        active_download = downloads_snap.get(active_id) if active_id else None
+
+        return {
+            "vocoder": primary_voc,
+            "vocoders": voc_statuses,
+            "onnx_ready": onnx_ready,
+            "onnx_providers": onnx_providers,
+            "installed_banks": installed_banks,
+            "catalog": enriched_catalog,
+            "downloads": downloads_snap,
+            "active_download": active_download,
+            "queue": queue_ids,
+            "catalog_source": catalog_source,
+            "last_refreshed_at": last_refreshed_at,
+            "error": last_error,
+        }
+
+    def refresh_remote_catalog(self, use_mirrors: bool = False) -> dict[str, Any]:
+        """Try fetching remote voicebanks-catalog.json; mirror fallback requires >= 2 distinct apex consensus."""
+        refreshed = False
+        err_msg: Optional[str] = None
+
+        def _fetch_and_validate(url: str) -> tuple[list[dict[str, Any]], Optional[list[dict[str, Any]]]]:
+            with _open_public_https(url, timeout=METADATA_TIMEOUT_SEC) as resp:
+                raw = resp.read(MAX_CATALOG_BYTES + 1)
+            if len(raw) > MAX_CATALOG_BYTES:
+                raise ValueError("远程声库目录体积超过安全上限")
+            parsed = json.loads(raw.decode("utf-8"))
+            return _validate_remote_catalog_payload(parsed)
+
+        # 1. Direct canonical upstream fetch first
+        try:
+            singers, vocoders = _fetch_and_validate(REMOTE_CATALOG_URL)
+            with self._lock:
+                self._catalog = singers
+                if vocoders:
+                    self._vocoders = vocoders
+                self._catalog_source = "remote"
+                self._last_refreshed_at = time.time()
+                self._last_error = None
+            refreshed = True
+        except Exception as exc:
+            err_msg = str(exc) or "远程目录刷新失败"
+            logger.info("Direct remote voicebank catalog fetch skipped: %s", err_msg)
+
+        # 2. Opt-in mirror fallback requires >= 2 distinct apex-domain mirrors agreeing on exact canonical SHA-256
+        if not refreshed and use_mirrors:
+            mirror_urls = build_candidate_urls(REMOTE_CATALOG_URL, mirror_kind="github", use_mirrors=True)[1:]
+            voters_by_digest: dict[str, set[str]] = {}
+            payload_by_digest: dict[str, tuple[list[dict[str, Any]], Optional[list[dict[str, Any]]]]] = {}
+            for url in mirror_urls:
+                host = (urllib.parse.urlsplit(url).hostname or "").lower()
+                if not host:
+                    continue
+                apex = _mirror_apex(host)
+                try:
+                    singers, vocoders = _fetch_and_validate(url)
+                    canonical = json.dumps(
+                        {"singers": singers, "vocoders": vocoders},
+                        sort_keys=True,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                    digest = hashlib.sha256(canonical).hexdigest()
+                    voters = voters_by_digest.setdefault(digest, set())
+                    voters.add(apex)
+                    payload_by_digest.setdefault(digest, (singers, vocoders))
+                    if len(voters) >= 2:
+                        win_singers, win_vocoders = payload_by_digest[digest]
+                        with self._lock:
+                            self._catalog = win_singers
+                            if win_vocoders:
+                                self._vocoders = win_vocoders
+                            self._catalog_source = "remote_mirrors"
+                            self._last_refreshed_at = time.time()
+                            self._last_error = None
+                        refreshed = True
+                        break
+                except Exception as exc:
+                    err_msg = str(exc) or err_msg
+                    logger.info("Mirror voicebank catalog fetch skipped (%s): %s", host, exc)
+                    continue
+            if not refreshed:
+                err_msg = "镜像未能达成双独立根域目录共识，保留内置目录"
+
+        if not refreshed:
+            with self._lock:
+                self._last_error = None  # Silent fallback: preserve built-in catalog cleanly
+        state = self.get_catalog_state()
+        state["refreshed"] = refreshed
+        if not refreshed and err_msg:
+            state["refresh_notice"] = err_msg
+        return state
+
+    def enqueue_downloads(self, bank_ids: list[str], use_mirrors: bool = True) -> dict[str, Any]:
+        """Enqueue one or more catalog voicebanks/vocoders for background download.
+
+        If any selected singer requires a shared vocoder that is not installed or already queued,
+        pc_nsf_hifigan is automatically prepended to the queue.
+        """
+        if not isinstance(bank_ids, list) or not bank_ids:
+            raise ValueError("请至少选择一个需要下载的声库")
+
+        clean_ids: list[str] = []
+        for raw in bank_ids:
+            bid = validate_bank_id(raw)
+            if bid not in clean_ids:
+                clean_ids.append(bid)
+
+        vb_root = get_voicebanks_dir(create=True)
+        if vb_root is None:
+            raise ValueError("声库存储目录不可用或不安全")
+
+        vocoder_installed = self._any_vocoder_installed() is not None
+
+        with self._lock:
+            to_add: list[tuple[str, dict[str, Any], str]] = []
+            need_default_vocoder = False
+            for bid in clean_ids:
+                if bid in self._uninstalling:
+                    raise ValueError(f"声库 {bid} 正在卸载中，请稍后重试")
+                if bid in self._importing:
+                    raise ValueError(f"声库 {bid} 正在导入中，请稍后重试")
+                entry, kind = self._get_entry_unlocked(bid)
+                if entry is None:
+                    raise ValueError(f"目录中不存在声库: {bid}")
+                to_add.append((bid, entry, kind))
+                if kind == "singer" and entry.get("requires_vocoder", True) and not vocoder_installed:
+                    need_default_vocoder = True
+
+            # Prepend shared vocoder pc_nsf_hifigan when needed and not already active/queued
+            queued_set = {q_id for q_id, _ in self._queue}
+            if self._active_bank_id:
+                queued_set.add(self._active_bank_id)
+
+            if (
+                need_default_vocoder
+                and DEFAULT_VOCODER_ID not in queued_set
+                and not any(bid == DEFAULT_VOCODER_ID for bid, _, _ in to_add)
+            ):
+                voc_entry, voc_kind = self._get_entry_unlocked(DEFAULT_VOCODER_ID)
+                if voc_entry is not None:
+                    to_add.insert(0, (DEFAULT_VOCODER_ID, voc_entry, voc_kind))
+
+            # Place vocoder ahead of any newly queued singers if prepended
+            for bid, entry, kind in to_add:
+                if bid in queued_set:
+                    continue
+                if kind == "vocoder":
+                    self._queue.insert(0, (bid, bool(use_mirrors)))
+                else:
+                    self._queue.append((bid, bool(use_mirrors)))
+                queued_set.add(bid)
+                self._downloads[bid] = {
+                    "bank_id": bid,
+                    "name": entry["name"],
+                    "kind": kind,
+                    "status": "queued",
+                    "received_bytes": 0,
+                    "total_bytes": int(entry.get("size_bytes", 0)),
+                    "progress_percent": 0.0,
+                    "error": None,
+                    "source": None,
+                }
+
+            self._ensure_worker_unlocked()
+
+        return self.get_catalog_state()
+
+    def _ensure_worker_unlocked(self) -> None:
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._wakeup.set()
+            return
+        self._wakeup.set()
+        t = threading.Thread(target=self._worker_loop, name="utatan-voicebank-dl", daemon=True)
+        self._worker_thread = t
+        t.start()
+
+    def cancel_download(self, bank_id: Optional[str] = None) -> dict[str, Any]:
+        """Cancel a specific queued/active download or all downloads, cleaning up .part files."""
+        target_id: Optional[str] = None
+        if bank_id is not None and str(bank_id).strip():
+            target_id = validate_bank_id(str(bank_id).strip())
+
+        cancelled_ids: list[str] = []
+        resp_to_close: Optional[Any] = None
+        with self._lock:
+            if target_id is None:
+                for bid, _ in self._queue:
+                    cancelled_ids.append(bid)
+                    if bid in self._downloads:
+                        self._downloads[bid]["status"] = "cancelled"
+                        self._downloads[bid]["error"] = None
+                        self._downloads[bid]["received_bytes"] = 0
+                        self._downloads[bid]["progress_percent"] = 0.0
+                self._queue.clear()
+                if self._active_bank_id and self._active_cancel is not None:
+                    self._active_cancel.set()
+                    resp_to_close = self._active_response
+                    cancelled_ids.append(self._active_bank_id)
+            else:
+                new_q: list[tuple[str, bool]] = []
+                for bid, um in self._queue:
+                    if bid == target_id:
+                        cancelled_ids.append(bid)
+                        if bid in self._downloads:
+                            self._downloads[bid]["status"] = "cancelled"
+                            self._downloads[bid]["error"] = None
+                            self._downloads[bid]["received_bytes"] = 0
+                            self._downloads[bid]["progress_percent"] = 0.0
+                    else:
+                        new_q.append((bid, um))
+                self._queue = new_q
+                if self._active_bank_id == target_id and self._active_cancel is not None:
+                    self._active_cancel.set()
+                    resp_to_close = self._active_response
+                    cancelled_ids.append(target_id)
+
+        # Immediately abort any stalled active HTTP stream outside lock
+        if resp_to_close is not None:
+            try:
+                fp = getattr(resp_to_close, "fp", None)
+                raw = getattr(fp, "raw", None) if fp is not None else None
+                sock = getattr(raw, "_sock", None) if raw is not None else None
+                if sock is not None:
+                    sock.close()
+            except Exception:
+                pass
+            try:
+                resp_to_close.close()
+            except Exception:
+                pass
+
+        # Clean up any leftover .part files for cancelled items outside lock
+        self._cleanup_part_files(cancelled_ids)
+        return self.get_catalog_state()
+
+    def _cleanup_part_files(self, bank_ids: list[str]) -> None:
+        vb_root = get_voicebanks_dir(create=False)
+        if vb_root is None:
+            return
+        dl_dir = vb_root / ".downloads"
+        if not dl_dir.is_dir() or _is_reparse_or_symlink(dl_dir):
+            return
+        for bid in bank_ids:
+            for part in dl_dir.glob(f"{bid}.*.part"):
+                try:
+                    if not _is_reparse_or_symlink(part):
+                        part.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _worker_loop(self) -> None:
+        while True:
+            job: Optional[tuple[str, bool, dict[str, Any], str, threading.Event]] = None
+            with self._lock:
+                while self._queue:
+                    bid, use_mirrors = self._queue.pop(0)
+                    entry, kind = self._get_entry_unlocked(bid)
+                    if entry is None:
+                        continue
+                    cancel_ev = threading.Event()
+                    self._active_bank_id = bid
+                    self._active_cancel = cancel_ev
+                    self._downloads[bid] = {
+                        "bank_id": bid,
+                        "name": entry["name"],
+                        "kind": kind,
+                        "status": "downloading",
+                        "received_bytes": 0,
+                        "total_bytes": int(entry.get("size_bytes", 0)),
+                        "progress_percent": 0.0,
+                        "error": None,
+                        "source": None,
+                    }
+                    job = (bid, use_mirrors, entry, kind, cancel_ev)
+                    break
+                if job is None:
+                    self._active_bank_id = None
+                    self._active_cancel = None
+                    self._worker_thread = None
+                    self._wakeup.clear()
+                    return
+
+            bid, use_mirrors, entry, kind, cancel_ev = job
+            self._run_download_job(bid, use_mirrors, entry, kind, cancel_ev)
+
+    def _run_download_job(
+        self,
+        bank_id: str,
+        use_mirrors: bool,
+        entry: dict[str, Any],
+        kind: str,
+        cancel_ev: threading.Event,
+    ) -> None:
+        part_path: Optional[Path] = None
+        stage_dir: Optional[Path] = None
+        try:
+            vb_root = get_voicebanks_dir(create=True)
+            if vb_root is None:
+                raise ValueError("声库存储目录不可用或不安全")
+            dl_dir = vb_root / ".downloads"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            _assert_private_path(dl_dir, expect_dir=True)
+
+            job_tag = uuid.uuid4().hex[:10]
+            part_path = dl_dir / f"{bank_id}.{job_tag}.part"
+            stage_dir = dl_dir / f"stage_{bank_id}_{job_tag}"
+
+            candidates = build_candidate_urls(
+                entry["download_url"],
+                mirror_kind=str(entry.get("mirror_kind", "github")),
+                use_mirrors=use_mirrors,
+            )
+            declared_size = int(entry.get("size_bytes", 0))
+            downloaded = False
+            last_err: Optional[Exception] = None
+
+            for url in candidates:
+                if cancel_ev.is_set():
+                    raise InterruptedError("下载已取消")
+                source_host = urllib.parse.urlsplit(url).hostname or ""
+                with self._lock:
+                    if bank_id in self._downloads:
+                        self._downloads[bank_id]["status"] = "downloading"
+                        self._downloads[bank_id]["received_bytes"] = 0
+                        self._downloads[bank_id]["total_bytes"] = declared_size
+                        self._downloads[bank_id]["progress_percent"] = 0.0
+                        self._downloads[bank_id]["source"] = source_host
+                        self._downloads[bank_id]["error"] = None
+
+                try:
+                    received = 0
+                    with _open_public_https(url, timeout=STREAM_TIMEOUT_SEC) as resp:
+                        with self._lock:
+                            self._active_response = resp
+                        try:
+                            if cancel_ev.is_set():
+                                raise InterruptedError("下载已取消")
+                            hdr_len = resp.headers.get("Content-Length")
+                            total_bytes = declared_size
+                            if hdr_len and hdr_len.isdigit():
+                                parsed_len = int(hdr_len)
+                                if parsed_len > MAX_DOWNLOAD_BYTES:
+                                    raise ValueError("服务器声明文件体积超过安全上限")
+                                if parsed_len > 0:
+                                    total_bytes = parsed_len
+
+                            with part_path.open("wb") as fh:
+                                while True:
+                                    if cancel_ev.is_set():
+                                        raise InterruptedError("下载已取消")
+                                    try:
+                                        chunk = resp.read(64 * 1024)
+                                    except Exception:
+                                        if cancel_ev.is_set():
+                                            raise InterruptedError("下载已取消")
+                                        raise
+                                    if not chunk:
+                                        break
+                                    received += len(chunk)
+                                    if received > MAX_DOWNLOAD_BYTES:
+                                        raise ValueError("下载体积超过安全上限")
+                                    fh.write(chunk)
+                                    pct = (
+                                        min(99.0, round((received / total_bytes) * 100.0, 1))
+                                        if total_bytes > 0
+                                        else 0.0
+                                    )
+                                    with self._lock:
+                                        if bank_id in self._downloads:
+                                            self._downloads[bank_id]["received_bytes"] = received
+                                            self._downloads[bank_id]["total_bytes"] = max(total_bytes, received)
+                                            self._downloads[bank_id]["progress_percent"] = pct
+                        finally:
+                            with self._lock:
+                                if self._active_response is resp:
+                                    self._active_response = None
+
+                    if cancel_ev.is_set():
+                        raise InterruptedError("下载已取消")
+                    if received <= 0:
+                        raise ValueError("下载得到空文件")
+                    if not zipfile.is_zipfile(part_path):
+                        raise ValueError("下载产物不是有效的 ZIP/OUDEP 压缩包（可能遭遇镜像异常页）")
+                    downloaded = True
+                    break
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    if cancel_ev.is_set():
+                        raise InterruptedError("下载已取消") from exc
+                    last_err = exc
+                    logger.warning("Download attempt failed for %s via %s: %s", bank_id, source_host, exc)
+                    try:
+                        part_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    continue
+
+            if not downloaded:
+                raise ValueError(str(last_err) if last_err else "所有下载源均连接失败")
+
+            if cancel_ev.is_set():
+                raise InterruptedError("下载已取消")
+
+            with self._lock:
+                if bank_id in self._downloads:
+                    self._downloads[bank_id]["status"] = "extracting"
+                    self._downloads[bank_id]["progress_percent"] = 99.0
+
+            extracted_root = _extract_archive_with_nesting(
+                part_path,
+                stage_dir,
+                kind=kind,
+                cancel_ev=cancel_ev,
+            )
+
+            if cancel_ev.is_set():
+                raise InterruptedError("下载已取消")
+
+            self._install_staged_directory(
+                extracted_root,
+                bank_id=bank_id,
+                kind=kind,
+                catalog_entry=entry if kind == "singer" else None,
+                is_local=False,
+            )
+
+            with self._lock:
+                if bank_id in self._downloads:
+                    total_final = int(self._downloads[bank_id].get("total_bytes") or declared_size)
+                    self._downloads[bank_id]["status"] = "completed"
+                    self._downloads[bank_id]["received_bytes"] = total_final
+                    self._downloads[bank_id]["progress_percent"] = 100.0
+                    self._downloads[bank_id]["error"] = None
+
+        except InterruptedError:
+            with self._lock:
+                if bank_id in self._downloads:
+                    self._downloads[bank_id]["status"] = "cancelled"
+                    self._downloads[bank_id]["received_bytes"] = 0
+                    self._downloads[bank_id]["progress_percent"] = 0.0
+                    self._downloads[bank_id]["error"] = None
+        except Exception as exc:
+            logger.warning("Voicebank download failed (%s): %s", bank_id, exc)
+            with self._lock:
+                if bank_id in self._downloads:
+                    self._downloads[bank_id]["status"] = "error"
+                    self._downloads[bank_id]["error"] = str(exc) or "声库下载或解压失败"
+        finally:
+            if part_path is not None and os.path.lexists(part_path):
+                try:
+                    part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if stage_dir is not None and os.path.lexists(stage_dir):
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            with self._lock:
+                if self._active_bank_id == bank_id:
+                    self._active_bank_id = None
+                    self._active_cancel = None
+                    self._active_response = None
+
+    def _install_staged_directory(
+        self,
+        source_root: Path,
+        *,
+        bank_id: str,
+        kind: str,
+        catalog_entry: Optional[dict[str, Any]],
+        is_local: bool,
+    ) -> dict[str, Any]:
+        """Atomically move a staged singer or vocoder directory into voicebanks/singers or vocoders."""
+        validate_bank_id(bank_id)
+        vb_root = get_voicebanks_dir(create=True)
+        if vb_root is None:
+            raise ValueError("声库存储目录不可用或不安全")
+
+        category_dir = vb_root / ("vocoders" if kind == "vocoder" else "singers")
+        category_dir.mkdir(parents=True, exist_ok=True)
+        _assert_private_path(category_dir, expect_dir=True)
+
+        final_dir = category_dir / bank_id
+        tmp_dir = category_dir / f".staging_{bank_id}_{uuid.uuid4().hex[:8]}"
+        backup_dir = category_dir / f".old_{bank_id}_{uuid.uuid4().hex[:8]}"
+
+        def _safe_copy(src_file: str, dst_file: str) -> str:
+            if _is_reparse_or_symlink(Path(src_file)):
+                raise ValueError("拒绝复制符号链接或重解析点文件")
+            return shutil.copy2(src_file, dst_file)
+
+        try:
+            shutil.copytree(
+                source_root,
+                tmp_dir,
+                symlinks=False,
+                ignore=shutil.ignore_patterns("__MACOSX", "._*"),
+                copy_function=_safe_copy,
+            )
+            info: dict[str, Any] = {}
+            if kind == "singer":
+                info = inspect_voicebank_dir(tmp_dir, bank_id, catalog_entry=catalog_entry)
+                info["is_local"] = is_local
+                info["installed_at"] = time.time()
+                (tmp_dir / _BANK_META_FILE).write_text(
+                    json.dumps(info, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            else:
+                info = {
+                    "id": bank_id,
+                    "installed_at": time.time(),
+                    "size_bytes": _compute_dir_size(tmp_dir),
+                }
+                (tmp_dir / _BANK_META_FILE).write_text(
+                    json.dumps(info, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+
+            if os.path.lexists(final_dir):
+                _assert_private_path(final_dir, expect_dir=True)
+                os.replace(final_dir, backup_dir)
+            os.replace(tmp_dir, final_dir)
+        except Exception:
+            if os.path.lexists(backup_dir) and not os.path.lexists(final_dir):
+                try:
+                    os.replace(backup_dir, final_dir)
+                except OSError:
+                    pass
+            raise
+        finally:
+            if os.path.lexists(tmp_dir):
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            if os.path.lexists(backup_dir):
+                shutil.rmtree(backup_dir, ignore_errors=True)
+
+        self._notify_bank_changed(bank_id)
+        return info
+
+    def import_local_bank(self, path: Path) -> dict[str, Any]:
+        """Import a local DiffSinger .zip/.oudep archive or extracted folder into voicebanks/singers/."""
+        src = Path(path)
+        if not os.path.lexists(src):
+            raise FileNotFoundError("指定的本地声库路径不存在")
+        if _is_reparse_or_symlink(src):
+            raise ValueError("拒绝导入符号链接或重解析点路径")
+
+        vb_root = get_voicebanks_dir(create=True)
+        if vb_root is None:
+            raise ValueError("声库存储目录不可用或不安全")
+
+        singers_root = vb_root / "singers"
+        singers_root.mkdir(parents=True, exist_ok=True)
+
+        dl_dir = vb_root / ".downloads"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        stage_dir = dl_dir / f"import_{uuid.uuid4().hex[:10]}"
+        reserved_bank_id: Optional[str] = None
+
+        try:
+            if src.is_file():
+                _assert_safe_local_file(src)
+                if src.suffix.lower() not in (".zip", ".oudep"):
+                    raise ValueError("本地声库压缩包仅支持 .zip 或 .oudep 格式")
+                if src.stat().st_size > MAX_DOWNLOAD_BYTES:
+                    raise ValueError("本地声库压缩包体积超过安全上限")
+                extracted_root = _extract_archive_with_nesting(src, stage_dir, kind="singer")
+                hint_name = _read_character_meta(extracted_root)[0] or src.stem
+            elif src.is_dir():
+                _assert_safe_local_dir(src)
+                files = _safe_walk_no_symlinks(src)
+                if len(files) > MAX_ZIP_ENTRIES:
+                    raise ValueError("声库目录文件数量超过安全上限")
+                total_sz = sum(f.stat().st_size for f in files)
+                if total_sz > MAX_EXTRACTED_BYTES:
+                    raise ValueError("声库目录总体积超过安全上限")
+                located = _locate_voicebank_root(src)
+                if located is None:
+                    raise ValueError("所选目录中未检测到有效的 DiffSinger 声库（缺少 dsconfig.yaml 或 ONNX 模型）")
+                extracted_root = located
+                hint_name = _read_character_meta(extracted_root)[0] or located.name or src.name
+            else:
+                raise ValueError("不支持的本地声库路径类型")
+
+            with self._lock:
+                existing_ids = {
+                    p.name
+                    for p in singers_root.iterdir()
+                    if p.is_dir() and BANK_ID_RE.fullmatch(p.name)
+                }
+                existing_ids.update(self._importing)
+                existing_ids.update(self._uninstalling)
+                existing_ids.update(bid for bid, _ in self._queue)
+                if self._active_bank_id:
+                    existing_ids.add(self._active_bank_id)
+                bank_id = _slugify_bank_id(hint_name, existing_ids)
+                self._importing.add(bank_id)
+                reserved_bank_id = bank_id
+
+            info = self._install_staged_directory(
+                extracted_root,
+                bank_id=bank_id,
+                kind="singer",
+                catalog_entry=None,
+                is_local=True,
+            )
+            info["vocoder_ready"] = bool(
+                info.get("has_local_vocoder")
+                or self._any_vocoder_installed() is not None
+                or not info.get("requires_vocoder")
+            )
+            return info
+        finally:
+            if reserved_bank_id is not None:
+                with self._lock:
+                    self._importing.discard(reserved_bank_id)
+            if os.path.lexists(stage_dir):
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+    def uninstall_bank(self, bank_id: str) -> bool:
+        """Strictly validate bank_id and remove an installed singer or vocoder directory."""
+        validate_bank_id(bank_id)
+
+        with self._lock:
+            if self._active_bank_id == bank_id:
+                raise ValueError("该声库正在下载或解压中，请先取消下载后再卸载")
+            if bank_id in self._importing:
+                raise ValueError("该声库正在导入中，请稍后重试")
+            if bank_id in self._uninstalling:
+                raise ValueError("该声库正在卸载中，请勿重复操作")
+            self._uninstalling.add(bank_id)
+            self._queue = [(bid, um) for bid, um in self._queue if bid != bank_id]
+            self._downloads.pop(bank_id, None)
+
+        removed = False
+        try:
+            # Release ONNX sessions & file handles BEFORE deleting files on Windows
+            self._notify_bank_changed(bank_id)
+
+            vb_root = get_voicebanks_dir(create=False)
+            if vb_root is None:
+                return False
+
+            for category in ("singers", "vocoders"):
+                cat_dir = vb_root / category
+                if not cat_dir.is_dir() or _is_reparse_or_symlink(cat_dir):
+                    continue
+                target = cat_dir / bank_id
+                if not os.path.lexists(target):
+                    continue
+                _assert_private_path(target, expect_dir=True)
+                resolved_cat = cat_dir.resolve()
+                resolved_target = target.resolve()
+                try:
+                    resolved_target.relative_to(resolved_cat)
+                except ValueError as exc:
+                    raise ValueError("卸载路径越界，已拦截") from exc
+                if resolved_target == resolved_cat:
+                    raise ValueError("卸载路径非法")
+                shutil.rmtree(target)
+                removed = True
+        finally:
+            if removed:
+                self._notify_bank_changed(bank_id)
+            with self._lock:
+                self._uninstalling.discard(bank_id)
+
+        return removed
+
+
+voicebank_manager = VoicebankManager()

@@ -19,7 +19,8 @@ from app.core.models import (
     StructuredAlignmentReport,
     VocalRulesConfig,
 )
-from app.japanese.analyzer import analyze_japanese_lyrics
+from app.japanese.analyzer import analyze_lyrics_by_language
+from app.japanese.multilang import english_text_to_arpabet, normalize_chinese_pinyin
 from app.japanese.phonemes import (
     hiragana_to_katakana,
     kana_to_romaji,
@@ -153,6 +154,28 @@ def auto_detect_structure(
     return sections, slots
 
 
+def _resolve_non_japanese_custom_phoneme(
+    lyric: str,
+    lyric_language: str,
+    auto_fill: bool,
+) -> Optional[str]:
+    if not auto_fill:
+        return None
+    s = lyric.strip()
+    if not s:
+        return None
+    if s in ("-", "ー"):
+        return "-"
+    if s == "br":
+        return "br"
+    if lyric_language == "zh":
+        pys = normalize_chinese_pinyin(s)
+        return " ".join(pys) if pys else s.lower()
+    if lyric_language == "en":
+        return english_text_to_arpabet(s)
+    return None
+
+
 def align_lyrics_to_notes(
     notes: list[NoteItem],
     raw_lyric_text: str,
@@ -163,11 +186,12 @@ def align_lyrics_to_notes(
     id_prefix: str = "",
 ) -> AlignmentReport:
     """
-    Flow analyzed Japanese morae onto sorted melody notes.
+    Flow analyzed morae/syllables (Japanese, Chinese, or English) onto sorted melody notes.
     Honors locked notes and user inline custom_lyric / custom_phoneme overrides.
     """
     spans = slur_spans or {}
-    analysis = analyze_japanese_lyrics(raw_lyric_text, rules, reading_overrides=reading_overrides)
+    analysis = analyze_lyrics_by_language(raw_lyric_text, rules, reading_overrides=reading_overrides)
+    is_japanese = rules.lyric_language == "ja"
 
     # Optionally namespace token/mora IDs per slot so IDs are globally unique across all slots
     if id_prefix:
@@ -199,16 +223,21 @@ def align_lyrics_to_notes(
         if n.custom_lyric is not None:
             n.lyric = n.custom_lyric
             n.is_slur = n.custom_lyric in ("-", "ー")
-            n.phoneme = (
-                n.custom_phoneme
-                if n.custom_phoneme is not None
-                else resolve_engine_phoneme(
+            if n.custom_phoneme is not None:
+                n.phoneme = n.custom_phoneme
+            elif is_japanese:
+                n.phoneme = resolve_engine_phoneme(
                     engine=engine,
                     lyric=n.custom_lyric,
                     prev_lyric=prev_kana,
                     auto_fill=rules.auto_fill_phonemes,
                 )
-            )
+            else:
+                n.phoneme = _resolve_non_japanese_custom_phoneme(
+                    n.custom_lyric,
+                    rules.lyric_language,
+                    rules.auto_fill_phonemes,
+                )
             return True
         return False
 
@@ -295,7 +324,7 @@ def align_lyrics_to_notes(
                 note_cursor = find_next_phrase_start(note_cursor)
             continue
 
-        if mora.kind == "sokuon":
+        if is_japanese and mora.kind == "sokuon":
             if rules.sokuon_strategy == SokuonStrategy.DROP:
                 continue
             if rules.sokuon_strategy == SokuonStrategy.SHORTEN_PREV:
@@ -327,38 +356,33 @@ def align_lyrics_to_notes(
 
         is_slur_note = False
         explicit_phoneme: Optional[str] = None
-        if mora.kind == "slur":
-            resolved_kana = slur_sym
-            is_slur_note = True
-        elif mora.kind == "choon":
-            if rules.choon_strategy == ChoonStrategy.SLUR:
+        if is_japanese:
+            if mora.kind == "slur":
                 resolved_kana = slur_sym
                 is_slur_note = True
-            elif rules.choon_strategy == ChoonStrategy.EXPAND_VOWEL:
-                resolved_kana = trailing_vowel_hiragana(last_sung_kana or "あ")
+            elif mora.kind == "choon":
+                if rules.choon_strategy == ChoonStrategy.SLUR:
+                    resolved_kana = slur_sym
+                    is_slur_note = True
+                elif rules.choon_strategy == ChoonStrategy.EXPAND_VOWEL:
+                    resolved_kana = trailing_vowel_hiragana(last_sung_kana or "あ")
+                else:
+                    resolved_kana = "ー"
+            elif mora.kind == "sokuon":
+                resolved_kana = "っ"
+                if rules.sokuon_strategy == SokuonStrategy.PHONEME_CL:
+                    explicit_phoneme = "cl"
+            elif mora.kind == "breath":
+                resolved_kana = "br"
             else:
-                resolved_kana = "ー"
-        elif mora.kind == "sokuon":
-            resolved_kana = "っ"
-            if rules.sokuon_strategy == SokuonStrategy.PHONEME_CL:
-                explicit_phoneme = "cl"
-        elif mora.kind == "breath":
-            resolved_kana = "br"
-        else:
-            resolved_kana = mora.kana
+                resolved_kana = mora.kana
 
-        display_lyric = (
-            resolved_kana
-            if is_slur_note or resolved_kana in ("っ", "ー", "-", "br")
-            else _format_lyric(resolved_kana, rules.kana_mode, engine)
-        )
-
-        target_note.lyric = display_lyric
-        target_note.is_slur = is_slur_note
-        target_note.phoneme = (
-            target_note.custom_phoneme
-            if target_note.custom_phoneme is not None
-            else (
+            display_lyric = (
+                resolved_kana
+                if is_slur_note or resolved_kana in ("っ", "ー", "-", "br")
+                else _format_lyric(resolved_kana, rules.kana_mode, engine)
+            )
+            resolved_phoneme = (
                 explicit_phoneme
                 if explicit_phoneme is not None
                 else resolve_engine_phoneme(
@@ -368,6 +392,29 @@ def align_lyrics_to_notes(
                     auto_fill=rules.auto_fill_phonemes,
                 )
             )
+        else:
+            # Chinese ('zh') and English ('en'): clean 1-char / 1-syllable alignment
+            # without Japanese particle, sokuon, or choon vowel-expansion rules.
+            if mora.kind in ("slur", "choon"):
+                resolved_kana = slur_sym
+                display_lyric = slur_sym
+                is_slur_note = True
+                resolved_phoneme = "-" if rules.auto_fill_phonemes else None
+            elif mora.kind == "breath":
+                resolved_kana = "br"
+                display_lyric = "br"
+                resolved_phoneme = "br" if rules.auto_fill_phonemes else None
+            else:
+                resolved_kana = mora.kana
+                display_lyric = mora.display
+                resolved_phoneme = (mora.kana or None) if rules.auto_fill_phonemes else None
+
+        target_note.lyric = display_lyric
+        target_note.is_slur = is_slur_note
+        target_note.phoneme = (
+            target_note.custom_phoneme
+            if target_note.custom_phoneme is not None
+            else resolved_phoneme
         )
         target_note.token_id = mora.token_id
         target_note.mora_id = mora.id
@@ -391,16 +438,17 @@ def align_lyrics_to_notes(
             slur_note = sorted_notes[note_cursor]
             slur_note.lyric = slur_sym
             slur_note.is_slur = True
-            slur_note.phoneme = (
-                slur_note.custom_phoneme
-                if slur_note.custom_phoneme is not None
-                else resolve_engine_phoneme(
+            if slur_note.custom_phoneme is not None:
+                slur_note.phoneme = slur_note.custom_phoneme
+            elif is_japanese:
+                slur_note.phoneme = resolve_engine_phoneme(
                     engine=engine,
                     lyric=slur_sym,
                     prev_lyric=last_sung_kana,
                     auto_fill=rules.auto_fill_phonemes,
                 )
-            )
+            else:
+                slur_note.phoneme = "-" if rules.auto_fill_phonemes else None
             slur_note.token_id = mora.token_id
             slur_note.mora_id = mora.id
             slur_note.surface = mora.surface
@@ -496,11 +544,16 @@ def align_slots_to_notes(
             # Clear unassigned orphan notes unless manually locked/customized
             if n.custom_lyric is not None:
                 n.lyric = n.custom_lyric
-                n.phoneme = (
-                    n.custom_phoneme
-                    if n.custom_phoneme is not None
-                    else resolve_engine_phoneme(rules.target_engine, n.custom_lyric, auto_fill=rules.auto_fill_phonemes)
-                )
+                if n.custom_phoneme is not None:
+                    n.phoneme = n.custom_phoneme
+                elif rules.lyric_language == "ja":
+                    n.phoneme = resolve_engine_phoneme(
+                        rules.target_engine, n.custom_lyric, auto_fill=rules.auto_fill_phonemes
+                    )
+                else:
+                    n.phoneme = _resolve_non_japanese_custom_phoneme(
+                        n.custom_lyric, rules.lyric_language, rules.auto_fill_phonemes
+                    )
             elif not n.locked:
                 n.lyric = ""
                 n.phoneme = None
@@ -572,11 +625,17 @@ def align_slots_to_notes(
 def distribute_bulk_lyrics_to_slots(
     slots: list[PhraseSlot],
     bulk_text: str,
+    rules: Optional[VocalRulesConfig] = None,
 ) -> list[PhraseSlot]:
     """
-    Fill pre-allocated phrase slots sequentially from multi-line lyrics (1 non-empty line -> 1 slot).
+    Fill pre-allocated phrase slots sequentially from multi-line lyrics (1 singable line -> 1 slot).
+    When rules is supplied, validates lines via analyze_lyrics_by_language so punctuation-only lines are skipped.
     """
-    lines = [line.strip() for line in bulk_text.splitlines() if line.strip()]
+    raw_lines = [line.strip() for line in bulk_text.splitlines() if line.strip()]
+    if rules is not None:
+        lines = [line for line in raw_lines if analyze_lyrics_by_language(line, rules).total_morae > 0]
+    else:
+        lines = raw_lines
     updated = [sl.model_copy(deep=True) for sl in sorted(slots, key=lambda s: (s.start_tick, s.index))]
     for idx, sl in enumerate(updated):
         if idx < len(lines):

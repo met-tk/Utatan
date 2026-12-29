@@ -7,6 +7,9 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
 
+LyricLanguage = Literal["ja", "zh", "en"]
+
+
 class EngineType(str, Enum):
     V4 = "v4"
     V6 = "v6"
@@ -47,6 +50,7 @@ class ParticleRules(BaseModel):
 
 
 class VocalRulesConfig(BaseModel):
+    lyric_language: LyricLanguage = "ja"
     target_engine: EngineType = EngineType.V4
     kana_mode: KanaOutputMode = KanaOutputMode.HIRAGANA
     particles: ParticleRules = Field(default_factory=ParticleRules)
@@ -128,6 +132,9 @@ class TrackItem(BaseModel):
     volume: float = Field(default=1.0, ge=0.0, le=2.0)
     color: Optional[str] = None
     singer_id: Optional[int] = None
+    diffsinger_bank_id: Optional[str] = None
+    diffsinger_speaker: Optional[str] = None
+    lyric_language: Optional[LyricLanguage] = None
     show_ghost: bool = True
     notes: list[NoteItem] = Field(default_factory=list)
     sections: list[SectionItem] = Field(default_factory=list)
@@ -148,6 +155,9 @@ class EditorState(BaseModel):
     row_height: Optional[float] = None
     audition_mode: Optional[str] = None
     ai_singer_id: Optional[int] = None
+    diffsinger_bank_id: Optional[str] = None
+    diffsinger_speaker: Optional[str] = None
+    lyric_language: Optional[LyricLanguage] = None
     show_phonemes: Optional[bool] = None
     show_velocity: Optional[bool] = None
     playhead_tick: int = Field(default=0, ge=0)

@@ -448,3 +448,20 @@ def analyze_japanese_lyrics(
 
     singable_count = sum(1 for m in morae if m.kind not in ("newline",))
     return LyricAnalysisResult(tokens=tokens, morae=morae, total_morae=singable_count)
+
+
+def analyze_lyrics_by_language(
+    raw_text: str,
+    rules: VocalRulesConfig,
+    reading_overrides: Optional[dict[str, str]] = None,
+) -> LyricAnalysisResult:
+    """Unified lyric analysis dispatcher supporting Japanese ('ja'), Chinese ('zh'), and English ('en')."""
+    if rules.lyric_language == "zh":
+        from app.japanese.multilang import analyze_chinese_lyrics
+
+        return analyze_chinese_lyrics(raw_text, rules, reading_overrides=reading_overrides)
+    if rules.lyric_language == "en":
+        from app.japanese.multilang import analyze_english_lyrics
+
+        return analyze_english_lyrics(raw_text, rules, reading_overrides=reading_overrides)
+    return analyze_japanese_lyrics(raw_text, rules, reading_overrides=reading_overrides)

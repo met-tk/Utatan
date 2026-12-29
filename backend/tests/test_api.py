@@ -903,3 +903,619 @@ def test_project_scoped_notepad_follows_switching_and_reloading_projects(tmp_pat
     )
     clear_authorized_paths()
 
+
+def _create_minimal_diffsinger_dir(root: Path, name: str = "MiniDS") -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "character.yaml").write_text(f"name: {name}\n", encoding="utf-8")
+    (root / "dsconfig.yaml").write_text(
+        "acoustic: acoustic.onnx\n"
+        "phonemes: phonemes.txt\n"
+        "sample_rate: 44100\n"
+        "hop_size: 512\n",
+        encoding="utf-8",
+    )
+    (root / "phonemes.txt").write_text("SP\nAP\nzh/a\nja/a\nen/aa\n", encoding="utf-8")
+    (root / "dsdict-zh.yaml").write_text("entries:\n  - grapheme: a\n    phonemes: [zh/a]\n", encoding="utf-8")
+    (root / "dsdict-en.yaml").write_text("entries:\n  - grapheme: ah\n    phonemes: [en/aa]\n", encoding="utf-8")
+    (root / "acoustic.onnx").write_bytes(b"FAKE_ONNX_HEADER")
+    return root
+
+
+def _create_minimal_diffsinger_zip(zip_path: Path, name: str = "MiniZipDS") -> Path:
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr(f"{name}/character.yaml", f"name: {name}\n")
+        zf.writestr(
+            f"{name}/dsconfig.yaml",
+            "acoustic: acoustic.onnx\nphonemes: phonemes.txt\nsample_rate: 44100\nhop_size: 512\n",
+        )
+        zf.writestr(f"{name}/phonemes.txt", "SP\nAP\nzh/a\n")
+        zf.writestr(f"{name}/dsdict-zh.yaml", "entries:\n  - grapheme: a\n    phonemes: [zh/a]\n")
+        zf.writestr(f"{name}/acoustic.onnx", b"FAKE_ONNX_HEADER")
+    return zip_path
+
+
+def test_voicebank_diffsinger_api_auth_validation_import_uninstall_and_render(
+    tmp_path: Path, monkeypatch
+):
+    from types import SimpleNamespace
+    import pytest
+
+    from app.audio import diffsinger_catalog as ds_catalog
+    from app.audio.diffsinger_engine import diffsinger_engine
+    from app.core.security import (
+        authorize_diffsinger_archive,
+        authorize_voicebank_dir,
+        require_authorized_diffsinger_import_path,
+    )
+
+    clear_authorized_paths()
+    vb_root = tmp_path / "voicebanks"
+
+    def _fake_vb_dir(*, create: bool = False):
+        if create:
+            vb_root.mkdir(parents=True, exist_ok=True)
+        return vb_root
+
+    monkeypatch.setattr(ds_catalog, "get_voicebanks_dir", _fake_vb_dir)
+
+    sample_note = {
+        "id": "n_1",
+        "start_pos": 480,
+        "length": 480,
+        "key_number": 64,
+        "lyric": "星",
+    }
+
+    # 1. All 7 new voicebank/DiffSinger endpoints require session token auth (403 without token)
+    assert client.get("/api/voicebank/catalog").status_code == 403
+    assert client.post("/api/voicebank/catalog/refresh", json={"use_mirrors": False}).status_code == 403
+    assert client.post("/api/voicebank/download", json={"bank_ids": ["qixuan"], "use_mirrors": True}).status_code == 403
+    assert client.post("/api/voicebank/download/cancel", json={"bank_id": None}).status_code == 403
+    assert client.delete("/api/voicebank/qixuan").status_code == 403
+    assert client.post("/api/voicebank/diffsinger/import-local", json={"path": str(tmp_path)}).status_code == 403
+    assert (
+        client.post(
+            "/api/voicebank/diffsinger/render",
+            json={"bank_id": "qixuan", "language": "zh", "notes": [sample_note]},
+        ).status_code
+        == 403
+    )
+
+    # 2. Catalog listing & refresh threadpool offloading
+    r_cat = client.get("/api/voicebank/catalog", headers=AUTH_HEADERS)
+    assert r_cat.status_code == 200
+    cat_body = r_cat.json()
+    assert cat_body["onnx_ready"] is True
+    assert cat_body["vocoder"]["id"] == "pc_nsf_hifigan"
+    assert len(cat_body["catalog"]) >= 11
+    assert cat_body["installed_banks"] == []
+
+    refresh_calls: list[bool] = []
+    orig_refresh = ds_catalog.voicebank_manager.refresh_remote_catalog
+
+    def _mock_refresh(use_mirrors: bool = False):
+        refresh_calls.append(use_mirrors)
+        st = ds_catalog.voicebank_manager.get_catalog_state()
+        st["refreshed"] = False
+        return st
+
+    monkeypatch.setattr(ds_catalog.voicebank_manager, "refresh_remote_catalog", _mock_refresh)
+    r_ref = client.post("/api/voicebank/catalog/refresh", headers=AUTH_HEADERS, json={"use_mirrors": True})
+    assert r_ref.status_code == 200
+    assert refresh_calls == [True]
+    assert r_ref.json()["refreshed"] is False
+    monkeypatch.setattr(ds_catalog.voicebank_manager, "refresh_remote_catalog", orig_refresh)
+
+    # 3. Parameter validation: invalid bank_ids on download / cancel / delete / render
+    for bad_id in ("../evil", "UPPER_CASE", "-leading", "bad$id", "a/b"):
+        assert (
+            client.post(
+                "/api/voicebank/download",
+                headers=AUTH_HEADERS,
+                json={"bank_ids": [bad_id], "use_mirrors": False},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/voicebank/download/cancel",
+                headers=AUTH_HEADERS,
+                json={"bank_id": bad_id},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/voicebank/diffsinger/render",
+                headers=AUTH_HEADERS,
+                json={"bank_id": bad_id, "language": "zh", "notes": [sample_note]},
+            ).status_code
+            == 400
+        )
+    assert client.delete("/api/voicebank/UPPER_BAD", headers=AUTH_HEADERS).status_code == 400
+    assert client.delete("/api/voicebank/-bad-start", headers=AUTH_HEADERS).status_code == 400
+    assert client.delete("/api/voicebank/..%2Fsecret", headers=AUTH_HEADERS).status_code in (400, 404)
+    assert client.delete("/api/voicebank/qixuan", headers=AUTH_HEADERS).status_code == 404
+
+    assert (
+        client.post("/api/voicebank/download", headers=AUTH_HEADERS, json={"bank_ids": [], "use_mirrors": False}).status_code
+        == 400
+    )
+    assert (
+        client.post("/api/voicebank/download/cancel", headers=AUTH_HEADERS, json={"bank_id": None}).status_code
+        == 200
+    )
+
+    # 4. Uninstalled valid bank_id returns 404 on render; invalid language returns 422
+    r_missing = client.post(
+        "/api/voicebank/diffsinger/render",
+        headers=AUTH_HEADERS,
+        json={"bank_id": "nonexistent_bank", "language": "zh", "notes": [sample_note]},
+    )
+    assert r_missing.status_code == 404
+
+    r_bad_lang = client.post(
+        "/api/voicebank/diffsinger/render",
+        headers=AUTH_HEADERS,
+        json={"bank_id": "qixuan", "language": "fr", "notes": [sample_note]},
+    )
+    assert r_bad_lang.status_code == 422
+
+    # 5. Local import authorization & security guards (UNC, unauthorized, bad ext, reparse point)
+    assert (
+        client.post(
+            "/api/voicebank/diffsinger/import-local",
+            headers=AUTH_HEADERS,
+            json={"path": r"\\attacker\share\voicebank.zip"},
+        ).status_code
+        == 400
+    )
+
+    local_zip = _create_minimal_diffsinger_zip(tmp_path / "local_singer.zip", "LocalZipSinger")
+    local_dir = _create_minimal_diffsinger_dir(tmp_path / "local_singer_dir", "LocalDirSinger")
+    bad_ext = tmp_path / "not_archive.txt"
+    bad_ext.write_text("nope", encoding="utf-8")
+
+    # Unauthorized local .zip and directory are rejected with 403
+    assert (
+        client.post(
+            "/api/voicebank/diffsinger/import-local",
+            headers=AUTH_HEADERS,
+            json={"path": str(local_zip)},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/voicebank/diffsinger/import-local",
+            headers=AUTH_HEADERS,
+            json={"path": str(local_dir)},
+        ).status_code
+        == 403
+    )
+
+    with pytest.raises(ValueError):
+        authorize_diffsinger_archive(str(bad_ext))
+
+    # Reparse-point guard rejects symlink/junction targets even if authorized earlier
+    authorize_diffsinger_archive(str(local_zip))
+    orig_lstat = Path.lstat
+
+    def _fake_reparse(self: Path):
+        real = orig_lstat(self)
+        if self.resolve() == local_zip.resolve():
+            return SimpleNamespace(
+                st_mode=real.st_mode,
+                st_nlink=real.st_nlink,
+                st_size=real.st_size,
+                st_file_attributes=0x400,
+            )
+        return real
+
+    monkeypatch.setattr(Path, "lstat", _fake_reparse)
+    assert (
+        client.post(
+            "/api/voicebank/diffsinger/import-local",
+            headers=AUTH_HEADERS,
+            json={"path": str(local_zip)},
+        ).status_code
+        == 400
+    )
+    monkeypatch.setattr(Path, "lstat", orig_lstat)
+
+    # 6. Authorized .zip and folder imports succeed, then DELETE uninstalls and evicts engine cache
+    assert require_authorized_diffsinger_import_path(str(local_zip)) == local_zip.resolve()
+    r_imp_zip = client.post(
+        "/api/voicebank/diffsinger/import-local",
+        headers=AUTH_HEADERS,
+        json={"path": str(local_zip)},
+    )
+    assert r_imp_zip.status_code == 200
+    imp_zip_body = r_imp_zip.json()
+    zip_bank_id = imp_zip_body["imported"]["id"]
+    assert "zh" in imp_zip_body["imported"]["languages"]
+    assert any(b["id"] == zip_bank_id for b in imp_zip_body["installed_banks"])
+
+    authorize_voicebank_dir(str(local_dir))
+    r_imp_dir = client.post(
+        "/api/voicebank/diffsinger/import-local",
+        headers=AUTH_HEADERS,
+        json={"path": str(local_dir)},
+    )
+    assert r_imp_dir.status_code == 200
+    imp_dir_body = r_imp_dir.json()
+    dir_bank_id = imp_dir_body["imported"]["id"]
+    assert {"zh", "en"}.issubset(set(imp_dir_body["imported"]["languages"]))
+    assert len(imp_dir_body["installed_banks"]) == 2
+
+    # 7. Render endpoint delegates cleanly to diffsinger_engine and returns audio/wav
+    render_calls: list[dict] = []
+
+    def _fake_render(bank_id, notes, tempos, *, speaker=None, language="ja", ticks_per_beat=480, fast_preview=False):
+        render_calls.append(
+            {
+                "bank_id": bank_id,
+                "speaker": speaker,
+                "language": language,
+                "ticks_per_beat": ticks_per_beat,
+                "fast_preview": fast_preview,
+                "note_count": len(notes),
+            }
+        )
+        return b"RIFF\x24\x00\x00\x00WAVEfmt "
+
+    monkeypatch.setattr(diffsinger_engine, "render_notes_to_wav", _fake_render)
+    r_wav = client.post(
+        "/api/voicebank/diffsinger/render",
+        headers=AUTH_HEADERS,
+        json={
+            "bank_id": zip_bank_id,
+            "speaker": "default",
+            "language": "zh",
+            "notes": [sample_note],
+            "tempos": [{"position": 0, "bpm": 124.0}],
+            "ticks_per_beat": 480,
+            "fast_preview": True,
+        },
+    )
+    assert r_wav.status_code == 200
+    assert r_wav.headers["content-type"].startswith("audio/wav")
+    assert r_wav.content.startswith(b"RIFF")
+    assert render_calls == [
+        {
+            "bank_id": zip_bank_id,
+            "speaker": "default",
+            "language": "zh",
+            "ticks_per_beat": 480,
+            "fast_preview": True,
+            "note_count": 1,
+        }
+    ]
+
+    # Uninstall evicts cache and removes bank from catalog
+    evicted: list[str] = []
+    orig_evict = diffsinger_engine.evict_bank
+    monkeypatch.setattr(diffsinger_engine, "evict_bank", lambda bid: (evicted.append(bid), orig_evict(bid)))
+
+    r_del = client.delete(f"/api/voicebank/{zip_bank_id}", headers=AUTH_HEADERS)
+    assert r_del.status_code == 200
+    del_body = r_del.json()
+    assert del_body["removed"] is True
+    assert del_body["bank_id"] == zip_bank_id
+    assert zip_bank_id in evicted
+    assert not any(b["id"] == zip_bank_id for b in del_body["installed_banks"])
+    clear_authorized_paths()
+
+
+def test_trilingual_lyrics_endpoints_zh_en_ja_end_to_end():
+    melody = [
+        (480, 240, 64), (720, 240, 67), (960, 240, 69), (1200, 240, 72), (1440, 480, 71),
+        (2880, 240, 69), (3120, 240, 71), (3360, 240, 72), (3600, 240, 74), (3840, 480, 76),
+    ]
+    notes = [
+        NoteItem(id=f"ml_n_{i}", start_pos=pos, length=dur, original_length=dur, key_number=pitch, velocity=86)
+        for i, (pos, dur, pitch) in enumerate(melody)
+    ]
+    sections, slots = auto_detect_structure(notes, phrase_gap_ticks=360, section_gap_ticks=1200, preserve_lyrics=False)
+    assert len(slots) == 2
+
+    notes_json = [n.model_dump() for n in notes]
+    sections_json = [s.model_dump() for s in sections]
+
+    # 1. Default rules (without lyric_language) defaults to Japanese
+    r_ja_an = client.post(
+        "/api/lyrics/analyze",
+        headers=AUTH_HEADERS,
+        json={"raw_text": "今日は空"},
+    )
+    assert r_ja_an.status_code == 200
+    assert [m["kana"] for m in r_ja_an.json()["morae"]] == ["きょ", "う", "わ", "そ", "ら"]
+
+    # 2. Chinese /api/lyrics/analyze + /api/lyrics/align + /api/lyrics/align-slots + /api/lyrics/bulk-fill-slots
+    zh_rules = VocalRulesConfig(lyric_language="zh").model_dump()
+    r_zh_an = client.post(
+        "/api/lyrics/analyze",
+        headers=AUTH_HEADERS,
+        json={"raw_text": "星河闪烁", "rules": zh_rules},
+    )
+    assert r_zh_an.status_code == 200
+    zh_morae = r_zh_an.json()["morae"]
+    assert [m["display"] for m in zh_morae] == ["星", "河", "闪", "烁"]
+    assert [m["kana"] for m in zh_morae] == ["xing", "he", "shan", "shuo"]
+
+    r_zh_align = client.post(
+        "/api/lyrics/align",
+        headers=AUTH_HEADERS,
+        json={"notes": notes_json[:5], "raw_lyric_text": "星河闪烁-", "rules": zh_rules},
+    )
+    assert r_zh_align.status_code == 200
+    zh_aligned_notes = r_zh_align.json()["notes"]
+    assert [n["lyric"] for n in zh_aligned_notes] == ["星", "河", "闪", "烁", "-"]
+    assert zh_aligned_notes[0]["phoneme"] == "xing"
+    assert zh_aligned_notes[4]["is_slur"] is True
+
+    zh_slots = [sl.model_dump() for sl in slots]
+    zh_slots[0]["lyric_text"] = "星河闪烁-"
+    zh_slots[1]["lyric_text"] = "快乐音乐-"
+    r_zh_slots = client.post(
+        "/api/lyrics/align-slots",
+        headers=AUTH_HEADERS,
+        json={
+            "notes": notes_json,
+            "sections": sections_json,
+            "slots": zh_slots,
+            "rules": zh_rules,
+        },
+    )
+    assert r_zh_slots.status_code == 200
+    zh_slot_body = r_zh_slots.json()
+    assert [n["lyric"] for n in zh_slot_body["notes"][:5]] == ["星", "河", "闪", "烁", "-"]
+    assert [n["lyric"] for n in zh_slot_body["notes"][5:10]] == ["快", "乐", "音", "乐", "-"]
+    assert zh_slot_body["notes"][5]["phoneme"] == "kuai"
+
+    r_zh_bulk = client.post(
+        "/api/lyrics/bulk-fill-slots",
+        headers=AUTH_HEADERS,
+        json={
+            "notes": notes_json,
+            "sections": sections_json,
+            "slots": [sl.model_dump() for sl in slots],
+            "bulk_text": "晚风吹过-\n梦境如歌-",
+            "rules": zh_rules,
+        },
+    )
+    assert r_zh_bulk.status_code == 200
+    zh_bulk_body = r_zh_bulk.json()
+    assert [n["lyric"] for n in zh_bulk_body["notes"][:4]] == ["晚", "风", "吹", "过"]
+    assert [n["lyric"] for n in zh_bulk_body["notes"][5:9]] == ["梦", "境", "如", "歌"]
+
+    # 3. English /api/lyrics/analyze + /api/lyrics/align-slots + /api/lyrics/bulk-fill-slots
+    en_rules = VocalRulesConfig(lyric_language="en").model_dump()
+    r_en_an = client.post(
+        "/api/lyrics/analyze",
+        headers=AUTH_HEADERS,
+        json={"raw_text": "melody starlight", "rules": en_rules},
+    )
+    assert r_en_an.status_code == 200
+    en_morae = r_en_an.json()["morae"]
+    assert [m["display"] for m in en_morae] == ["mel", "o", "dy", "star", "light"]
+
+    en_slots = [sl.model_dump() for sl in slots]
+    en_slots[0]["lyric_text"] = "melody starlight"
+    en_slots[1]["lyric_text"] = "hello be-lieve -"
+    r_en_slots = client.post(
+        "/api/lyrics/align-slots",
+        headers=AUTH_HEADERS,
+        json={
+            "notes": notes_json,
+            "sections": sections_json,
+            "slots": en_slots,
+            "rules": en_rules,
+        },
+    )
+    assert r_en_slots.status_code == 200
+    en_slot_body = r_en_slots.json()
+    assert [n["lyric"] for n in en_slot_body["notes"][:5]] == ["mel", "o", "dy", "star", "light"]
+    assert all(n["phoneme"] for n in en_slot_body["notes"][:5])
+    assert [n["lyric"] for n in en_slot_body["notes"][5:10]] == ["hel", "lo", "be", "lieve", "-"]
+    assert en_slot_body["notes"][9]["is_slur"] is True
+
+    r_en_bulk = client.post(
+        "/api/lyrics/bulk-fill-slots",
+        headers=AUTH_HEADERS,
+        json={
+            "notes": notes_json,
+            "sections": sections_json,
+            "slots": [sl.model_dump() for sl in slots],
+            "bulk_text": "melody starlight\nhello starlight -",
+            "rules": en_rules,
+        },
+    )
+    assert r_en_bulk.status_code == 200
+    assert [n["lyric"] for n in r_en_bulk.json()["notes"][:5]] == ["mel", "o", "dy", "star", "light"]
+
+
+def test_desktop_bridge_diffsinger_archive_picker_and_notepad_isolation(tmp_path: Path):
+    import importlib.util
+    from types import SimpleNamespace
+
+    from app.core.security import require_authorized_diffsinger_import_path
+
+    clear_authorized_paths()
+    desktop_path = Path(__file__).resolve().parents[2] / "desktop" / "main.py"
+    spec = importlib.util.spec_from_file_location("utatan_desktop_main_api_test", desktop_path)
+    assert spec is not None and spec.loader is not None
+    desktop_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(desktop_mod)
+
+    # NotepadWindowBridge must NEVER expose DiffSinger/voicebank file or directory pickers
+    np_bridge = desktop_mod.NotepadWindowBridge()
+    assert not hasattr(np_bridge, "pick_diffsinger_archive")
+    assert not hasattr(np_bridge, "pick_voicebank_dir")
+    assert not hasattr(np_bridge, "pick_open_file")
+
+    # DesktopBridge.pick_diffsinger_archive authorizes .zip/.oudep and pick_voicebank_dir authorizes folders
+    archive_file = _create_minimal_diffsinger_zip(tmp_path / "picked_bank.oudep", "OudepBank")
+    bank_dir = _create_minimal_diffsinger_dir(tmp_path / "picked_dir", "DirBank")
+
+    class _FakeEvent:
+        def __iadd__(self, _fn):
+            return self
+
+    class _DialogWindow:
+        def __init__(self, reply):
+            self.reply = reply
+            self.native = None
+            self.min_size = (1024, 660)
+            self.dialog_calls: list[dict] = []
+            self.events = SimpleNamespace(
+                before_show=_FakeEvent(),
+                shown=_FakeEvent(),
+                maximized=_FakeEvent(),
+                restored=_FakeEvent(),
+                closing=_FakeEvent(),
+                closed=_FakeEvent(),
+            )
+
+        def create_file_dialog(self, dialog_type, **kwargs):
+            self.dialog_calls.append({"dialog_type": dialog_type, **kwargs})
+            return self.reply
+
+    win = _DialogWindow([str(archive_file)])
+    bridge = desktop_mod.DesktopBridge()
+    bridge.attach(win)
+
+    picked = bridge.pick_diffsinger_archive()
+    assert picked == str(archive_file)
+    assert require_authorized_diffsinger_import_path(picked) == archive_file.resolve()
+    assert any("*.zip;*.oudep" in ft for ft in win.dialog_calls[-1]["file_types"])
+
+    win.reply = [str(bank_dir)]
+    picked_dir = bridge.pick_voicebank_dir()
+    assert picked_dir == str(bank_dir)
+    assert require_authorized_diffsinger_import_path(picked_dir) == bank_dir.resolve()
+    clear_authorized_paths()
+
+
+def test_lyric_and_render_payload_length_limits_return_422():
+    oversized_text = "星" * 100_001
+    sample_note = {
+        "id": "lim_n_0",
+        "start_pos": 480,
+        "length": 240,
+        "key_number": 64,
+        "lyric": "星",
+    }
+    sample_section = {
+        "id": "sec_lim",
+        "index": 0,
+        "label": "I",
+        "color": "#2DD4BF",
+        "start_tick": 0,
+        "end_tick": 1920,
+    }
+    sample_slot = {
+        "id": "slot_lim_0",
+        "section_id": "sec_lim",
+        "index": 0,
+        "start_tick": 0,
+        "end_tick": 1920,
+        "lyric_text": "",
+    }
+
+    # 1. /api/lyrics/analyze rejects raw_text > 100,000 chars with 422
+    assert (
+        client.post(
+            "/api/lyrics/analyze",
+            headers=AUTH_HEADERS,
+            json={"raw_text": oversized_text, "rules": {"lyric_language": "zh"}},
+        ).status_code
+        == 422
+    )
+
+    # 2. /api/lyrics/align rejects raw_lyric_text > 100,000 chars with 422
+    assert (
+        client.post(
+            "/api/lyrics/align",
+            headers=AUTH_HEADERS,
+            json={"notes": [sample_note], "raw_lyric_text": oversized_text, "rules": {"lyric_language": "zh"}},
+        ).status_code
+        == 422
+    )
+
+    # 3. /api/lyrics/bulk-fill-slots rejects bulk_text > 100,000 chars with 422
+    assert (
+        client.post(
+            "/api/lyrics/bulk-fill-slots",
+            headers=AUTH_HEADERS,
+            json={
+                "notes": [sample_note],
+                "sections": [sample_section],
+                "slots": [sample_slot],
+                "bulk_text": oversized_text,
+                "rules": {"lyric_language": "zh"},
+            },
+        ).status_code
+        == 422
+    )
+
+    # 4. /api/lyrics/align-slots rejects oversized single slot text (> 4,000 chars),
+    #    cumulative slot text (> 100,000 chars), and excessive slot count (> 2,000) with 422
+    big_slot = dict(sample_slot, lyric_text="星" * 4_001)
+    assert (
+        client.post(
+            "/api/lyrics/align-slots",
+            headers=AUTH_HEADERS,
+            json={"notes": [sample_note], "sections": [sample_section], "slots": [big_slot]},
+        ).status_code
+        == 422
+    )
+
+    cumulative_slots = [
+        dict(sample_slot, id=f"slot_cum_{i}", index=i, lyric_text="星" * 4_000)
+        for i in range(26)  # 26 * 4,000 = 104,000 > 100,000
+    ]
+    assert (
+        client.post(
+            "/api/lyrics/align-slots",
+            headers=AUTH_HEADERS,
+            json={"notes": [sample_note], "sections": [sample_section], "slots": cumulative_slots},
+        ).status_code
+        == 422
+    )
+
+    too_many_slots = [
+        dict(sample_slot, id=f"slot_cnt_{i}", index=i, lyric_text="")
+        for i in range(2_001)
+    ]
+    assert (
+        client.post(
+            "/api/lyrics/align-slots",
+            headers=AUTH_HEADERS,
+            json={"notes": [sample_note], "sections": [sample_section], "slots": too_many_slots},
+        ).status_code
+        == 422
+    )
+
+    # 5. /api/voicebank/diffsinger/render rejects > 600 notes with 422
+    too_many_notes = [
+        {
+            "id": f"ds_lim_{i}",
+            "start_pos": i * 240,
+            "length": 240,
+            "key_number": 64,
+            "lyric": "a",
+        }
+        for i in range(601)
+    ]
+    assert (
+        client.post(
+            "/api/voicebank/diffsinger/render",
+            headers=AUTH_HEADERS,
+            json={"bank_id": "qixuan", "language": "zh", "notes": too_many_notes},
+        ).status_code
+        == 422
+    )
+
+
+

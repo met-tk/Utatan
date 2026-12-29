@@ -16,7 +16,49 @@ export type EngineType =
 export type SokuonStrategy = "native" | "shorten_prev" | "phoneme_cl" | "drop";
 export type ChoonStrategy = "slur" | "expand_vowel" | "keep";
 export type KanaOutputMode = "hiragana" | "katakana" | "romaji";
+export type LyricLanguage = "ja" | "zh" | "en";
 export type EditTool = "select" | "split" | "merge" | "draw" | "slot_slice";
+
+export const LYRIC_LANGUAGE_LABELS: Record<LyricLanguage, string> = {
+  ja: "日语",
+  zh: "中文",
+  en: "英语",
+};
+
+export const LANG_SHORT_LABELS: Record<string, string> = {
+  zh: "中",
+  ja: "日",
+  en: "英",
+  yue: "粤",
+  ko: "韩",
+};
+
+export function normalizeLanguageCode(code: string): string {
+  const low = (code || "").trim().toLowerCase();
+  if (low === "jp" || low === "jpn" || low === "japanese") return "ja";
+  if (low === "cn" || low === "chn" || low === "cmn" || low === "mandarin" || low === "chinese") return "zh";
+  if (low === "eng" || low === "english") return "en";
+  if (low === "cantonese" || low === "can" || low === "yue") return "yue";
+  return low || "ja";
+}
+
+export function formatLangShort(code: string): string {
+  const norm = normalizeLanguageCode(code);
+  return LANG_SHORT_LABELS[norm] ?? norm.toUpperCase();
+}
+
+export function formatLangBracket(languages?: string[]): string {
+  const list = languages && languages.length > 0 ? languages : ["ja"];
+  const seen = new Set<string>();
+  const labels: string[] = [];
+  for (const raw of list) {
+    const norm = normalizeLanguageCode(raw);
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    labels.push(formatLangShort(norm));
+  }
+  return `[${labels.join("/")}]`;
+}
 
 export interface ParticleRules {
   ha_to_wa: boolean;
@@ -26,6 +68,7 @@ export interface ParticleRules {
 
 export interface VocalRulesConfig {
   target_engine: EngineType;
+  lyric_language: LyricLanguage;
   kana_mode: KanaOutputMode;
   particles: ParticleRules;
   sokuon_strategy: SokuonStrategy;
@@ -102,6 +145,9 @@ export interface TrackItem {
   volume?: number;
   color?: string | null;
   singer_id?: number | null;
+  diffsinger_bank_id?: string | null;
+  diffsinger_speaker?: string | null;
+  lyric_language?: LyricLanguage | null;
   show_ghost?: boolean;
   notes: NoteItem[];
   sections: SectionItem[];
@@ -132,6 +178,9 @@ export interface EditorState {
   playhead_tick: number;
   audition_mode: string | null;
   ai_singer_id: number | null;
+  diffsinger_bank_id?: string | null;
+  diffsinger_speaker?: string | null;
+  lyric_language?: LyricLanguage | null;
   backing_offset_ms?: number;
   backing_muted?: boolean;
   active_notepad_page_id?: string | null;
@@ -358,7 +407,7 @@ export type ThemePresetId =
   | "paper"
   | "mist"
   | "sakura";
-export type AuditionMode = "ai" | "hybrid" | "vocal" | "piano" | "utau";
+export type AuditionMode = "ai" | "diffsinger" | "utau" | "hybrid" | "vocal" | "piano";
 
 export interface StickyNotePrefs {
   x: number;
@@ -382,6 +431,8 @@ export interface StudioSettings {
   backingVolume: number; // 0 .. 1
   backingWaveHeight: number; // 28 .. 160 px
   aiSingerId: number;
+  diffsingerBankId: string | null;
+  diffsingerSpeaker: string | null;
   autoCheckUpdates: boolean;
   useUpdateMirrors: boolean;
   ignoredUpdateVersion: string | null;
@@ -401,6 +452,8 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   backingVolume: 0.45,
   backingWaveHeight: 44,
   aiSingerId: 6000,
+  diffsingerBankId: null,
+  diffsingerSpeaker: null,
   autoCheckUpdates: true,
   useUpdateMirrors: true,
   ignoredUpdateVersion: null,
@@ -560,6 +613,7 @@ export interface BuiltinSingerInfo {
   name: string;
   kind: "sing" | "frame_decode";
   credit: string;
+  languages?: string[];
 }
 
 export interface BuiltinSingerStatus {
@@ -569,6 +623,95 @@ export interface BuiltinSingerStatus {
   frame_rate: number;
   error: string | null;
   singers: BuiltinSingerInfo[];
+}
+
+export type VoicebankDownloadPhase =
+  | "idle"
+  | "queued"
+  | "downloading"
+  | "extracting"
+  | "completed"
+  | "done"
+  | "cancelled"
+  | "error";
+
+export interface VocoderStatusInfo {
+  id: string;
+  name: string;
+  installed: boolean;
+  size_bytes?: number;
+  version?: string;
+  license_summary?: string;
+  status?: VoicebankDownloadPhase | string;
+  progress_percent?: number | null;
+  received_bytes?: number;
+  total_bytes?: number;
+  error?: string | null;
+}
+
+export interface DiffSingerCatalogEntry {
+  id: string;
+  name: string;
+  author: string;
+  languages: string[];
+  primary_language: LyricLanguage | string;
+  voice_style: string;
+  size_bytes: number;
+  version: string;
+  license_summary: string;
+  homepage?: string;
+  download_url?: string;
+  mirror_kind?: "github" | "huggingface" | string;
+  requires_vocoder?: boolean;
+  vocoder_id?: string | null;
+  installed?: boolean;
+  is_local?: boolean;
+  speakers?: string[];
+}
+
+export interface InstalledDiffSingerBank {
+  id: string;
+  name: string;
+  author?: string;
+  languages: string[];
+  primary_language?: LyricLanguage | string;
+  voice_style?: string;
+  version?: string;
+  license_summary?: string;
+  speakers: string[];
+  requires_vocoder?: boolean;
+  vocoder_ready?: boolean;
+  is_local?: boolean;
+  size_bytes?: number;
+}
+
+export interface VoicebankDownloadTask {
+  bank_id: string;
+  name?: string;
+  kind?: "singer" | "vocoder" | string;
+  status: VoicebankDownloadPhase | string;
+  received_bytes: number;
+  total_bytes: number;
+  progress_percent: number | null;
+  error?: string | null;
+  source?: string | null;
+}
+
+export interface VoicebankCatalogState {
+  vocoder: VocoderStatusInfo;
+  vocoders?: VocoderStatusInfo[];
+  onnx_ready: boolean;
+  onnx_providers: string[];
+  installed_banks: InstalledDiffSingerBank[];
+  catalog: DiffSingerCatalogEntry[];
+  downloads: Record<string, VoicebankDownloadTask> | VoicebankDownloadTask[];
+  active_download?: VoicebankDownloadTask | null;
+  queue?: string[];
+  catalog_source?: string;
+  last_refreshed_at?: number | null;
+  refreshed?: boolean;
+  refresh_notice?: string | null;
+  error?: string | null;
 }
 
 export type UpdatePhase =

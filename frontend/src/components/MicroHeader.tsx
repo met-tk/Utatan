@@ -1,17 +1,21 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { isDesktopShell } from "../api";
 import { formatShortcutLabel, type ResolvedKeymap } from "../shortcuts";
 import {
   ALL_EXPORT_ENGINES,
   ENGINE_META,
+  LYRIC_LANGUAGE_LABELS,
   PRIMARY_ENGINES,
+  formatLangShort,
   type AuditionMode,
   type BuiltinSingerInfo,
   type ChoonStrategy,
   type EngineType,
   type ExtendedFormatInfo,
+  type InstalledDiffSingerBank,
   type KanaOutputMode,
   type LoadedVoicebankInfo,
+  type LyricLanguage,
   type SokuonStrategy,
   type TrackItem,
   type VocalRulesConfig,
@@ -20,6 +24,7 @@ import {
   IconAudioTrack,
   IconCheck,
   IconClipboard,
+  IconDownload,
   IconExport,
   IconImport,
   IconLogo,
@@ -42,6 +47,11 @@ import {
   IconWinMax,
   IconWinMin,
 } from "./Icons";
+import {
+  LangBadgeGroup,
+  bankSupportsLanguage,
+  type HubLangFilter,
+} from "./VoicebankHubModal";
 
 export type FlashKey = "patch" | "export" | "copy" | "kroll" | "import" | null;
 
@@ -63,8 +73,12 @@ interface MicroHeaderProps {
   notepadOpen: boolean;
   auditionMode: AuditionMode;
   aiSingerId: number;
+  diffsingerBankId: string | null;
+  diffsingerSpeaker: string | null;
   builtinReady: boolean;
   builtinSingers: BuiltinSingerInfo[];
+  installedDiffSingers: InstalledDiffSingerBank[];
+  hasActiveDownloads: boolean;
   loadedUtau: LoadedVoicebankInfo | null;
   backingName: string | null;
   backingOffsetMs: number;
@@ -85,7 +99,10 @@ interface MicroHeaderProps {
   onToggleLoop: () => void;
   onToggleMetronome: () => void;
   onSelectAuditionMode: (mode: AuditionMode) => void;
+  onSelectLyricLanguage: (lang: LyricLanguage) => void;
   onSelectAiSinger: (singerId: number) => void;
+  onSelectDiffSinger: (bankId: string, speaker?: string | null, lang?: LyricLanguage) => void;
+  onOpenVoicebankHub: (initialLang?: HubLangFilter) => void;
   onBpmChange: (bpm: number) => void;
   onCycleGrid: () => void;
   onEngineChange: (engine: EngineType) => void;
@@ -104,13 +121,11 @@ const GRID_LABEL: Record<number, string> = {
   0: "自由",
 };
 
-const AUDITION_TAG: Record<AuditionMode, string> = {
-  ai: "AI歌姬",
-  hybrid: "人声+",
-  vocal: "共振峰",
-  piano: "电钢",
-  utau: "UTAU",
-};
+const VOICE_LANG_TABS: Array<{ id: LyricLanguage; label: string }> = [
+  { id: "ja", label: "日语" },
+  { id: "zh", label: "中文" },
+  { id: "en", label: "英语" },
+];
 
 const KANA_OPTS: Array<{ v: KanaOutputMode; s: string }> = [
   { v: "hiragana", s: "あ" },
@@ -149,8 +164,12 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   notepadOpen,
   auditionMode,
   aiSingerId,
+  diffsingerBankId,
+  diffsingerSpeaker,
   builtinReady,
   builtinSingers,
+  installedDiffSingers,
+  hasActiveDownloads,
   loadedUtau,
   backingName,
   backingOffsetMs,
@@ -171,7 +190,10 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   onToggleLoop,
   onToggleMetronome,
   onSelectAuditionMode,
+  onSelectLyricLanguage,
   onSelectAiSinger,
+  onSelectDiffSinger,
+  onOpenVoicebankHub,
   onBpmChange,
   onCycleGrid,
   onEngineChange,
@@ -186,11 +208,24 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   const [tracksOpen, setTracksOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voiceSearch, setVoiceSearch] = useState("");
+  const currentLang: LyricLanguage = rules.lyric_language || "ja";
+  const [voiceTab, setVoiceTab] = useState<LyricLanguage | "utau">(
+    auditionMode === "utau" && loadedUtau ? "utau" : currentLang
+  );
   const exportRef = useRef<HTMLDivElement | null>(null);
   const tracksRef = useRef<HTMLDivElement | null>(null);
   const rulesRef = useRef<HTMLDivElement | null>(null);
   const voiceRef = useRef<HTMLDivElement | null>(null);
   const bpmDragRef = useRef<{ startY: number; startBpm: number } | null>(null);
+
+  useEffect(() => {
+    if (auditionMode === "utau" && loadedUtau) {
+      setVoiceTab("utau");
+    } else {
+      setVoiceTab(currentLang);
+    }
+  }, [currentLang, auditionMode, loadedUtau]);
 
   useEffect(() => {
     const close = (e: MouseEvent) => {
@@ -207,16 +242,69 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   }, []);
 
   const activeAiSinger = builtinSingers.find((s) => s.id === aiSingerId) ?? builtinSingers[0] ?? null;
-  const activeVoiceLabel =
-    auditionMode === "ai"
-      ? activeAiSinger
-        ? activeAiSinger.character
-        : builtinReady
-          ? "AI歌姬"
-          : "载入中"
-      : auditionMode === "utau" && loadedUtau
-        ? loadedUtau.name
-        : AUDITION_TAG[auditionMode];
+  const activeDiffSinger =
+    diffsingerBankId
+      ? installedDiffSingers.find((b) => b.id === diffsingerBankId) ?? null
+      : null;
+
+  const langShort = formatLangShort(currentLang);
+  const activeVoiceLabel = useMemo(() => {
+    if (auditionMode === "utau" && loadedUtau) {
+      return `UTAU · ${loadedUtau.name}`;
+    }
+    if (auditionMode === "diffsinger" && activeDiffSinger) {
+      return `${langShort} · ${activeDiffSinger.name}`;
+    }
+    if (currentLang !== "ja") {
+      const firstForLang = installedDiffSingers.find((b) =>
+        bankSupportsLanguage(b.languages, currentLang)
+      );
+      if (firstForLang) {
+        return `${langShort} · ${firstForLang.name}`;
+      }
+      return `${langShort} · 待下载`;
+    }
+    const baseName = activeAiSinger
+      ? activeAiSinger.character
+      : builtinReady
+        ? "AI歌姬"
+        : "载入中";
+    return `${langShort} · ${baseName}`;
+  }, [
+    auditionMode,
+    loadedUtau,
+    activeDiffSinger,
+    currentLang,
+    langShort,
+    installedDiffSingers,
+    activeAiSinger,
+    builtinReady,
+  ]);
+
+  const tabDiffSingers = useMemo(() => {
+    if (voiceTab === "utau") return [];
+    const q = voiceSearch.trim().toLowerCase();
+    return installedDiffSingers.filter((bank) => {
+      if (!bankSupportsLanguage(bank.languages, voiceTab)) return false;
+      if (!q) return true;
+      return (
+        bank.name.toLowerCase().includes(q) ||
+        bank.id.toLowerCase().includes(q) ||
+        (bank.author || "").toLowerCase().includes(q)
+      );
+    });
+  }, [installedDiffSingers, voiceTab, voiceSearch]);
+
+  const filteredBuiltinSingers = useMemo(() => {
+    const q = voiceSearch.trim().toLowerCase();
+    if (!q) return builtinSingers;
+    return builtinSingers.filter(
+      (sg) =>
+        sg.name.toLowerCase().includes(q) ||
+        sg.character.toLowerCase().includes(q) ||
+        sg.style.toLowerCase().includes(q)
+    );
+  }, [builtinSingers, voiceSearch]);
 
   const flashClass = (key: FlashKey) => {
     if (!flash || flash.key !== key) return "";
@@ -536,60 +624,251 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
           <div className="popover-anchor" ref={voiceRef}>
             <button
-              className={`icon-btn ${voiceOpen ? "active" : ""}`}
+              className={`icon-btn voice-trigger-btn ${voiceOpen ? "active" : ""}`}
               aria-label="Audition Voice"
-              data-tip="切换内置 AI 歌姬音色与试听声源"
-              onClick={() => setVoiceOpen((v) => !v)}
+              data-tip={`当前填词语言：${LYRIC_LANGUAGE_LABELS[currentLang]}，点击切换三语歌姬与声库中心`}
+              onClick={() => {
+                setVoiceOpen((v) => {
+                  const next = !v;
+                  if (next) {
+                    setVoiceSearch("");
+                    setVoiceTab(auditionMode === "utau" && loadedUtau ? "utau" : currentLang);
+                  }
+                  return next;
+                });
+              }}
             >
               <IconVoiceWave size={13} />
               <span className="micro-meta voice-crumb">{activeVoiceLabel}</span>
+              {hasActiveDownloads && <span className="voice-dl-dot" />}
             </button>
 
             {voiceOpen && (
               <div className="glass-popover voice-popover">
-                <div className="popover-caption">试听声源模式</div>
                 <div className="voice-mode-row">
-                  {(["ai", "hybrid", "vocal", "piano"] as AuditionMode[]).map((m) => (
+                  {VOICE_LANG_TABS.map((tab) => (
                     <button
-                      key={m}
-                      className={`rule-seg-btn ${auditionMode === m ? "active" : ""}`}
-                      onClick={() => onSelectAuditionMode(m)}
+                      key={tab.id}
+                      className={`rule-seg-btn ${voiceTab === tab.id ? "active" : ""}`}
+                      onClick={() => {
+                        setVoiceTab(tab.id);
+                        setVoiceSearch("");
+                        onSelectLyricLanguage(tab.id);
+                      }}
                     >
-                      {AUDITION_TAG[m]}
+                      {tab.label}
                     </button>
                   ))}
                   {loadedUtau && (
                     <button
-                      className={`rule-seg-btn ${auditionMode === "utau" ? "active" : ""}`}
-                      onClick={() => onSelectAuditionMode("utau")}
+                      className={`rule-seg-btn ${voiceTab === "utau" ? "active" : ""}`}
+                      onClick={() => {
+                        setVoiceTab("utau");
+                        onSelectAuditionMode("utau");
+                      }}
                     >
                       UTAU
                     </button>
                   )}
                 </div>
 
-                {auditionMode === "ai" && (
+                {voiceTab === "ja" && (
                   <>
-                    <div className="popover-caption" style={{ marginTop: 4 }}>
-                      内置 AI 歌姬（{builtinReady ? `${builtinSingers.length} 音色就绪` : "模型预热中..."}）
-                    </div>
+                    <input
+                      type="text"
+                      className="voice-search-input"
+                      placeholder="筛选日语歌姬..."
+                      value={voiceSearch}
+                      onChange={(e) => setVoiceSearch(e.target.value)}
+                    />
+
                     <div className="voice-list">
-                      {builtinSingers.map((sg) => (
-                        <button
-                          key={sg.id}
-                          className={`voice-item ${sg.id === aiSingerId ? "active" : ""}`}
-                          onClick={() => {
-                            onSelectAiSinger(sg.id);
-                            setVoiceOpen(false);
-                          }}
-                        >
-                          <span className="voice-item-name">{sg.name}</span>
-                          {sg.kind === "sing" && <span className="voice-item-tag">主唱</span>}
-                        </button>
-                      ))}
+                      {tabDiffSingers.length > 0 && (
+                        <>
+                          <div className="popover-caption voice-group-cap">
+                            DiffSinger 多语歌姬（{tabDiffSingers.length}）
+                          </div>
+                          {tabDiffSingers.map((bank) => {
+                            const isBankActive =
+                              auditionMode === "diffsinger" && diffsingerBankId === bank.id;
+                            return (
+                              <div key={bank.id} className="voice-ds-wrap">
+                                <button
+                                  className={`voice-item ${isBankActive ? "active" : ""}`}
+                                  onClick={() => {
+                                    onSelectDiffSinger(
+                                      bank.id,
+                                      bank.speakers.length > 0 ? bank.speakers[0] : null,
+                                      "ja"
+                                    );
+                                    setVoiceOpen(false);
+                                  }}
+                                >
+                                  <span className="voice-item-name">{bank.name}</span>
+                                  <span className="voice-item-badges">
+                                    <LangBadgeGroup languages={bank.languages} compact />
+                                  </span>
+                                </button>
+                                {isBankActive && bank.speakers.length > 1 && (
+                                  <div className="voice-speaker-row">
+                                    {bank.speakers.map((spk) => (
+                                      <button
+                                        key={spk}
+                                        className={`voice-speaker-chip ${(diffsingerSpeaker || bank.speakers[0]) === spk ? "active" : ""}`}
+                                        onClick={() => {
+                                          onSelectDiffSinger(bank.id, spk, "ja");
+                                          setVoiceOpen(false);
+                                        }}
+                                      >
+                                        {spk}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </>
+                      )}
+
+                      <div className="popover-caption voice-group-cap">
+                        内置 VOICEVOX 歌姬（{builtinReady ? `${builtinSingers.length} 音色就绪` : "模型预热中..."}）
+                      </div>
+                      {filteredBuiltinSingers.map((sg) => {
+                        const isActive = auditionMode === "ai" && sg.id === aiSingerId;
+                        return (
+                          <button
+                            key={sg.id}
+                            className={`voice-item ${isActive ? "active" : ""}`}
+                            onClick={() => {
+                              onSelectAiSinger(sg.id);
+                              setVoiceOpen(false);
+                            }}
+                          >
+                            <span className="voice-item-name">{sg.name}</span>
+                            <span className="voice-item-badges">
+                              {sg.kind === "sing" && <span className="voice-item-tag">主唱</span>}
+                              <LangBadgeGroup languages={sg.languages ?? ["ja"]} compact />
+                            </span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </>
                 )}
+
+                {(voiceTab === "zh" || voiceTab === "en") && (
+                  <div className="voice-list">
+                    {tabDiffSingers.length > 0 ? (
+                      <>
+                        <div className="popover-caption voice-group-cap">
+                          已安装{voiceTab === "zh" ? "中文" : "英语"}歌姬（{tabDiffSingers.length}）
+                        </div>
+                        {tabDiffSingers.map((bank) => {
+                          const isBankActive =
+                            auditionMode === "diffsinger" && diffsingerBankId === bank.id;
+                          return (
+                            <div key={bank.id} className="voice-ds-wrap">
+                              <button
+                                className={`voice-item ${isBankActive ? "active" : ""}`}
+                                onClick={() => {
+                                  onSelectDiffSinger(
+                                    bank.id,
+                                    bank.speakers.length > 0 ? bank.speakers[0] : null,
+                                    voiceTab
+                                  );
+                                  setVoiceOpen(false);
+                                }}
+                              >
+                                <span className="voice-item-name">{bank.name}</span>
+                                <span className="voice-item-badges">
+                                  <LangBadgeGroup languages={bank.languages} compact />
+                                </span>
+                              </button>
+                              {isBankActive && bank.speakers.length > 1 && (
+                                <div className="voice-speaker-row">
+                                  {bank.speakers.map((spk) => (
+                                    <button
+                                      key={spk}
+                                      className={`voice-speaker-chip ${(diffsingerSpeaker || bank.speakers[0]) === spk ? "active" : ""}`}
+                                      onClick={() => {
+                                        onSelectDiffSinger(bank.id, spk, voiceTab);
+                                        setVoiceOpen(false);
+                                      }}
+                                    >
+                                      {spk}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </>
+                    ) : (
+                      <div className="voice-empty-guide">
+                        <div className="voice-empty-title">
+                          尚未下载{voiceTab === "zh" ? "中文" : "英语"} AI 歌姬
+                        </div>
+                        <div className="voice-empty-desc">
+                          {voiceTab === "zh"
+                            ? "当前已切换至中文歌词识别与拼音对齐；可前往声库中心按需勾选下载绮萱、Alemon、CHiAKi、苡柠、Ria 等中文开源歌姬。"
+                            : "当前已切换至英语音节拆词与 ARPABET 音素对齐；可前往声库中心按需勾选下载 TIGER、Canary、Nishiren Gard、Pururu、Apollo 等英语开源歌姬。"}
+                        </div>
+                        <button
+                          className="action-pill accent voice-guide-cta"
+                          onClick={() => {
+                            setVoiceOpen(false);
+                            onOpenVoicebankHub(voiceTab);
+                          }}
+                        >
+                          <IconDownload size={12} />
+                          <span>打开声库中心（{voiceTab === "zh" ? "中文" : "英语"}）</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {voiceTab === "utau" && loadedUtau && (
+                  <div className="voice-list">
+                    <div className="popover-caption voice-group-cap">本地 UTAU 声库</div>
+                    <button
+                      className={`voice-item ${auditionMode === "utau" ? "active" : ""}`}
+                      onClick={() => {
+                        onSelectAuditionMode("utau");
+                        setVoiceOpen(false);
+                      }}
+                    >
+                      <span className="voice-item-name">
+                        {loadedUtau.name}（{loadedUtau.entry_count} 音素）
+                      </span>
+                      <span className="voice-item-badges">
+                        <LangBadgeGroup languages={["ja"]} compact />
+                      </span>
+                    </button>
+                  </div>
+                )}
+
+                <div className="voice-popover-footer">
+                  <button
+                    className="voice-hub-entry-btn"
+                    onClick={() => {
+                      setVoiceOpen(false);
+                      onOpenVoicebankHub(voiceTab === "utau" ? "all" : voiceTab);
+                    }}
+                  >
+                    <IconDownload size={12} />
+                    <span>声库中心</span>
+                    <span className="voice-hub-entry-meta">
+                      {hasActiveDownloads
+                        ? "下载中"
+                        : installedDiffSingers.length > 0
+                          ? `已装 ${installedDiffSingers.length}`
+                          : "按需下载 / 导入"}
+                    </span>
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -651,7 +930,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
             <button
               className={`icon-btn ${rulesOpen ? "active" : ""}`}
               aria-label="Vocal Rules"
-              data-tip="日语声乐与音素规则"
+              data-tip={`声乐与音素规则（当前：${LYRIC_LANGUAGE_LABELS[currentLang]}）`}
               onClick={() => setRulesOpen((v) => !v)}
             >
               <IconSliders />
@@ -660,73 +939,116 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
             {rulesOpen && (
               <div className="glass-popover rules-popover">
                 <div className="rules-group">
-                  <span className="rules-title">假名输出形式</span>
+                  <span className="rules-title">填词语言</span>
                   <div className="rule-seg">
-                    {KANA_OPTS.map((opt) => (
+                    {VOICE_LANG_TABS.map((opt) => (
                       <button
-                        key={opt.v}
-                        className={`rule-seg-btn ${rules.kana_mode === opt.v ? "active" : ""}`}
-                        onClick={() => onRulesChange({ ...rules, kana_mode: opt.v })}
+                        key={opt.id}
+                        className={`rule-seg-btn ${currentLang === opt.id ? "active" : ""}`}
+                        onClick={() => onSelectLyricLanguage(opt.id)}
                       >
-                        {opt.s}
+                        {opt.label}
                       </button>
                     ))}
                   </div>
                 </div>
 
-                <div className="rules-group">
-                  <span className="rules-title">促音「っ」处理策略</span>
-                  <div className="rule-seg">
-                    {SOKUON_OPTS.map((opt) => (
+                {currentLang === "ja" && (
+                  <>
+                    <div className="rules-group">
+                      <span className="rules-title">假名输出形式</span>
+                      <div className="rule-seg">
+                        {KANA_OPTS.map((opt) => (
+                          <button
+                            key={opt.v}
+                            className={`rule-seg-btn ${rules.kana_mode === opt.v ? "active" : ""}`}
+                            onClick={() => onRulesChange({ ...rules, kana_mode: opt.v })}
+                          >
+                            {opt.s}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="rules-group">
+                      <span className="rules-title">促音「っ」处理策略</span>
+                      <div className="rule-seg">
+                        {SOKUON_OPTS.map((opt) => (
+                          <button
+                            key={opt.v}
+                            className={`rule-seg-btn ${rules.sokuon_strategy === opt.v ? "active" : ""}`}
+                            data-tip={opt.tip}
+                            onClick={() => onRulesChange({ ...rules, sokuon_strategy: opt.v })}
+                          >
+                            {opt.s}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="rules-group">
+                      <span className="rules-title">长音棒「ー」策略</span>
+                      <div className="rule-seg">
+                        {CHOON_OPTS.map((opt) => (
+                          <button
+                            key={opt.v}
+                            className={`rule-seg-btn ${rules.choon_strategy === opt.v ? "active" : ""}`}
+                            data-tip={opt.tip}
+                            onClick={() => onRulesChange({ ...rules, choon_strategy: opt.v })}
+                          >
+                            {opt.s}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </>
+                )}
+
+                {currentLang === "zh" && (
+                  <div className="rules-group">
+                    <span className="rules-title">中文音符显示</span>
+                    <div className="rule-seg">
                       <button
-                        key={opt.v}
-                        className={`rule-seg-btn ${rules.sokuon_strategy === opt.v ? "active" : ""}`}
-                        data-tip={opt.tip}
-                        onClick={() => onRulesChange({ ...rules, sokuon_strategy: opt.v })}
+                        className={`rule-seg-btn ${rules.kana_mode !== "romaji" ? "active" : ""}`}
+                        onClick={() => onRulesChange({ ...rules, kana_mode: "hiragana" })}
                       >
-                        {opt.s}
+                        汉字
                       </button>
-                    ))}
+                      <button
+                        className={`rule-seg-btn ${rules.kana_mode === "romaji" ? "active" : ""}`}
+                        onClick={() => onRulesChange({ ...rules, kana_mode: "romaji" })}
+                      >
+                        拼音
+                      </button>
+                    </div>
                   </div>
-                </div>
+                )}
 
                 <div className="rules-group">
-                  <span className="rules-title">长音棒「ー」策略</span>
-                  <div className="rule-seg">
-                    {CHOON_OPTS.map((opt) => (
-                      <button
-                        key={opt.v}
-                        className={`rule-seg-btn ${rules.choon_strategy === opt.v ? "active" : ""}`}
-                        data-tip={opt.tip}
-                        onClick={() => onRulesChange({ ...rules, choon_strategy: opt.v })}
-                      >
-                        {opt.s}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="rules-group">
-                  <span className="rules-title">助词发声与音素显示</span>
+                  <span className="rules-title">
+                    {currentLang === "ja" ? "助词发声与音素显示" : "音素标注显示"}
+                  </span>
                   <div className="rules-row">
-                    <button
-                      className={`rule-seg-btn ${particlesOn ? "active" : ""}`}
-                      style={{ border: "1px solid var(--border-hairline)" }}
-                      data-tip="助词 は→わ / へ→え / を→お 自动变音"
-                      onClick={() => {
-                        const next = !particlesOn;
-                        onRulesChange({
-                          ...rules,
-                          particles: { ha_to_wa: next, he_to_e: next, wo_to_o: next },
-                        });
-                      }}
-                    >
-                      は→わ
-                    </button>
+                    {currentLang === "ja" && (
+                      <button
+                        className={`rule-seg-btn ${particlesOn ? "active" : ""}`}
+                        style={{ border: "1px solid var(--border-hairline)" }}
+                        data-tip="助词 は→わ / へ→え / を→お 自动变音"
+                        onClick={() => {
+                          const next = !particlesOn;
+                          onRulesChange({
+                            ...rules,
+                            particles: { ha_to_wa: next, he_to_e: next, wo_to_o: next },
+                          });
+                        }}
+                      >
+                        は→わ
+                      </button>
+                    )}
                     <button
                       className={`rule-seg-btn ${showPhonemes ? "active" : ""}`}
                       style={{ border: "1px solid var(--border-hairline)" }}
-                      data-tip="在音符下方显示 X-SAMPA 音素"
+                      data-tip="在音符下方显示音素标注"
                       onClick={onTogglePhonemes}
                     >
                       <IconPhoneme size={13} />

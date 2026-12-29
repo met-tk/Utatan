@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -17,7 +18,7 @@ from urllib.parse import quote
 import anyio
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.adapters.format_hub import (
     ENGINE_FORMAT_MAP,
@@ -35,6 +36,8 @@ from app.adapters.in_place_patcher import (
     apply_in_place_patch_tracks,
     atomic_write_bytes,
 )
+from app.audio.diffsinger_catalog import validate_bank_id, voicebank_manager
+from app.audio.diffsinger_engine import diffsinger_engine
 from app.audio.embedded_singer import embedded_singer
 from app.audio.utau_voicebank import UtauVoicebank, load_utau_voicebank, render_utau_audition_wav
 from app.audio.voicevox_client import list_voicevox_singers, render_voicevox_singing_wav
@@ -44,6 +47,7 @@ from app.core.models import (
     EngineType,
     KanaProject,
     LyricAnalysisResult,
+    LyricLanguage,
     NoteItem,
     NotepadPage,
     PhraseSlot,
@@ -57,6 +61,7 @@ from app.core.security import (
     INSTANCE_ID,
     MAX_UPLOAD_BYTES,
     assert_loopback_http_url,
+    require_authorized_diffsinger_import_path,
     require_authorized_path,
     require_authorized_voicebank_dir,
     sanitize_filename_stem,
@@ -69,7 +74,7 @@ from app.japanese.aligner import (
     distribute_bulk_lyrics_to_slots,
     format_clipboard_text,
 )
-from app.japanese.analyzer import analyze_japanese_lyrics
+from app.japanese.analyzer import analyze_lyrics_by_language
 
 logger = logging.getLogger("utatan.api")
 router = APIRouter(prefix="/api")
@@ -81,6 +86,12 @@ MAX_PREFERENCES_BYTES = 256 * 1024
 MAX_NOTEPAD_SYNC_BYTES = 512 * 1024
 MAX_PROJECT_NOTEPADS_BYTES = 4 * 1024 * 1024
 MAX_PROJECT_NOTEPAD_ENTRIES = 200
+MAX_LYRIC_TEXT_LEN = 100_000
+MAX_SLOT_TEXT_LEN = 4_000
+MAX_SLOTS_COUNT = 2_000
+MAX_ALIGN_SECTIONS = 500
+MAX_ALIGN_NOTES = 20_000
+MAX_DIFFSINGER_RENDER_NOTES = 600
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _RGBA_COLOR_RE = re.compile(r"^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$")
 _AUTOSAVE_LOCK = threading.Lock()
@@ -405,15 +416,57 @@ class BuiltinSingerRenderRequest(BaseModel):
     ticks_per_beat: int = 480
 
 
+class VoicebankCatalogRefreshRequest(BaseModel):
+    use_mirrors: bool = False
+
+
+class VoicebankDownloadRequest(BaseModel):
+    bank_ids: list[str] = Field(default_factory=list, max_length=32)
+    use_mirrors: bool = True
+
+
+class VoicebankDownloadCancelRequest(BaseModel):
+    bank_id: Optional[str] = None
+
+
+class DiffSingerLocalImportRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=2048)
+
+
+def _validate_phrase_slots_budget(slots: list[PhraseSlot]) -> list[PhraseSlot]:
+    total_chars = 0
+    for sl in slots:
+        sl_len = len(sl.lyric_text or "")
+        if sl_len > MAX_SLOT_TEXT_LEN:
+            raise ValueError(f"单乐句槽歌词长度不能超过 {MAX_SLOT_TEXT_LEN} 字符")
+        total_chars += sl_len
+        if total_chars > MAX_LYRIC_TEXT_LEN:
+            raise ValueError(f"所有乐句槽累计歌词长度不能超过 {MAX_LYRIC_TEXT_LEN} 字符")
+    return slots
+
+
+class DiffSingerRenderRequest(BaseModel):
+    bank_id: str = Field(min_length=1, max_length=64)
+    speaker: Optional[str] = Field(default=None, max_length=128)
+    language: LyricLanguage = "ja"
+    notes: list[NoteItem] = Field(max_length=MAX_DIFFSINGER_RENDER_NOTES)
+    tempos: list[TempoPoint] = Field(
+        default_factory=lambda: [TempoPoint(position=0, bpm=128.0)],
+        max_length=2000,
+    )
+    ticks_per_beat: int = Field(default=480, ge=1, le=9600)
+    fast_preview: bool = False
+
+
 class AnalyzeRequest(BaseModel):
-    raw_text: str
+    raw_text: str = Field(..., max_length=MAX_LYRIC_TEXT_LEN)
     rules: VocalRulesConfig = Field(default_factory=VocalRulesConfig)
     reading_overrides: dict[str, str] = Field(default_factory=dict)
 
 
 class AlignRequest(BaseModel):
-    notes: list[NoteItem]
-    raw_lyric_text: str
+    notes: list[NoteItem] = Field(max_length=MAX_ALIGN_NOTES)
+    raw_lyric_text: str = Field(..., max_length=MAX_LYRIC_TEXT_LEN)
     rules: VocalRulesConfig = Field(default_factory=VocalRulesConfig)
     anchor_note_index: int = 0
     slur_spans: dict[str, int] = Field(default_factory=dict)
@@ -421,14 +474,19 @@ class AlignRequest(BaseModel):
 
 
 class AlignSlotsRequest(BaseModel):
-    notes: list[NoteItem]
-    sections: list[SectionItem]
-    slots: list[PhraseSlot]
+    notes: list[NoteItem] = Field(max_length=MAX_ALIGN_NOTES)
+    sections: list[SectionItem] = Field(max_length=MAX_ALIGN_SECTIONS)
+    slots: list[PhraseSlot] = Field(max_length=MAX_SLOTS_COUNT)
     rules: VocalRulesConfig = Field(default_factory=VocalRulesConfig)
+
+    @field_validator("slots")
+    @classmethod
+    def _check_slots_text_limits(cls, v: list[PhraseSlot]) -> list[PhraseSlot]:
+        return _validate_phrase_slots_budget(v)
 
 
 class AutoStructureRequest(BaseModel):
-    notes: list[NoteItem]
+    notes: list[NoteItem] = Field(max_length=MAX_ALIGN_NOTES)
     phrase_gap_ticks: int = Field(default=360, ge=60, le=3840)
     section_gap_ticks: int = Field(default=1200, ge=240, le=7680)
     max_phrases_per_section: int = Field(default=4, ge=1, le=16)
@@ -436,11 +494,16 @@ class AutoStructureRequest(BaseModel):
 
 
 class BulkFillSlotsRequest(BaseModel):
-    notes: list[NoteItem]
-    sections: list[SectionItem]
-    slots: list[PhraseSlot]
-    bulk_text: str
+    notes: list[NoteItem] = Field(max_length=MAX_ALIGN_NOTES)
+    sections: list[SectionItem] = Field(max_length=MAX_ALIGN_SECTIONS)
+    slots: list[PhraseSlot] = Field(max_length=MAX_SLOTS_COUNT)
+    bulk_text: str = Field(..., max_length=MAX_LYRIC_TEXT_LEN)
     rules: VocalRulesConfig = Field(default_factory=VocalRulesConfig)
+
+    @field_validator("slots")
+    @classmethod
+    def _check_slots_text_limits(cls, v: list[PhraseSlot]) -> list[PhraseSlot]:
+        return _validate_phrase_slots_budget(v)
 
 
 class ClipboardRequest(BaseModel):
@@ -572,7 +635,7 @@ def open_local_project(req: OpenPathRequest) -> KanaProject:
 
 @router.post("/lyrics/analyze", response_model=LyricAnalysisResult)
 def analyze_lyrics(req: AnalyzeRequest) -> LyricAnalysisResult:
-    return analyze_japanese_lyrics(
+    return analyze_lyrics_by_language(
         raw_text=req.raw_text,
         rules=req.rules,
         reading_overrides=req.reading_overrides,
@@ -618,7 +681,7 @@ def align_slots(req: AlignSlotsRequest) -> StructuredAlignmentReport:
 
 @router.post("/lyrics/bulk-fill-slots", response_model=StructuredAlignmentReport)
 def bulk_fill_slots(req: BulkFillSlotsRequest) -> StructuredAlignmentReport:
-    filled_slots = distribute_bulk_lyrics_to_slots(req.slots, req.bulk_text)
+    filled_slots = distribute_bulk_lyrics_to_slots(req.slots, req.bulk_text, rules=req.rules)
     return align_slots_to_notes(
         notes=req.notes,
         sections=req.sections,
@@ -1133,6 +1196,133 @@ def render_builtin_singer_preview(req: BuiltinSingerRenderRequest) -> Response:
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail="Embedded AI singing synthesis unavailable") from exc
     return Response(content=wav_bytes, media_type="audio/wav")
+
+
+@router.get("/voicebank/catalog")
+async def get_voicebank_catalog() -> dict[str, Any]:
+    """Return curated DiffSinger voicebank catalog, vocoder status, installed banks, and downloads."""
+    return await anyio.to_thread.run_sync(voicebank_manager.get_catalog_state)
+
+
+@router.post("/voicebank/catalog/refresh")
+async def refresh_voicebank_catalog(req: VoicebankCatalogRefreshRequest) -> dict[str, Any]:
+    """Refresh remote voicebank catalog in worker thread, falling back cleanly to built-in catalog."""
+    return await anyio.to_thread.run_sync(voicebank_manager.refresh_remote_catalog, req.use_mirrors)
+
+
+@router.post("/voicebank/download")
+async def download_voicebanks(req: VoicebankDownloadRequest) -> dict[str, Any]:
+    """Enqueue selected DiffSinger voicebanks (and shared vocoder when required) for download."""
+    try:
+        return await anyio.to_thread.run_sync(
+            functools.partial(
+                voicebank_manager.enqueue_downloads,
+                req.bank_ids,
+                use_mirrors=req.use_mirrors,
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/voicebank/download/cancel")
+async def cancel_voicebank_download(req: VoicebankDownloadCancelRequest) -> dict[str, Any]:
+    """Cancel a specific queued/active voicebank download or all pending downloads."""
+    try:
+        return await anyio.to_thread.run_sync(voicebank_manager.cancel_download, req.bank_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/voicebank/diffsinger/import-local")
+async def import_local_diffsinger_voicebank(req: DiffSingerLocalImportRequest) -> dict[str, Any]:
+    """Import a user-authorized local DiffSinger .zip/.oudep archive or extracted directory."""
+    try:
+        authorized_path = require_authorized_diffsinger_import_path(req.path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    try:
+        imported = await anyio.to_thread.run_sync(voicebank_manager.import_local_bank, authorized_path)
+        state = await anyio.to_thread.run_sync(voicebank_manager.get_catalog_state)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Local DiffSinger voicebank import failed")
+        raise HTTPException(status_code=500, detail="导入本地 DiffSinger 声库失败") from exc
+
+    return {
+        **state,
+        "imported": imported,
+    }
+
+
+@router.post("/voicebank/diffsinger/render")
+async def render_diffsinger_preview(req: DiffSingerRenderRequest) -> Response:
+    """Synthesize multilingual singing audio via OpenUtau DiffSinger ONNX in a worker thread."""
+    try:
+        clean_id = validate_bank_id(req.bank_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        wav_bytes = await anyio.to_thread.run_sync(
+            functools.partial(
+                diffsinger_engine.render_notes_to_wav,
+                bank_id=clean_id,
+                notes=req.notes,
+                tempos=req.tempos,
+                speaker=req.speaker,
+                language=req.language,
+                ticks_per_beat=req.ticks_per_beat,
+                fast_preview=req.fast_preview,
+            )
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("DiffSinger render failed")
+        raise HTTPException(status_code=500, detail="DiffSinger 音频合成失败") from exc
+
+    return Response(content=wav_bytes, media_type="audio/wav")
+
+
+@router.delete("/voicebank/{bank_id}")
+async def uninstall_voicebank(bank_id: str) -> dict[str, Any]:
+    """Validate bank_id, uninstall the DiffSinger voicebank or vocoder, and evict engine caches."""
+    try:
+        clean_id = validate_bank_id(bank_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        removed = await anyio.to_thread.run_sync(voicebank_manager.uninstall_bank, clean_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        logger.exception("Voicebank uninstall failed")
+        raise HTTPException(status_code=500, detail="卸载声库失败，请确认文件未被占用") from exc
+
+    diffsinger_engine.evict_bank(clean_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"声库未安装: {clean_id}")
+
+    state = await anyio.to_thread.run_sync(voicebank_manager.get_catalog_state)
+    return {
+        **state,
+        "removed": True,
+        "bank_id": clean_id,
+    }
 
 
 @router.post("/voicebank/utau/load")

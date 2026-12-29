@@ -35,6 +35,7 @@ from app.core.runtime_paths import (  # noqa: E402
 from app.core.security import (  # noqa: E402
     INSTANCE_ID,
     SESSION_TOKEN,
+    authorize_diffsinger_archive,
     authorize_open_path,
     authorize_save_path,
     authorize_voicebank_dir,
@@ -2236,6 +2237,34 @@ class DesktopBridge:
             return selected
         return None
 
+    def pick_diffsinger_archive(self) -> Optional[str]:
+        import webview
+
+        if self._window is None:
+            return None
+        dialog_type = (
+            webview.FileDialog.OPEN if hasattr(webview, "FileDialog") else webview.OPEN_DIALOG
+        )
+        file_types = (
+            "DiffSinger Voicebank Archive (*.zip;*.oudep)",
+            "ZIP Archives (*.zip)",
+            "OpenUtau Packages (*.oudep)",
+        )
+        result = self._window.create_file_dialog(
+            dialog_type,
+            allow_multiple=False,
+            file_types=file_types,
+        )
+        selected: Optional[str] = None
+        if isinstance(result, (list, tuple)):
+            selected = str(result[0]) if result else None
+        elif result:
+            selected = str(result)
+        if selected:
+            authorize_diffsinger_archive(selected)
+            return selected
+        return None
+
 
 def main() -> None:
     # Support clean CLI self-check smoke test for packaged builds: Utatan.exe --self-check
@@ -2246,6 +2275,10 @@ def main() -> None:
             if idx + 1 < len(sys.argv):
                 out_path = Path(sys.argv[idx + 1])
         try:
+            import numpy as np
+            import onnxruntime as ort
+            import pypinyin
+
             from app.adapters.format_hub import (
                 create_empty_project,
                 export_project_to_bytes,
@@ -2253,10 +2286,12 @@ def main() -> None:
                 list_extended_formats,
                 list_supported_formats,
             )
+            from app.audio.diffsinger_catalog import voicebank_manager
+            from app.audio.diffsinger_engine import get_onnx_runtime_info
             from app.audio.embedded_singer import embedded_singer
             from app.core.models import EngineType, NoteItem, VocalRulesConfig
             from app.core.runtime_paths import get_frontend_dist, get_version, get_voicevox_runtime_dir
-            from app.japanese.analyzer import analyze_japanese_lyrics
+            from app.japanese.analyzer import analyze_lyrics_by_language
 
             dist_dir = get_frontend_dist()
             vv_dir = get_voicevox_runtime_dir()
@@ -2264,9 +2299,40 @@ def main() -> None:
                 raise RuntimeError("Self-check failed: missing frontend dist/index.html")
             if not (vv_dir / "models" / "s0.vvm").is_file():
                 raise RuntimeError("Self-check failed: missing embedded s0.vvm singing model")
-            analyzed = analyze_japanese_lyrics("桜が咲く", VocalRulesConfig())
+
+            # Verify ONNX Runtime, NumPy, pypinyin, and DiffSinger catalog manager
+            if not ort.get_available_providers():
+                raise RuntimeError("Self-check failed: onnxruntime reported zero execution providers")
+            if int(np.asarray([1.0], dtype=np.float32).size) != 1:
+                raise RuntimeError("Self-check failed: numpy array initialization failed")
+            if not pypinyin.lazy_pinyin("星河"):
+                raise RuntimeError("Self-check failed: pypinyin returned empty pinyin")
+            catalog_state = voicebank_manager.get_catalog_state()
+            runtime_info = get_onnx_runtime_info()
+            onnx_providers = list(catalog_state.get("onnx_providers") or [])
+            engine_providers = list(runtime_info.get("onnx_providers") or [])
+            if (
+                not catalog_state.get("onnx_ready")
+                or not runtime_info.get("onnx_ready")
+                or len(catalog_state.get("catalog", [])) < 10
+            ):
+                raise RuntimeError(f"Self-check failed: DiffSinger catalog state invalid: {catalog_state}")
+            if not onnx_providers or not engine_providers:
+                raise RuntimeError("Self-check failed: no local ONNX execution providers available")
+            if any("azure" in p.lower() for p in (*onnx_providers, *engine_providers)):
+                raise RuntimeError(
+                    f"Self-check failed: filtered onnx_providers unexpectedly contained Azure: {onnx_providers} / {engine_providers}"
+                )
+
+            analyzed = analyze_lyrics_by_language("桜が咲く", VocalRulesConfig(lyric_language="ja"))
             if len(analyzed.morae) < 4:
                 raise RuntimeError("Self-check failed: SudachiPy Japanese engine returned invalid morae")
+            analyzed_zh = analyze_lyrics_by_language("星河闪烁", VocalRulesConfig(lyric_language="zh"))
+            if len(analyzed_zh.morae) < 4:
+                raise RuntimeError("Self-check failed: Chinese lyric analyzer returned invalid morae")
+            analyzed_en = analyze_lyrics_by_language("melody starlight", VocalRulesConfig(lyric_language="en"))
+            if len(analyzed_en.morae) < 4:
+                raise RuntimeError("Self-check failed: English lyric analyzer returned invalid morae")
 
             primary_fmts = list_supported_formats()
             missing_primary = [f["plugin"] for f in primary_fmts if not f["available"]]
@@ -2305,7 +2371,9 @@ def main() -> None:
             singers_count = len(status.get("singers", []))
             msg = (
                 f"Utatan {get_version()} self-check OK "
-                f"(morae={len(analyzed.morae)}, singers={singers_count}, "
+                f"(morae={len(analyzed.morae)}, morae_zh={len(analyzed_zh.morae)}, morae_en={len(analyzed_en.morae)}, "
+                f"singers={singers_count}, diffsinger_catalog={len(catalog_state.get('catalog', []))}, "
+                f"onnx_providers={','.join(onnx_providers)}, "
                 f"primary_formats={len(primary_fmts)}, extended_formats={len(extended_fmts)})"
             )
             if out_path is not None:

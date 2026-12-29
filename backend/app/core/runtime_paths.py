@@ -148,3 +148,64 @@ def get_session_data_dir() -> Path | None:
         return dev_dir
     except OSError:
         return None
+
+
+def get_voicebanks_dir(*, create: bool = False) -> Path | None:
+    """Return safe voicebanks storage directory (installed, portable, or development)."""
+    app_root = get_app_root()
+    if is_frozen():
+        if os.path.lexists(app_root / "installed.json"):
+            if create:
+                base = ensure_owned_user_data_dir()
+            else:
+                _, base = get_install_paths()
+                if base is not None:
+                    for anc in (base.parent, base):
+                        if os.path.lexists(anc) and _is_reparse_or_symlink(anc):
+                            return None
+            if base is None:
+                return None
+            vb_dir = base / "voicebanks"
+            try:
+                if os.path.lexists(vb_dir):
+                    if _is_reparse_or_symlink(vb_dir) or not vb_dir.is_dir():
+                        return None
+                elif create:
+                    vb_dir.mkdir(parents=True, exist_ok=True)
+                    if _is_reparse_or_symlink(vb_dir):
+                        return None
+                return vb_dir
+            except OSError:
+                return None
+
+        data_dir = app_root / "data"
+        vb_dir = data_dir / "voicebanks"
+        try:
+            for anc in (app_root, data_dir, vb_dir):
+                if os.path.lexists(anc) and _is_reparse_or_symlink(anc):
+                    return None
+            if os.path.lexists(vb_dir) and not vb_dir.is_dir():
+                return None
+            if create:
+                vb_dir.mkdir(parents=True, exist_ok=True)
+                if _is_reparse_or_symlink(data_dir) or _is_reparse_or_symlink(vb_dir):
+                    return None
+            return vb_dir
+        except OSError:
+            return None
+
+    data_dir = app_root / "data"
+    vb_dir = data_dir / "voicebanks"
+    try:
+        for anc in (data_dir, vb_dir):
+            if os.path.lexists(anc) and _is_reparse_or_symlink(anc):
+                return None
+        if os.path.lexists(vb_dir) and not vb_dir.is_dir():
+            return None
+        if create:
+            vb_dir.mkdir(parents=True, exist_ok=True)
+            if _is_reparse_or_symlink(data_dir) or _is_reparse_or_symlink(vb_dir):
+                return None
+        return vb_dir
+    except OSError:
+        return None

@@ -356,6 +356,7 @@ class EmbeddedVoicevoxEngine:
                     "name": s.name,
                     "kind": s.kind,
                     "credit": s.credit,
+                    "languages": ["ja"],
                 }
                 for s in self._singers
             ],

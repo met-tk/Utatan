@@ -6,6 +6,7 @@ import io
 import os
 import re
 import secrets
+import stat
 import threading
 import uuid
 import zipfile
@@ -28,6 +29,9 @@ _AUTH_LOCK = threading.Lock()
 _AUTHORIZED_OPEN_PATHS: set[Path] = set()
 _AUTHORIZED_SAVE_PATHS: set[Path] = set()
 _AUTHORIZED_VOICEBANK_DIRS: set[Path] = set()
+_AUTHORIZED_DIFFSINGER_ARCHIVES: set[Path] = set()
+
+ALLOWED_DIFFSINGER_ARCHIVE_EXTS: frozenset[str] = frozenset({".zip", ".oudep"})
 
 _INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _WINDOWS_RESERVED_NAMES = {
@@ -69,11 +73,40 @@ def authorize_save_path(raw_path: str) -> Path:
     return resolved
 
 
+def is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if path is a symbolic link or Windows NTFS reparse point (junction/mount)."""
+    if not os.path.lexists(path):
+        return False
+    try:
+        info = path.lstat()
+    except OSError:
+        return True
+    is_reparse = bool(
+        getattr(info, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    )
+    return stat.S_ISLNK(info.st_mode) or is_reparse
+
+
+def _assert_no_symlink_or_reparse(path: Path) -> None:
+    if is_reparse_or_symlink(path):
+        raise ValueError("Symbolic links and reparse points are not permitted")
+
+
 def authorize_voicebank_dir(raw_path: str) -> Path:
-    """Register a user-selected local directory as an authorized UTAU/OpenUtau voicebank root."""
+    """Register a user-selected local directory as an authorized UTAU/OpenUtau/DiffSinger voicebank root."""
     reject_network_or_device_path(raw_path)
-    resolved = Path(raw_path).expanduser().resolve()
-    if not resolved.is_dir():
+    expanded = Path(raw_path).expanduser()
+    _assert_no_symlink_or_reparse(expanded)
+    resolved = expanded.resolve()
+    _assert_no_symlink_or_reparse(resolved)
+    if not os.path.lexists(resolved):
+        raise ValueError("Voicebank path is not a directory")
+    try:
+        info = resolved.lstat()
+    except OSError as exc:
+        raise ValueError("Voicebank path is not accessible") from exc
+    if not stat.S_ISDIR(info.st_mode) or is_reparse_or_symlink(resolved):
         raise ValueError("Voicebank path is not a directory")
     with _AUTH_LOCK:
         _AUTHORIZED_VOICEBANK_DIRS.add(resolved)
@@ -82,13 +115,91 @@ def authorize_voicebank_dir(raw_path: str) -> Path:
 
 def require_authorized_voicebank_dir(raw_path: str) -> Path:
     reject_network_or_device_path(raw_path)
-    resolved = Path(raw_path).expanduser().resolve()
+    expanded = Path(raw_path).expanduser()
+    _assert_no_symlink_or_reparse(expanded)
+    resolved = expanded.resolve()
     with _AUTH_LOCK:
         if resolved not in _AUTHORIZED_VOICEBANK_DIRS:
             raise PermissionError("Voicebank directory is not authorized by user dialog")
-    if not resolved.is_dir():
+    if not os.path.lexists(resolved):
+        raise FileNotFoundError("Voicebank directory not found")
+    _assert_no_symlink_or_reparse(resolved)
+    try:
+        info = resolved.lstat()
+    except OSError as exc:
+        raise FileNotFoundError("Voicebank directory not found") from exc
+    if not stat.S_ISDIR(info.st_mode):
         raise FileNotFoundError("Voicebank directory not found")
     return resolved
+
+
+def authorize_diffsinger_archive(raw_path: str) -> Path:
+    """Register a user-selected local .zip/.oudep file as an authorized DiffSinger voicebank archive."""
+    reject_network_or_device_path(raw_path)
+    expanded = Path(raw_path).expanduser()
+    _assert_no_symlink_or_reparse(expanded)
+    resolved = expanded.resolve()
+    _assert_no_symlink_or_reparse(resolved)
+    if resolved.suffix.lower() not in ALLOWED_DIFFSINGER_ARCHIVE_EXTS:
+        raise ValueError("DiffSinger archive must be a .zip or .oudep file")
+    if not os.path.lexists(resolved):
+        raise ValueError("DiffSinger archive file not found")
+    try:
+        info = resolved.lstat()
+    except OSError as exc:
+        raise ValueError("DiffSinger archive file is not accessible") from exc
+    if not stat.S_ISREG(info.st_mode) or is_reparse_or_symlink(resolved):
+        raise ValueError("DiffSinger archive path is not a regular file")
+    with _AUTH_LOCK:
+        _AUTHORIZED_DIFFSINGER_ARCHIVES.add(resolved)
+    return resolved
+
+
+def authorize_diffsinger_import_path(raw_path: str) -> Path:
+    """Authorize a user-selected DiffSinger local import target (directory or .zip/.oudep archive)."""
+    reject_network_or_device_path(raw_path)
+    expanded = Path(raw_path).expanduser()
+    _assert_no_symlink_or_reparse(expanded)
+    resolved = expanded.resolve()
+    _assert_no_symlink_or_reparse(resolved)
+    if not os.path.lexists(resolved):
+        raise ValueError("DiffSinger import path not found")
+    try:
+        info = resolved.lstat()
+    except OSError as exc:
+        raise ValueError("DiffSinger import path is not accessible") from exc
+    if stat.S_ISDIR(info.st_mode):
+        return authorize_voicebank_dir(raw_path)
+    if stat.S_ISREG(info.st_mode):
+        return authorize_diffsinger_archive(raw_path)
+    raise ValueError("DiffSinger import path must be a directory or a .zip/.oudep archive")
+
+
+def require_authorized_diffsinger_import_path(raw_path: str) -> Path:
+    """Validate that a DiffSinger local import path (directory or .zip/.oudep) was explicitly authorized."""
+    reject_network_or_device_path(raw_path)
+    expanded = Path(raw_path).expanduser()
+    _assert_no_symlink_or_reparse(expanded)
+    resolved = expanded.resolve()
+    with _AUTH_LOCK:
+        in_dirs = resolved in _AUTHORIZED_VOICEBANK_DIRS
+        in_archives = resolved in _AUTHORIZED_DIFFSINGER_ARCHIVES
+    if not in_dirs and not in_archives:
+        raise PermissionError("DiffSinger import path is not authorized by user dialog")
+    if not os.path.lexists(resolved):
+        raise FileNotFoundError("DiffSinger import path not found")
+    _assert_no_symlink_or_reparse(resolved)
+    try:
+        info = resolved.lstat()
+    except OSError as exc:
+        raise FileNotFoundError("DiffSinger import path not found") from exc
+    if in_dirs and stat.S_ISDIR(info.st_mode):
+        return resolved
+    if in_archives and stat.S_ISREG(info.st_mode):
+        if resolved.suffix.lower() not in ALLOWED_DIFFSINGER_ARCHIVE_EXTS:
+            raise ValueError("DiffSinger archive must be a .zip or .oudep file")
+        return resolved
+    raise ValueError("Authorized DiffSinger import path type mismatch")
 
 
 def assert_loopback_http_url(raw_url: str) -> str:
@@ -110,6 +221,7 @@ def clear_authorized_paths() -> None:
         _AUTHORIZED_OPEN_PATHS.clear()
         _AUTHORIZED_SAVE_PATHS.clear()
         _AUTHORIZED_VOICEBANK_DIRS.clear()
+        _AUTHORIZED_DIFFSINGER_ARCHIVES.clear()
 
 
 def require_authorized_path(raw_path: str, mode: Literal["open", "save"]) -> Path:

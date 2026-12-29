@@ -828,9 +828,18 @@ def _discover_bank_languages(bank_dir: Path, phonemizer: Optional[str] = None) -
             except Exception:
                 pass
 
-    # 2. Inspect dsdict-*.yaml filenames
-    for fpath in sorted(bank_dir.glob("dsdict-*.yaml")):
-        if fpath.is_file() and not _is_reparse_or_symlink(fpath):
+    # 2. Inspect dsdict-*.yaml filenames across dsdur, root, and dsmain
+    bank_resolved = bank_dir.resolve()
+    for sub in (bank_dir / "dsdur", bank_dir, bank_dir / "dsmain"):
+        if not sub.is_dir() or _is_reparse_or_symlink(sub):
+            continue
+        for fpath in sorted(sub.glob("dsdict-*.yaml")):
+            if not fpath.is_file() or _is_reparse_or_symlink(fpath):
+                continue
+            try:
+                fpath.resolve().relative_to(bank_resolved)
+            except ValueError:
+                continue
             tag = fpath.stem[len("dsdict-") :]
             _add(normalize_lang_code(tag))
             # Handle compound suffixes like zh-cn or en-us

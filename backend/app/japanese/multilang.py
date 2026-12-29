@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 import unicodedata
 from typing import Optional
@@ -15,22 +16,160 @@ from app.core.models import (
     MoraUnit,
     VocalRulesConfig,
 )
+from app.japanese.phonemes import kana_to_romaji
 
 # ---------------------------------------------------------------------------
 # Shared utilities & character classes
 # ---------------------------------------------------------------------------
 
-_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff々〇]")
+# Full CJK Hanzi range: Unified Ideographs, Ext A, Compatibility Ideographs,
+# Ext B-F, Compatibility Supplement, Ext G-I, plus lyric iteration/zero marks.
+_CJK_CHAR_RE = re.compile(
+    r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+    r"\U00020000-\U0002ebef\U0002f800-\U0002fa1f\U00030000-\U000323af々〇]"
+)
 _ZH_RUBY_BRACKET_RE = re.compile(
-    r"[\(（\[]([A-Za-z0-9üÜvV:\sāáǎàēéěèêīíǐìōóǒòūúǔùǖǘǚǜńňǹḿ']+)[\)）\]]"
+    r"[\(（\[]([A-Za-z0-9üÜvV:\sāáǎàēéěèêếềīíǐìōóǒòūúǔùǖǘǚǜńňǹḿ']{1,256})[\)）\]]"
 )
 _EN_RUBY_BRACKET_RE = re.compile(
-    r"[\(（\[]([A-Za-z0-2\s,\-|]+)[\)）\]]"
+    r"[\(（\[]([A-Za-z0-2\s,\-|]{1,256})[\)）\]]"
 )
+
+# Common lyric variant / non-canonical compatibility Hanzi -> canonical Hanzi for pypinyin lookup
+_CJK_VARIANT_MAP: dict[str, str] = {
+    "﨑": "崎",
+    "㐂": "喜",
+    "𠮷": "吉",
+    "﨎": "嗀",
+    "﨏": "裕",
+    "﨓": "祷",
+    "﨔": "榉",
+    "﨟": "朗",
+    "﨡": "增",
+    "﨣": "德",
+    "﨤": "教",
+    "﨧": "暑",
+    "﨨": "梅",
+    "﨩": "海",
+    "𠮶": "个",
+}
 
 _IGNORED_PUNCT = set(
     "、。，．！？!?「」『』（）()[]【】《》〈〉…・〜~—–·　 \t\r,;:\"`’‘”“|\\@#$%^&*+=<>{}"
 )
+
+# OpenUtau DiffSinger cross-lingual note prefixes (e.g., zh/ba, ja/to, en/hello)
+OPENUTAU_LANG_PREFIXES: frozenset[str] = frozenset(
+    {
+        "zh", "cn", "cmn",
+        "ja", "jp", "jpn",
+        "en", "eng",
+        "ko", "kr", "kor",
+        "yue",
+        "es", "fr", "pt", "th", "vi",
+    }
+)
+
+_MAX_PHONEME_BLOCK_LEN = 128
+_EXPLICIT_PHONEME_INNER_RE = re.compile(r"^[A-Za-z0-9_/'\\+\-\s]+$")
+_HAS_ASCII_ALPHA_RE = re.compile(r"[A-Za-z]")
+_KANA_COMBINING_SMALL = frozenset("ゃゅょぁぃぅぇぉャュョァィゥェォ")
+
+# Complete 418-syllable standard Mandarin toneless valid pinyin inventory
+# (covering all valid initial+final combinations including lv/nv/lve/nve/er/ng)
+VALID_MANDARIN_PINYIN: frozenset[str] = frozenset(
+    {
+        # Zero-initial & syllabic nasal
+        "a", "ai", "an", "ang", "ao",
+        "e", "ei", "en", "eng", "er",
+        "o", "ou", "ng",
+        # b-
+        "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng",
+        "bi", "bian", "biang", "biao", "bie", "bin", "bing", "bo", "bu",
+        # p-
+        "pa", "pai", "pan", "pang", "pao", "pei", "pen", "peng",
+        "pi", "pian", "piao", "pie", "pin", "ping", "po", "pou", "pu",
+        # m-
+        "ma", "mai", "man", "mang", "mao", "me", "mei", "men", "meng",
+        "mi", "mian", "miao", "mie", "min", "ming", "miu", "mo", "mou", "mu",
+        # f-
+        "fa", "fan", "fang", "fei", "fen", "feng", "fiao", "fo", "fou", "fu",
+        # d-
+        "da", "dai", "dan", "dang", "dao", "de", "dei", "den", "deng",
+        "di", "dia", "dian", "diao", "die", "ding", "diu",
+        "dong", "dou", "du", "duan", "dui", "dun", "duo",
+        # t-
+        "ta", "tai", "tan", "tang", "tao", "te", "tei", "teng",
+        "ti", "tian", "tiao", "tie", "ting",
+        "tong", "tou", "tu", "tuan", "tui", "tun", "tuo",
+        # n-
+        "na", "nai", "nan", "nang", "nao", "ne", "nei", "nen", "neng",
+        "ni", "nia", "nian", "niang", "niao", "nie", "nin", "ning", "niu",
+        "nong", "nou", "nu", "nuan", "nun", "nuo", "nv", "nve",
+        # l-
+        "la", "lai", "lan", "lang", "lao", "le", "lei", "leng",
+        "li", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu",
+        "lo", "long", "lou", "lu", "luan", "lun", "luo", "lv", "lve",
+        # g-
+        "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen", "geng",
+        "gong", "gou", "gu", "gua", "guai", "guan", "guang", "gui", "gun", "guo",
+        # k-
+        "ka", "kai", "kan", "kang", "kao", "ke", "kei", "ken", "keng",
+        "kong", "kou", "ku", "kua", "kuai", "kuan", "kuang", "kui", "kun", "kuo",
+        # h-
+        "ha", "hai", "han", "hang", "hao", "he", "hei", "hen", "heng",
+        "hong", "hou", "hu", "hua", "huai", "huan", "huang", "hui", "hun", "huo",
+        # j-
+        "ji", "jia", "jian", "jiang", "jiao", "jie", "jin", "jing", "jiong", "jiu",
+        "ju", "juan", "jue", "jun",
+        # q-
+        "qi", "qia", "qian", "qiang", "qiao", "qie", "qin", "qing", "qiong", "qiu",
+        "qu", "quan", "que", "qun",
+        # x-
+        "xi", "xia", "xian", "xiang", "xiao", "xie", "xin", "xing", "xiong", "xiu",
+        "xu", "xuan", "xue", "xun",
+        # zh-
+        "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng", "zhi",
+        "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo",
+        # ch-
+        "cha", "chai", "chan", "chang", "chao", "che", "chen", "cheng", "chi",
+        "chong", "chou", "chu", "chua", "chuai", "chuan", "chuang", "chui", "chun", "chuo",
+        # sh-
+        "sha", "shai", "shan", "shang", "shao", "she", "shei", "shen", "sheng", "shi",
+        "shou", "shu", "shua", "shuai", "shuan", "shuang", "shui", "shun", "shuo",
+        # r-
+        "ran", "rang", "rao", "re", "ren", "reng", "ri",
+        "rong", "rou", "ru", "rua", "ruan", "rui", "run", "ruo",
+        # z-
+        "za", "zai", "zan", "zang", "zao", "ze", "zei", "zen", "zeng", "zi",
+        "zong", "zou", "zu", "zuan", "zui", "zun", "zuo",
+        # c-
+        "ca", "cai", "can", "cang", "cao", "ce", "cei", "cen", "ceng", "ci",
+        "cong", "cou", "cu", "cuan", "cui", "cun", "cuo",
+        # s-
+        "sa", "sai", "san", "sang", "sao", "se", "sei", "sen", "seng", "si",
+        "song", "sou", "su", "suan", "sui", "sun", "suo",
+        # y-
+        "ya", "yan", "yang", "yao", "ye", "yi", "yin", "ying", "yo", "yong", "you",
+        "yu", "yuan", "yue", "yun",
+        # w-
+        "wa", "wai", "wan", "wang", "wei", "wen", "weng", "wo", "wu",
+    }
+)
+
+_PINYIN_DP_EXTRA_ALIASES: frozenset[str] = frozenset(
+    {
+        "lue", "nue",
+        "jv", "qv", "xv", "yv",
+        "jve", "qve", "xve", "yve",
+        "jvan", "qvan", "xvan", "yvan",
+        "jvn", "qvn", "xvn", "yvn",
+    }
+)
+# Exclude bare nasal "ng" from multi-syllable DP fragments to avoid splitting English words like "sing"/"being"
+_SPLITTABLE_MANDARIN_PINYIN: frozenset[str] = (VALID_MANDARIN_PINYIN - {"ng"}) | _PINYIN_DP_EXTRA_ALIASES
+_MAX_MANDARIN_PINYIN_LEN = 6
+_MAX_CONCAT_PINYIN_LEN = 64
 
 # Standard 39 stressless lowercase ARPABET phonemes (universal for SynthV EN & OpenUtau DiffSinger EN)
 ARPABET_VOWELS: frozenset[str] = frozenset(
@@ -50,7 +189,7 @@ VALID_ARPABET_PHONEMES: frozenset[str] = ARPABET_VOWELS | ARPABET_CONSONANTS
 # Tone-marked Latin vowel normalization table for Chinese pinyin input
 _PINYIN_TONE_MAP: dict[str, str] = {
     "ā": "a", "á": "a", "ǎ": "a", "à": "a",
-    "ē": "e", "é": "e", "ě": "e", "è": "e", "ê": "e",
+    "ē": "e", "é": "e", "ě": "e", "è": "e", "ê": "e", "ế": "e", "ề": "e",
     "ī": "i", "í": "i", "ǐ": "i", "ì": "i",
     "ō": "o", "ó": "o", "ǒ": "o", "ò": "o",
     "ū": "u", "ú": "u", "ǔ": "u", "ù": "u",
@@ -84,7 +223,8 @@ _PINYIN_SPECIAL_MAP: dict[str, str] = {
     "hng": "heng",
 }
 
-_LATIN_PINYIN_CHAR_RE = re.compile(r"[A-Za-z0-9'āáǎàēéěèêīíǐìōóǒòūúǔùǖǘǚǜüńňǹḿ]")
+_LATIN_PINYIN_START_RE = re.compile(r"[A-Za-z0-9āáǎàēéěèêếềīíǐìōóǒòūúǔùǖǘǚǜüńňǹḿ]")
+_LATIN_PINYIN_CHAR_RE = re.compile(r"[A-Za-z0-9'āáǎàēéěèêếềīíǐìōóǒòūúǔùǖǘǚǜüńňǹḿ]")
 
 
 def _dedupe_keep_order(items: list[str]) -> list[str]:
@@ -101,6 +241,170 @@ def _is_cjk_char(ch: str) -> bool:
     return bool(_CJK_CHAR_RE.match(ch))
 
 
+def _normalize_cjk_for_pinyin(text: str) -> str:
+    """Canonicalize CJK compatibility/variant Hanzi 1-to-1 for accurate pypinyin lookup."""
+    if text.isascii():
+        return text
+    out: list[str] = []
+    for ch in text:
+        mapped = _CJK_VARIANT_MAP.get(ch)
+        if mapped is not None:
+            out.append(mapped)
+        elif "\uf900" <= ch <= "\ufaff" or "\U0002f800" <= ch <= "\U0002fa1f":
+            out.append(unicodedata.normalize("NFC", ch))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _is_kana_char(ch: str) -> bool:
+    code = ord(ch)
+    return 0x3040 <= code <= 0x30FF
+
+
+def _is_hangul_char(ch: str) -> bool:
+    code = ord(ch)
+    return 0xAC00 <= code <= 0xD7A3
+
+
+def _match_standalone_phoneme_block(
+    line: str,
+    pos: int,
+    *,
+    prefer_arpabet: bool = False,
+) -> Optional[tuple[str, str, int]]:
+    """
+    Match a standalone OpenUtau explicit phoneme block `[sh ir]`, `[zh/sh zh/ir]`, `[hh ae l ow]`
+    starting at `line[pos] == '['` in strictly bounded O(1) time (max 128 chars).
+    Returns (display_surface, normalized_phoneme_string, end_pos) or None.
+    """
+    n = len(line)
+    if pos >= n or line[pos] != "[":
+        return None
+    limit = min(n, pos + 1 + _MAX_PHONEME_BLOCK_LEN)
+    close_idx = -1
+    for i in range(pos + 1, limit):
+        c = line[i]
+        if c == "]":
+            close_idx = i
+            break
+        if c in ("[", "\n", "\r"):
+            return None
+    if close_idx < 0:
+        return None
+
+    raw_inner = line[pos + 1 : close_idx].strip()
+    if not raw_inner:
+        return None
+    if not _EXPLICIT_PHONEME_INNER_RE.fullmatch(raw_inner) or not _HAS_ASCII_ALPHA_RE.search(raw_inner):
+        return None
+
+    parts = raw_inner.split()
+    if not parts:
+        return None
+
+    if prefer_arpabet and all("/" not in p for p in parts):
+        stripped_parts = [re.sub(r"[0-2]$", "", p.lower()) for p in parts]
+        if all(sp in VALID_ARPABET_PHONEMES for sp in stripped_parts):
+            norm_ph = " ".join(stripped_parts)
+        else:
+            norm_ph = " ".join(parts)
+    else:
+        norm_ph = " ".join(parts)
+
+    surface = line[pos : close_idx + 1]
+    return surface, norm_ph, close_idx + 1
+
+
+def _match_openutau_lang_prefixed(line: str, pos: int) -> Optional[tuple[str, str, str, int]]:
+    """
+    Match an OpenUtau cross-lingual prefixed lyric token like `zh/ba`, `ja/to`, `en/hello`, `zh/你`, `ja/と`
+    starting at `pos`. Strictly linear with no regex backtracking.
+    Returns (full_surface, lang_prefix_lower, body, end_pos) or None.
+    """
+    n = len(line)
+    if pos >= n or not (line[pos].isascii() and line[pos].isalpha()):
+        return None
+
+    # Language prefixes are 2-3 ASCII letters immediately followed by '/'
+    scan = pos
+    max_pfx_end = min(n, pos + 4)
+    while scan < max_pfx_end and line[scan].isascii() and line[scan].isalpha():
+        scan += 1
+    if scan >= n or line[scan] != "/":
+        return None
+
+    prefix = line[pos:scan].lower()
+    if prefix not in OPENUTAU_LANG_PREFIXES:
+        return None
+
+    body_start = scan + 1
+    if body_start >= n:
+        return None
+    first_body = line[body_start]
+    if first_body in (" ", "\t", "\u3000", "/", "-", "ー") or first_body in _IGNORED_PUNCT:
+        return None
+
+    # Consume body: 1 CJK char, 1 Japanese kana (+ optional small combining kana), 1 Hangul, or 1 Latin word
+    if _is_cjk_char(first_body):
+        end_pos = body_start + 1
+    elif _is_kana_char(first_body):
+        end_pos = body_start + 1
+        if end_pos < n and line[end_pos] in _KANA_COMBINING_SMALL:
+            end_pos += 1
+    elif _is_hangul_char(first_body):
+        end_pos = body_start + 1
+    elif _LATIN_PINYIN_START_RE.match(first_body):
+        end_pos = _consume_zh_latin_token(line, body_start)
+    else:
+        return None
+
+    body = line[body_start:end_pos]
+    if not body:
+        return None
+    return line[pos:end_pos], prefix, body, end_pos
+
+
+def _normalize_lang_prefixed_reading(prefix: str, body: str) -> str:
+    """Normalize an OpenUtau cross-lingual token `prefix/body` into a clean target reading."""
+    pfx = prefix.lower()
+    if pfx in ("zh", "cmn", "cn"):
+        pys = normalize_chinese_pinyin(body)
+        if len(pys) == 1:
+            return f"{pfx}/{pys[0]}"
+        if pys:
+            return f"{pfx}/{' '.join(pys)}"
+        return f"{pfx}/{body.lower()}"
+    if pfx in ("ja", "jp", "jpn"):
+        if all(_is_kana_char(c) for c in body):
+            rom = kana_to_romaji(body)
+            return f"{pfx}/{rom}"
+        return f"{pfx}/{body.lower()}"
+    return f"{pfx}/{body.lower()}"
+
+
+def _consume_zh_latin_token(text: str, start: int) -> int:
+    """Consume a single contiguous Latin/pinyin token starting at `start` in O(len) time."""
+    n = len(text)
+    pos = start
+    while pos < n:
+        c = text[pos]
+        if _LATIN_PINYIN_START_RE.match(c) or unicodedata.combining(c):
+            pos += 1
+        elif c in ("'", "’") and pos + 1 < n and _LATIN_PINYIN_START_RE.match(text[pos + 1]):
+            pos += 1
+        elif (
+            c == ":"
+            and pos >= start + 2
+            and text[pos - 1] in ("u", "U")
+            and text[pos - 2] in "lnjqxyLNJQXY"
+        ):
+            pos += 1
+        else:
+            break
+    return pos
+
+
 # ---------------------------------------------------------------------------
 # Chinese Mandarin Pinyin Normalization & Analyzer
 # ---------------------------------------------------------------------------
@@ -113,9 +417,20 @@ def normalize_single_pinyin(raw: str) -> str:
     s = s.replace("u:", "v")
     out_chars: list[str] = []
     for ch in unicodedata.normalize("NFC", s):
-        mapped = _PINYIN_TONE_MAP.get(ch, ch)
-        if "a" <= mapped <= "z":
+        if unicodedata.combining(ch):
+            continue
+        mapped = _PINYIN_TONE_MAP.get(ch)
+        if mapped is not None:
             out_chars.append(mapped)
+        elif "a" <= ch <= "z":
+            out_chars.append(ch)
+        else:
+            for sub in unicodedata.normalize("NFD", ch):
+                if unicodedata.combining(sub):
+                    continue
+                sub_m = _PINYIN_TONE_MAP.get(sub, sub)
+                if "a" <= sub_m <= "z":
+                    out_chars.append(sub_m)
     cleaned = "".join(out_chars)
     if not cleaned:
         return ""
@@ -123,16 +438,259 @@ def normalize_single_pinyin(raw: str) -> str:
 
 
 def _has_pinyin_diacritic_or_tone(raw: str) -> bool:
-    if any(ch in _PINYIN_TONE_MAP for ch in raw.lower()):
+    low = raw.lower()
+    if any(ch in _PINYIN_TONE_MAP or unicodedata.combining(ch) for ch in low):
         return True
-    if "u:" in raw.lower():
+    if "u:" in low:
         return True
     return bool(re.fullmatch(r"[A-Za-züÜ]+[1-5]", raw))
 
 
+def _extract_pinyin_letters_with_spans(piece: str) -> Optional[tuple[str, list[tuple[int, int]]]]:
+    """
+    Map a single tone-stripped alphabetic/diacritic piece to (normalized_lowercase_str, char_spans)
+    where each entry in `char_spans` records (start_idx, end_idx) in `piece`.
+    Returns None if any non-pinyin character is present.
+    """
+    letters: list[str] = []
+    spans: list[tuple[int, int]] = []
+    i = 0
+    n = len(piece)
+    while i < n:
+        if i + 1 < n and piece[i] in ("u", "U") and piece[i + 1] == ":":
+            letters.append("v")
+            spans.append((i, i + 2))
+            i += 2
+            continue
+        j = i + 1
+        while j < n and unicodedata.combining(piece[j]):
+            j += 1
+        cluster = piece[i:j]
+        nfc = unicodedata.normalize("NFC", cluster.lower())
+        extracted = ""
+        for ch in nfc:
+            if unicodedata.combining(ch):
+                continue
+            mapped = _PINYIN_TONE_MAP.get(ch)
+            if mapped is not None:
+                extracted += mapped
+            elif "a" <= ch <= "z":
+                extracted += ch
+            else:
+                for sub in unicodedata.normalize("NFD", ch):
+                    if unicodedata.combining(sub):
+                        continue
+                    sub_m = _PINYIN_TONE_MAP.get(sub, sub)
+                    if "a" <= sub_m <= "z":
+                        extracted += sub_m
+                    else:
+                        return None
+        if len(extracted) != 1:
+            return None
+        letters.append(extracted)
+        spans.append((i, j))
+        i = j
+    if not letters:
+        return None
+    return "".join(letters), spans
+
+
+def _dp_split_pinyin_piece(
+    piece: str,
+    base_offset: int,
+) -> Optional[list[tuple[str, str, int, int]]]:
+    """
+    Segment a single apostrophe-free piece (optionally ending with tone digit 1-5)
+    into valid Mandarin pinyin syllables using O(L) bottom-up DP (bounded at <= 64 chars).
+    Returns None if the piece cannot be completely partitioned into valid Mandarin pinyin.
+    """
+    if not piece:
+        return None
+
+    core_end = len(piece)
+    if core_end >= 2 and piece[-1] in "12345":
+        core_end -= 1
+    core = piece[:core_end]
+    if not core:
+        return None
+
+    # Early length guard before full character span extraction on gigantic non-pinyin strings
+    if len(core) > _MAX_CONCAT_PINYIN_LEN * 2:
+        return None
+
+    extracted = _extract_pinyin_letters_with_spans(core)
+    if extracted is None:
+        return None
+    norm_str, spans = extracted
+    L = len(norm_str)
+
+    # 1. Exact single valid Mandarin pinyin MUST stay intact (e.g. xian, guang, zhuang, yue)
+    mapped_whole = _PINYIN_SPECIAL_MAP.get(norm_str, norm_str)
+    if norm_str in VALID_MANDARIN_PINYIN or mapped_whole in VALID_MANDARIN_PINYIN:
+        return [(piece, mapped_whole, base_offset, base_offset + len(piece))]
+
+    # 2. Strictly bound DP length to prevent any long-input slowdown
+    if L > _MAX_CONCAT_PINYIN_LEN:
+        return None
+
+    # 3. Bottom-up O(L * 6) DP minimizing (syllable_count, unseparated_zero_initial_count, -sum_sq_len)
+    cost: list[Optional[tuple[int, int, int]]] = [None] * (L + 1)
+    prev: list[int] = [-1] * (L + 1)
+    cost[0] = (0, 0, 0)
+
+    for i in range(L):
+        cur_cost = cost[i]
+        if cur_cost is None:
+            continue
+        c_cnt, c_zi, c_sq = cur_cost
+        max_len = min(_MAX_MANDARIN_PINYIN_LEN, L - i)
+        for seg_len in range(1, max_len + 1):
+            sub = norm_str[i : i + seg_len]
+            if sub in _SPLITTABLE_MANDARIN_PINYIN:
+                zi_penalty = 1 if (i > 0 and sub[0] in "aoe") else 0
+                cand = (c_cnt + 1, c_zi + zi_penalty, c_sq - seg_len * seg_len)
+                nxt = i + seg_len
+                best_nxt = cost[nxt]
+                if best_nxt is None or cand < best_nxt:
+                    cost[nxt] = cand
+                    prev[nxt] = i
+
+    if cost[L] is None:
+        return None
+
+    bounds: list[tuple[int, int]] = []
+    cur = L
+    while cur > 0:
+        p = prev[cur]
+        bounds.append((p, cur))
+        cur = p
+    bounds.reverse()
+
+    out: list[tuple[str, str, int, int]] = []
+    for a, b in bounds:
+        sub_norm = norm_str[a:b]
+        final_py = _PINYIN_SPECIAL_MAP.get(sub_norm, sub_norm)
+        s_idx = spans[a][0]
+        e_idx = len(piece) if b == L else spans[b - 1][1]
+        out.append((piece[s_idx:e_idx], final_py, base_offset + s_idx, base_offset + e_idx))
+    return out
+
+
+def _segment_pinyin_subchunk(
+    chunk: str,
+    base_offset: int,
+) -> Optional[list[tuple[str, str, int, int]]]:
+    """Segment an apostrophe-free chunk, first splitting by tone digits [1-5] if present."""
+    if not chunk:
+        return None
+
+    has_digit = any(c.isdigit() for c in chunk)
+    if not has_digit:
+        return _dp_split_pinyin_piece(chunk, base_offset)
+
+    # Linear tone-digit split (e.g., ni3hao3 -> [ni3, hao3], wo3aini -> [wo3, aini])
+    pieces: list[tuple[str, int]] = []
+    seg_start = 0
+    has_alpha_in_seg = False
+    for i, c in enumerate(chunk):
+        if c.isdigit():
+            if c not in "12345" or not has_alpha_in_seg:
+                return None
+            pieces.append((chunk[seg_start : i + 1], base_offset + seg_start))
+            seg_start = i + 1
+            has_alpha_in_seg = False
+        else:
+            has_alpha_in_seg = True
+    if seg_start < len(chunk):
+        if not has_alpha_in_seg:
+            return None
+        pieces.append((chunk[seg_start:], base_offset + seg_start))
+
+    if not pieces:
+        return None
+
+    out: list[tuple[str, str, int, int]] = []
+    for p_text, p_off in pieces:
+        sub_res = _dp_split_pinyin_piece(p_text, p_off)
+        if sub_res is None:
+            return None
+        out.extend(sub_res)
+    return out
+
+
+def _split_chinese_latin_token(token: str) -> list[tuple[str, str, int, int]]:
+    """
+    Split a Latin/pinyin token in Chinese mode into 1 or more (raw_slice, norm_pinyin, rel_start, rel_end).
+    - Apostrophe-separated pinyin (xi'an, tian'an, nv'er) splits when all parts are valid Mandarin pinyin.
+    - Tone-numbered pinyin (ni3hao3, wo3aini) splits cleanly by tone digits + DP.
+    - Valid single Mandarin syllables (xian, guang, zhuang, yue) stay unsplit.
+    - Concatenated valid Mandarin pinyin (nihao, woaini, yueguang, zhuangtai) splits via bounded O(L) DP.
+    - Unsplittable Latin/English words (love, don't, >64 char tokens) are preserved intact as a single token.
+    """
+    if not token:
+        return []
+
+    if "'" in token or "’" in token:
+        chunks: list[tuple[str, int]] = []
+        i = 0
+        n = len(token)
+        while i < n:
+            while i < n and token[i] in ("'", "’"):
+                i += 1
+            if i >= n:
+                break
+            c_start = i
+            while i < n and token[i] not in ("'", "’"):
+                i += 1
+            chunks.append((token[c_start:i], c_start))
+        if chunks:
+            all_parts: list[tuple[str, str, int, int]] = []
+            ok = True
+            for c_text, c_off in chunks:
+                res = _segment_pinyin_subchunk(c_text, c_off)
+                if res is None:
+                    ok = False
+                    break
+                all_parts.extend(res)
+            if ok and all_parts:
+                return all_parts
+        fallback = normalize_single_pinyin(token) or token.lower()
+        return [(token, fallback, 0, len(token))]
+
+    res = _segment_pinyin_subchunk(token, 0)
+    if res is not None:
+        return res
+
+    fallback = normalize_single_pinyin(token) or token.lower()
+    return [(token, fallback, 0, len(token))]
+
+
+def split_mandarin_pinyin_sequence(raw: str) -> list[str]:
+    """Split a continuous, apostrophe-separated, or tone-numbered Mandarin pinyin token into toneless syllables."""
+    s = raw.strip()
+    if not s:
+        return []
+    return [py for _, py, _, _ in _split_chinese_latin_token(s) if py]
+
+
+@lru_cache(maxsize=4096)
+def _single_cjk_pinyin_candidates(norm_ch: str) -> tuple[str, ...]:
+    raw_list = pypinyin_convert(norm_ch, style=Style.NORMAL, heteronym=True, errors="default")[0]
+    valid_cands: list[str] = []
+    any_cands: list[str] = []
+    for p in raw_list:
+        norm_p = normalize_single_pinyin(p)
+        if not norm_p:
+            continue
+        any_cands.append(norm_p)
+        if norm_p in VALID_MANDARIN_PINYIN:
+            valid_cands.append(norm_p)
+    return tuple(_dedupe_keep_order(valid_cands or any_cands))
+
+
 def normalize_chinese_pinyin(text: str) -> list[str]:
     """
-    Convert Chinese text, toneless/tone-marked/numbered pinyin, or mixed text
+    Convert Chinese text, toneless/tone-marked/numbered/concatenated pinyin, or mixed text
     into a list of standardized lowercase toneless Mandarin pinyin syllables.
     Used by DiffSinger inference, format_hub export, and Mandarin alignment.
     """
@@ -149,38 +707,124 @@ def normalize_chinese_pinyin(text: str) -> list[str]:
             while pos < n and _is_cjk_char(text[pos]):
                 pos += 1
             chunk = text[start:pos]
-            py_list = pypinyin_convert(chunk, style=Style.NORMAL, heteronym=False, errors="default")
-            for item in py_list:
-                if item:
-                    norm = normalize_single_pinyin(item[0])
-                    if norm:
-                        results.append(norm)
-        elif _LATIN_PINYIN_CHAR_RE.match(ch):
-            start = pos
-            while pos < n and _LATIN_PINYIN_CHAR_RE.match(text[pos]):
-                pos += 1
-            token = text[start:pos]
-            # Handle concatenated numbered pinyin like "ni3hao3"
-            if re.search(r"[1-5]", token) and re.search(r"[A-Za-z]", token):
-                parts = re.findall(r"[A-Za-züÜvV:]+[1-5]?", token)
-                for part in parts:
-                    norm = normalize_single_pinyin(part)
-                    if norm:
-                        results.append(norm)
-            else:
-                norm = normalize_single_pinyin(token)
+            norm_chunk = _normalize_cjk_for_pinyin(chunk)
+            py_list = pypinyin_convert(norm_chunk, style=Style.NORMAL, heteronym=False, errors="default")
+            prev_py: Optional[str] = None
+            for idx_c, orig_c in enumerate(chunk):
+                if orig_c == "々" and prev_py:
+                    results.append(prev_py)
+                    continue
+                item = py_list[idx_c] if idx_c < len(py_list) else []
+                norm = normalize_single_pinyin(item[0]) if item else ""
                 if norm:
                     results.append(norm)
+                    prev_py = norm
+        elif ch.isascii() and ch.isalpha():
+            lang_match = _match_openutau_lang_prefixed(text, pos)
+            if lang_match is not None:
+                _, _pfx, body, end_pos = lang_match
+                body_pys = normalize_chinese_pinyin(body)
+                if body_pys:
+                    results.extend(body_pys)
+                else:
+                    norm_b = normalize_single_pinyin(body) or body.lower()
+                    if norm_b:
+                        results.append(norm_b)
+                pos = end_pos
+                continue
+            start = pos
+            pos = _consume_zh_latin_token(text, start)
+            token = text[start:pos]
+            for _, norm_py, _, _ in _split_chinese_latin_token(token):
+                cleaned = normalize_single_pinyin(norm_py)
+                if cleaned:
+                    results.append(cleaned)
+        elif _LATIN_PINYIN_START_RE.match(ch):
+            start = pos
+            pos = _consume_zh_latin_token(text, start)
+            token = text[start:pos]
+            for _, norm_py, _, _ in _split_chinese_latin_token(token):
+                cleaned = normalize_single_pinyin(norm_py)
+                if cleaned:
+                    results.append(cleaned)
         else:
             pos += 1
     return results
+
+
+def resolve_custom_lyric_phoneme(
+    lyric: str,
+    lyric_language: str,
+    auto_fill: bool = True,
+) -> Optional[str]:
+    """
+    Resolve explicit or derived phoneme string for a single note's custom_lyric override
+    in non-Japanese (Chinese / English) mode, including `[sh ir]` explicit phoneme blocks,
+    `zh/ba` / `ja/to` / `en/hello` cross-lingual prefixes, inline ruby, and single Hanzi.
+    """
+    s = (lyric or "").strip()
+    if not s:
+        return None
+    if s in ("-", "ー"):
+        return "-" if auto_fill else None
+    if s.lower() in ("br", "<br>"):
+        return "br" if auto_fill else None
+
+    # 1. Standalone explicit phoneme block: `[sh ir]`, `[zh/sh zh/ir]`, `[hh ae l ow]`
+    if s.startswith("["):
+        ph_match = _match_standalone_phoneme_block(s, 0, prefer_arpabet=(lyric_language == "en"))
+        if ph_match is not None and ph_match[2] == len(s):
+            return ph_match[1]
+
+    # 2. OpenUtau cross-lingual prefix: `zh/ba`, `zh/你`, `ja/to`, `en/hello`
+    if s[0].isascii() and s[0].isalpha():
+        lang_match = _match_openutau_lang_prefixed(s, 0)
+        if lang_match is not None and lang_match[3] == len(s):
+            return _normalize_lang_prefixed_reading(lang_match[1], lang_match[2])
+
+    if not auto_fill:
+        return None
+
+    if lyric_language == "zh":
+        # Support inline ruby inside custom_lyric such as `行(hang)` or `乐[yue]`
+        if _is_cjk_char(s[0]):
+            pos = 1
+            while pos < len(s) and _is_cjk_char(s[pos]):
+                pos += 1
+            if pos < len(s) and s[pos] in ("(", "（", "["):
+                ruby_match = _ZH_RUBY_BRACKET_RE.match(s, pos)
+                if ruby_match and ruby_match.end() == len(s):
+                    ruby_raw = ruby_match.group(1).strip()
+                    ruby_pys = normalize_chinese_pinyin(ruby_raw)
+                    if ruby_pys:
+                        return " ".join(ruby_pys)
+                    norm_r = normalize_single_pinyin(ruby_raw)
+                    if norm_r:
+                        return norm_r
+        pys = normalize_chinese_pinyin(s)
+        return " ".join(pys) if pys else s.lower()
+
+    if lyric_language == "en":
+        if s[0].isascii() and s[0].isalpha():
+            idx = 0
+            while idx < len(s) and (s[idx].isalpha() or s[idx] in ("'", "’", "-")):
+                idx += 1
+            if idx < len(s) and s[idx] in ("(", "（", "["):
+                ruby_match = _EN_RUBY_BRACKET_RE.match(s, idx)
+                if ruby_match and ruby_match.end() == len(s):
+                    norm_arpa = _normalize_arpabet_string(ruby_match.group(1).strip())
+                    if norm_arpa:
+                        return norm_arpa
+        return english_text_to_arpabet(s)
+
+    return None
 
 
 def _split_zh_line_segments(line: str) -> list[tuple[str, str, Optional[str], int, int]]:
     """
     Parse a Chinese lyric line into ordered segments:
     (kind, surface, explicit_ruby, start_col, end_col)
-    kind in {"slur", "skip", "breath", "ruby", "cjk", "latin"}
+    kind in {"slur", "skip", "breath", "phoneme", "lang_prefixed", "ruby", "cjk", "latin"}
     """
     segments: list[tuple[str, str, Optional[str], int, int]] = []
     pos = 0
@@ -201,6 +845,15 @@ def _split_zh_line_segments(line: str) -> list[tuple[str, str, Optional[str], in
         if line[pos : pos + 4].lower() == "<br>":
             segments.append(("breath", "<br>", "br", pos, pos + 4))
             pos += 4
+            continue
+        if ch == "[":
+            ph_match = _match_standalone_phoneme_block(line, pos, prefer_arpabet=False)
+            if ph_match is not None:
+                surf, norm_ph, end_pos = ph_match
+                segments.append(("phoneme", surf, norm_ph, pos, end_pos))
+                pos = end_pos
+                continue
+            pos += 1
             continue
 
         if _is_cjk_char(ch):
@@ -227,11 +880,21 @@ def _split_zh_line_segments(line: str) -> list[tuple[str, str, Optional[str], in
             segments.append(("cjk", surf, None, start, pos))
             continue
 
-        if _LATIN_PINYIN_CHAR_RE.match(ch):
+        if ch.isascii() and ch.isalpha():
+            lang_match = _match_openutau_lang_prefixed(line, pos)
+            if lang_match is not None:
+                full_surf, lang_pfx, body, end_pos = lang_match
+                norm_reading = _normalize_lang_prefixed_reading(lang_pfx, body)
+                segments.append(("lang_prefixed", full_surf, norm_reading, pos, end_pos))
+                pos = end_pos
+                continue
+
+        if _LATIN_PINYIN_START_RE.match(ch):
             start = pos
-            while pos < n and _LATIN_PINYIN_CHAR_RE.match(line[pos]):
-                pos += 1
-            segments.append(("latin", line[start:pos], None, start, pos))
+            pos = _consume_zh_latin_token(line, start)
+            raw_tok = line[start:pos]
+            for sub_surf, _sub_py, rel_s, rel_e in _split_chinese_latin_token(raw_tok):
+                segments.append(("latin", sub_surf, None, start + rel_s, start + rel_e))
             continue
 
         # Ignore Chinese/English punctuation and unknown non-sung symbols
@@ -312,6 +975,87 @@ def analyze_chinese_lyrics(
                 )
                 continue
 
+            if seg_kind == "phoneme" and explicit_ruby is not None:
+                t_id = f"t_{token_counter}"
+                token_counter += 1
+                m_id = f"m_{mora_counter}"
+                mora_counter += 1
+                override_raw = overrides.get(t_id)
+                if override_raw and override_raw.strip():
+                    ov_clean = override_raw.strip()
+                    if ov_clean.startswith("[") and ov_clean.endswith("]"):
+                        ov_clean = ov_clean[1:-1].strip()
+                    chosen = " ".join(ov_clean.split()) or explicit_ruby
+                else:
+                    chosen = explicit_ruby
+                candidates = _dedupe_keep_order([chosen, explicit_ruby])
+                tokens.append(
+                    LyricToken(
+                        id=t_id,
+                        surface=seg_surface,
+                        reading=chosen,
+                        candidates=candidates,
+                        pos="PHONEME",
+                        char_start=abs_start,
+                        char_end=abs_end,
+                        line_index=line_idx,
+                        mora_ids=[m_id],
+                    )
+                )
+                morae.append(
+                    MoraUnit(
+                        id=m_id,
+                        token_id=t_id,
+                        kana=chosen,
+                        display=seg_surface,
+                        kind="normal",
+                        surface=seg_surface,
+                        reading_candidates=candidates if len(candidates) > 1 else [],
+                        line_index=line_idx,
+                        char_start=abs_start,
+                        char_end=abs_end,
+                    )
+                )
+                continue
+
+            if seg_kind == "lang_prefixed" and explicit_ruby is not None:
+                t_id = f"t_{token_counter}"
+                token_counter += 1
+                m_id = f"m_{mora_counter}"
+                mora_counter += 1
+                override_raw = overrides.get(t_id)
+                chosen = override_raw.strip() if (override_raw and override_raw.strip()) else explicit_ruby
+                candidates = _dedupe_keep_order([chosen, explicit_ruby])
+                display_val = chosen if rules.kana_mode == KanaOutputMode.ROMAJI else seg_surface
+                tokens.append(
+                    LyricToken(
+                        id=t_id,
+                        surface=seg_surface,
+                        reading=chosen,
+                        candidates=candidates,
+                        pos="LANG_PREFIX",
+                        char_start=abs_start,
+                        char_end=abs_end,
+                        line_index=line_idx,
+                        mora_ids=[m_id],
+                    )
+                )
+                morae.append(
+                    MoraUnit(
+                        id=m_id,
+                        token_id=t_id,
+                        kana=chosen,
+                        display=display_val,
+                        kind="normal",
+                        surface=seg_surface,
+                        reading_candidates=candidates if len(candidates) > 1 else [],
+                        line_index=line_idx,
+                        char_start=abs_start,
+                        char_end=abs_end,
+                    )
+                )
+                continue
+
             if seg_kind == "ruby" and explicit_ruby is not None:
                 explicit_parts = normalize_chinese_pinyin(explicit_ruby)
                 if not explicit_parts:
@@ -324,10 +1068,8 @@ def analyze_chinese_lyrics(
                     m_id = f"m_{mora_counter}"
                     mora_counter += 1
                     explicit_py = explicit_parts[0]
-                    char_heteronyms = [
-                        normalize_single_pinyin(p)
-                        for p in pypinyin_convert(seg_surface, style=Style.NORMAL, heteronym=True)[0]
-                    ]
+                    norm_char = _normalize_cjk_for_pinyin(seg_surface)
+                    char_heteronyms = list(_single_cjk_pinyin_candidates(norm_char))
                     candidates = _dedupe_keep_order([explicit_py] + char_heteronyms)
                     override_raw = overrides.get(t_id)
                     chosen = normalize_single_pinyin(override_raw) if override_raw else explicit_py
@@ -364,7 +1106,7 @@ def analyze_chinese_lyrics(
                         )
                     )
                 else:
-                    # Multi-character inline ruby, e.g., 音乐(yin yue)
+                    # Multi-character inline ruby, e.g., 音乐(yin yue) or 西安(xi'an)
                     t_id = f"t_{token_counter}"
                     token_counter += 1
                     override_raw = overrides.get(t_id)
@@ -416,20 +1158,34 @@ def analyze_chinese_lyrics(
             if seg_kind == "cjk":
                 # Phrase-level disambiguation keeps the contextually right reading first,
                 # while per-character heteronym lookup preserves all polyphonic candidates.
+                norm_surface = _normalize_cjk_for_pinyin(seg_surface)
                 phrase_pys = pypinyin_convert(
-                    seg_surface, style=Style.NORMAL, heteronym=True, errors="default"
+                    norm_surface, style=Style.NORMAL, heteronym=True, errors="default"
                 )
+                prev_cjk_candidates: list[str] = []
                 for idx_c, ch in enumerate(seg_surface):
                     t_id = f"t_{token_counter}"
                     token_counter += 1
                     m_id = f"m_{mora_counter}"
                     mora_counter += 1
 
-                    ctx_raw = phrase_pys[idx_c] if idx_c < len(phrase_pys) else []
-                    ctx_norm = [normalize_single_pinyin(p) for p in ctx_raw if normalize_single_pinyin(p)]
-                    char_raw = pypinyin_convert(ch, style=Style.NORMAL, heteronym=True, errors="default")[0]
-                    char_norm = [normalize_single_pinyin(p) for p in char_raw if normalize_single_pinyin(p)]
-                    candidates = _dedupe_keep_order(ctx_norm + char_norm) or ["a"]
+                    if ch == "々" and prev_cjk_candidates:
+                        candidates = list(prev_cjk_candidates)
+                    else:
+                        ctx_raw = phrase_pys[idx_c] if idx_c < len(phrase_pys) else []
+                        ctx_valid: list[str] = []
+                        ctx_any: list[str] = []
+                        for p in ctx_raw:
+                            norm_p = normalize_single_pinyin(p)
+                            if not norm_p:
+                                continue
+                            ctx_any.append(norm_p)
+                            if norm_p in VALID_MANDARIN_PINYIN:
+                                ctx_valid.append(norm_p)
+                        ctx_norm = ctx_valid or ctx_any
+                        char_norm = list(_single_cjk_pinyin_candidates(norm_surface[idx_c]))
+                        candidates = _dedupe_keep_order(ctx_norm + char_norm) or ["a"]
+                    prev_cjk_candidates = candidates
                     base_reading = candidates[0]
 
                     override_raw = overrides.get(t_id)
@@ -1834,7 +2590,7 @@ def _split_en_line_segments(line: str) -> list[tuple[str, str, Optional[str], in
     """
     Parse an English lyric line into ordered segments:
     (kind, surface, explicit_ruby, start_col, end_col)
-    kind in {"slur", "skip", "breath", "ruby", "word", "other"}
+    kind in {"slur", "skip", "breath", "phoneme", "lang_prefixed", "ruby", "word", "other"}
     Preserves intra-word hyphens (e.g., 'be-lieve') for manual syllable splitting,
     while treating standalone '-', '--', trailing/leading '-', and 'ー' as slur symbols.
     """
@@ -1863,8 +2619,25 @@ def _split_en_line_segments(line: str) -> list[tuple[str, str, Optional[str], in
             segments.append(("breath", "<br>", "br", pos, pos + 4))
             pos += 4
             continue
+        if ch == "[":
+            ph_match = _match_standalone_phoneme_block(line, pos, prefer_arpabet=True)
+            if ph_match is not None:
+                surf, norm_ph, end_pos = ph_match
+                segments.append(("phoneme", surf, norm_ph, pos, end_pos))
+                pos = end_pos
+                continue
+            pos += 1
+            continue
 
         if ch.isascii() and ch.isalpha():
+            lang_match = _match_openutau_lang_prefixed(line, pos)
+            if lang_match is not None:
+                full_surf, lang_pfx, body, end_pos = lang_match
+                norm_reading = _normalize_lang_prefixed_reading(lang_pfx, body)
+                segments.append(("lang_prefixed", full_surf, norm_reading, pos, end_pos))
+                pos = end_pos
+                continue
+
             start = pos
             while pos < n:
                 c = line[pos]
@@ -1968,6 +2741,86 @@ def analyze_english_lyrics(
                         display=kana_val,
                         kind=seg_kind,  # type: ignore[arg-type]
                         surface=seg_surface,
+                        line_index=line_idx,
+                        char_start=abs_start,
+                        char_end=abs_end,
+                    )
+                )
+                continue
+
+            if seg_kind == "phoneme" and explicit_ruby is not None:
+                t_id = f"t_{token_counter}"
+                token_counter += 1
+                m_id = f"m_{mora_counter}"
+                mora_counter += 1
+                override_raw = overrides.get(t_id)
+                if override_raw and override_raw.strip():
+                    ov_clean = override_raw.strip()
+                    if ov_clean.startswith("[") and ov_clean.endswith("]"):
+                        ov_clean = ov_clean[1:-1].strip()
+                    chosen = " ".join(ov_clean.split()) or explicit_ruby
+                else:
+                    chosen = explicit_ruby
+                candidates = _dedupe_keep_order([chosen, explicit_ruby])
+                tokens.append(
+                    LyricToken(
+                        id=t_id,
+                        surface=seg_surface,
+                        reading=chosen,
+                        candidates=candidates,
+                        pos="PHONEME",
+                        char_start=abs_start,
+                        char_end=abs_end,
+                        line_index=line_idx,
+                        mora_ids=[m_id],
+                    )
+                )
+                morae.append(
+                    MoraUnit(
+                        id=m_id,
+                        token_id=t_id,
+                        kana=chosen,
+                        display=seg_surface,
+                        kind="normal",
+                        surface=seg_surface,
+                        reading_candidates=candidates if len(candidates) > 1 else [],
+                        line_index=line_idx,
+                        char_start=abs_start,
+                        char_end=abs_end,
+                    )
+                )
+                continue
+
+            if seg_kind == "lang_prefixed" and explicit_ruby is not None:
+                t_id = f"t_{token_counter}"
+                token_counter += 1
+                m_id = f"m_{mora_counter}"
+                mora_counter += 1
+                override_raw = overrides.get(t_id)
+                chosen = override_raw.strip() if (override_raw and override_raw.strip()) else explicit_ruby
+                candidates = _dedupe_keep_order([chosen, explicit_ruby])
+                tokens.append(
+                    LyricToken(
+                        id=t_id,
+                        surface=seg_surface,
+                        reading=chosen,
+                        candidates=candidates,
+                        pos="LANG_PREFIX",
+                        char_start=abs_start,
+                        char_end=abs_end,
+                        line_index=line_idx,
+                        mora_ids=[m_id],
+                    )
+                )
+                morae.append(
+                    MoraUnit(
+                        id=m_id,
+                        token_id=t_id,
+                        kana=chosen,
+                        display=seg_surface,
+                        kind="normal",
+                        surface=seg_surface,
+                        reading_candidates=candidates if len(candidates) > 1 else [],
                         line_index=line_idx,
                         char_start=abs_start,
                         char_end=abs_end,

@@ -138,6 +138,25 @@ const IconArchiveZip: React.FC<{ size?: number }> = ({ size = 14 }) => (
 
 export type HubLangFilter = "all" | LyricLanguage;
 
+function resolveHubTargetLanguage(
+  filterLang: HubLangFilter,
+  primaryLanguage: string | undefined,
+  languages: string[]
+): LyricLanguage {
+  if (filterLang !== "all") return filterLang;
+  const normPrimary = normalizeLanguageCode(primaryLanguage || "");
+  if (normPrimary === "zh" || normPrimary === "en" || normPrimary === "ja") {
+    return normPrimary;
+  }
+  for (const code of languages) {
+    const norm = normalizeLanguageCode(code);
+    if (norm === "zh" || norm === "en" || norm === "ja") {
+      return norm;
+    }
+  }
+  return "ja";
+}
+
 interface VoicebankHubModalProps {
   initialLang?: HubLangFilter;
   catalogState: VoicebankCatalogState | null;
@@ -152,7 +171,7 @@ interface VoicebankHubModalProps {
   onUninstallBank: (bankId: string) => void;
   onImportLocalZip: () => void;
   onImportLocalDir: () => void;
-  onSelectBank: (bank: InstalledDiffSingerBank) => void;
+  onSelectBank: (bank: InstalledDiffSingerBank, lang?: LyricLanguage) => void;
   onToggleMirrors: (next: boolean) => void;
   onClose: () => void;
 }
@@ -697,7 +716,12 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
                                 primary_language: item.primary_language,
                                 speakers: item.speakers,
                               };
-                              onSelectBank(bank);
+                              const targetLang: LyricLanguage = resolveHubTargetLanguage(
+                                filterLang,
+                                item.primary_language,
+                                item.languages
+                              );
+                              onSelectBank(bank, targetLang);
                             }}
                           >
                             {isCurrentActive ? "使用中" : "选用试听"}

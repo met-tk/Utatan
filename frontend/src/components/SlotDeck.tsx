@@ -1,5 +1,6 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
+  LyricLanguage,
   MoraUnit,
   NoteItem,
   PhraseSlot,
@@ -29,6 +30,7 @@ interface SlotDeckProps {
   totalOverflow: number;
   activeSlotId: string | null;
   hoveredMoraId: string | null;
+  lyricLanguage?: LyricLanguage;
   onSelectSlot: (slotId: string, scrollRoll?: boolean) => void;
   onUpdateSlotLyric: (slotId: string, lyricText: string) => void;
   onPlaySlotLoop: (slot: PhraseSlot) => void;
@@ -66,6 +68,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
   totalOverflow,
   activeSlotId,
   hoveredMoraId,
+  lyricLanguage = "ja",
   onSelectSlot,
   onUpdateSlotLyric,
   onPlaySlotLoop,
@@ -91,6 +94,30 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
   const [collapsedSections, setCollapsedSections] = useState<Set<string>>(new Set());
   const [editingSecId, setEditingSecId] = useState<string | null>(null);
   const [editingSecLabel, setEditingSecLabel] = useState("");
+  const [composingDraft, setComposingDraft] = useState<{ slotId: string; value: string } | null>(null);
+  const composingSlotRef = useRef<string | null>(null);
+  const lastCompositionCommitRef = useRef<{ slotId: string; value: string } | null>(null);
+
+  useEffect(() => {
+    const validIds = new Set(slots.map((s) => s.id));
+    if (composingSlotRef.current && !validIds.has(composingSlotRef.current)) {
+      composingSlotRef.current = null;
+    }
+    if (
+      lastCompositionCommitRef.current &&
+      !validIds.has(lastCompositionCommitRef.current.slotId)
+    ) {
+      lastCompositionCommitRef.current = null;
+    }
+    setComposingDraft((prev) => (prev && !validIds.has(prev.slotId) ? null : prev));
+  }, [slots]);
+
+  const slotPlaceholder =
+    lyricLanguage === "zh"
+      ? "汉字 / 拼音"
+      : lyricLanguage === "en"
+        ? "English"
+        : "かな / 漢字";
 
   // Pointer-event custom Drag-and-Drop (100% reliable in Windows WebView2, zero OS file-drop interference)
   const [pointerDrag, setPointerDrag] = useState<{
@@ -336,6 +363,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
             onChange={(e) => setBulkText(e.target.value)}
             placeholder={"01 ...\n02 ...\n03 ...\n04 ..."}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && bulkText.trim()) {
                 onBulkPour(bulkText);
                 setBulkOpen(false);
@@ -410,6 +438,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                         setEditingSecId(null);
                       }}
                       onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                         if (e.key === "Enter") {
                           if (editingSecLabel.trim()) onRenameSection(section.id, editingSecLabel.trim());
                           setEditingSecId(null);
@@ -601,12 +630,74 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                           else inputRefs.current.delete(sl.id);
                         }}
                         className="slot-input"
-                        value={sl.lyric_text}
-                        placeholder="· · ·"
+                        value={
+                          composingDraft && composingDraft.slotId === sl.id
+                            ? composingDraft.value
+                            : sl.lyric_text
+                        }
+                        placeholder={slotPlaceholder}
                         spellCheck={false}
                         onFocus={() => onSelectSlot(sl.id, true)}
-                        onChange={(e) => onUpdateSlotLyric(sl.id, e.target.value)}
+                        onCompositionStart={(e) => {
+                          composingSlotRef.current = sl.id;
+                          lastCompositionCommitRef.current = null;
+                          setComposingDraft({ slotId: sl.id, value: e.currentTarget.value });
+                        }}
+                        onCompositionEnd={(e) => {
+                          const finalVal = e.currentTarget.value;
+                          composingSlotRef.current = null;
+                          setComposingDraft((prev) => (prev?.slotId === sl.id ? null : prev));
+                          const commitToken = { slotId: sl.id, value: finalVal };
+                          lastCompositionCommitRef.current = commitToken;
+                          queueMicrotask(() => {
+                            if (lastCompositionCommitRef.current === commitToken) {
+                              lastCompositionCommitRef.current = null;
+                            }
+                          });
+                          if (finalVal !== sl.lyric_text) {
+                            onUpdateSlotLyric(sl.id, finalVal);
+                          }
+                        }}
+                        onBlur={(e) => {
+                          if (composingSlotRef.current === sl.id) {
+                            const finalVal = e.currentTarget.value;
+                            composingSlotRef.current = null;
+                            setComposingDraft((prev) => (prev?.slotId === sl.id ? null : prev));
+                            if (finalVal !== sl.lyric_text) {
+                              onUpdateSlotLyric(sl.id, finalVal);
+                            }
+                          }
+                        }}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          const nativeEv = e.nativeEvent as InputEvent;
+                          if (composingSlotRef.current === sl.id || nativeEv.isComposing) {
+                            composingSlotRef.current = sl.id;
+                            setComposingDraft({ slotId: sl.id, value: nextVal });
+                            return;
+                          }
+                          const lastCommit = lastCompositionCommitRef.current;
+                          if (
+                            lastCommit &&
+                            lastCommit.slotId === sl.id &&
+                            lastCommit.value === nextVal
+                          ) {
+                            lastCompositionCommitRef.current = null;
+                            return;
+                          }
+                          lastCompositionCommitRef.current = null;
+                          if (nextVal !== sl.lyric_text) {
+                            onUpdateSlotLyric(sl.id, nextVal);
+                          }
+                        }}
                         onKeyDown={(e) => {
+                          if (
+                            e.nativeEvent.isComposing ||
+                            e.keyCode === 229 ||
+                            composingSlotRef.current === sl.id
+                          ) {
+                            return;
+                          }
                           if (e.key === "Enter") {
                             e.preventDefault();
                             focusRelativeSlot(sl.id, e.shiftKey ? -1 : 1);

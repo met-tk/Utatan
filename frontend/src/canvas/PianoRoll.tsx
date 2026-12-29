@@ -12,6 +12,7 @@ import type {
   AuditionMode,
   EditTool,
   EngineMeta,
+  LyricLanguage,
   NoteItem,
   PhraseSlot,
   SectionItem,
@@ -52,6 +53,7 @@ interface PianoRollProps {
   spotlightDim: number;
   noteRadius: number;
   auditionMode: AuditionMode;
+  lyricLanguage?: LyricLanguage;
   tool: EditTool;
   gridTicks: number;
   showPhonemes: boolean;
@@ -341,6 +343,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   spotlightDim,
   noteRadius,
   auditionMode,
+  lyricLanguage = "ja",
   tool,
   gridTicks,
   showPhonemes,
@@ -399,6 +402,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const [pressedKey, setPressedKey] = useState<number | null>(null);
   const [bubble, setBubble] = useState<ContextBubbleState | null>(null);
   const [inlineEdit, setInlineEdit] = useState<InlineEditState | null>(null);
+  const inlineComposingRef = useRef<boolean>(false);
   const [slotMenu, setSlotMenu] = useState<SlotContextState | null>(null);
   const [hoveredGhost, setHoveredGhost] = useState<{ trackIndex: number; noteId: string } | null>(null);
 
@@ -3286,6 +3290,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     const hit = hitTestNote(x, y);
     if (hit) {
       // Double-click note opens inline lyric & phoneme editor (VOCALOID/SynthV style!)
+      inlineComposingRef.current = false;
       setInlineEdit({
         x: Math.min(window.innerWidth - 170, Math.max(60, e.clientX - 40)),
         y: Math.min(window.innerHeight - 120, Math.max(52, e.clientY - 36)),
@@ -3452,21 +3457,55 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             className="inline-input"
             autoFocus
             value={inlineEdit.lyric}
-            placeholder="あ"
+            placeholder={
+              lyricLanguage === "zh" ? "字" : lyricLanguage === "en" ? "word" : "あ"
+            }
+            onCompositionStart={() => {
+              inlineComposingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              inlineComposingRef.current = false;
+            }}
+            onBlur={() => {
+              inlineComposingRef.current = false;
+            }}
             onChange={(e) => setInlineEdit({ ...inlineEdit, lyric: e.target.value })}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229 || inlineComposingRef.current) {
+                return;
+              }
               if (e.key === "Enter") commitInlineEdit();
-              if (e.key === "Escape") setInlineEdit(null);
+              if (e.key === "Escape") {
+                inlineComposingRef.current = false;
+                setInlineEdit(null);
+              }
             }}
           />
           <input
             className="inline-input mono"
             value={inlineEdit.phoneme}
-            placeholder="a"
+            placeholder={
+              lyricLanguage === "zh" ? "pinyin" : lyricLanguage === "en" ? "aa" : "a"
+            }
+            onCompositionStart={() => {
+              inlineComposingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              inlineComposingRef.current = false;
+            }}
+            onBlur={() => {
+              inlineComposingRef.current = false;
+            }}
             onChange={(e) => setInlineEdit({ ...inlineEdit, phoneme: e.target.value })}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229 || inlineComposingRef.current) {
+                return;
+              }
               if (e.key === "Enter") commitInlineEdit();
-              if (e.key === "Escape") setInlineEdit(null);
+              if (e.key === "Escape") {
+                inlineComposingRef.current = false;
+                setInlineEdit(null);
+              }
             }}
           />
           <div className="bubble-actions" style={{ justifyContent: "space-between" }}>

@@ -246,7 +246,7 @@ def _build_variance_onnx() -> bytes:
     )
 
 
-def _build_acoustic_onnx() -> bytes:
+def _build_acoustic_onnx(*, use_continuous_acceleration: bool = True) -> bytes:
     init_axis2 = _onnx_tensor_proto("ac_axis2", np.array([2], dtype=np.int64))
     init_mel_w = _onnx_tensor_proto("mel_w", np.linspace(0.001, 0.005, 128, dtype=np.float32).reshape(1, 1, 128))
     init_e_w = _onnx_tensor_proto("e_w", np.array(0.1, dtype=np.float32))
@@ -257,25 +257,33 @@ def _build_acoustic_onnx() -> bytes:
         _onnx_node("Mul", ["e_3d", "e_w"], ["e_scaled"], "mul_e"),
         _onnx_node("Add", ["mel_base", "e_scaled"], ["mel"], "add_mel"),
     ]
+    inputs = [
+        _onnx_value_info("tokens", 7, [1, "P"]),
+        _onnx_value_info("languages", 7, [1, "P"]),
+        _onnx_value_info("durations", 7, [1, "P"]),
+        _onnx_value_info("f0", 1, [1, "T"]),
+        _onnx_value_info("spk_embed", 1, [1, "T", 16]),
+        _onnx_value_info("gender", 1, [1, "T"]),
+        _onnx_value_info("velocity", 1, [1, "T"]),
+        _onnx_value_info("energy", 1, [1, "T"]),
+        _onnx_value_info("breathiness", 1, [1, "T"]),
+        _onnx_value_info("voicing", 1, [1, "T"]),
+        _onnx_value_info("tension", 1, [1, "T"]),
+    ]
+    if use_continuous_acceleration:
+        inputs.extend([
+            _onnx_value_info("steps", 7, []),
+            _onnx_value_info("depth", 1, []),
+        ])
+    else:
+        inputs.extend([
+            _onnx_value_info("speedup", 7, []),
+            _onnx_value_info("depth", 7, []),
+        ])
     return _onnx_model(
         "acoustic",
         nodes=nodes,
-        inputs=[
-            _onnx_value_info("tokens", 7, [1, "P"]),
-            _onnx_value_info("languages", 7, [1, "P"]),
-            _onnx_value_info("durations", 7, [1, "P"]),
-            _onnx_value_info("f0", 1, [1, "T"]),
-            _onnx_value_info("spk_embed", 1, [1, "T", 16]),
-            _onnx_value_info("gender", 1, [1, "T"]),
-            _onnx_value_info("velocity", 1, [1, "T"]),
-            _onnx_value_info("energy", 1, [1, "T"]),
-            _onnx_value_info("breathiness", 1, [1, "T"]),
-            _onnx_value_info("voicing", 1, [1, "T"]),
-            _onnx_value_info("tension", 1, [1, "T"]),
-            _onnx_value_info("steps", 7, []),
-            _onnx_value_info("depth", 1, []),
-            _onnx_value_info("speedup", 7, []),
-        ],
+        inputs=inputs,
         outputs=[_onnx_value_info("mel", 1, [1, "T", 128])],
         initializers=[init_axis2, init_mel_w, init_e_w],
     )
@@ -990,7 +998,7 @@ def test_yaml_alias_bomb_config_clamping_bounded_reads_and_note_truncation(tmp_p
         "num_mel_bins: -50\n"
         "hidden_size: true\n"
         "k_step: 1000000000\n"
-        "max_depth: 500.0\n",
+        "max_depth: 5000.0\n",
         encoding="utf-8",
     )
     # Oversized .npy (> 256 KiB) must be ignored safely
@@ -1264,4 +1272,1167 @@ def test_onnx_provider_filtering_excludes_azure_and_prefers_dml(monkeypatch: pyt
     assert rt2["onnx_providers"] == ["DmlExecutionProvider", "CPUExecutionProvider"]
     st2 = mgr.get_catalog_state()
     assert st2["onnx_providers"] == ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+
+# ---------------------------------------------------------------------------
+# 6. OpenUtau DiffSinger spec alignment tests (all 7 core fixes + 5-stage E2E)
+# ---------------------------------------------------------------------------
+
+def _build_ph_dur_linguistic_onnx(hidden_size: int = 12) -> bytes:
+    """Build a realistic predict_dur=False linguistic.onnx that consumes tokens, languages, ph_dur, spk_embed."""
+    init_axis2 = _onnx_tensor_proto("pdl_axis2", np.array([2], dtype=np.int64))
+    init_proj = _onnx_tensor_proto(
+        "pdl_proj",
+        np.linspace(0.05, 0.25, hidden_size, dtype=np.float32).reshape(1, 1, hidden_size),
+    )
+    init_zero = _onnx_tensor_proto("pdl_zero_i64", np.array(0, dtype=np.int64))
+    nodes = [
+        _onnx_node("Cast", ["tokens"], ["tok_f"], "cast_tok", [_onnx_attr_int("to", 1)]),
+        _onnx_node("Cast", ["ph_dur"], ["dur_f"], "cast_dur", [_onnx_attr_int("to", 1)]),
+        _onnx_node("Add", ["tok_f", "dur_f"], ["tok_dur"], "add_tok_dur"),
+        _onnx_node("Unsqueeze", ["tok_dur", "pdl_axis2"], ["tok_3d"], "unsq_tok"),
+        _onnx_node("Mul", ["tok_3d", "pdl_proj"], ["encoder_out"], "proj_mul"),
+        _onnx_node("Equal", ["tokens", "pdl_zero_i64"], ["x_masks"], "eq_mask"),
+    ]
+    return _onnx_model(
+        "linguistic_predict_dur_false",
+        nodes=nodes,
+        inputs=[
+            _onnx_value_info("tokens", 7, [1, "P"]),
+            _onnx_value_info("languages", 7, [1, "P"]),
+            _onnx_value_info("ph_dur", 7, [1, "P"]),
+        ],
+        outputs=[
+            _onnx_value_info("encoder_out", 1, [1, "P", hidden_size]),
+            _onnx_value_info("x_masks", 9, [1, "P"]),
+        ],
+        initializers=[init_axis2, init_proj, init_zero],
+    )
+
+
+def _build_modular_pitch_onnx(
+    *,
+    hidden_size: int = 8,
+    output_mode: str = "residual",  # "residual" (+0.25) or "absolute" (65.0)
+    use_continuous_acceleration: bool = True,
+) -> bytes:
+    init_zero = _onnx_tensor_proto("mp_zero", np.array(0.0, dtype=np.float32))
+    if output_mode == "residual":
+        init_val = _onnx_tensor_proto("mp_val", np.array(0.25, dtype=np.float32))
+        nodes = [
+            _onnx_node("Mul", ["pitch", "mp_zero"], ["p_zeroed"], "zero_p"),
+            _onnx_node("Add", ["p_zeroed", "mp_val"], ["pitch_pred"], "const_res"),
+        ]
+    else:
+        init_val = _onnx_tensor_proto("mp_val", np.array(65.0, dtype=np.float32))
+        nodes = [
+            _onnx_node("Mul", ["pitch", "mp_zero"], ["p_zeroed"], "zero_p"),
+            _onnx_node("Add", ["p_zeroed", "mp_val"], ["pitch_pred"], "const_abs"),
+        ]
+    inputs = [
+        _onnx_value_info("encoder_out", 1, [1, "P", hidden_size]),
+        _onnx_value_info("x_masks", 9, [1, "P"]),
+        _onnx_value_info("ph_dur", 7, [1, "P"]),
+        _onnx_value_info("note_midi", 1, [1, "N"]),
+        _onnx_value_info("note_rest", 9, [1, "N"]),
+        _onnx_value_info("note_dur", 7, [1, "N"]),
+        _onnx_value_info("pitch", 1, [1, "T"]),
+        _onnx_value_info("expr", 1, [1, "T"]),
+        _onnx_value_info("retake", 9, [1, "T"]),
+        _onnx_value_info("spk_embed", 1, [1, "T", hidden_size]),
+    ]
+    if use_continuous_acceleration:
+        inputs.append(_onnx_value_info("steps", 7, []))
+    else:
+        inputs.append(_onnx_value_info("speedup", 7, []))
+    return _onnx_model(
+        "modular_pitch",
+        nodes=nodes,
+        inputs=inputs,
+        outputs=[_onnx_value_info("pitch_pred", 1, [1, "T"])],
+        initializers=[init_zero, init_val],
+    )
+
+
+def _build_modular_variance_onnx(
+    *,
+    hidden_size: int = 10,
+    use_continuous_acceleration: bool = False,
+    with_depth: bool = True,
+    energy_val: float = -18.0,
+    breathiness_val: float = -45.0,
+    voicing_val: float | None = -16.0,
+    tension_val: float = 1.5,
+) -> bytes:
+    init_zero = _onnx_tensor_proto("mv_zero", np.array(0.0, dtype=np.float32))
+    init_e = _onnx_tensor_proto("mv_e", np.array(energy_val, dtype=np.float32))
+    init_b = _onnx_tensor_proto("mv_b", np.array(breathiness_val, dtype=np.float32))
+    init_t = _onnx_tensor_proto("mv_t", np.array(tension_val, dtype=np.float32))
+    inits = [init_zero, init_e, init_b, init_t]
+    nodes = [
+        _onnx_node("Mul", ["pitch", "mv_zero"], ["v_base"], "mv_base"),
+        _onnx_node("Add", ["v_base", "mv_e"], ["energy_pred"], "mv_add_e"),
+        _onnx_node("Add", ["v_base", "mv_b"], ["breathiness_pred"], "mv_add_b"),
+        _onnx_node("Add", ["v_base", "mv_t"], ["tension_pred"], "mv_add_t"),
+    ]
+    outputs = [
+        _onnx_value_info("energy_pred", 1, [1, "T"]),
+        _onnx_value_info("breathiness_pred", 1, [1, "T"]),
+        _onnx_value_info("tension_pred", 1, [1, "T"]),
+    ]
+    channels = 3
+    if voicing_val is not None:
+        inits.append(_onnx_tensor_proto("mv_v", np.array(voicing_val, dtype=np.float32)))
+        nodes.append(_onnx_node("Add", ["v_base", "mv_v"], ["voicing_pred"], "mv_add_v"))
+        outputs.append(_onnx_value_info("voicing_pred", 1, [1, "T"]))
+        channels = 4
+
+    inputs = [
+        _onnx_value_info("encoder_out", 1, [1, "P", hidden_size]),
+        _onnx_value_info("x_masks", 9, [1, "P"]),
+        _onnx_value_info("ph_dur", 7, [1, "P"]),
+        _onnx_value_info("pitch", 1, [1, "T"]),
+        _onnx_value_info("retake", 9, [1, "T", channels]),
+        _onnx_value_info("spk_embed", 1, [1, "T", hidden_size]),
+    ]
+    if use_continuous_acceleration:
+        inputs.append(_onnx_value_info("steps", 7, []))
+        if with_depth:
+            inputs.append(_onnx_value_info("depth", 1, []))
+    else:
+        inputs.append(_onnx_value_info("speedup", 7, []))
+        if with_depth:
+            inputs.append(_onnx_value_info("depth", 7, []))
+
+    return _onnx_model(
+        "modular_variance",
+        nodes=nodes,
+        inputs=inputs,
+        outputs=outputs,
+        initializers=inits,
+    )
+
+
+def _wrap_session_capture(sess: Any, store: list[dict[str, Any]]) -> Any:
+    """Wrap an ONNX InferenceSession so every run() call records its input feed dict."""
+    class _SpySession:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def get_inputs(self) -> Any:
+            return self._inner.get_inputs()
+
+        def get_outputs(self) -> Any:
+            return self._inner.get_outputs()
+
+        def run(self, out_names: Any, feed: dict[str, Any]) -> Any:
+            store.append({k: np.array(v, copy=True) for k, v in feed.items()})
+            return self._inner.run(out_names, feed)
+
+    return _SpySession(sess)
+
+
+def test_mel_base_default_10_and_exact_log_conversion(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    vb_root = tmp_path / "vb_mel"
+    monkeypatch.setattr("app.audio.diffsinger_catalog.get_voicebanks_dir", lambda create=False: vb_root)
+
+    # Bank omitting mel_base must default to "10"
+    bank10 = _create_synthetic_diffsinger_bank(vb_root / "singers" / "bank_mel10", name="Mel10", with_pitch_and_variance=False)
+    cfg10 = parse_bank_config(bank10, "bank_mel10")
+    assert cfg10.mel_base == "10"
+
+    # Bank with explicit mel_base: e
+    bank_e = _create_synthetic_diffsinger_bank(vb_root / "singers" / "bank_mele", name="MelE", with_pitch_and_variance=False)
+    (bank_e / "dsconfig.yaml").write_text(
+        (bank_e / "dsconfig.yaml").read_text(encoding="utf-8") + "mel_base: e\n",
+        encoding="utf-8",
+    )
+    cfg_e = parse_bank_config(bank_e, "bank_mele")
+    assert cfg_e.mel_base == "e"
+
+    # Vocoder omitting mel_base must also default to "10"
+    vdir_default = vb_root / "vocoders" / DEFAULT_VOCODER_ID
+    vdir_default.mkdir(parents=True, exist_ok=True)
+    (vdir_default / "vocoder.yaml").write_text(
+        "name: pc_nsf_hifigan\nmodel: model.onnx\nsample_rate: 44100\nhop_size: 512\nnum_mel_bins: 128\n",
+        encoding="utf-8",
+    )
+    (vdir_default / "model.onnx").write_bytes(_build_vocoder_onnx())
+
+    engine = DiffSingerEngine()
+    loaded_voc, _ = engine._get_or_load_vocoder(cfg10)
+    assert loaded_voc.mel_base == "10"
+
+    notes = [NoteItem(id="n1", start_pos=0, length=480, key_number=64, lyric="你")]
+    tempos = [TempoPoint(position=0, bpm=120.0)]
+
+    # 1. Both default "10": no conversion scaling
+    raw_mels: list[np.ndarray] = []
+    voc_mels: list[np.ndarray] = []
+    orig_bank_infer = engine._run_bank_inference
+    orig_voc_infer = engine._run_vocoder_inference
+
+    def _spy_bank(*args: Any, **kwargs: Any) -> Any:
+        mel, f0, sp_lead = orig_bank_infer(*args, **kwargs)
+        raw_mels.append(mel.copy())
+        return mel, f0, sp_lead
+
+    def _spy_voc(loaded_vocoder: Any, mel: Any, f0_hz: Any) -> Any:
+        voc_mels.append(mel.copy())
+        return orig_voc_infer(loaded_vocoder, mel, f0_hz)
+
+    monkeypatch.setattr(engine, "_run_bank_inference", _spy_bank)
+    monkeypatch.setattr(engine, "_run_vocoder_inference", _spy_voc)
+
+    engine.render_notes_to_wav("bank_mel10", notes, tempos, language="zh")
+    assert np.allclose(voc_mels[-1], raw_mels[-1], rtol=1e-6)
+
+    # 2. Acoustic "e" -> Vocoder "10": multiply by exact 0.43429448
+    engine.render_notes_to_wav("bank_mele", notes, tempos, language="zh")
+    assert np.allclose(voc_mels[-1], raw_mels[-1] * np.float32(0.43429448), rtol=1e-5)
+
+    # 3. Acoustic "10" -> Vocoder "e": multiply by exact 2.3025851
+    (vdir_default / "vocoder.yaml").write_text(
+        "name: pc_nsf_hifigan\nmodel: model.onnx\nsample_rate: 44100\nhop_size: 512\nnum_mel_bins: 128\nmel_base: e\n",
+        encoding="utf-8",
+    )
+    engine.clear_caches()
+    engine.render_notes_to_wav("bank_mel10", notes, tempos, language="zh")
+    assert np.allclose(voc_mels[-1], raw_mels[-1] * np.float32(2.3025851), rtol=1e-5)
+
+
+def test_dsdict_scan_priority_symbols_and_catalog_language_discovery(tmp_path: Path):
+    from app.audio.diffsinger_catalog import _discover_bank_languages
+
+    bank_dir = tmp_path / "modular_dict_bank"
+    for sub in (bank_dir, bank_dir / "dsdur", bank_dir / "dsmain", bank_dir / "dspitch", bank_dir / "dsvariance"):
+        sub.mkdir(parents=True, exist_ok=True)
+
+    (bank_dir / "phonemes.txt").write_text("SP\nAP\nn\ni\nh\nao\ny\na\nk\ne\n", encoding="utf-8")
+    (bank_dir / "dsconfig.yaml").write_text("phonemes: phonemes.txt\n", encoding="utf-8")
+
+    # Priority 1: dsdur/dsdict-zh.yaml beats root/dsdict-zh.yaml
+    (bank_dir / "dsdur" / "dsdict-zh.yaml").write_text(
+        "entries:\n"
+        "  - grapheme: ni\n    phonemes: [n, i]\n"
+        "  - grapheme: override_test\n    phonemes: [h, ao]\n"
+        "symbols:\n"
+        "  - symbol: i\n    type: vowel\n"
+        "  - symbol: y\n    type: glide\n"
+        "  - symbol: n\n    type: nasal\n",
+        encoding="utf-8",
+    )
+    # Priority 2: root/dsdict-zh.yaml (lower than dsdur/dsdict-zh.yaml)
+    (bank_dir / "dsdict-zh.yaml").write_text(
+        "entries:\n"
+        "  - grapheme: override_test\n    phonemes: [n, a]\n"
+        "  - grapheme: root_only\n    phonemes: [k, e]\n"
+        "symbols:\n"
+        "  - symbol: y\n    type: vowel\n",  # must NOT overwrite higher-priority glide!
+        encoding="utf-8",
+    )
+    # Priority 3 vs 4: dsdur/dsdict.yaml beats root/dsdict.yaml
+    (bank_dir / "dsdur" / "dsdict.yaml").write_text(
+        "entries:\n"
+        "  - grapheme: def_key\n    phonemes: [h, a]\n",
+        encoding="utf-8",
+    )
+    (bank_dir / "dsdict.yaml").write_text(
+        "entries:\n"
+        "  - grapheme: def_key\n    phonemes: [k, a]\n"
+        "  - grapheme: root_def\n    phonemes: [n, a]\n",
+        encoding="utf-8",
+    )
+    # Lower priority subdirs: dsmain, dspitch, dsvariance
+    (bank_dir / "dsmain" / "dsdict-ja.yaml").write_text(
+        "entries:\n"
+        "  - grapheme: か\n    phonemes: [k, a]\n",
+        encoding="utf-8",
+    )
+    (bank_dir / "dspitch" / "dsdict-en.yaml").write_text(
+        "entries:\n"
+        "  - grapheme: key\n    phonemes: [k, i]\n",
+        encoding="utf-8",
+    )
+    (bank_dir / "dsvariance" / "dsdict.yaml").write_text(
+        "entries:\n"
+        "  - grapheme: var_only\n    phonemes: [n, e]\n",
+        encoding="utf-8",
+    )
+
+    cfg = parse_bank_config(bank_dir, "modular_dict_bank")
+    assert cfg.dsdicts["zh"]["override_test"] == ["h", "ao"]
+    assert cfg.dsdicts["zh"]["root_only"] == ["k", "e"]
+    assert cfg.dsdicts["default"]["def_key"] == ["h", "a"]
+    assert cfg.dsdicts["default"]["root_def"] == ["n", "a"]
+    assert cfg.dsdicts["default"]["var_only"] == ["n", "e"]
+    assert cfg.dsdicts["ja"]["か"] == ["k", "a"]
+    assert cfg.dsdicts["en"]["key"] == ["k", "i"]
+    assert "i" in cfg.vowel_symbols
+    assert "y" in cfg.glide_symbols
+    assert "y" not in cfg.vowel_symbols
+    assert cfg.symbol_types["n"] == "nasal"
+    assert cfg.symbol_types["y"] == "glide"
+
+    # Catalog language discovery must detect zh from dsdur/dsdict-zh.yaml and ja from dsmain/dsdict-ja.yaml
+    cat_bank = tmp_path / "cat_lang_bank"
+    (cat_bank / "dsdur").mkdir(parents=True)
+    (cat_bank / "dsmain").mkdir(parents=True)
+    (cat_bank / "phonemes.txt").write_text("SP\na\ni\n", encoding="utf-8")
+    (cat_bank / "dsdur" / "dsdict-zh.yaml").write_text("entries: []\n", encoding="utf-8")
+    (cat_bank / "dsmain" / "dsdict-ja.yaml").write_text("entries: []\n", encoding="utf-8")
+    discovered = _discover_bank_languages(cat_bank)
+    assert discovered == ["zh", "ja"]
+
+
+def test_four_submodule_isolation_and_config_priority(tmp_path: Path):
+    bank = tmp_path / "iso_bank"
+    for sub in (bank, bank / "dsmain", bank / "dsdur", bank / "dspitch", bank / "dsvariance"):
+        sub.mkdir(parents=True, exist_ok=True)
+
+    # root/dsconfig.yaml MUST take priority over dsmain/dsconfig.yaml
+    (bank / "dsconfig.yaml").write_text(
+        "acoustic: dsmain/acoustic.onnx\n"
+        "phonemes: dsmain/phonemes.txt\n"
+        "languages: dsmain/languages.json\n"
+        "hidden_size: 16\n"
+        "sample_rate: 44100\n"
+        "hop_size: 512\n"
+        "use_continuous_acceleration: false\n"
+        "use_variable_depth: true\n"
+        "max_depth: 600\n"
+        "use_lang_id: true\n"
+        "speakers:\n"
+        "  - dsmain/singer_a\n",
+        encoding="utf-8",
+    )
+    (bank / "dsmain" / "dsconfig.yaml").write_text(
+        "hidden_size: 999\nhop_size: 1024\n",
+        encoding="utf-8",
+    )
+    (bank / "dsmain" / "phonemes.txt").write_text("SP\nzh/n\nzh/i\n", encoding="utf-8")
+    (bank / "dsmain" / "languages.json").write_text(json.dumps({"zh": 11}), encoding="utf-8")
+    (bank / "dsmain" / "singer_a.emb").write_bytes(np.full((16,), 1.0, dtype="<f4").tobytes())
+
+    (bank / "dsdur" / "dsconfig.yaml").write_text(
+        "phonemes: phonemes.txt\n"
+        "languages: languages.json\n"
+        "hidden_size: 12\n"
+        "sample_rate: 44100\n"
+        "hop_size: 512\n"
+        "dur_type: abs\n"
+        "predict_dur: true\n"
+        "use_lang_id: true\n"
+        "speakers: [singer_a]\n",
+        encoding="utf-8",
+    )
+    (bank / "dsdur" / "phonemes.txt").write_text("SP\nAP\nzh/i\nzh/n\n", encoding="utf-8")
+    (bank / "dsdur" / "languages.json").write_text(json.dumps({"zh": 21}), encoding="utf-8")
+    (bank / "dsdur" / "singer_a.emb").write_bytes(np.full((12,), 2.0, dtype="<f4").tobytes())
+
+    # dspitch has NO .emb -> must NOT inherit dsmain's .emb!
+    (bank / "dspitch" / "dsconfig.yaml").write_text(
+        "phonemes: phonemes.txt\n"
+        "languages: languages.json\n"
+        "hidden_size: 8\n"
+        "sample_rate: 44100\n"
+        "hop_size: 512\n"
+        "predict_dur: false\n"
+        "use_expr: true\n"
+        "use_note_rest: true\n"
+        "use_continuous_acceleration: true\n"
+        "max_depth: 0.75\n",
+        encoding="utf-8",
+    )
+    (bank / "dspitch" / "phonemes.txt").write_text("SP\nzh/n 7\nzh/i 9\n", encoding="utf-8")
+    (bank / "dspitch" / "languages.json").write_text(json.dumps({"zh": 31}), encoding="utf-8")
+
+    (bank / "dsvariance" / "dsconfig.yaml").write_text(
+        "phonemes: phonemes.txt\n"
+        "languages: languages.json\n"
+        "hidden_size: 10\n"
+        "sample_rate: 44100\n"
+        "hop_size: 256\n"
+        "predict_dur: false\n"
+        "predict_energy: true\n"
+        "predict_breathiness: true\n"
+        "predict_voicing: false\n"
+        "predict_tension: true\n"
+        "use_continuous_acceleration: false\n"
+        "max_depth: 500\n"
+        "speakers: [singer_a]\n",
+        encoding="utf-8",
+    )
+    (bank / "dsvariance" / "phonemes.txt").write_text("SP\nzh/n 14\nzh/i 15\n", encoding="utf-8")
+    (bank / "dsvariance" / "languages.json").write_text(json.dumps({"zh": 41}), encoding="utf-8")
+    (bank / "dsvariance" / "singer_a.emb").write_bytes(np.full((10,), 4.0, dtype="<f4").tobytes())
+
+    cfg = parse_bank_config(bank, "iso_bank")
+    assert cfg.main_config is not None and cfg.dur_config is not None
+    assert cfg.pitch_config is not None and cfg.variance_config is not None
+
+    # root/dsconfig.yaml won over dsmain/dsconfig.yaml
+    assert cfg.hidden_size == 16
+    assert cfg.max_depth == pytest.approx(0.6)
+    assert cfg.main_config.phoneme_to_id["zh/n"] == 1
+    assert cfg.dur_config.phoneme_to_id["zh/n"] == 3
+    assert cfg.pitch_config.phoneme_to_id["zh/n"] == 7
+    assert cfg.variance_config.phoneme_to_id["zh/n"] == 14
+
+    assert cfg.main_config.languages_map["zh"] == 11
+    assert cfg.dur_config.languages_map["zh"] == 21
+    assert cfg.pitch_config.languages_map["zh"] == 31
+    assert cfg.variance_config.languages_map["zh"] == 41
+
+    assert np.allclose(cfg.main_config.speaker_embeds["singer_a"], 1.0)
+    assert np.allclose(cfg.dur_config.speaker_embeds["singer_a"], 2.0)
+    assert cfg.pitch_config.speaker_embeds == {}  # Strictly isolated from dsmain!
+    assert np.allclose(cfg.variance_config.speaker_embeds["singer_a"], 4.0)
+
+    assert cfg.dur_config.dur_type == "abs"
+    assert cfg.dur_config.predict_dur is True
+    assert cfg.pitch_config.predict_dur is False
+    assert cfg.pitch_config.use_expr is True
+    assert cfg.pitch_config.use_note_rest is True
+    assert cfg.pitch_config.max_depth == pytest.approx(0.75)
+    assert cfg.variance_config.hop_size == 256
+    assert cfg.variance_config.predict_energy is True
+    assert cfg.variance_config.predict_voicing is False
+    assert cfg.variance_config.max_depth == pytest.approx(0.5)
+
+    # Fallback to dsmain/dsconfig.yaml when root/dsconfig.yaml is absent
+    (bank / "dsconfig.yaml").unlink()
+    cfg_fb = parse_bank_config(bank, "iso_bank")
+    assert cfg_fb.hidden_size == 999
+    assert cfg_fb.hop_size == 1024
+
+
+def test_max_depth_scaling_and_diffusion_sampling_params(tmp_path: Path):
+    from app.audio.diffsinger_engine import (
+        DiffSingerModuleConfig,
+        _parse_max_depth,
+        build_diffusion_sampling_inputs,
+    )
+
+    assert _parse_max_depth(600, False) == pytest.approx(0.6)
+    assert _parse_max_depth(500.0, False) == pytest.approx(0.5)
+    assert _parse_max_depth(0.4, False) == pytest.approx(0.4)
+    assert _parse_max_depth(5000.0, False) == pytest.approx(1.0)
+    assert _parse_max_depth(0.0, False) == pytest.approx(0.01)
+    assert _parse_max_depth(0.6, True) == pytest.approx(0.6)
+    assert _parse_max_depth(600, True) == pytest.approx(1.0)
+
+    # Continuous acceleration: steps + float depth, NO speedup
+    cont_mod = DiffSingerModuleConfig(
+        name="main",
+        module_dir=tmp_path,
+        use_continuous_acceleration=True,
+        use_variable_depth=True,
+        max_depth=0.65,
+    )
+    c_params = build_diffusion_sampling_inputs(cont_mod, target_steps=20, needs_depth=True)
+    assert "steps" in c_params and "depth" in c_params and "speedup" not in c_params
+    assert c_params["steps"].dtype == np.int64 and int(c_params["steps"]) == 20
+    assert c_params["depth"].dtype == np.float32 and float(c_params["depth"]) == pytest.approx(0.65)
+
+    # Discrete acceleration with variable depth: speedup divides int64_depth, NO steps
+    disc_var = DiffSingerModuleConfig(
+        name="main",
+        module_dir=tmp_path,
+        use_continuous_acceleration=False,
+        use_variable_depth=True,
+        max_depth=0.55,
+    )
+    d_params = build_diffusion_sampling_inputs(disc_var, target_steps=20, needs_depth=True)
+    assert "speedup" in d_params and "depth" in d_params and "steps" not in d_params
+    assert d_params["speedup"].dtype == np.int64 and d_params["depth"].dtype == np.int64
+    assert int(d_params["depth"]) > 0 and int(d_params["depth"]) <= 550
+    assert int(d_params["depth"]) % int(d_params["speedup"]) == 0
+
+    # Discrete acceleration without depth: speedup divides 1000, NO steps, NO depth
+    disc_full = DiffSingerModuleConfig(
+        name="pitch",
+        module_dir=tmp_path,
+        use_continuous_acceleration=False,
+        use_variable_depth=False,
+        max_depth=1.0,
+    )
+    f_params = build_diffusion_sampling_inputs(disc_full, target_steps=16, needs_depth=False)
+    assert "speedup" in f_params and "steps" not in f_params and "depth" not in f_params
+    assert 1000 % int(f_params["speedup"]) == 0
+
+
+def test_variance_clamping_resampling_and_safe_non_zero_db_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    from app.audio.diffsinger_engine import _build_safe_variance_fallback
+
+    vb_root = tmp_path / "vb_var"
+    _install_synthetic_vocoder(vb_root, DEFAULT_VOCODER_ID)
+    monkeypatch.setattr("app.audio.diffsinger_catalog.get_voicebanks_dir", lambda create=False: vb_root)
+
+    # 1. Bank WITHOUT variance.onnx must feed physically safe non-0dB fallback curves
+    no_var_dir = _create_synthetic_diffsinger_bank(
+        vb_root / "singers" / "novar_bank",
+        name="NoVarBank",
+        with_pitch_and_variance=False,
+    )
+    cfg = parse_bank_config(no_var_dir, "novar_bank")
+    fb = _build_safe_variance_fallback(
+        ["SP", "zh/n", "zh/i", "SP"],
+        [True, False, False, True],
+        [6, 4, 20, 14],
+        44,
+        cfg,
+    )
+    assert np.all(fb["energy"][0, :6] == -80.0)
+    assert np.all(fb["voicing"][0, :6] == -80.0)
+    assert np.all(fb["breathiness"][0, :6] == -80.0)
+    assert np.all(fb["energy"][0, 6:10] == -28.0)
+    assert np.all(fb["voicing"][0, 6:10] == -42.0)
+    assert np.all(fb["breathiness"][0, 6:10] == -42.0)
+    assert np.all(fb["energy"][0, 10:30] == -16.0)
+    assert np.all(fb["voicing"][0, 10:30] == -16.0)
+    assert np.all(fb["breathiness"][0, 10:30] == -48.0)
+    assert np.all(fb["tension"][0, :] == 0.0)
+
+    engine = DiffSingerEngine()
+    loaded_novar, _ = engine._get_or_load_bank("novar_bank")
+    ac_feeds: list[dict[str, Any]] = []
+    loaded_novar.acoustic_session = _wrap_session_capture(loaded_novar.acoustic_session, ac_feeds)
+
+    notes = [
+        NoteItem(id="n1", start_pos=0, length=480, key_number=60, lyric="你"),
+        NoteItem(id="n2", start_pos=480, length=480, key_number=64, lyric="好"),
+    ]
+    engine.render_notes_to_wav("novar_bank", notes, [TempoPoint(position=0, bpm=120.0)], language="zh")
+    assert len(ac_feeds) == 1
+    feed0 = ac_feeds[0]
+    assert float(np.max(feed0["energy"])) <= -16.0  # Never 0.0 dB clipping!
+    assert float(np.max(feed0["voicing"])) <= -16.0
+    assert float(np.max(feed0["breathiness"])) <= -42.0
+    assert np.all(feed0["tension"] == 0.0)
+
+    # 2. Bank with dsvariance at DIFFERENT hop_size (256 vs acoustic 512), out-of-range outputs, and missing voicing
+    resamp_dir = _create_synthetic_diffsinger_bank(
+        vb_root / "singers" / "resamp_var_bank",
+        name="ResampVar",
+        with_pitch_and_variance=False,
+    )
+    dsv = resamp_dir / "dsvariance"
+    dsv.mkdir(exist_ok=True)
+    (dsv / "linguistic.onnx").write_bytes(_build_ph_dur_linguistic_onnx(hidden_size=10))
+    (dsv / "variance.onnx").write_bytes(
+        _build_modular_variance_onnx(
+            hidden_size=10,
+            use_continuous_acceleration=True,
+            with_depth=False,
+            energy_val=12.0,       # out of range -> must clamp to 0.0
+            breathiness_val=-150.0, # out of range -> must clamp to -96.0
+            voicing_val=None,      # omitted -> must fall back to safe non-0dB curve!
+            tension_val=25.0,      # out of range -> must clamp to 10.0
+        )
+    )
+    (dsv / "dsconfig.yaml").write_text(
+        "linguistic: linguistic.onnx\n"
+        "variance: variance.onnx\n"
+        "sample_rate: 44100\n"
+        "hop_size: 256\n"
+        "hidden_size: 10\n"
+        "predict_dur: false\n"
+        "use_continuous_acceleration: true\n",
+        encoding="utf-8",
+    )
+
+    loaded_resamp, _ = engine._get_or_load_bank("resamp_var_bank")
+    var_feeds: list[dict[str, Any]] = []
+    ac_feeds2: list[dict[str, Any]] = []
+    loaded_resamp.variance_session = _wrap_session_capture(loaded_resamp.variance_session, var_feeds)
+    loaded_resamp.acoustic_session = _wrap_session_capture(loaded_resamp.acoustic_session, ac_feeds2)
+
+    engine.render_notes_to_wav("resamp_var_bank", notes, [TempoPoint(position=0, bpm=120.0)], language="zh")
+    assert len(var_feeds) == 1 and len(ac_feeds2) == 1
+    var_t = int(var_feeds[0]["pitch"].shape[1])
+    ac_t = int(ac_feeds2[0]["f0"].shape[1])
+    assert var_t == ac_t * 2  # hop_size 256 produces 2x frames vs acoustic hop_size 512
+    assert np.allclose(ac_feeds2[0]["energy"], 0.0)
+    assert np.allclose(ac_feeds2[0]["breathiness"], -96.0)
+    assert np.allclose(ac_feeds2[0]["tension"], 10.0)
+    # Missing voicing fell back to physically safe curve (NOT 0.0 dB!)
+    assert float(np.max(ac_feeds2[0]["voicing"])) <= -16.0
+    assert float(np.min(ac_feeds2[0]["voicing"])) == -80.0
+
+
+def test_consonant_anticipation_word_div_dur_and_padded_note_timeline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    from app.audio.diffsinger_engine import (
+        _allocate_word_durations,
+        _fill_rest_note_midis,
+        _split_note_onset_and_body,
+    )
+
+    vb_root = tmp_path / "vb_align"
+    _install_synthetic_vocoder(vb_root, DEFAULT_VOCODER_ID)
+    monkeypatch.setattr("app.audio.diffsinger_catalog.get_voicebanks_dir", lambda create=False: vb_root)
+
+    bank_dir = _create_synthetic_diffsinger_bank(vb_root / "singers" / "align_bank", name="AlignBank")
+    # Add glide symbol to verify OpenUtau CGV split
+    (bank_dir / "dsdict-zh.yaml").write_text(
+        (bank_dir / "dsdict-zh.yaml").read_text(encoding="utf-8")
+        + "  - symbol: zh/y\n    type: glide\n",
+        encoding="utf-8",
+    )
+    cfg = parse_bank_config(bank_dir, "align_bank")
+
+    # 1. CV, CCV, and CGV consonant anticipation split
+    assert _split_note_onset_and_body(["zh/n", "zh/i"], cfg) == (["zh/n"], ["zh/i"])
+    assert _split_note_onset_and_body(["en/s", "en/t", "en/aa", "en/r"], cfg) == (["en/s", "en/t"], ["en/aa", "en/r"])
+    assert _split_note_onset_and_body(["zh/l", "zh/y", "zh/a"], cfg) == (["zh/l"], ["zh/y", "zh/a"])
+
+    # 2. Rest-headed word [SP, zh/h] must NEVER stretch onset consonant proportionally with long SP
+    long_rest_durs = _allocate_word_durations(
+        [["SP", "zh/h"], ["zh/ao"]],
+        [120, 43],
+        cfg,
+        predicted_ph_dur=np.array([1.6, 1.6, 1.6], dtype=np.float32),
+        dur_mode="rel",
+    )
+    assert sum(long_rest_durs[:2]) == 120
+    assert long_rest_durs[1] <= 8  # onset consonant stays compact (~<=93ms)
+    assert long_rest_durs[0] >= 112  # SP absorbs the rest silence
+
+    # 3. Rest MIDI inheritance on PaddedNoteTimeline
+    filled = _fill_rest_note_midis(
+        [60.0, 60.0, 62.0, 60.0, 69.0, 60.0],
+        [10, 20, 40, 30, 40, 14],
+        [True, True, False, True, False, True],
+    )
+    assert filled[0] == 62.0 and filled[1] == 62.0  # leading SP & AP inherit first voiced note
+    assert filled[3] in (62.0, 69.0)               # inter-note rest inherits nearest voiced note
+    assert filled[5] == 69.0                       # trailing SP inherits last voiced note
+
+    # 4. End-to-end verification of WordDivAndDur, Note 0 onset preservation, PaddedNoteTimeline,
+    #    and dspitch residual vs absolute MIDI outputs
+    # Replace dspitch with modular residual pitch model (+0.25 semitones)
+    (bank_dir / "dspitch" / "linguistic.onnx").write_bytes(_build_ph_dur_linguistic_onnx(hidden_size=8))
+    (bank_dir / "dspitch" / "pitch.onnx").write_bytes(
+        _build_modular_pitch_onnx(hidden_size=8, output_mode="residual", use_continuous_acceleration=True)
+    )
+    (bank_dir / "dspitch" / "dsconfig.yaml").write_text(
+        "linguistic: linguistic.onnx\npitch: pitch.onnx\nhidden_size: 8\npredict_dur: false\nuse_continuous_acceleration: true\n",
+        encoding="utf-8",
+    )
+
+    engine = DiffSingerEngine()
+    loaded, _ = engine._get_or_load_bank("align_bank")
+    dur_feeds: list[dict[str, Any]] = []
+    pitch_feeds: list[dict[str, Any]] = []
+    ac_feeds: list[dict[str, Any]] = []
+    loaded.dur_session = _wrap_session_capture(loaded.dur_session, dur_feeds)
+    loaded.pitch_session = _wrap_session_capture(loaded.pitch_session, pitch_feeds)
+    loaded.acoustic_session = _wrap_session_capture(loaded.acoustic_session, ac_feeds)
+
+    # Note 0 = "你" (n + i, 480t = 43f), Note 1 = "好" (h + ao, 480t = 43f), Note 2 = "br" (AP, 240t = 22f)
+    notes = [
+        NoteItem(id="n1", start_pos=0, length=480, key_number=60, lyric="你"),
+        NoteItem(id="n2", start_pos=480, length=480, key_number=64, lyric="好"),
+        NoteItem(id="n3", start_pos=960, length=240, key_number=72, lyric="br"),
+    ]
+    wav = engine.render_notes_to_wav("align_bank", notes, [TempoPoint(position=0, bpm=120.0)], language="zh")
+    assert wav[:4] == b"RIFF"
+
+    # Verify WordDivAndDur Consonant Anticipation layout:
+    # Word 0: [SP, zh/n] (div=2, dur=10), Word 1: [zh/i, zh/h] (div=2, dur=43),
+    # Word 2: [zh/ao] (div=1, dur=43), Word 3: [AP] (div=1, dur=22), Word 4: [SP] (div=1, dur=14)
+    w_div = dur_feeds[0]["word_div"][0].tolist()
+    w_dur = dur_feeds[0]["word_dur"][0].tolist()
+    assert w_div == [2, 2, 1, 1, 1]
+    assert w_dur[0] == 10 and w_dur[1] == 43 and w_dur[2] == 43 and w_dur[4] == 14
+
+    ac_durs = ac_feeds[0]["durations"][0].tolist()
+    # SP + zh/n == 10, with zh/n preserved (not trimmed away!) and zh/i + zh/h == 43 (exact beat alignment)
+    assert ac_durs[0] + ac_durs[1] == 10
+    assert 1 <= ac_durs[1] <= 5
+    assert ac_durs[2] + ac_durs[3] == 43
+    # Verify trimmed WAV length kept zh/n (total_frames - ac_durs[0], NOT total_frames - 10)
+    with wave.open(io.BytesIO(wav), "rb") as wf:
+        expected_samples = (sum(ac_durs) - ac_durs[0]) * 512
+        assert wf.getnframes() == expected_samples
+
+    # Verify PaddedNoteTimeline fed to dspitch
+    p_feed = pitch_feeds[0]
+    assert int(np.sum(p_feed["note_dur"])) == int(np.sum(ac_durs))
+    assert p_feed["note_rest"][0].tolist() == [True, False, False, True, True]  # AP is marked rest=True!
+    assert p_feed["note_midi"][0].tolist() == [60.0, 60.0, 64.0, 64.0, 64.0]   # AP inherits nearest real note (64), NOT 72!
+    assert bool(np.all(p_feed["retake"])) is True
+
+    # Residual pitch (+0.25 semitones on MIDI 60 -> 60.25)
+    expected_f0_note0 = 440.0 * (2.0 ** ((60.25 - 69.0) / 12.0))
+    assert float(ac_feeds[0]["f0"][0, 15]) == pytest.approx(expected_f0_note0, rel=1e-4)
+
+    # Also verify absolute MIDI pitch output (65.0)
+    (bank_dir / "dspitch" / "pitch.onnx").write_bytes(
+        _build_modular_pitch_onnx(hidden_size=8, output_mode="absolute", use_continuous_acceleration=True)
+    )
+    engine.clear_caches()
+    loaded_abs, _ = engine._get_or_load_bank("align_bank")
+    ac_feeds_abs: list[dict[str, Any]] = []
+    loaded_abs.acoustic_session = _wrap_session_capture(loaded_abs.acoustic_session, ac_feeds_abs)
+    engine.render_notes_to_wav("align_bank", notes, [TempoPoint(position=0, bpm=120.0)], language="zh")
+    expected_f0_abs = 440.0 * (2.0 ** ((65.0 - 69.0) / 12.0))
+    assert float(ac_feeds_abs[0]["f0"][0, 15]) == pytest.approx(expected_f0_abs, rel=1e-4)
+
+
+def test_chinese_g2p_polyphone_override_openutau_syntax_and_vocab_adaptive_pinyin(tmp_path: Path):
+    from app.audio.diffsinger_engine import _split_mandarin_pinyin
+
+    # 1. Full OpenCPOP-style multilingual bank (with y, w, E, i0, ir, v, ve, van, vn, iong)
+    full_dir = tmp_path / "opencpop_bank"
+    full_dir.mkdir()
+    full_vocab = [
+        "SP", "AP",
+        "zh/b", "zh/p", "zh/m", "zh/f", "zh/d", "zh/t", "zh/n", "zh/l",
+        "zh/g", "zh/k", "zh/h", "zh/j", "zh/q", "zh/x",
+        "zh/zh", "zh/ch", "zh/sh", "zh/r", "zh/z", "zh/c", "zh/s", "zh/y", "zh/w",
+        "zh/a", "zh/o", "zh/e", "zh/E", "zh/i", "zh/u", "zh/v",
+        "zh/i0", "zh/ir", "zh/er",
+        "zh/ai", "zh/ei", "zh/ao", "zh/ou", "zh/an", "zh/en", "zh/ang", "zh/eng", "zh/ong",
+        "zh/ia", "zh/ie", "zh/iao", "zh/iu", "zh/ian", "zh/in", "zh/iang", "zh/ing", "zh/iong",
+        "zh/ua", "zh/uo", "zh/uai", "zh/ui", "zh/uan", "zh/un", "zh/uang",
+        "zh/ve", "zh/van", "zh/vn",
+        "ja/t", "ja/o", "ja/a", "ja/s",
+        "en/hh", "en/eh", "en/l", "en/ow", "en/aa",
+    ]
+    (full_dir / "phonemes.txt").write_text("\n".join(full_vocab) + "\n", encoding="utf-8")
+    (full_dir / "dsconfig.yaml").write_text("phonemes: phonemes.txt\n", encoding="utf-8")
+    (full_dir / "dsdur").mkdir()
+    (full_dir / "dsdur" / "dsdict-zh.yaml").write_text(
+        "entries:\n"
+        "  - grapheme: hang\n    phonemes: [zh/h, zh/ang]\n",
+        encoding="utf-8",
+    )
+
+    engine = DiffSingerEngine()
+    full_cfg = parse_bank_config(full_dir, "opencpop_bank")
+
+    # OpenUtau [ph1 ph2] explicit sequence, cross-language prefixes (zh/ba, ja/to, en/hello),
+    # and polyphone pinyin override ("行" with explicit_phoneme="hang" vs default "xing", and "重" with "chong" not in dsdict)
+    notes = [
+        NoteItem(id="p1", start_pos=0, length=480, key_number=60, lyric="[sh ir]"),
+        NoteItem(id="p2", start_pos=480, length=480, key_number=60, lyric="[zh/z zh/i0]"),
+        NoteItem(id="p3", start_pos=960, length=480, key_number=60, lyric="zh/ba"),
+        NoteItem(id="p4", start_pos=1440, length=480, key_number=60, lyric="ja/to"),
+        NoteItem(id="p5", start_pos=1920, length=480, key_number=60, lyric="en/hello"),
+        NoteItem(id="p6", start_pos=2400, length=480, key_number=60, lyric="行", phoneme="hang"),
+        NoteItem(id="p7", start_pos=2880, length=480, key_number=60, lyric="行"),
+        NoteItem(id="p8", start_pos=3360, length=480, key_number=60, lyric="重", phoneme="chong"),
+    ]
+    resolved = engine.resolve_bank_g2p(full_dir, notes, language="zh")
+    assert resolved[0] == ["zh/sh", "zh/ir"]
+    assert resolved[1] == ["zh/z", "zh/i0"]
+    assert resolved[2] == ["zh/b", "zh/a"]
+    assert resolved[3] == ["ja/t", "ja/o"]
+    assert resolved[4] == ["en/hh", "en/eh", "en/l", "en/ow"]
+    assert resolved[5] == ["zh/h", "zh/ang"]   # polyphone override honored via dsdict-zh!
+    assert resolved[6] == ["zh/x", "zh/ing"]   # default reading of "行"
+    assert resolved[7] == ["zh/ch", "zh/ong"]  # polyphone override honored via _split_mandarin_pinyin!
+
+    # Cross-language prefix zh/ba also works when track language is "ja"
+    ja_track_res = engine.resolve_bank_g2p(
+        full_dir,
+        [NoteItem(id="c1", start_pos=0, length=480, key_number=60, lyric="zh/ba")],
+        language="ja",
+    )
+    assert ja_track_res[0] == ["zh/b", "zh/a"]
+
+    # CJK Extension A / compatibility / variant Hanzi without explicit_phoneme must resolve via full CJK G2P
+    ext_cjk_res = engine.resolve_bank_g2p(
+        full_dir,
+        [
+            NoteItem(id="x1", start_pos=0, length=480, key_number=60, lyric="䶮"),
+            NoteItem(id="x2", start_pos=480, length=480, key_number=60, lyric="㐂"),
+            NoteItem(id="x3", start_pos=960, length=480, key_number=60, lyric="﨑"),
+            NoteItem(id="x4", start_pos=1440, length=480, key_number=60, lyric="𠮷"),
+        ],
+        language="zh",
+    )
+    assert ext_cjk_res[0] == ["zh/y", "zh/an"]
+    assert ext_cjk_res[1] == ["zh/x", "zh/i"]
+    assert ext_cjk_res[2] == ["zh/q", "zh/i"]
+    assert ext_cjk_res[3] == ["zh/j", "zh/i"]
+
+    # Apical i0 vs ir distinction and zero-initial / medial decomposition on OpenCPOP vocab
+    assert _split_mandarin_pinyin("zi", config=full_cfg) == ["z", "i0"]
+    assert _split_mandarin_pinyin("ci", config=full_cfg) == ["c", "i0"]
+    assert _split_mandarin_pinyin("si", config=full_cfg) == ["s", "i0"]
+    assert _split_mandarin_pinyin("zhi", config=full_cfg) == ["zh", "ir"]
+    assert _split_mandarin_pinyin("chi", config=full_cfg) == ["ch", "ir"]
+    assert _split_mandarin_pinyin("shi", config=full_cfg) == ["sh", "ir"]
+    assert _split_mandarin_pinyin("ri", config=full_cfg) == ["r", "ir"]
+
+    assert _split_mandarin_pinyin("yu", config=full_cfg) == ["y", "v"]
+    assert _split_mandarin_pinyin("yue", config=full_cfg) == ["y", "ve"]
+    assert _split_mandarin_pinyin("yuan", config=full_cfg) == ["y", "van"]
+    assert _split_mandarin_pinyin("yun", config=full_cfg) == ["y", "vn"]
+    assert _split_mandarin_pinyin("yi", config=full_cfg) == ["y", "i"]
+    assert _split_mandarin_pinyin("yin", config=full_cfg) == ["y", "in"]
+    assert _split_mandarin_pinyin("ying", config=full_cfg) == ["y", "ing"]
+    assert _split_mandarin_pinyin("wu", config=full_cfg) == ["w", "u"]
+    assert _split_mandarin_pinyin("ya", config=full_cfg) == ["y", "a"]
+    assert _split_mandarin_pinyin("ye", config=full_cfg) == ["y", "E"]
+    assert _split_mandarin_pinyin("yao", config=full_cfg) == ["y", "ao"]
+    assert _split_mandarin_pinyin("you", config=full_cfg) == ["y", "ou"]
+    assert _split_mandarin_pinyin("yan", config=full_cfg) == ["y", "an"]
+    assert _split_mandarin_pinyin("yang", config=full_cfg) == ["y", "ang"]
+    assert _split_mandarin_pinyin("yong", config=full_cfg) == ["y", "ong"]
+    assert _split_mandarin_pinyin("wa", config=full_cfg) == ["w", "a"]
+    assert _split_mandarin_pinyin("wo", config=full_cfg) == ["w", "o"]
+    assert _split_mandarin_pinyin("wai", config=full_cfg) == ["w", "ai"]
+    assert _split_mandarin_pinyin("wei", config=full_cfg) == ["w", "ei"]
+    assert _split_mandarin_pinyin("wan", config=full_cfg) == ["w", "an"]
+    assert _split_mandarin_pinyin("wen", config=full_cfg) == ["w", "en"]
+    assert _split_mandarin_pinyin("wang", config=full_cfg) == ["w", "ang"]
+    assert _split_mandarin_pinyin("weng", config=full_cfg) == ["w", "eng"]
+
+    # 2. Vocab WITHOUT y/w/i0/ir/E adapts automatically to existing pure medial/vowel tokens
+    compact_dir = tmp_path / "compact_zh_bank"
+    compact_dir.mkdir()
+    compact_vocab = [
+        "SP", "AP", "z", "c", "s", "zh", "ch", "sh", "r",
+        "a", "o", "e", "i", "u", "v", "ve", "van", "vn",
+        "in", "ing", "ia", "ie", "iao", "iu", "ian", "iang", "iong",
+        "ua", "uo", "uai", "ui", "uan", "un", "uang", "eng",
+    ]
+    (compact_dir / "phonemes.txt").write_text("\n".join(compact_vocab) + "\n", encoding="utf-8")
+    (compact_dir / "dsconfig.yaml").write_text("phonemes: phonemes.txt\n", encoding="utf-8")
+    compact_cfg = parse_bank_config(compact_dir, "compact_zh_bank")
+
+    assert _split_mandarin_pinyin("si", config=compact_cfg) == ["s", "i"]
+    assert _split_mandarin_pinyin("shi", config=compact_cfg) == ["sh", "i"]
+    assert _split_mandarin_pinyin("yu", config=compact_cfg) == ["v"]
+    assert _split_mandarin_pinyin("yue", config=compact_cfg) == ["ve"]
+    assert _split_mandarin_pinyin("yuan", config=compact_cfg) == ["van"]
+    assert _split_mandarin_pinyin("yun", config=compact_cfg) == ["vn"]
+    assert _split_mandarin_pinyin("yi", config=compact_cfg) == ["i"]
+    assert _split_mandarin_pinyin("wu", config=compact_cfg) == ["u"]
+    assert _split_mandarin_pinyin("ya", config=compact_cfg) == ["ia"]
+    assert _split_mandarin_pinyin("ye", config=compact_cfg) == ["ie"]
+    assert _split_mandarin_pinyin("yong", config=compact_cfg) == ["iong"]
+    assert _split_mandarin_pinyin("wa", config=compact_cfg) == ["ua"]
+    assert _split_mandarin_pinyin("wo", config=compact_cfg) == ["uo"]
+    assert _split_mandarin_pinyin("wei", config=compact_cfg) == ["ui"]
+    assert _split_mandarin_pinyin("weng", config=compact_cfg) == ["eng"]
+
+
+def test_five_stage_modular_openutau_bank_e2e_onnx_render(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    """Full 5-stage ONNX E2E test: dsmain + dsdur + dspitch + dsvariance + vocoder,
+    dsdur/dsdict-zh.yaml, predict_dur=false with ph_dur, isolated .emb & vocab IDs,
+    discrete/continuous sampling params, and mel_base default 10 -> e conversion.
+    """
+    vb_root = tmp_path / "vb_e2e5"
+    _install_synthetic_vocoder(vb_root, DEFAULT_VOCODER_ID)  # mel_base: e
+    monkeypatch.setattr("app.audio.diffsinger_catalog.get_voicebanks_dir", lambda create=False: vb_root)
+
+    bank = vb_root / "singers" / "qixuan_mod"
+    for sub in (bank, bank / "dsmain", bank / "dsdur", bank / "dspitch", bank / "dsvariance"):
+        sub.mkdir(parents=True, exist_ok=True)
+
+    (bank / "character.yaml").write_text("name: QixuanModTest\nauthor: Utatan\n", encoding="utf-8")
+
+    # Stage 4 (dsmain): discrete acceleration, max_depth=600, mel_base omitted (defaults "10"), vocab IDs 1..9
+    (bank / "dsmain" / "acoustic.onnx").write_bytes(_build_acoustic_onnx(use_continuous_acceleration=False))
+    (bank / "dsmain" / "phonemes.txt").write_text(
+        "SP 0\nAP 1\nzh/n 2\nzh/i 3\nzh/h 4\nzh/ao 5\nzh/ang 6\nzh/x 7\nzh/ing 8\nzh/a 9\n",
+        encoding="utf-8",
+    )
+    (bank / "dsmain" / "languages.json").write_text(json.dumps({"zh": 11}), encoding="utf-8")
+    (bank / "dsmain" / "qixuan.emb").write_bytes(np.full((16,), 0.11, dtype="<f4").tobytes())
+    (bank / "dsconfig.yaml").write_text(
+        "acoustic: dsmain/acoustic.onnx\n"
+        "phonemes: dsmain/phonemes.txt\n"
+        "languages: dsmain/languages.json\n"
+        "sample_rate: 44100\n"
+        "hop_size: 512\n"
+        "num_mel_bins: 128\n"
+        "hidden_size: 16\n"
+        "use_continuous_acceleration: false\n"
+        "use_variable_depth: true\n"
+        "max_depth: 600\n"
+        "use_lang_id: true\n"
+        "speakers:\n"
+        "  - dsmain/qixuan\n",
+        encoding="utf-8",
+    )
+
+    # Stage 1 (dsdur): dsdict-zh.yaml inside dsdur/, distinct vocab IDs 10..19, distinct lang_id 21, .emb 0.22
+    (bank / "dsdur" / "linguistic.onnx").write_bytes(_build_linguistic_onnx())
+    (bank / "dsdur" / "dur.onnx").write_bytes(_build_dur_onnx(mode="rel"))
+    (bank / "dsdur" / "phonemes.txt").write_text(
+        "SP 0\nAP 10\nzh/n 12\nzh/i 13\nzh/h 14\nzh/ao 15\nzh/ang 16\nzh/x 17\nzh/ing 18\nzh/a 19\n",
+        encoding="utf-8",
+    )
+    (bank / "dsdur" / "languages.json").write_text(json.dumps({"zh": 21}), encoding="utf-8")
+    (bank / "dsdur" / "qixuan.emb").write_bytes(np.full((16,), 0.22, dtype="<f4").tobytes())
+    (bank / "dsdur" / "dsdict-zh.yaml").write_text(
+        "entries:\n"
+        "  - grapheme: ni\n    phonemes: [zh/n, zh/i]\n"
+        "  - grapheme: hao\n    phonemes: [zh/h, zh/ao]\n"
+        "  - grapheme: hang\n    phonemes: [zh/h, zh/ang]\n"
+        "symbols:\n"
+        "  - symbol: zh/i\n    type: vowel\n"
+        "  - symbol: zh/ao\n    type: vowel\n"
+        "  - symbol: zh/ang\n    type: vowel\n"
+        "  - symbol: zh/n\n    type: nasal\n",
+        encoding="utf-8",
+    )
+    (bank / "dsdur" / "dsconfig.yaml").write_text(
+        "linguistic: linguistic.onnx\n"
+        "dur: dur.onnx\n"
+        "phonemes: phonemes.txt\n"
+        "languages: languages.json\n"
+        "dur_type: rel\n"
+        "predict_dur: true\n"
+        "hidden_size: 16\n"
+        "use_lang_id: true\n"
+        "speakers: [qixuan]\n",
+        encoding="utf-8",
+    )
+
+    # Stage 2 (dspitch): predict_dur=false, linguistic.onnx consumes ph_dur, continuous accel, distinct vocab & .emb 0.33
+    (bank / "dspitch" / "linguistic.onnx").write_bytes(_build_ph_dur_linguistic_onnx(hidden_size=8))
+    (bank / "dspitch" / "pitch.onnx").write_bytes(
+        _build_modular_pitch_onnx(hidden_size=8, output_mode="residual", use_continuous_acceleration=True)
+    )
+    (bank / "dspitch" / "phonemes.txt").write_text(
+        "SP 0\nAP 20\nzh/n 22\nzh/i 23\nzh/h 24\nzh/ao 25\nzh/ang 26\nzh/x 27\nzh/ing 28\nzh/a 29\n",
+        encoding="utf-8",
+    )
+    (bank / "dspitch" / "languages.json").write_text(json.dumps({"zh": 31}), encoding="utf-8")
+    (bank / "dspitch" / "qixuan.emb").write_bytes(np.full((8,), 0.33, dtype="<f4").tobytes())
+    (bank / "dspitch" / "dsconfig.yaml").write_text(
+        "linguistic: linguistic.onnx\n"
+        "pitch: pitch.onnx\n"
+        "phonemes: phonemes.txt\n"
+        "languages: languages.json\n"
+        "hidden_size: 8\n"
+        "predict_dur: false\n"
+        "use_expr: true\n"
+        "use_note_rest: true\n"
+        "use_continuous_acceleration: true\n"
+        "use_lang_id: true\n"
+        "speakers: [qixuan]\n",
+        encoding="utf-8",
+    )
+
+    # Stage 3 (dsvariance): predict_dur=false, hop_size=256 (2x acoustic), discrete accel max_depth=500, distinct vocab & .emb 0.44
+    (bank / "dsvariance" / "linguistic.onnx").write_bytes(_build_ph_dur_linguistic_onnx(hidden_size=10))
+    (bank / "dsvariance" / "variance.onnx").write_bytes(
+        _build_modular_variance_onnx(
+            hidden_size=10,
+            use_continuous_acceleration=False,
+            with_depth=True,
+            energy_val=-18.0,
+            breathiness_val=-45.0,
+            voicing_val=-16.0,
+            tension_val=1.5,
+        )
+    )
+    (bank / "dsvariance" / "phonemes.txt").write_text(
+        "SP 0\nAP 30\nzh/n 32\nzh/i 33\nzh/h 34\nzh/ao 35\nzh/ang 36\nzh/x 37\nzh/ing 38\nzh/a 39\n",
+        encoding="utf-8",
+    )
+    (bank / "dsvariance" / "languages.json").write_text(json.dumps({"zh": 41}), encoding="utf-8")
+    (bank / "dsvariance" / "qixuan.emb").write_bytes(np.full((10,), 0.44, dtype="<f4").tobytes())
+    (bank / "dsvariance" / "dsconfig.yaml").write_text(
+        "linguistic: linguistic.onnx\n"
+        "variance: variance.onnx\n"
+        "phonemes: phonemes.txt\n"
+        "languages: languages.json\n"
+        "sample_rate: 44100\n"
+        "hop_size: 256\n"
+        "hidden_size: 10\n"
+        "predict_dur: false\n"
+        "predict_energy: true\n"
+        "predict_breathiness: true\n"
+        "predict_voicing: true\n"
+        "predict_tension: true\n"
+        "use_continuous_acceleration: false\n"
+        "use_variable_depth: true\n"
+        "max_depth: 500\n"
+        "use_lang_id: true\n"
+        "speakers: [qixuan]\n",
+        encoding="utf-8",
+    )
+
+    engine = DiffSingerEngine()
+    loaded, _ = engine._get_or_load_bank("qixuan_mod")
+
+    feeds: dict[str, list[dict[str, Any]]] = {
+        "dur_ling": [],
+        "dur": [],
+        "pitch_ling": [],
+        "pitch": [],
+        "var_ling": [],
+        "variance": [],
+        "acoustic": [],
+    }
+    loaded.linguistic_session = _wrap_session_capture(loaded.linguistic_session, feeds["dur_ling"])
+    loaded.dur_session = _wrap_session_capture(loaded.dur_session, feeds["dur"])
+    loaded.pitch_linguistic_session = _wrap_session_capture(loaded.pitch_linguistic_session, feeds["pitch_ling"])
+    loaded.pitch_session = _wrap_session_capture(loaded.pitch_session, feeds["pitch"])
+    loaded.variance_linguistic_session = _wrap_session_capture(loaded.variance_linguistic_session, feeds["var_ling"])
+    loaded.variance_session = _wrap_session_capture(loaded.variance_session, feeds["variance"])
+    loaded.acoustic_session = _wrap_session_capture(loaded.acoustic_session, feeds["acoustic"])
+
+    notes = [
+        NoteItem(id="n1", start_pos=0, length=480, key_number=60, lyric="你"),
+        NoteItem(id="n2", start_pos=480, length=480, key_number=64, lyric="行", phoneme="hang"),
+        NoteItem(id="n3", start_pos=960, length=480, key_number=67, lyric="-", is_slur=True),
+        NoteItem(id="n4", start_pos=1440, length=240, key_number=60, lyric="br"),
+    ]
+    wav = engine.render_notes_to_wav(
+        "qixuan_mod",
+        notes,
+        [TempoPoint(position=0, bpm=120.0)],
+        speaker="qixuan",
+        language="zh",
+    )
+
+    # All 7 ONNX models across the 4 singer sub-modules executed
+    for stage_name, stage_feeds in feeds.items():
+        assert len(stage_feeds) == 1, f"stage {stage_name} did not run"
+
+    # Independent phoneme IDs & language IDs per sub-module (zh/n is 12 in dsdur, 22 in dspitch, 32 in dsvariance, 2 in dsmain)
+    assert feeds["dur_ling"][0]["tokens"][0, 1] == 12
+    assert feeds["pitch_ling"][0]["tokens"][0, 1] == 22
+    assert feeds["var_ling"][0]["tokens"][0, 1] == 32
+    assert feeds["acoustic"][0]["tokens"][0, 1] == 2
+    # Polyphone "行" with phoneme="hang" resolved to zh/h + zh/ang (NOT zh/x + zh/ing!)
+    assert 6 in feeds["acoustic"][0]["tokens"][0].tolist()  # zh/ang
+    assert 8 not in feeds["acoustic"][0]["tokens"][0].tolist()  # zh/ing absent
+
+    assert feeds["dur_ling"][0]["languages"][0, 1] == 21
+    assert feeds["pitch_ling"][0]["languages"][0, 1] == 31
+    assert feeds["var_ling"][0]["languages"][0, 1] == 41
+    assert feeds["acoustic"][0]["languages"][0, 1] == 11
+
+    # Isolated speaker embeddings per sub-module (never cross-fed!)
+    assert np.allclose(feeds["pitch"][0]["spk_embed"], 0.33, atol=1e-5)
+    assert np.allclose(feeds["variance"][0]["spk_embed"], 0.44, atol=1e-5)
+    assert np.allclose(feeds["acoustic"][0]["spk_embed"], 0.11, atol=1e-5)
+
+    # predict_dur=false linguistic models received exact non-zero ph_dur
+    p_ph_dur = feeds["pitch_ling"][0]["ph_dur"][0]
+    v_ph_dur = feeds["var_ling"][0]["ph_dur"][0]
+    ac_durs = feeds["acoustic"][0]["durations"][0]
+    assert np.all(p_ph_dur >= 1) and np.array_equal(p_ph_dur, ac_durs)
+    assert np.all(v_ph_dur >= 1) and int(np.sum(v_ph_dur)) == int(np.sum(ac_durs)) * 2
+
+    # Sampling parameters strictly respect each module's use_continuous_acceleration
+    assert "steps" in feeds["pitch"][0] and "speedup" not in feeds["pitch"][0]
+    assert "speedup" in feeds["variance"][0] and "depth" in feeds["variance"][0] and "steps" not in feeds["variance"][0]
+    assert int(feeds["variance"][0]["depth"]) % int(feeds["variance"][0]["speedup"]) == 0
+    assert int(feeds["variance"][0]["depth"]) <= 500
+    assert "speedup" in feeds["acoustic"][0] and "depth" in feeds["acoustic"][0] and "steps" not in feeds["acoustic"][0]
+    assert int(feeds["acoustic"][0]["depth"]) % int(feeds["acoustic"][0]["speedup"]) == 0
+    assert int(feeds["acoustic"][0]["depth"]) <= 600
+
+    # Variance curves resampled & passed cleanly into acoustic
+    assert np.allclose(feeds["acoustic"][0]["energy"], -18.0)
+    assert np.allclose(feeds["acoustic"][0]["breathiness"], -45.0)
+    assert np.allclose(feeds["acoustic"][0]["voicing"], -16.0)
+    assert np.allclose(feeds["acoustic"][0]["tension"], 1.5)
+
+    # Valid non-silent 16-bit mono 44.1kHz PCM WAV output
+    assert wav[:4] == b"RIFF"
+    with wave.open(io.BytesIO(wav), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 44100
+        n_frames = wf.getnframes()
+        pcm = struct.unpack(f"<{n_frames}h", wf.readframes(n_frames))
+    assert n_frames > 44100
+    assert max(abs(x) for x in pcm) > 1000
+
+
+def test_dsmain_reparse_escape_and_unc_path_blocking(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    from app.audio import diffsinger_engine as ds_mod
+    from app.audio.diffsinger_engine import (
+        DiffSingerModuleConfig,
+        _safe_resolve_inside,
+        build_diffusion_sampling_inputs,
+    )
+
+    bank_dir = tmp_path / "junc_bank"
+    dsmain_dir = bank_dir / "dsmain"
+    dsmain_dir.mkdir(parents=True)
+    (dsmain_dir / "dsconfig.yaml").write_text("hidden_size: 777\nacoustic: acoustic.onnx\n", encoding="utf-8")
+    (dsmain_dir / "acoustic.onnx").write_bytes(_build_acoustic_onnx())
+
+    # 1. Simulate Windows NTFS Junction / symlink on dsmain directory:
+    #    parse_bank_config and _safe_resolve_inside must both refuse to traverse into dsmain!
+    orig_is_reparse = ds_mod._is_reparse_or_symlink
+    dsmain_res = dsmain_dir.resolve()
+    monkeypatch.setattr(
+        ds_mod,
+        "_is_reparse_or_symlink",
+        lambda p: True if Path(p).resolve() == dsmain_res else orig_is_reparse(p),
+    )
+
+    cfg = parse_bank_config(bank_dir, "junc_bank")
+    assert cfg.hidden_size == 256  # Must NOT read dsmain/dsconfig.yaml (777)!
+    assert cfg.acoustic_path is None
+    assert _safe_resolve_inside(bank_dir, "dsmain/acoustic.onnx", bank_dir) is None
+
+    # Restore reparse check and test normal dsmain resolves cleanly
+    monkeypatch.setattr(ds_mod, "_is_reparse_or_symlink", orig_is_reparse)
+    assert _safe_resolve_inside(bank_dir, "dsmain/acoustic.onnx", bank_dir) == (dsmain_dir / "acoustic.onnx").resolve()
+
+    # 2. Pre-resolve rejection of UNC shares, drive-prefixed, absolute, NUL, and parent-escaping paths
+    resolve_calls: list[str] = []
+    orig_resolve = Path.resolve
+
+    def _guarded_resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
+        s = str(self)
+        if "attacker.invalid" in s or s.startswith("\\\\") or s.startswith("//"):
+            resolve_calls.append(s)
+        return orig_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", _guarded_resolve)
+    for bad_rel in (
+        r"\\attacker.invalid\share\acoustic.onnx",
+        "//attacker.invalid/share/acoustic.onnx",
+        r"C:\Windows\System32\cmd.exe",
+        "/etc/passwd",
+        "../outside.onnx",
+        "dsmain/acoustic.onnx\x00.txt",
+    ):
+        assert _safe_resolve_inside(bank_dir, bad_rel, bank_dir) is None
+    assert resolve_calls == []  # Never invoked .resolve() on UNC targets (no SMB probe!)
+
+    # 3. Guardrails on build_diffusion_sampling_inputs with extreme/NaN values
+    bad_mod = DiffSingerModuleConfig(
+        name="main",
+        module_dir=bank_dir,
+        use_continuous_acceleration=True,
+        use_variable_depth=True,
+        max_depth=float("nan"),
+    )
+    clamped = build_diffusion_sampling_inputs(bad_mod, target_steps=99999, depth_override=float("inf"), needs_depth=True)
+    assert int(clamped["steps"]) == 1000
+    assert 0.01 <= float(clamped["depth"]) <= 1.0
+
+
 

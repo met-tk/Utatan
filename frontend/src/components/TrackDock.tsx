@@ -3,9 +3,11 @@ import type { BackingAudioMeta } from "../audio/synth";
 import {
   TRACK_COLORS,
   formatLangBracket,
+  normalizeLanguageCode,
   type AuditionMode,
   type BuiltinSingerInfo,
   type InstalledDiffSingerBank,
+  type LyricLanguage,
   type TrackItem,
 } from "../types";
 import {
@@ -27,6 +29,7 @@ export interface TrackVoiceSelection {
   singerId: number | null;
   diffsingerBankId: string | null;
   diffsingerSpeaker: string | null;
+  lyricLanguage?: LyricLanguage | null;
 }
 
 interface TrackDockProps {
@@ -414,6 +417,7 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                       onChange={(e) => setDraftName(e.target.value)}
                       onBlur={() => commitRename(idx)}
                       onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                         if (e.key === "Enter") commitRename(idx);
                         if (e.key === "Escape") setEditingIdx(null);
                       }}
@@ -605,25 +609,30 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                               singerId: null,
                               diffsingerBankId: null,
                               diffsingerSpeaker: null,
+                              lyricLanguage: null,
                             });
                             return;
                           }
                           if (raw.startsWith("ds:")) {
                             const body = raw.slice(3);
                             const sepIdx = body.indexOf("::");
-                            if (sepIdx >= 0) {
-                              onChangeTrackVoice(idx, {
-                                singerId: null,
-                                diffsingerBankId: body.slice(0, sepIdx),
-                                diffsingerSpeaker: body.slice(sepIdx + 2),
-                              });
-                            } else {
-                              onChangeTrackVoice(idx, {
-                                singerId: null,
-                                diffsingerBankId: body,
-                                diffsingerSpeaker: null,
-                              });
-                            }
+                            const bankId = sepIdx >= 0 ? body.slice(0, sepIdx) : body;
+                            const speaker = sepIdx >= 0 ? body.slice(sepIdx + 2) : null;
+                            const matchedBank = installedDiffSingers.find((b) => b.id === bankId);
+                            const normPrimary = normalizeLanguageCode(
+                              matchedBank?.primary_language || matchedBank?.languages?.[0] || "ja"
+                            );
+                            const primaryLang: LyricLanguage | undefined = matchedBank
+                              ? normPrimary === "zh" || normPrimary === "en"
+                                ? normPrimary
+                                : "ja"
+                              : undefined;
+                            onChangeTrackVoice(idx, {
+                              singerId: null,
+                              diffsingerBankId: bankId,
+                              diffsingerSpeaker: speaker,
+                              lyricLanguage: primaryLang,
+                            });
                             return;
                           }
                           if (raw.startsWith("vv:")) {
@@ -633,6 +642,7 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                                 singerId: parsedId,
                                 diffsingerBankId: null,
                                 diffsingerSpeaker: null,
+                                lyricLanguage: "ja",
                               });
                             }
                           }

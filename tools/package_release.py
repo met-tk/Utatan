@@ -339,9 +339,8 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     notes = (
         f"Utatan {version} 正式发行版\n\n"
-        "- 三语填词与跨引擎适配（日语 / 中文 / 英语）：新增普通话（pypinyin 多音字候选与内联注音）及英语（多音节切分与 ARPABET 音素推导）歌词分析与对齐引擎，支持日语、中文、英语一键切换并自动联动当前音轨重新对齐与多引擎导出\n"
-        "- 内置 DiffSinger ONNX 通用试听引擎与声库中心：打包版内置轻量化 onnxruntime 与 numpy（不预装体积庞大的声库模型或 PyTorch），支持在声库中心按需勾选下载精选多语种开源 DiffSinger 声库与共享声码器（支持官方源与镜像回退、实时进度与安全校验），并支持导入本地 .zip / .oudep 压缩包或已解压声库目录\n"
-        "- 歌姬语言标识与界面升级：顶栏试听声源切换升级为「日语 / 中文 / 英语」三语页签，在顶栏歌姬列表、多轨面板、设置面板与声库中心中清晰标注每位歌姬支持的语言徽章，支持多轨独立绑定 VOICEVOX 或已安装 DiffSinger 歌姬试听"
+        "- OpenUtau DiffSinger ONNX 规范全面对齐：修复 `mel_base` 默认值（对齐 OpenUtau 默认 log10）、补全 `dsdur/dsdict-*.yaml` 词典扫描、`dsmain`/`dsdur`/`dspitch`/`dsvariance` 四子模块独立配置与独立 `.emb` 说话人向量空间、`predict_dur=False` 传入精确 `ph_dur`、`max_depth` 离散/连续缩放与采样参数、方差曲线 dBFS 物理安全兜底（彻底消除 0 dB 气声爆音），以及辅音提前起音与 `PaddedNoteTimeline` 对齐\n"
+        "- 中文歌词与拼音输入体验修复：修复乐句槽与钢琴卷帘窗双击内联框中文输入法（IME）合成冲突与 `Enter` 误跳槽问题；选用中文/英文为主语言的多语种 DiffSinger 声库时自动联动切换当前填词语言并重对齐；新增 418 音节标准普通话连写拼音自动切分（如 `nihao` / `woaini` / `xi'an`）与 OpenUtau `[sh ir]` / `zh/ba` 跨语种音素语法兼容，多音字选择直通 DiffSinger 发音"
     )
     manifest = {
         "tag_name": tag,

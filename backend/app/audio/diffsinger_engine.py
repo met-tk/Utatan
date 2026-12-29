@@ -26,6 +26,7 @@ from app.audio.diffsinger_catalog import (
 )
 from app.core.models import NoteItem, TempoPoint
 from app.core.runtime_paths import _is_reparse_or_symlink
+from app.japanese.multilang import _CJK_CHAR_RE as _ZH_CJK_RE, normalize_chinese_pinyin
 from app.japanese.phonemes import KANA_TO_ROMAJI, katakana_to_hiragana
 
 logger = logging.getLogger("utatan.diffsinger_engine")
@@ -90,18 +91,54 @@ def _safe_float(val: Any, default: float, lo: float, hi: float) -> float:
         return default
     return max(lo, min(hi, num))
 
+_MEL_10_TO_E = 2.3025851
+_MEL_E_TO_10 = 0.43429448
+_REST_PHONEME_NAMES = frozenset({"SP", "sp", "pau", "sil", "PAD", "<pad>"})
+_AP_PHONEME_NAMES = frozenset({"AP", "ap", "br", "BR"})
+_CROSS_LANG_PREFIX_RE = re.compile(r"^([a-zA-Z]{2,3})/(.+)$")
+
 # Mandarin pinyin initials ordered longest-first
 _ZH_INITIALS = (
     "zh", "ch", "sh",
     "b", "p", "m", "f", "d", "t", "n", "l",
     "g", "k", "h", "j", "q", "x", "r", "z", "c", "s", "y", "w",
 )
-_ZH_APICAL_I_INITIALS = {"zh", "ch", "sh", "r", "z", "c", "s"}
+_ZH_APICAL_I0_INITIALS = frozenset({"z", "c", "s"})
+_ZH_APICAL_IR_INITIALS = frozenset({"zh", "ch", "sh", "r"})
+_ZH_APICAL_I_INITIALS = _ZH_APICAL_I0_INITIALS | _ZH_APICAL_IR_INITIALS
 _ZH_VOWEL_FINALS = {
     "a", "o", "e", "i", "u", "v", "ai", "ei", "ao", "ou", "an", "en", "ang", "eng", "ong",
     "ia", "ie", "iao", "iu", "iou", "ian", "in", "iang", "ing", "iong",
-    "ua", "uo", "uai", "ui", "uei", "uan", "un", "uen", "uang",
-    "ve", "ue", "van", "vn", "er", "ir", "i0", "E",
+    "ua", "uo", "uai", "ui", "uei", "uan", "un", "uen", "uang", "ueng",
+    "ve", "ue", "van", "vn", "er", "ir", "i0", "ii", "iii", "E",
+    "yu", "yue", "yuan", "yun",
+}
+
+# Vocab-adaptive OpenCPOP / OpenUtau candidate decompositions for zero-initial & glide syllables
+_ZH_SPECIAL_SYLLABLE_CANDIDATES: dict[str, tuple[tuple[str, ...], ...]] = {
+    "yi": (("y", "i"), ("i",)),
+    "yin": (("y", "in"), ("in",), ("y", "i", "n")),
+    "ying": (("y", "ing"), ("ing",), ("y", "i", "ng")),
+    "wu": (("w", "u"), ("u",)),
+    "yu": (("y", "v"), ("v",), ("yu",), ("y", "u")),
+    "yue": (("y", "ve"), ("ve",), ("y", "E"), ("y", "ue"), ("y", "ie"), ("y", "v", "e"), ("y", "e")),
+    "yuan": (("y", "van"), ("van",), ("y", "uan"), ("y", "v", "an"), ("y", "an")),
+    "yun": (("y", "vn"), ("vn",), ("y", "un"), ("y", "v", "n"), ("y", "in")),
+    "ya": (("y", "a"), ("y", "ia"), ("ia",), ("i", "a")),
+    "ye": (("y", "E"), ("y", "e"), ("y", "ie"), ("ie",), ("E",), ("i", "e")),
+    "yao": (("y", "ao"), ("y", "iao"), ("iao",), ("i", "ao")),
+    "you": (("y", "ou"), ("y", "iu"), ("y", "iou"), ("iu",), ("iou",), ("i", "ou")),
+    "yan": (("y", "an"), ("y", "ian"), ("ian",), ("i", "an")),
+    "yang": (("y", "ang"), ("y", "iang"), ("iang",), ("i", "ang")),
+    "yong": (("y", "ong"), ("y", "iong"), ("iong",), ("i", "ong")),
+    "wa": (("w", "a"), ("w", "ua"), ("ua",), ("u", "a")),
+    "wo": (("w", "o"), ("w", "uo"), ("uo",), ("u", "o")),
+    "wai": (("w", "ai"), ("w", "uai"), ("uai",), ("u", "ai")),
+    "wei": (("w", "ei"), ("w", "ui"), ("w", "uei"), ("ui",), ("uei",), ("u", "ei")),
+    "wan": (("w", "an"), ("w", "uan"), ("uan",), ("u", "an")),
+    "wen": (("w", "en"), ("w", "un"), ("w", "uen"), ("un",), ("uen",), ("u", "en")),
+    "wang": (("w", "ang"), ("w", "uang"), ("uang",), ("u", "ang")),
+    "weng": (("w", "eng"), ("w", "ong"), ("ueng",), ("eng",)),
 }
 
 # Japanese Hepburn romaji consonants ordered longest-first
@@ -110,7 +147,7 @@ _JA_CONSONANTS = (
     "kw", "gw", "sw", "zw",
     "k", "g", "s", "z", "j", "t", "d", "n", "h", "f", "b", "p", "m", "y", "r", "w", "v",
 )
-_JA_VOWELS = {"a", "i", "u", "e", "o", "N", "n"}
+_JA_VOWELS = {"a", "i", "u", "e", "o"}
 
 # Common English singing vocabulary -> lowercase ARPABET phonemes (stress-free)
 _EN_COMMON_LEXICON: dict[str, list[str]] = {
@@ -202,8 +239,20 @@ _PHONEME_FALLBACK_ALIASES: dict[str, tuple[str, ...]] = {
     "zh": ("z", "j"),
     "N": ("n", "ng"),
     "v": ("u", "yu", "y"),
+    "ve": ("ue", "ie", "e", "v"),
+    "van": ("uan", "ian", "an", "v"),
+    "vn": ("un", "in", "v"),
+    "iu": ("iou", "ou", "u"),
+    "iou": ("iu", "ou", "u"),
+    "ui": ("uei", "ei", "i"),
+    "uei": ("ui", "ei", "i"),
+    "un": ("uen", "en", "u"),
+    "uen": ("un", "en", "u"),
     "ir": ("i", "i0", "e"),
     "i0": ("i", "ir", "e"),
+    "ii": ("i0", "i", "ir"),
+    "iii": ("ir", "i", "i0"),
+    "E": ("e", "ie", "eh"),
     "u": ("M", "uw", "o"),
     "M": ("u", "uw"),
     "a": ("aa", "ah", "ae"),
@@ -211,6 +260,37 @@ _PHONEME_FALLBACK_ALIASES: dict[str, tuple[str, ...]] = {
     "i": ("iy", "ih", "a"),
     "o": ("ow", "ao", "a"),
 }
+
+
+def _parse_mel_base(raw_val: Any) -> str:
+    """Parse OpenUtau mel_base ('10' or 'e'); OpenUtau defaults both acoustic and vocoder to '10'."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return "10"
+    low = str(raw_val).strip().lower()
+    if not low:
+        return "10"
+    if low in ("e", "ln", "loge"):
+        return "e"
+    return "10"
+
+
+def _parse_max_depth(raw_val: Any, use_continuous_acceleration: bool) -> float:
+    """Scale and clamp max_depth strictly following OpenUtau DiffSingerConfig.cs."""
+    if isinstance(raw_val, bool) or raw_val is None:
+        return 1.0
+    try:
+        raw = float(raw_val)
+    except (TypeError, ValueError, OverflowError):
+        return 1.0
+    if not math.isfinite(raw):
+        return 1.0
+    if raw <= 0.0:
+        return 0.01
+    if use_continuous_acceleration:
+        scaled = raw
+    else:
+        scaled = (raw / 1000.0) if raw > 1.0 else raw
+    return max(0.01, min(1.0, scaled))
 
 
 def get_onnx_runtime_info() -> dict[str, Any]:
@@ -271,10 +351,54 @@ def _create_ort_session(model_path: Path) -> Any:
 def _safe_resolve_inside(base_dir: Path, rel_path: str, bank_root: Path) -> Optional[Path]:
     if not isinstance(rel_path, str) or not rel_path.strip():
         return None
-    cleaned = rel_path.strip().replace("\\", "/")
-    cand = (base_dir / cleaned).resolve()
+    raw_stripped = rel_path.strip()
+    if "\x00" in raw_stripped:
+        logger.warning("Rejected voicebank config path containing NUL byte")
+        return None
+    cleaned = raw_stripped.replace("\\", "/")
+    # Reject absolute paths, UNC paths (\\host\share or //host/share), and drive prefixes BEFORE .resolve()
+    # so Windows never issues outbound SMB probes on attacker-controlled config paths.
+    if (
+        cleaned.startswith("/")
+        or cleaned.startswith("//")
+        or ":" in cleaned
+        or Path(raw_stripped).is_absolute()
+        or Path(cleaned).is_absolute()
+    ):
+        logger.warning("Rejected absolute/UNC/drive-prefixed voicebank config path: %s", rel_path)
+        return None
+
+    bank_resolved = bank_root.resolve()
+    base_resolved = base_dir.resolve()
     try:
-        cand.relative_to(bank_root.resolve())
+        base_resolved.relative_to(bank_resolved)
+    except ValueError:
+        logger.warning("Rejected voicebank config base_dir outside bank_root")
+        return None
+
+    # Pre-check each segment along the relative path chain for symlinks / reparse points before .resolve()
+    cur = base_resolved
+    for part in cleaned.split("/"):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            cur = cur.parent
+            try:
+                cur.relative_to(bank_resolved)
+            except ValueError:
+                logger.warning("Rejected out-of-bounds voicebank config path: %s", rel_path)
+                return None
+            if _is_reparse_or_symlink(cur):
+                logger.warning("Rejected symlink/reparse segment in voicebank config path: %s", rel_path)
+                return None
+            continue
+        cur = cur / part
+        if not os.path.lexists(cur) or _is_reparse_or_symlink(cur):
+            return None
+
+    cand = cur.resolve()
+    try:
+        cand.relative_to(bank_resolved)
     except ValueError:
         logger.warning("Rejected out-of-bounds voicebank config path: %s", rel_path)
         return None
@@ -373,11 +497,15 @@ def _load_languages_map(path: Optional[Path]) -> dict[str, int]:
     return mapping
 
 
-def _parse_dsdict(path: Path) -> tuple[dict[str, list[str]], set[str], dict[str, str]]:
-    """Parse an OpenUtau dsdict*.yaml into (entries, vowel_symbols, replacements)."""
+def _parse_dsdict(
+    path: Path,
+) -> tuple[dict[str, list[str]], set[str], set[str], dict[str, str], dict[str, str]]:
+    """Parse an OpenUtau dsdict*.yaml into (entries, vowel_symbols, glide_symbols, symbol_types, replacements)."""
     data = _read_yaml(path)
     entries: dict[str, list[str]] = {}
     vowels: set[str] = set()
+    glides: set[str] = set()
+    symbol_types: dict[str, str] = {}
     replacements: dict[str, str] = {}
 
     raw_entries = data.get("entries")
@@ -420,10 +548,19 @@ def _parse_dsdict(path: Path) -> tuple[dict[str, list[str]], set[str], dict[str,
                 continue
             name = str(sym.get("symbol", "")).strip()
             stype = str(sym.get("type", "")).strip().lower()
-            if name and stype in ("vowel", "nucleus", "semivowel"):
+            if not name or not stype:
+                continue
+            symbol_types[name] = stype
+            if "/" in name:
+                symbol_types.setdefault(name.split("/", 1)[1], stype)
+            if stype in ("vowel", "nucleus"):
                 vowels.add(name)
                 if "/" in name:
                     vowels.add(name.split("/", 1)[1])
+            elif stype in ("glide", "semivowel"):
+                glides.add(name)
+                if "/" in name:
+                    glides.add(name.split("/", 1)[1])
 
     raw_repl = data.get("replacements")
     if isinstance(raw_repl, list):
@@ -438,59 +575,205 @@ def _parse_dsdict(path: Path) -> tuple[dict[str, list[str]], set[str], dict[str,
             if str(k).strip() and str(v).strip():
                 replacements[str(k).strip()] = str(v).strip()
 
-    return entries, vowels, replacements
+    return entries, vowels, glides, symbol_types, replacements
 
 
-def _load_speaker_embeddings(bank_dir: Path, hidden_size: int) -> dict[str, Any]:
-    """Load raw float32 .emb (or .npy) speaker embedding vectors."""
+def _read_embed_file(fpath: Path) -> Optional[Any]:
+    """Read a single bounded float32 .emb or .npy speaker embedding file safely."""
     import numpy as np
 
+    if not fpath.is_file() or _is_reparse_or_symlink(fpath):
+        return None
+    suffix = fpath.suffix.lower()
+    if suffix == ".emb":
+        try:
+            if fpath.stat().st_size > _MAX_EMB_BYTES:
+                return None
+            with fpath.open("rb") as fh:
+                raw = fh.read(_MAX_EMB_BYTES + 1)
+            if 4 <= len(raw) <= _MAX_EMB_BYTES and len(raw) % 4 == 0:
+                vec = np.frombuffer(raw, dtype="<f4").copy()
+                if vec.size > 0 and np.all(np.isfinite(vec)):
+                    return vec
+        except OSError:
+            return None
+    elif suffix == ".npy":
+        try:
+            if fpath.stat().st_size > _MAX_NPY_EMBED_BYTES:
+                return None
+            arr = np.load(fpath, allow_pickle=False).astype(np.float32).reshape(-1)
+            if 0 < arr.size <= 65536 and np.all(np.isfinite(arr)):
+                return arr
+        except Exception:
+            return None
+    return None
+
+
+def _load_module_speaker_embeddings(
+    mod_dir: Path,
+    bank_root: Path,
+    raw_cfg: dict[str, Any],
+    *,
+    extra_fallback_dir: Optional[Path] = None,
+) -> tuple[list[str], dict[str, Any]]:
+    """Load speakers and isolated float32 .emb/.npy vectors strictly belonging to a single module."""
+    speakers: list[str] = []
     embeds: dict[str, Any] = {}
-    for sub in (bank_dir, bank_dir / "dsmain", bank_dir / "dsdur", bank_dir / "dspitch", bank_dir / "dsvariance"):
+    bank_resolved = bank_root.resolve()
+
+    def _add_speaker_name(name: str) -> None:
+        clean = name.strip()
+        if clean and clean not in speakers:
+            speakers.append(clean)
+
+    # 1. Explicit speakers list declared in this module's dsconfig.yaml
+    raw_spks = raw_cfg.get("speakers")
+    if isinstance(raw_spks, list):
+        for item in raw_spks:
+            if isinstance(item, str):
+                spk_name = item.strip()
+                spk_ref = spk_name
+            elif isinstance(item, dict):
+                spk_name = str(item.get("name") or "").strip()
+                spk_ref = str(item.get("path") or spk_name).strip()
+            else:
+                continue
+            if not spk_name:
+                continue
+            _add_speaker_name(spk_name)
+            rel_candidates = (
+                (spk_ref,)
+                if spk_ref.lower().endswith((".emb", ".npy"))
+                else (f"{spk_ref}.emb", f"{spk_ref}.npy")
+            )
+            vec = None
+            for rel in rel_candidates:
+                cand = _safe_resolve_inside(mod_dir, rel, bank_root)
+                if cand is not None:
+                    vec = _read_embed_file(cand)
+                    if vec is not None:
+                        break
+            if vec is None and extra_fallback_dir is not None and extra_fallback_dir != mod_dir:
+                stem_ref = Path(spk_ref).name
+                for rel in (f"{stem_ref}.emb", f"{stem_ref}.npy"):
+                    cand = _safe_resolve_inside(extra_fallback_dir, rel, bank_root)
+                    if cand is not None:
+                        vec = _read_embed_file(cand)
+                        if vec is not None:
+                            break
+            if vec is not None:
+                embeds[spk_name] = vec
+                stem = Path(spk_name).stem
+                if stem and stem not in embeds:
+                    embeds[stem] = vec
+
+    # 2. Local *.emb / *.npy directly inside this module's directory (and extra_fallback_dir for main only)
+    scan_dirs: list[Path] = [mod_dir]
+    if extra_fallback_dir is not None and extra_fallback_dir != mod_dir:
+        scan_dirs.append(extra_fallback_dir)
+
+    for sub in scan_dirs:
         if not sub.is_dir() or _is_reparse_or_symlink(sub):
             continue
-        for fpath in sorted(sub.glob("*.emb")):
-            if not fpath.is_file() or _is_reparse_or_symlink(fpath):
-                continue
-            name = fpath.stem
-            if name in embeds:
-                continue
-            try:
-                if fpath.stat().st_size > _MAX_EMB_BYTES:
+        try:
+            sub.resolve().relative_to(bank_resolved)
+        except ValueError:
+            continue
+        for pattern in ("*.emb", "*.npy"):
+            for fpath in sorted(sub.glob(pattern)):
+                if not fpath.is_file() or _is_reparse_or_symlink(fpath):
                     continue
-                with fpath.open("rb") as fh:
-                    raw = fh.read(_MAX_EMB_BYTES + 1)
-                if 4 <= len(raw) <= _MAX_EMB_BYTES and len(raw) % 4 == 0:
-                    vec = np.frombuffer(raw, dtype="<f4").copy()
-                    if vec.size > 0 and np.all(np.isfinite(vec)):
-                        embeds[name] = vec
-            except OSError:
-                continue
-        for fpath in sorted(sub.glob("*.npy")):
-            if not fpath.is_file() or _is_reparse_or_symlink(fpath):
-                continue
-            name = fpath.stem
-            if name in embeds:
-                continue
-            try:
-                if fpath.stat().st_size > _MAX_NPY_EMBED_BYTES:
+                try:
+                    fpath.resolve().relative_to(bank_resolved)
+                except ValueError:
                     continue
-                arr = np.load(fpath, allow_pickle=False).astype(np.float32).reshape(-1)
-                if 0 < arr.size <= 65536 and np.all(np.isfinite(arr)):
-                    embeds[name] = arr
-            except Exception:
-                continue
-    return embeds
+                name = fpath.stem
+                if name in embeds:
+                    continue
+                vec = _read_embed_file(fpath)
+                if vec is not None:
+                    embeds[name] = vec
+                    _add_speaker_name(name)
+
+    return speakers, embeds
 
 
-def _split_mandarin_pinyin(pinyin_str: str) -> list[str]:
-    """Decompose a tone-stripped Mandarin pinyin syllable into standard DiffSinger phonemes."""
+def _exact_phoneme_in_vocab(
+    tok: str,
+    language: str,
+    vocab: dict[str, int],
+    lang_prefixes: dict[str, list[str]],
+    replacements: Optional[dict[str, str]] = None,
+) -> Optional[tuple[str, int]]:
+    """Exact vocabulary match without fuzzy alias substitution (for vocab-adaptive G2P probing)."""
+    if not vocab:
+        return None
+    ph = replacements.get(tok, tok) if replacements else tok
+    prefixes = list(lang_prefixes.get(language, []))
+    if not prefixes and any("/" in k for k in vocab):
+        prefixes = [language]
+
+    candidates: list[str] = []
+    if "/" in ph:
+        candidates.extend([ph, ph.lower()])
+        bare_t = ph.split("/", 1)[1]
+        for pfx in prefixes:
+            candidates.extend([f"{pfx}/{bare_t}", f"{pfx}/{bare_t.lower()}", f"{pfx}/{bare_t.upper()}"])
+        candidates.extend([bare_t, bare_t.lower(), bare_t.upper()])
+    else:
+        for pfx in prefixes:
+            candidates.extend([f"{pfx}/{ph}", f"{pfx}/{ph.lower()}", f"{pfx}/{ph.upper()}"])
+        candidates.extend([ph, ph.lower(), ph.upper()])
+    for cand in candidates:
+        if cand in vocab:
+            return cand, vocab[cand]
+    return None
+
+
+def _pick_vocab_candidate(
+    candidates: tuple[tuple[str, ...], ...] | list[list[str]],
+    *,
+    config: Optional["DiffSingerBankConfig"] = None,
+    language: str = "zh",
+) -> list[str]:
+    """Return the first candidate whose phonemes all hit config's vocabulary, or the primary candidate."""
+    if not candidates:
+        return ["a"]
+    if config is not None and config.phoneme_to_id:
+        for cand in candidates:
+            if all(
+                _exact_phoneme_in_vocab(
+                    ph,
+                    language,
+                    config.phoneme_to_id,
+                    config.lang_prefixes,
+                    config.replacements,
+                )
+                is not None
+                for ph in cand
+            ):
+                return list(cand)
+    return list(candidates[0])
+
+
+def _split_mandarin_pinyin(
+    pinyin_str: str,
+    *,
+    config: Optional["DiffSingerBankConfig"] = None,
+    language: str = "zh",
+) -> list[str]:
+    """Decompose a tone-stripped Mandarin pinyin syllable with vocab-adaptive OpenCPOP/OpenUtau probing."""
     s = (pinyin_str or "").strip().lower().replace("ü", "v").replace("u:", "v")
     s = re.sub(r"[0-9]+$", "", s)
     if not s:
         return ["a"]
     if s in ("er", "a", "o", "e", "ai", "ei", "ao", "ou", "an", "en", "ang", "eng"):
         return [s]
+
+    # Vocab-adaptive zero-initial & glide syllables (yi/yin/ying, wu, yu/yue/yuan/yun, ya..yong, wa..weng)
+    special = _ZH_SPECIAL_SYLLABLE_CANDIDATES.get(s)
+    if special is not None:
+        return _pick_vocab_candidate(special, config=config, language=language)
 
     initial = ""
     final = s
@@ -500,25 +783,58 @@ def _split_mandarin_pinyin(pinyin_str: str) -> list[str]:
             final = s[len(cand) :]
             break
 
-    # Handle j/q/x/y + u -> v (ü) in standard Mandarin phonology
-    if initial in ("j", "q", "x", "y") and final.startswith("u"):
+    # Distinguish alveolar apical z/c/s + i -> i0 vs retroflex apical zh/ch/sh/r + i -> ir
+    if initial in _ZH_APICAL_I0_INITIALS and final == "i":
+        return _pick_vocab_candidate(
+            ((initial, "i0"), (initial, "ii"), (initial, "ir"), (initial, "i")),
+            config=config,
+            language=language,
+        )
+    if initial in _ZH_APICAL_IR_INITIALS and final == "i":
+        return _pick_vocab_candidate(
+            ((initial, "ir"), (initial, "iii"), (initial, "i0"), (initial, "i")),
+            config=config,
+            language=language,
+        )
+
+    # Handle j/q/x + u -> v (ü) and n/l + ve/ue variants
+    if initial in ("j", "q", "x") and final.startswith("u"):
         final = "v" + final[1:]
+    if initial in ("n", "l") and final == "ue":
+        final = "ve"
+
     if initial == "y":
+        if final.startswith("u"):
+            final = "v" + final[1:]
         if final in ("i", "in", "ing"):
-            return [final]
+            return _pick_vocab_candidate((("y", final), (final,)), config=config, language=language)
         if final == "v":
-            return ["v"]
+            return _pick_vocab_candidate((("y", "v"), ("v",), ("yu",)), config=config, language=language)
         if final.startswith("v"):
-            return [final]
-        return ["y", final]
+            return _pick_vocab_candidate((("y", final), (final,)), config=config, language=language)
+        return _pick_vocab_candidate((("y", final), (final,)), config=config, language=language)
+
     if initial == "w":
         if final == "u":
-            return ["u"]
-        return ["w", final]
+            return _pick_vocab_candidate((("w", "u"), ("u",)), config=config, language=language)
+        return _pick_vocab_candidate((("w", final), (final,)), config=config, language=language)
 
-    if initial in _ZH_APICAL_I_INITIALS and final == "i":
-        return [initial, "ir"]
     if initial and final:
+        # Vocab-adaptive variants for common OpenCPOP/OpenUtau final spellings
+        variant_map: dict[str, tuple[tuple[str, ...], ...]] = {
+            "ve": ((initial, "ve"), (initial, "ue"), (initial, "v", "e"), (initial, "E")),
+            "van": ((initial, "van"), (initial, "uan"), (initial, "v", "an")),
+            "vn": ((initial, "vn"), (initial, "un"), (initial, "v", "n")),
+            "iu": ((initial, "iu"), (initial, "iou"), (initial, "i", "ou")),
+            "iou": ((initial, "iu"), (initial, "iou"), (initial, "i", "ou")),
+            "ui": ((initial, "ui"), (initial, "uei"), (initial, "u", "ei")),
+            "uei": ((initial, "ui"), (initial, "uei"), (initial, "u", "ei")),
+            "un": ((initial, "un"), (initial, "uen"), (initial, "u", "en")),
+            "uen": ((initial, "un"), (initial, "uen"), (initial, "u", "en")),
+            "o": ((initial, "o"), (initial, "uo")),
+        }
+        if final in variant_map:
+            return _pick_vocab_candidate(variant_map[final], config=config, language=language)
         return [initial, final]
     return [final]
 
@@ -629,8 +945,44 @@ class LoadedVocoder:
     sample_rate: int = 44100
     hop_size: int = 512
     num_mel_bins: int = 128
-    mel_base: str = "e"
+    mel_base: str = "10"
     infer_lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+@dataclass
+class DiffSingerModuleConfig:
+    """Independent OpenUtau configuration and embedding/vocab namespace for one DiffSinger sub-module."""
+
+    name: str  # "main", "dur", "pitch", "variance"
+    module_dir: Path
+    sample_rate: int = 44100
+    hop_size: int = 512
+    num_mel_bins: int = 128
+    hidden_size: int = 256
+    mel_base: str = "10"
+    dur_type: str = "rel"  # "rel" or "abs"
+    use_continuous_acceleration: bool = False
+    use_shallow_diffusion: bool = False
+    use_variable_depth: bool = False
+    max_depth: float = 1.0
+    k_step: int = 1000
+    predict_dur: bool = True
+    predict_energy: bool = False
+    predict_breathiness: bool = False
+    predict_voicing: bool = False
+    predict_tension: bool = False
+    has_explicit_predict_energy: bool = False
+    has_explicit_predict_breathiness: bool = False
+    has_explicit_predict_voicing: bool = False
+    has_explicit_predict_tension: bool = False
+    use_expr: bool = False
+    use_note_rest: bool = False
+    use_lang_id: bool = False
+    phoneme_to_id: dict[str, int] = field(default_factory=dict)
+    languages_map: dict[str, int] = field(default_factory=dict)
+    lang_prefixes: dict[str, list[str]] = field(default_factory=dict)
+    speakers: list[str] = field(default_factory=list)
+    speaker_embeds: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -642,7 +994,7 @@ class DiffSingerBankConfig:
     hop_size: int = 512
     num_mel_bins: int = 128
     hidden_size: int = 256
-    mel_base: str = "e"
+    mel_base: str = "10"
     dur_mode: str = "rel"  # "rel" or "abs"
     use_continuous_acceleration: bool = False
     use_shallow_diffusion: bool = False
@@ -665,9 +1017,15 @@ class DiffSingerBankConfig:
     lang_prefixes: dict[str, list[str]] = field(default_factory=dict)
     dsdicts: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     vowel_symbols: set[str] = field(default_factory=set)
+    glide_symbols: set[str] = field(default_factory=set)
+    symbol_types: dict[str, str] = field(default_factory=dict)
     replacements: dict[str, str] = field(default_factory=dict)
     speakers: list[str] = field(default_factory=list)
     speaker_embeds: dict[str, Any] = field(default_factory=dict)
+    main_config: Optional[DiffSingerModuleConfig] = None
+    dur_config: Optional[DiffSingerModuleConfig] = None
+    pitch_config: Optional[DiffSingerModuleConfig] = None
+    variance_config: Optional[DiffSingerModuleConfig] = None
 
 
 @dataclass
@@ -699,46 +1057,290 @@ def _find_onnx_file(base_dir: Path, bank_root: Path, cfg_value: Any, fallbacks: 
     return None
 
 
-def parse_bank_config(bank_dir: Path, bank_id: str) -> DiffSingerBankConfig:
-    """Parse OpenUtau DiffSinger dsconfig.yaml, modular subdirs, vocabularies, speakers, and dsdicts."""
-    root = bank_dir.resolve()
-    main_dir = (root / "dsmain") if (root / "dsmain" / "dsconfig.yaml").is_file() else root
-    main_cfg = _read_yaml(main_dir / "dsconfig.yaml")
-    if not main_cfg and main_dir != root:
-        main_cfg = _read_yaml(root / "dsconfig.yaml")
+def _extract_lang_prefixes(vocab: dict[str, int]) -> dict[str, list[str]]:
+    lang_prefixes: dict[str, list[str]] = {"zh": [], "ja": [], "en": []}
+    for ph in vocab:
+        if "/" in ph:
+            pfx = ph.split("/", 1)[0]
+            norm = normalize_lang_code(pfx)
+            if norm in lang_prefixes and pfx not in lang_prefixes[norm]:
+                lang_prefixes[norm].append(pfx)
+    return lang_prefixes
 
-    dur_dir = (root / "dsdur") if (root / "dsdur").is_dir() else root
-    dur_cfg = _read_yaml(dur_dir / "dsconfig.yaml") if dur_dir != main_dir else main_cfg
 
-    pitch_dir = (root / "dspitch") if (root / "dspitch").is_dir() else root
-    pitch_cfg = _read_yaml(pitch_dir / "dsconfig.yaml") if pitch_dir != main_dir else main_cfg
-
-    var_dir = (root / "dsvariance") if (root / "dsvariance").is_dir() else root
-    var_cfg = _read_yaml(var_dir / "dsconfig.yaml") if var_dir != main_dir else main_cfg
-
-    sample_rate = _safe_int(main_cfg.get("sample_rate"), 44100, 8000, 96000)
-    hop_size = _safe_int(main_cfg.get("hop_size"), 512, 32, 4096)
+def _parse_module_config(
+    *,
+    name: str,
+    mod_dir: Path,
+    bank_root: Path,
+    raw_cfg: dict[str, Any],
+    default_predict_dur: bool,
+    fallback_vocab: Optional[dict[str, int]] = None,
+    fallback_languages: Optional[dict[str, int]] = None,
+    extra_vocab_dirs: tuple[Path, ...] = (),
+    extra_embed_dir: Optional[Path] = None,
+    default_sample_rate: int = 44100,
+    default_hop_size: int = 512,
+    default_hidden_size: int = 256,
+) -> DiffSingerModuleConfig:
+    """Parse an independent OpenUtau module dsconfig.yaml with strict .emb and vocab isolation."""
+    sample_rate = _safe_int(raw_cfg.get("sample_rate"), default_sample_rate, 8000, 96000)
+    hop_size = _safe_int(raw_cfg.get("hop_size"), default_hop_size, 32, 4096)
     num_mel_bins = _safe_int(
-        main_cfg.get("num_mel_bins") if main_cfg.get("num_mel_bins") is not None else main_cfg.get("audio_num_mel_bins"),
+        raw_cfg.get("num_mel_bins") if raw_cfg.get("num_mel_bins") is not None else raw_cfg.get("audio_num_mel_bins"),
         128,
         16,
         512,
     )
-    hidden_size = _safe_int(main_cfg.get("hidden_size"), 256, 16, 4096)
-    mel_base_raw = str(main_cfg.get("mel_base") or "e").strip().lower()
-    mel_base = "10" if mel_base_raw in ("10", "log10") else "e"
+    hidden_size = _safe_int(raw_cfg.get("hidden_size"), default_hidden_size, 16, 4096)
+    mel_base = _parse_mel_base(raw_cfg.get("mel_base"))
+    dur_type_raw = str(raw_cfg.get("dur_type") or "rel").strip().lower()
+    dur_type = "abs" if dur_type_raw == "abs" else "rel"
 
-    dur_mode_raw = str(dur_cfg.get("dur_type") or main_cfg.get("dur_type") or "rel").strip().lower()
-    dur_mode = "abs" if dur_mode_raw == "abs" else "rel"
-
-    use_continuous_accel = bool(main_cfg.get("use_continuous_acceleration", False))
-    use_shallow_diff = bool(main_cfg.get("use_shallow_diffusion", False))
-    use_var_depth = bool(main_cfg.get("use_variable_depth", False))
-    max_depth = _safe_float(main_cfg.get("max_depth"), 1.0, 0.01, 1.0)
-    k_step_raw = main_cfg.get("k_step") if main_cfg.get("k_step") is not None else main_cfg.get("K_step")
+    use_continuous_accel = bool(raw_cfg.get("use_continuous_acceleration", False))
+    use_shallow_diff = bool(raw_cfg.get("use_shallow_diffusion", False))
+    use_var_depth = bool(raw_cfg.get("use_variable_depth", False))
+    max_depth = _parse_max_depth(raw_cfg.get("max_depth"), use_continuous_accel)
+    k_step_raw = raw_cfg.get("k_step") if raw_cfg.get("k_step") is not None else raw_cfg.get("K_step")
     k_step = _safe_int(k_step_raw, 1000, 10, 10000)
-    use_lang_id = bool(main_cfg.get("use_lang_id") or dur_cfg.get("use_lang_id") or False)
 
+    predict_dur = bool(raw_cfg.get("predict_dur", default_predict_dur))
+    has_exp_e = "predict_energy" in raw_cfg
+    has_exp_b = "predict_breathiness" in raw_cfg
+    has_exp_v = "predict_voicing" in raw_cfg
+    has_exp_t = "predict_tension" in raw_cfg
+    predict_energy = bool(raw_cfg.get("predict_energy", False))
+    predict_breathiness = bool(raw_cfg.get("predict_breathiness", False))
+    predict_voicing = bool(raw_cfg.get("predict_voicing", False))
+    predict_tension = bool(raw_cfg.get("predict_tension", False))
+    use_expr = bool(raw_cfg.get("use_expr", False))
+    use_note_rest = bool(raw_cfg.get("use_note_rest", False))
+    use_lang_id = bool(raw_cfg.get("use_lang_id", False))
+
+    # Module-local phoneme vocabulary
+    ph_file: Optional[Path] = None
+    if isinstance(raw_cfg.get("phonemes"), str):
+        ph_file = _safe_resolve_inside(mod_dir, raw_cfg["phonemes"], bank_root)
+    if ph_file is None:
+        for base in (mod_dir, *extra_vocab_dirs):
+            if not base.is_dir() or _is_reparse_or_symlink(base):
+                continue
+            for fname in ("phonemes.txt", "phonemes.json"):
+                cand = base / fname
+                if cand.is_file() and not _is_reparse_or_symlink(cand):
+                    try:
+                        cand.resolve().relative_to(bank_root.resolve())
+                        ph_file = cand
+                        break
+                    except ValueError:
+                        continue
+            if ph_file is not None:
+                break
+    phoneme_to_id = _load_phoneme_vocab(ph_file) if ph_file is not None else {}
+    if not phoneme_to_id and fallback_vocab:
+        phoneme_to_id = dict(fallback_vocab)
+
+    # Module-local languages.json
+    lang_file: Optional[Path] = None
+    if isinstance(raw_cfg.get("languages"), str):
+        lang_file = _safe_resolve_inside(mod_dir, raw_cfg["languages"], bank_root)
+    if lang_file is None:
+        for base in (mod_dir, *extra_vocab_dirs):
+            if not base.is_dir() or _is_reparse_or_symlink(base):
+                continue
+            cand = base / "languages.json"
+            if cand.is_file() and not _is_reparse_or_symlink(cand):
+                try:
+                    cand.resolve().relative_to(bank_root.resolve())
+                    lang_file = cand
+                    break
+                except ValueError:
+                    continue
+    languages_map = _load_languages_map(lang_file) if lang_file is not None else {}
+    if not languages_map and fallback_languages:
+        languages_map = dict(fallback_languages)
+
+    # Module-isolated speakers and .emb vectors (never cross-fed from other modules)
+    speakers, speaker_embeds = _load_module_speaker_embeddings(
+        mod_dir,
+        bank_root,
+        raw_cfg,
+        extra_fallback_dir=extra_embed_dir,
+    )
+
+    return DiffSingerModuleConfig(
+        name=name,
+        module_dir=mod_dir,
+        sample_rate=sample_rate,
+        hop_size=hop_size,
+        num_mel_bins=num_mel_bins,
+        hidden_size=hidden_size,
+        mel_base=mel_base,
+        dur_type=dur_type,
+        use_continuous_acceleration=use_continuous_accel,
+        use_shallow_diffusion=use_shallow_diff,
+        use_variable_depth=use_var_depth,
+        max_depth=max_depth,
+        k_step=k_step,
+        predict_dur=predict_dur,
+        predict_energy=predict_energy,
+        predict_breathiness=predict_breathiness,
+        predict_voicing=predict_voicing,
+        predict_tension=predict_tension,
+        has_explicit_predict_energy=has_exp_e,
+        has_explicit_predict_breathiness=has_exp_b,
+        has_explicit_predict_voicing=has_exp_v,
+        has_explicit_predict_tension=has_exp_t,
+        use_expr=use_expr,
+        use_note_rest=use_note_rest,
+        use_lang_id=use_lang_id,
+        phoneme_to_id=phoneme_to_id,
+        languages_map=languages_map,
+        lang_prefixes=_extract_lang_prefixes(phoneme_to_id),
+        speakers=speakers,
+        speaker_embeds=speaker_embeds,
+    )
+
+
+def _dsdict_sort_key(fpath: Path) -> tuple[int, str]:
+    """Order canonical language dsdicts (e.g. dsdict-zh.yaml) ahead of dialect variants (dsdict-yue/zh-yue)."""
+    stem = fpath.stem.lower()
+    if stem.startswith("dsdict-"):
+        tag = stem[len("dsdict-") :]
+        if tag in ("zh", "zh-cn", "cmn", "ja", "jp", "en", "en-us"):
+            return (0, stem)
+        if "yue" in tag or "cantonese" in tag:
+            return (2, stem)
+    return (1, stem)
+
+
+def _collect_dsdict_files_by_priority(root: Path) -> list[tuple[Path, bool]]:
+    """Collect dsdict*.yaml files in OpenUtau priority order (highest priority first).
+
+    Priority:
+      1. dsdur/dsdict-{lang}.yaml
+      2. root/dsdict-{lang}.yaml
+      3. dsdur/dsdict.yaml
+      4. root/dsdict.yaml
+      5. dsmain / dspitch / dsvariance (lang-specific then default)
+    Returns list of (path, is_lang_specific).
+    """
+    root_resolved = root.resolve()
+    ordered: list[tuple[Path, bool]] = []
+    seen: set[Path] = set()
+
+    def _add_file(cand: Path, is_lang_specific: bool) -> None:
+        if not cand.is_file() or _is_reparse_or_symlink(cand):
+            return
+        try:
+            res = cand.resolve()
+            res.relative_to(root_resolved)
+        except ValueError:
+            return
+        if res not in seen:
+            seen.add(res)
+            ordered.append((res, is_lang_specific))
+
+    def _add_lang_dicts(sub: Path) -> None:
+        if not sub.is_dir() or _is_reparse_or_symlink(sub):
+            return
+        for fpath in sorted(sub.glob("dsdict-*.yaml"), key=_dsdict_sort_key):
+            _add_file(fpath, True)
+
+    def _add_default_dict(sub: Path) -> None:
+        if not sub.is_dir() or _is_reparse_or_symlink(sub):
+            return
+        _add_file(sub / "dsdict.yaml", False)
+
+    dsdur = root / "dsdur"
+    _add_lang_dicts(dsdur)
+    _add_lang_dicts(root)
+    _add_default_dict(dsdur)
+    _add_default_dict(root)
+    for mod_name in ("dsmain", "dspitch", "dsvariance"):
+        sub = root / mod_name
+        _add_lang_dicts(sub)
+        _add_default_dict(sub)
+
+    return ordered
+
+
+def _is_safe_config_file(path: Path, bank_root: Path) -> bool:
+    """Verify a dsconfig.yaml file and its parent subdir are regular, non-reparse paths strictly inside bank_root."""
+    parent = path.parent
+    if not parent.is_dir() or _is_reparse_or_symlink(parent):
+        return False
+    if not path.is_file() or _is_reparse_or_symlink(path):
+        return False
+    try:
+        parent.resolve().relative_to(bank_root)
+        path.resolve().relative_to(bank_root)
+    except ValueError:
+        logger.warning("Rejected out-of-bounds voicebank dsconfig path: %s", path)
+        return False
+    return True
+
+
+def parse_bank_config(bank_dir: Path, bank_id: str) -> DiffSingerBankConfig:
+    """Parse OpenUtau DiffSinger dsconfig.yaml, 4 modular subdirs, vocabularies, speakers, and dsdicts."""
+    root = bank_dir.resolve()
+
+    # OpenUtau main acoustic config priority: root/dsconfig.yaml first, fallback to dsmain/dsconfig.yaml
+    root_cfg_path = root / "dsconfig.yaml"
+    dsmain_dir = root / "dsmain"
+    has_dsmain_dir = dsmain_dir.is_dir() and not _is_reparse_or_symlink(dsmain_dir)
+    if has_dsmain_dir:
+        try:
+            dsmain_dir.resolve().relative_to(root)
+        except ValueError:
+            has_dsmain_dir = False
+    dsmain_cfg_path = dsmain_dir / "dsconfig.yaml"
+
+    has_root_cfg = _is_safe_config_file(root_cfg_path, root)
+    has_dsmain_cfg = has_dsmain_dir and _is_safe_config_file(dsmain_cfg_path, root)
+
+    if has_root_cfg:
+        main_dir = root
+        main_cfg = _read_yaml(root_cfg_path)
+        if not main_cfg and has_dsmain_cfg:
+            main_dir = dsmain_dir
+            main_cfg = _read_yaml(dsmain_cfg_path)
+    elif has_dsmain_cfg:
+        main_dir = dsmain_dir
+        main_cfg = _read_yaml(dsmain_cfg_path)
+    else:
+        main_dir = root
+        main_cfg = {}
+
+    has_dur_dir = (root / "dsdur").is_dir() and not _is_reparse_or_symlink(root / "dsdur")
+    has_pitch_dir = (root / "dspitch").is_dir() and not _is_reparse_or_symlink(root / "dspitch")
+    has_var_dir = (root / "dsvariance").is_dir() and not _is_reparse_or_symlink(root / "dsvariance")
+
+    dur_dir = (root / "dsdur") if has_dur_dir else main_dir
+    dur_cfg_path = dur_dir / "dsconfig.yaml"
+    dur_cfg_raw = (
+        (_read_yaml(dur_cfg_path) if _is_safe_config_file(dur_cfg_path, root) else {})
+        if dur_dir != main_dir
+        else main_cfg
+    )
+
+    pitch_dir = (root / "dspitch") if has_pitch_dir else main_dir
+    pitch_cfg_path = pitch_dir / "dsconfig.yaml"
+    pitch_cfg_raw = (
+        (_read_yaml(pitch_cfg_path) if _is_safe_config_file(pitch_cfg_path, root) else {})
+        if pitch_dir != main_dir
+        else main_cfg
+    )
+
+    var_dir = (root / "dsvariance") if has_var_dir else main_dir
+    var_cfg_path = var_dir / "dsconfig.yaml"
+    var_cfg_raw = (
+        (_read_yaml(var_cfg_path) if _is_safe_config_file(var_cfg_path, root) else {})
+        if var_dir != main_dir
+        else main_cfg
+    )
+
+    # Resolve ONNX model paths per module
     acoustic_path = _find_onnx_file(
         main_dir,
         root,
@@ -747,122 +1349,153 @@ def parse_bank_config(bank_dir: Path, bank_id: str) -> DiffSingerBankConfig:
     )
     if acoustic_path is None and main_dir != root:
         acoustic_path = _find_onnx_file(root, root, None, ("acoustic.onnx", "model.onnx"))
+    if acoustic_path is None and has_dsmain_dir:
+        acoustic_path = _find_onnx_file(dsmain_dir, root, None, ("acoustic.onnx", "model.onnx"))
 
     linguistic_path = _find_onnx_file(
         dur_dir,
         root,
-        dur_cfg.get("linguistic") or main_cfg.get("linguistic"),
+        dur_cfg_raw.get("linguistic") if dur_dir != main_dir else main_cfg.get("linguistic"),
         ("linguistic.onnx",),
     )
+    if linguistic_path is None and dur_dir != main_dir:
+        linguistic_path = _find_onnx_file(main_dir, root, main_cfg.get("linguistic"), ("linguistic.onnx",))
+
     dur_path = _find_onnx_file(
         dur_dir,
         root,
-        dur_cfg.get("dur") or main_cfg.get("dur"),
+        dur_cfg_raw.get("dur") if dur_dir != main_dir else main_cfg.get("dur"),
         ("dur.onnx",),
     )
+    if dur_path is None and dur_dir != main_dir:
+        dur_path = _find_onnx_file(main_dir, root, main_cfg.get("dur"), ("dur.onnx",))
+
     pitch_path = _find_onnx_file(
         pitch_dir,
         root,
-        pitch_cfg.get("pitch") or main_cfg.get("pitch"),
+        pitch_cfg_raw.get("pitch") if pitch_dir != main_dir else main_cfg.get("pitch"),
         ("pitch.onnx",),
     )
+    if pitch_path is None and pitch_dir != main_dir:
+        pitch_path = _find_onnx_file(main_dir, root, main_cfg.get("pitch"), ("pitch.onnx",))
+
     pitch_ling_path = (
-        _find_onnx_file(pitch_dir, root, pitch_cfg.get("linguistic"), ("linguistic.onnx",))
+        _find_onnx_file(pitch_dir, root, pitch_cfg_raw.get("linguistic"), ("linguistic.onnx",))
         if pitch_dir != dur_dir
         else linguistic_path
     )
+
     var_path = _find_onnx_file(
         var_dir,
         root,
-        var_cfg.get("variance") or main_cfg.get("variance"),
+        var_cfg_raw.get("variance") if var_dir != main_dir else main_cfg.get("variance"),
         ("variance.onnx",),
     )
+    if var_path is None and var_dir != main_dir:
+        var_path = _find_onnx_file(main_dir, root, main_cfg.get("variance"), ("variance.onnx",))
+
     var_ling_path = (
-        _find_onnx_file(var_dir, root, var_cfg.get("linguistic"), ("linguistic.onnx",))
+        _find_onnx_file(var_dir, root, var_cfg_raw.get("linguistic"), ("linguistic.onnx",))
         if var_dir != dur_dir
         else linguistic_path
     )
 
-    # Phoneme vocabularies
-    ph_file = None
-    if isinstance(main_cfg.get("phonemes"), str):
-        ph_file = _safe_resolve_inside(main_dir, main_cfg["phonemes"], root)
-    if ph_file is None:
-        for base in (main_dir, root, dur_dir):
-            for fname in ("phonemes.txt", "phonemes.json"):
-                cand = base / fname
-                if cand.is_file() and not _is_reparse_or_symlink(cand):
-                    ph_file = cand
-                    break
-            if ph_file is not None:
-                break
-    phoneme_to_id = _load_phoneme_vocab(ph_file)
+    # Parse 4 independent module configurations
+    main_extra_vocab: list[Path] = []
+    main_extra_embed: Optional[Path] = None
+    if acoustic_path is not None and acoustic_path.parent != main_dir:
+        main_extra_vocab.append(acoustic_path.parent)
+        main_extra_embed = acoustic_path.parent
+    if main_dir != root:
+        main_extra_vocab.append(root)
+    if has_dur_dir:
+        main_extra_vocab.append(root / "dsdur")
 
-    dur_ph_file = None
-    if isinstance(dur_cfg.get("phonemes"), str):
-        dur_ph_file = _safe_resolve_inside(dur_dir, dur_cfg["phonemes"], root)
-    dur_phoneme_to_id = _load_phoneme_vocab(dur_ph_file) if dur_ph_file is not None else dict(phoneme_to_id)
-    if not phoneme_to_id and dur_phoneme_to_id:
-        phoneme_to_id = dict(dur_phoneme_to_id)
+    main_mod = _parse_module_config(
+        name="main",
+        mod_dir=main_dir,
+        bank_root=root,
+        raw_cfg=main_cfg,
+        default_predict_dur=False,
+        extra_vocab_dirs=tuple(main_extra_vocab),
+        extra_embed_dir=main_extra_embed,
+    )
 
-    # Languages map
-    lang_file = None
-    for cfg_obj, cfg_base in ((main_cfg, main_dir), (dur_cfg, dur_dir)):
-        if isinstance(cfg_obj.get("languages"), str):
-            lang_file = _safe_resolve_inside(cfg_base, cfg_obj["languages"], root)
-            if lang_file is not None:
-                break
-    if lang_file is None:
-        for base in (main_dir, root, dur_dir):
-            cand = base / "languages.json"
-            if cand.is_file() and not _is_reparse_or_symlink(cand):
-                lang_file = cand
-                break
-    languages_map = _load_languages_map(lang_file)
+    dur_mod = _parse_module_config(
+        name="dur",
+        mod_dir=dur_dir,
+        bank_root=root,
+        raw_cfg=dur_cfg_raw,
+        default_predict_dur=True,
+        fallback_vocab=main_mod.phoneme_to_id,
+        fallback_languages=main_mod.languages_map,
+        default_sample_rate=main_mod.sample_rate,
+        default_hop_size=main_mod.hop_size,
+        default_hidden_size=main_mod.hidden_size,
+    )
 
-    # Discover language prefixes actually present in phoneme vocabulary (e.g. zh/, ja/, jp/, en/)
-    lang_prefixes: dict[str, list[str]] = {"zh": [], "ja": [], "en": []}
-    for ph in phoneme_to_id:
-        if "/" in ph:
-            pfx = ph.split("/", 1)[0]
-            norm = normalize_lang_code(pfx)
-            if norm in lang_prefixes and pfx not in lang_prefixes[norm]:
-                lang_prefixes[norm].append(pfx)
+    pitch_mod = _parse_module_config(
+        name="pitch",
+        mod_dir=pitch_dir,
+        bank_root=root,
+        raw_cfg=pitch_cfg_raw,
+        default_predict_dur=False,
+        fallback_vocab=main_mod.phoneme_to_id,
+        fallback_languages=main_mod.languages_map,
+        default_sample_rate=main_mod.sample_rate,
+        default_hop_size=main_mod.hop_size,
+        default_hidden_size=main_mod.hidden_size,
+    )
 
-    # Load dsdict.yaml and dsdict-*.yaml dictionaries
+    var_mod = _parse_module_config(
+        name="variance",
+        mod_dir=var_dir,
+        bank_root=root,
+        raw_cfg=var_cfg_raw,
+        default_predict_dur=False,
+        fallback_vocab=main_mod.phoneme_to_id,
+        fallback_languages=main_mod.languages_map,
+        default_sample_rate=main_mod.sample_rate,
+        default_hop_size=main_mod.hop_size,
+        default_hidden_size=main_mod.hidden_size,
+    )
+
+    if not main_mod.phoneme_to_id and dur_mod.phoneme_to_id:
+        main_mod.phoneme_to_id = dict(dur_mod.phoneme_to_id)
+        main_mod.lang_prefixes = _extract_lang_prefixes(main_mod.phoneme_to_id)
+    if not main_mod.languages_map and dur_mod.languages_map:
+        main_mod.languages_map = dict(dur_mod.languages_map)
+
+    dur_mode = dur_mod.dur_type if dur_cfg_raw.get("dur_type") else main_mod.dur_type
+    use_lang_id = bool(main_mod.use_lang_id or dur_mod.use_lang_id or pitch_mod.use_lang_id or var_mod.use_lang_id)
+
+    # Load all dsdict*.yaml files in OpenUtau priority order (higher priority wins via setdefault)
     dsdicts: dict[str, dict[str, list[str]]] = {"default": {}, "zh": {}, "ja": {}, "en": {}}
     vowel_symbols: set[str] = set()
+    glide_symbols: set[str] = set()
+    symbol_types: dict[str, str] = {}
     replacements: dict[str, str] = {}
 
-    for dict_path in sorted(root.glob("dsdict*.yaml")):
-        if not dict_path.is_file() or _is_reparse_or_symlink(dict_path):
-            continue
-        entries, vowels, repls = _parse_dsdict(dict_path)
-        vowel_symbols.update(vowels)
-        replacements.update(repls)
-        stem = dict_path.stem.lower()
-        if stem == "dsdict":
-            dsdicts["default"].update(entries)
-        elif stem.startswith("dsdict-"):
-            tag = stem[len("dsdict-") :]
+    for dict_path, is_lang_specific in _collect_dsdict_files_by_priority(root):
+        entries, _vowels, _glides, sym_types, repls = _parse_dsdict(dict_path)
+        for sk, sv in sym_types.items():
+            symbol_types.setdefault(sk, sv)
+        for rk, rv in repls.items():
+            replacements.setdefault(rk, rv)
+        if not is_lang_specific:
+            target_bucket = dsdicts["default"]
+        else:
+            tag = dict_path.stem.lower()[len("dsdict-") :]
             norm = normalize_lang_code(tag) or normalize_lang_code(tag.split("-", 1)[0])
-            if norm in dsdicts:
-                dsdicts[norm].update(entries)
-            else:
-                dsdicts["default"].update(entries)
+            target_bucket = dsdicts[norm] if norm in dsdicts else dsdicts["default"]
+        for gk, gphs in entries.items():
+            target_bucket.setdefault(gk, gphs)
 
-    # Speakers & embeddings
-    speaker_embeds = _load_speaker_embeddings(root, hidden_size)
-    speakers: list[str] = []
-    raw_spks = main_cfg.get("speakers")
-    if isinstance(raw_spks, list):
-        for item in raw_spks:
-            name = item if isinstance(item, str) else (item.get("name") if isinstance(item, dict) else None)
-            if isinstance(name, str) and name.strip() and name.strip() not in speakers:
-                speakers.append(name.strip())
-    for emb_name in speaker_embeds:
-        if emb_name not in speakers:
-            speakers.append(emb_name)
+    for sk, sv in symbol_types.items():
+        if sv in ("vowel", "nucleus"):
+            vowel_symbols.add(sk)
+        elif sv in ("glide", "semivowel"):
+            glide_symbols.add(sk)
 
     # Local bundled vocoder check
     local_voc_dir: Optional[Path] = None
@@ -882,7 +1515,15 @@ def parse_bank_config(bank_dir: Path, bank_id: str) -> DiffSingerBankConfig:
     pref_voc = "chiaki_vocoder" if "chiaki" in voc_ref else DEFAULT_VOCODER_ID
 
     sig_parts = [str(bank_id)]
-    for p in (acoustic_path, linguistic_path, dur_path, pitch_path, var_path):
+    for p in (
+        acoustic_path,
+        linguistic_path,
+        dur_path,
+        pitch_path,
+        pitch_ling_path,
+        var_path,
+        var_ling_path,
+    ):
         if p is not None and p.is_file():
             st = p.stat()
             sig_parts.append(f"{p.name}:{st.st_size}:{int(st.st_mtime)}")
@@ -892,17 +1533,17 @@ def parse_bank_config(bank_dir: Path, bank_id: str) -> DiffSingerBankConfig:
         bank_id=bank_id,
         root_dir=root,
         mtime_sig=mtime_sig,
-        sample_rate=sample_rate,
-        hop_size=hop_size,
-        num_mel_bins=num_mel_bins,
-        hidden_size=hidden_size,
-        mel_base=mel_base,
+        sample_rate=main_mod.sample_rate,
+        hop_size=main_mod.hop_size,
+        num_mel_bins=main_mod.num_mel_bins,
+        hidden_size=main_mod.hidden_size,
+        mel_base=main_mod.mel_base,
         dur_mode=dur_mode,
-        use_continuous_acceleration=use_continuous_accel,
-        use_shallow_diffusion=use_shallow_diff,
-        use_variable_depth=use_var_depth,
-        max_depth=max_depth,
-        k_step=k_step,
+        use_continuous_acceleration=main_mod.use_continuous_acceleration,
+        use_shallow_diffusion=main_mod.use_shallow_diffusion,
+        use_variable_depth=main_mod.use_variable_depth,
+        max_depth=main_mod.max_depth,
+        k_step=main_mod.k_step,
         use_lang_id=use_lang_id,
         acoustic_path=acoustic_path,
         linguistic_path=linguistic_path,
@@ -913,15 +1554,21 @@ def parse_bank_config(bank_dir: Path, bank_id: str) -> DiffSingerBankConfig:
         variance_linguistic_path=var_ling_path,
         local_vocoder_dir=local_voc_dir,
         preferred_vocoder_id=pref_voc,
-        phoneme_to_id=phoneme_to_id,
-        dur_phoneme_to_id=dur_phoneme_to_id,
-        languages_map=languages_map,
-        lang_prefixes=lang_prefixes,
+        phoneme_to_id=main_mod.phoneme_to_id,
+        dur_phoneme_to_id=dur_mod.phoneme_to_id,
+        languages_map=main_mod.languages_map,
+        lang_prefixes=main_mod.lang_prefixes,
         dsdicts=dsdicts,
         vowel_symbols=vowel_symbols,
+        glide_symbols=glide_symbols,
+        symbol_types=symbol_types,
         replacements=replacements,
-        speakers=speakers,
-        speaker_embeds=speaker_embeds,
+        speakers=list(main_mod.speakers),
+        speaker_embeds=dict(main_mod.speaker_embeds),
+        main_config=main_mod,
+        dur_config=dur_mod,
+        pitch_config=pitch_mod,
+        variance_config=var_mod,
     )
 
 
@@ -939,59 +1586,91 @@ def _find_ap_token(vocab: dict[str, int]) -> tuple[str, int]:
     return _find_sp_token(vocab)
 
 
-def _is_vowel_phoneme(ph: str, config: DiffSingerBankConfig) -> bool:
+def _is_rest_or_ap_phoneme(ph: str) -> bool:
     bare = ph.split("/", 1)[1] if "/" in ph else ph
-    low = bare.lower()
-    if ph in config.vowel_symbols or bare in config.vowel_symbols:
+    return ph in _REST_PHONEME_NAMES or bare in _REST_PHONEME_NAMES or ph in _AP_PHONEME_NAMES or bare in _AP_PHONEME_NAMES
+
+
+def _is_sp_phoneme(ph: str) -> bool:
+    bare = ph.split("/", 1)[1] if "/" in ph else ph
+    return ph in _REST_PHONEME_NAMES or bare in _REST_PHONEME_NAMES
+
+
+def _is_vowel_phoneme(ph: str, config: DiffSingerBankConfig) -> bool:
+    if _is_rest_or_ap_phoneme(ph):
+        return False
+    bare = ph.split("/", 1)[1] if "/" in ph else ph
+    if ph in config.vowel_symbols:
         return True
+    if ph in config.symbol_types:
+        return config.symbol_types[ph] in ("vowel", "nucleus")
+    if bare in config.vowel_symbols:
+        return True
+    if bare in config.symbol_types:
+        return config.symbol_types[bare] in ("vowel", "nucleus")
+    if bare in ("a", "i", "u", "e", "o", "M", "N", "E"):
+        return True
+    low = bare.lower()
     if low in _JA_VOWELS or low in _ARPABET_VOWELS or low in _ZH_VOWEL_FINALS:
         return True
-    return bare in ("a", "i", "u", "e", "o", "M", "N", "E")
+    return False
+
+
+def _is_glide_phoneme(ph: str, config: DiffSingerBankConfig) -> bool:
+    bare = ph.split("/", 1)[1] if "/" in ph else ph
+    if ph in config.glide_symbols or bare in config.glide_symbols:
+        return True
+    if config.symbol_types.get(ph) in ("glide", "semivowel"):
+        return True
+    if config.symbol_types.get(bare) in ("glide", "semivowel"):
+        return True
+    return False
+
+
+def _resolve_phoneme_in_vocab_dict(
+    raw_ph: str,
+    language: str,
+    vocab: dict[str, int],
+    lang_prefixes: dict[str, list[str]],
+    replacements: Optional[dict[str, str]] = None,
+    *,
+    allow_alias: bool = True,
+) -> Optional[tuple[str, int]]:
+    if not vocab:
+        return raw_ph, 1
+
+    hit = _exact_phoneme_in_vocab(raw_ph, language, vocab, lang_prefixes, replacements)
+    if hit is not None:
+        return hit
+
+    if not allow_alias:
+        return None
+
+    ph = replacements.get(raw_ph, raw_ph) if replacements else raw_ph
+    bare = ph.split("/", 1)[1] if "/" in ph else ph
+    for alias in _PHONEME_FALLBACK_ALIASES.get(bare, ()) + _PHONEME_FALLBACK_ALIASES.get(bare.lower(), ()):
+        hit = _exact_phoneme_in_vocab(alias, language, vocab, lang_prefixes, replacements)
+        if hit is not None:
+            return hit
+
+    return None
 
 
 def _resolve_phoneme_in_vocab(
     raw_ph: str,
     language: str,
     config: DiffSingerBankConfig,
+    *,
+    allow_alias: bool = True,
 ) -> Optional[tuple[str, int]]:
-    vocab = config.phoneme_to_id
-    if not vocab:
-        return raw_ph, 1
-
-    # Apply dsdict replacement if defined
-    ph = config.replacements.get(raw_ph, raw_ph)
-    prefixes = list(config.lang_prefixes.get(language, []))
-    if not prefixes and any("/" in k for k in vocab):
-        prefixes = [language]
-
-    def _try_token(tok: str) -> Optional[tuple[str, int]]:
-        candidates: list[str] = []
-        if "/" in tok:
-            candidates.extend([tok, tok.lower()])
-            bare_t = tok.split("/", 1)[1]
-            for pfx in prefixes:
-                candidates.extend([f"{pfx}/{bare_t}", f"{pfx}/{bare_t.lower()}", f"{pfx}/{bare_t.upper()}"])
-            candidates.extend([bare_t, bare_t.lower(), bare_t.upper()])
-        else:
-            for pfx in prefixes:
-                candidates.extend([f"{pfx}/{tok}", f"{pfx}/{tok.lower()}", f"{pfx}/{tok.upper()}"])
-            candidates.extend([tok, tok.lower(), tok.upper()])
-        for cand in candidates:
-            if cand in vocab:
-                return cand, vocab[cand]
-        return None
-
-    hit = _try_token(ph)
-    if hit is not None:
-        return hit
-
-    bare = ph.split("/", 1)[1] if "/" in ph else ph
-    for alias in _PHONEME_FALLBACK_ALIASES.get(bare, ()) + _PHONEME_FALLBACK_ALIASES.get(bare.lower(), ()):
-        hit = _try_token(alias)
-        if hit is not None:
-            return hit
-
-    return None
+    return _resolve_phoneme_in_vocab_dict(
+        raw_ph,
+        language,
+        config.phoneme_to_id,
+        config.lang_prefixes,
+        config.replacements,
+        allow_alias=allow_alias,
+    )
 
 
 def _default_vowel_token(language: str, config: DiffSingerBankConfig) -> tuple[str, int]:
@@ -1021,6 +1700,12 @@ def _lookup_dict_phonemes(key: str, language: str, config: DiffSingerBankConfig)
 
 def _cjk_to_pinyin(text: str) -> list[str]:
     try:
+        res = normalize_chinese_pinyin(text)
+        if res:
+            return res
+    except Exception:
+        pass
+    try:
         from pypinyin import Style, lazy_pinyin
 
         res = lazy_pinyin(text, style=Style.NORMAL, errors="ignore")
@@ -1029,6 +1714,197 @@ def _cjk_to_pinyin(text: str) -> list[str]:
             return cleaned
     except Exception:
         pass
+    return []
+
+
+def _extract_bracketed_phonemes(text: str) -> Optional[str]:
+    if len(text) >= 2 and text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1].strip()
+        return inner if inner else None
+    return None
+
+
+def _resolve_raw_phoneme_list(
+    raw_phonemes: Optional[list[str]],
+    language: str,
+    config: DiffSingerBankConfig,
+) -> list[tuple[str, int]]:
+    resolved: list[tuple[str, int]] = []
+    for ph in raw_phonemes or []:
+        hit = _resolve_phoneme_in_vocab(ph, language, config)
+        if hit is not None:
+            resolved.append(hit)
+    return resolved
+
+
+def _g2p_surface_for_language(
+    text: str,
+    language: str,
+    config: DiffSingerBankConfig,
+) -> list[tuple[str, int]]:
+    """Run dictionary + rule G2P for a single note surface text in a specific language."""
+    raw_phonemes = _lookup_dict_phonemes(text, language, config)
+    if raw_phonemes is None:
+        if language == "zh":
+            has_cjk = bool(_ZH_CJK_RE.search(text))
+            if has_cjk:
+                pinyin_list = _cjk_to_pinyin(text)
+            else:
+                norm_ascii = text.lower().replace("ü", "v").replace("u:", "v")
+                norm_ascii = re.sub(r"[^a-zv0-9]", "", norm_ascii)
+                norm_ascii = re.sub(r"[0-9]+$", "", norm_ascii)
+                pinyin_list = [norm_ascii] if norm_ascii else []
+            py = pinyin_list[0] if pinyin_list else ""
+            if py:
+                raw_phonemes = (
+                    _lookup_dict_phonemes(py, "zh", config)
+                    or _lookup_dict_phonemes(py.replace("v", "u"), "zh", config)
+                    or _split_mandarin_pinyin(py, config=config, language="zh")
+                )
+        elif language == "ja":
+            hira = katakana_to_hiragana(text)
+            rom = KANA_TO_ROMAJI.get(hira, "")
+            if not rom and hira and not hira.isascii():
+                if len(hira) >= 2 and hira[:2] in KANA_TO_ROMAJI:
+                    rom = KANA_TO_ROMAJI[hira[:2]]
+                elif hira[0] in KANA_TO_ROMAJI:
+                    rom = KANA_TO_ROMAJI[hira[0]]
+            elif not rom and text.isascii():
+                rom = text.lower()
+            raw_phonemes = (
+                _lookup_dict_phonemes(hira, "ja", config)
+                or (_lookup_dict_phonemes(rom, "ja", config) if rom else None)
+                or (_split_japanese_romaji(rom) if rom else None)
+            )
+        else:  # "en"
+            low = re.sub(r"^[^a-zA-Z']+|[^a-zA-Z']+$", "", text).lower()
+            raw_phonemes = _lookup_dict_phonemes(low, "en", config) or _english_rule_g2p(low)
+    return _resolve_raw_phoneme_list(raw_phonemes, language, config)
+
+
+def _resolve_cross_lang_token(
+    text: str,
+    config: DiffSingerBankConfig,
+) -> Optional[list[tuple[str, int]]]:
+    """Handle OpenUtau single-note cross-language prefix syntax like zh/ba, ja/to, en/hello."""
+    if not text or any(ch.isspace() for ch in text):
+        return None
+    match = _CROSS_LANG_PREFIX_RE.fullmatch(text)
+    if not match:
+        return None
+    pfx_lang = normalize_lang_code(match.group(1))
+    rest = match.group(2).strip()
+    if pfx_lang not in ("zh", "ja", "en") or not rest:
+        return None
+
+    # 1. Explicit dictionary lookup in the target language (e.g. zh/ni, en/hello, ja/さ)
+    dict_hit = _lookup_dict_phonemes(rest, pfx_lang, config)
+    if dict_hit is not None:
+        res = _resolve_raw_phoneme_list(dict_hit, pfx_lang, config)
+        if res:
+            return res
+
+    # 2. Direct single phoneme token in vocab (e.g. zh/a, ja/N, zh/ao)
+    if text in config.phoneme_to_id:
+        return [(text, config.phoneme_to_id[text])]
+
+    # 3. Language-specific G2P on the suffix under pfx_lang (e.g. zh/ba, ja/to, en/hello)
+    g2p_res = _g2p_surface_for_language(rest, pfx_lang, config)
+    if g2p_res:
+        return g2p_res
+
+    direct = _resolve_phoneme_in_vocab(text, pfx_lang, config)
+    return [direct] if direct is not None else None
+
+
+def _resolve_explicit_override(
+    explicit_text: str,
+    language: str,
+    config: DiffSingerBankConfig,
+) -> list[tuple[str, int]]:
+    """Resolve explicit phoneme or polyphone pinyin override (e.g. '[sh ir]', 'zh/ba', 'hang')."""
+    text = explicit_text.strip()
+    if not text:
+        return []
+
+    # 1. Bracketed explicit phoneme block: [ph1 ph2]
+    bracketed = _extract_bracketed_phonemes(text)
+    if bracketed is not None:
+        parts = [p for p in re.split(r"[\s,]+", bracketed) if p]
+        if parts:
+            direct = [
+                hit for p in parts
+                if (hit := _resolve_phoneme_in_vocab(p, language, config)) is not None
+            ]
+            if len(direct) == len(parts):
+                return direct
+            if len(parts) > 1 and direct:
+                return direct
+        text = bracketed
+
+    # 2. Cross-language single-note prefix (e.g. zh/ba, ja/to, en/hello)
+    cross_hit = _resolve_cross_lang_token(text, config)
+    if cross_hit:
+        return cross_hit
+
+    parts = [p for p in text.split() if p]
+    if not parts:
+        return []
+
+    # 3. Multi-token space-separated phonemes (e.g. "sh ir", "zh/h zh/ang", "hh ae l ow")
+    if len(parts) > 1:
+        resolved_multi = [
+            hit for p in parts
+            if (hit := _resolve_phoneme_in_vocab(p, language, config)) is not None
+        ]
+        if len(resolved_multi) == len(parts):
+            return resolved_multi
+        return []
+
+    # 4. Single-token explicit override (could be a direct phoneme OR a Mandarin polyphone pinyin like "hang")
+    tok = parts[0]
+    if language == "zh":
+        py = re.sub(r"[0-9]+$", "", tok.lower().replace("ü", "v").replace("u:", "v"))
+        # Prefer dsdict-zh entry first so pinyin like "hang" / "yu" maps to full syllable phonemes
+        if py and "/" not in tok:
+            dict_phs = _lookup_dict_phonemes(py, "zh", config) or _lookup_dict_phonemes(py.replace("v", "u"), "zh", config)
+            if dict_phs:
+                res = _resolve_raw_phoneme_list(dict_phs, "zh", config)
+                if res:
+                    return res
+        # Exact single phoneme in vocabulary (no fuzzy alias substitution)
+        exact_hit = _resolve_phoneme_in_vocab(tok, "zh", config, allow_alias=False)
+        if exact_hit is not None:
+            return [exact_hit]
+        # Polyphone Mandarin pinyin fallback (e.g. aligner wrote "hang" for "行")
+        if py and py.isalpha():
+            split_phs = _split_mandarin_pinyin(py, config=config, language="zh")
+            res = _resolve_raw_phoneme_list(split_phs, "zh", config)
+            if res:
+                return res
+        fuzzy_hit = _resolve_phoneme_in_vocab(tok, "zh", config, allow_alias=True)
+        return [fuzzy_hit] if fuzzy_hit is not None else []
+
+    exact_hit = _resolve_phoneme_in_vocab(tok, language, config, allow_alias=False)
+    if exact_hit is not None:
+        return [exact_hit]
+
+    if language == "ja":
+        ja_res = _g2p_surface_for_language(tok, "ja", config)
+        if ja_res:
+            return ja_res
+    elif language == "en":
+        dict_phs = _lookup_dict_phonemes(tok.lower(), "en", config)
+        if dict_phs:
+            res = _resolve_raw_phoneme_list(dict_phs, "en", config)
+            if res:
+                return res
+
+    fuzzy_hit = _resolve_phoneme_in_vocab(tok, language, config, allow_alias=True)
+    if fuzzy_hit is not None:
+        return [fuzzy_hit]
+    if language == "en" and tok.isalpha():
+        return _resolve_raw_phoneme_list(_english_rule_g2p(tok), "en", config)
     return []
 
 
@@ -1047,7 +1923,7 @@ def resolve_note_phonemes(
     explicit_clean = (explicit_phoneme or "").strip()[:_MAX_NOTE_TEXT_CHARS]
 
     # Handle breath / aspiration markers
-    if clean.lower() in ("br", "<br>", "ap"):
+    if clean.lower() in ("br", "<br>", "ap") and (not explicit_clean or explicit_clean.lower() in ("br", "<br>", "ap")):
         ap = _find_ap_token(config.phoneme_to_id)
         return [ap], last_vowel_token
 
@@ -1055,69 +1931,43 @@ def resolve_note_phonemes(
     if is_slur or clean in ("-", "ー", "−", "—", "~", "～"):
         return [last_vowel_token], last_vowel_token
 
-    # Empty note slot sings gentle vowel "a"
-    if not clean:
+    # Empty note slot sings gentle vowel "a" when no explicit phoneme override is given
+    if not clean and not explicit_clean:
         dv = _default_vowel_token(lang, config)
         return [dv], dv
 
-    # 1. Explicit phoneme override if all tokens match vocabulary
+    # 1. Explicit phoneme / polyphone pinyin override
     if explicit_clean:
-        parts = [p for p in explicit_clean.split() if p]
-        resolved_explicit: list[tuple[str, int]] = []
-        for p in parts:
-            hit = _resolve_phoneme_in_vocab(p, lang, config)
-            if hit is not None:
-                resolved_explicit.append(hit)
-        if resolved_explicit and len(resolved_explicit) == len(parts):
+        resolved_explicit = _resolve_explicit_override(explicit_clean, lang, config)
+        if resolved_explicit:
             v_tok = next(
                 (t for t in reversed(resolved_explicit) if _is_vowel_phoneme(t[0], config)),
                 resolved_explicit[-1],
             )
             return resolved_explicit, v_tok
 
-    raw_phonemes: Optional[list[str]] = None
-
-    # 2. Direct dictionary lookup on surface lyric
-    raw_phonemes = _lookup_dict_phonemes(clean, lang, config)
-
-    # 3. Language-specific G2P normalization
-    if raw_phonemes is None:
-        if lang == "zh":
-            has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in clean)
-            pinyin_list = _cjk_to_pinyin(clean) if has_cjk else [re.sub(r"[^a-zA-ZüÜ0-9]", "", clean).lower()]
-            py = pinyin_list[0] if pinyin_list else ""
-            if py:
-                raw_phonemes = (
-                    _lookup_dict_phonemes(py, "zh", config)
-                    or _lookup_dict_phonemes(py.replace("v", "u"), "zh", config)
-                    or _split_mandarin_pinyin(py)
-                )
-        elif lang == "ja":
-            hira = katakana_to_hiragana(clean)
-            rom = KANA_TO_ROMAJI.get(hira, "")
-            if not rom and hira and not hira.isascii():
-                # Take first 2-char yoon or 1-char kana
-                if len(hira) >= 2 and hira[:2] in KANA_TO_ROMAJI:
-                    rom = KANA_TO_ROMAJI[hira[:2]]
-                elif hira[0] in KANA_TO_ROMAJI:
-                    rom = KANA_TO_ROMAJI[hira[0]]
-            elif not rom and clean.isascii():
-                rom = clean.lower()
-            raw_phonemes = (
-                _lookup_dict_phonemes(hira, "ja", config)
-                or (_lookup_dict_phonemes(rom, "ja", config) if rom else None)
-                or (_split_japanese_romaji(rom) if rom else None)
+    # 2. Bracketed explicit phoneme sequence in surface lyric: [ph1 ph2]
+    bracketed = _extract_bracketed_phonemes(clean)
+    if bracketed is not None:
+        resolved_bracket = _resolve_explicit_override(clean, lang, config)
+        if resolved_bracket:
+            v_tok = next(
+                (t for t in reversed(resolved_bracket) if _is_vowel_phoneme(t[0], config)),
+                resolved_bracket[-1],
             )
-        else:  # "en"
-            low = re.sub(r"^[^a-zA-Z']+|[^a-zA-Z']+$", "", clean).lower()
-            raw_phonemes = _lookup_dict_phonemes(low, "en", config) or _english_rule_g2p(low)
+            return resolved_bracket, v_tok
 
-    resolved: list[tuple[str, int]] = []
-    for ph in raw_phonemes or []:
-        hit = _resolve_phoneme_in_vocab(ph, lang, config)
-        if hit is not None:
-            resolved.append(hit)
+    # 3. Single-note cross-language prefix in surface lyric: zh/ba, ja/to, en/hello
+    cross_resolved = _resolve_cross_lang_token(clean, config)
+    if cross_resolved:
+        v_tok = next(
+            (t for t in reversed(cross_resolved) if _is_vowel_phoneme(t[0], config)),
+            last_vowel_token,
+        )
+        return cross_resolved, v_tok
 
+    # 4. Standard surface dictionary + language G2P
+    resolved = _g2p_surface_for_language(clean, lang, config)
     if not resolved:
         dv = _default_vowel_token(lang, config)
         return [dv], dv
@@ -1127,6 +1977,158 @@ def resolve_note_phonemes(
         last_vowel_token,
     )
     return resolved, last_vowel
+
+
+def _encode_phonemes_for_module(
+    ph_names: list[str],
+    ph_is_rest: list[bool],
+    default_lang: str,
+    mod_cfg: DiffSingerModuleConfig,
+    bank_cfg: DiffSingerBankConfig,
+    ph_langs: Optional[list[str]] = None,
+) -> tuple[Any, Any]:
+    """Encode phoneme name sequence into module-local (tokens[1,P], languages[1,P]) arrays."""
+    import numpy as np
+
+    vocab = mod_cfg.phoneme_to_id
+    langs = mod_cfg.languages_map
+    prefixes = mod_cfg.lang_prefixes
+    default_lang_id = langs.get(default_lang, 0)
+    sp_name, sp_id = _find_sp_token(vocab)
+    ap_name, ap_id = _find_ap_token(vocab)
+
+    tokens_out: list[int] = []
+    langs_out: list[int] = []
+
+    for idx, (ph_name, is_rest) in enumerate(zip(ph_names, ph_is_rest)):
+        if is_rest or _is_sp_phoneme(ph_name):
+            tokens_out.append(sp_id)
+            langs_out.append(0)
+            continue
+        bare = ph_name.split("/", 1)[1] if "/" in ph_name else ph_name
+        if ph_name in _AP_PHONEME_NAMES or bare in _AP_PHONEME_NAMES:
+            tokens_out.append(ap_id)
+            langs_out.append(0)
+            continue
+
+        ph_lang = ph_langs[idx] if (ph_langs is not None and idx < len(ph_langs)) else default_lang
+        if "/" in ph_name:
+            pfx_norm = normalize_lang_code(ph_name.split("/", 1)[0])
+            if pfx_norm in ("zh", "ja", "en"):
+                ph_lang = pfx_norm
+
+        hit = _resolve_phoneme_in_vocab_dict(
+            ph_name,
+            ph_lang,
+            vocab,
+            prefixes,
+            bank_cfg.replacements,
+            allow_alias=True,
+        )
+        if hit is None:
+            # Fallback to default vowel inside this module's vocabulary
+            for cand_v in ("a", "aa", "ah", "e", "o", "i", "u"):
+                hit = _resolve_phoneme_in_vocab_dict(
+                    cand_v,
+                    ph_lang,
+                    vocab,
+                    prefixes,
+                    bank_cfg.replacements,
+                    allow_alias=True,
+                )
+                if hit is not None:
+                    break
+        if hit is None:
+            mapped_name, tid = sp_name, sp_id
+        else:
+            mapped_name, tid = hit
+
+        tokens_out.append(tid)
+        if mapped_name == sp_name or _is_rest_or_ap_phoneme(mapped_name):
+            langs_out.append(0)
+        elif "/" in mapped_name:
+            raw_pfx = mapped_name.split("/", 1)[0].lower()
+            lid = langs.get(raw_pfx)
+            if lid is None:
+                norm_p = normalize_lang_code(raw_pfx)
+                lid = langs.get(norm_p, default_lang_id) if norm_p else default_lang_id
+            langs_out.append(lid)
+        else:
+            langs_out.append(langs.get(ph_lang, default_lang_id))
+
+    return np.array([tokens_out], dtype=np.int64), np.array([langs_out], dtype=np.int64)
+
+
+def _select_module_speaker_embed(
+    mod_cfg: DiffSingerModuleConfig,
+    chosen_speaker: Optional[str],
+) -> Optional[Any]:
+    """Select speaker embedding strictly from mod_cfg's own isolated embedding namespace."""
+    embeds = mod_cfg.speaker_embeds
+    if not embeds:
+        return None
+    if chosen_speaker:
+        if chosen_speaker in embeds:
+            return embeds[chosen_speaker]
+        stem = Path(chosen_speaker).stem
+        if stem in embeds:
+            return embeds[stem]
+        for k, vec in embeds.items():
+            if Path(k).stem == stem:
+                return vec
+    return next(iter(embeds.values()))
+
+
+def build_diffusion_sampling_inputs(
+    mod_cfg: DiffSingerModuleConfig,
+    *,
+    target_steps: int,
+    depth_override: Optional[float] = None,
+    needs_depth: bool = False,
+    continuous_override: Optional[bool] = None,
+    respect_config_depth_flags: bool = True,
+) -> dict[str, Any]:
+    """Build OpenUtau-compliant diffusion sampling inputs strictly respecting use_continuous_acceleration."""
+    import numpy as np
+
+    use_cont = (
+        mod_cfg.use_continuous_acceleration
+        if continuous_override is None
+        else bool(continuous_override)
+    )
+    steps = _safe_int(target_steps, 20, 1, 1000)
+    max_depth = _safe_float(mod_cfg.max_depth, 1.0, 0.01, 1.0)
+    req_depth = max_depth if depth_override is None else _safe_float(depth_override, max_depth, 0.01, max_depth)
+    depth_ratio = max(0.01, min(max_depth, req_depth))
+    want_depth = (
+        bool(needs_depth or mod_cfg.use_variable_depth or mod_cfg.use_shallow_diffusion)
+        if respect_config_depth_flags
+        else bool(needs_depth)
+    )
+
+    if use_cont:
+        out: dict[str, Any] = {"steps": np.array(steps, dtype=np.int64)}
+        if want_depth:
+            out["depth"] = np.array(float(depth_ratio), dtype=np.float32)
+        return out
+
+    # Discrete diffusion (use_continuous_acceleration=False): pass speedup (int64) and optional int64 depth, no steps
+    if want_depth:
+        raw_depth_int = max(1, int(round(depth_ratio * 1000.0)))
+        speedup = max(1, raw_depth_int // steps)
+        int64_depth = (raw_depth_int // speedup) * speedup
+        if int64_depth < speedup:
+            speedup = max(1, raw_depth_int)
+            int64_depth = speedup
+        return {
+            "speedup": np.array(int(speedup), dtype=np.int64),
+            "depth": np.array(int(int64_depth), dtype=np.int64),
+        }
+
+    speedup = max(1, 1000 // steps)
+    while speedup > 1 and (1000 % speedup) != 0:
+        speedup -= 1
+    return {"speedup": np.array(int(speedup), dtype=np.int64)}
 
 
 def _onnx_dtype_to_numpy(type_str: str) -> Any:
@@ -1217,17 +2219,112 @@ def _build_default_tensor(inp: Any, *, num_phonemes: int, num_frames: int, hidde
     return np.zeros(tuple(dims), dtype=dtype)
 
 
+def _split_note_onset_and_body(
+    ph_names: list[str],
+    config: DiffSingerBankConfig,
+) -> tuple[list[str], list[str]]:
+    """Split a note's phonemes into (onset_consonants, nucleus_body) per OpenUtau DiffSingerBasePhonemizer."""
+    if not ph_names or all(_is_rest_or_ap_phoneme(p) for p in ph_names):
+        return [], list(ph_names)
+
+    first_vowel = next((idx for idx, p in enumerate(ph_names) if _is_vowel_phoneme(p, config)), None)
+    if first_vowel is None:
+        return [], list(ph_names)
+
+    # OpenUtau CGV rule: in Consonant-Glide-Vowel, the glide starts at the note's beat boundary
+    if (
+        first_vowel >= 2
+        and _is_glide_phoneme(ph_names[first_vowel - 1], config)
+        and not _is_vowel_phoneme(ph_names[first_vowel - 2], config)
+    ):
+        start_idx = first_vowel - 1
+    else:
+        start_idx = first_vowel
+
+    return list(ph_names[:start_idx]), list(ph_names[start_idx:])
+
+
+def _fill_rest_note_midis(
+    note_midis: list[float],
+    note_durs: list[int],
+    note_rests: list[bool],
+) -> list[float]:
+    """Fill PaddedNoteTimeline rest segment MIDI values from the nearest voiced note."""
+    n = len(note_midis)
+    out = list(note_midis)
+    real_indices = [i for i in range(n) if not note_rests[i]]
+    if not real_indices:
+        return out
+
+    starts: list[int] = []
+    ends: list[int] = []
+    cur = 0
+    for d in note_durs:
+        starts.append(cur)
+        cur += d
+        ends.append(cur)
+
+    for i in range(n):
+        if not note_rests[i]:
+            continue
+        if i < real_indices[0]:
+            out[i] = out[real_indices[0]]
+        elif i > real_indices[-1]:
+            out[i] = out[real_indices[-1]]
+        else:
+            prev_r = max(r for r in real_indices if r < i)
+            next_r = min(r for r in real_indices if r > i)
+            mid_f = 0.5 * (starts[i] + ends[i])
+            dist_prev = abs(mid_f - ends[prev_r])
+            dist_next = abs(starts[next_r] - mid_f)
+            out[i] = out[prev_r] if dist_prev <= dist_next else out[next_r]
+    return out
+
+
+def _quantize_proportional_ints(weights: list[float], target: int) -> list[int]:
+    """Quantize positive weights into positive integers summing exactly to target."""
+    n = len(weights)
+    if n == 0:
+        return []
+    if n == 1:
+        return [max(1, target)]
+    total_w = sum(weights)
+    if total_w <= 0.0 or not math.isfinite(total_w):
+        weights = [1.0] * n
+        total_w = float(n)
+    scaled = [max(1.0, (w / total_w) * target) for w in weights]
+    ints = [max(1, int(math.floor(x))) for x in scaled]
+    diff = target - sum(ints)
+    if diff > 0:
+        order = sorted(range(n), key=lambda i: scaled[i] - ints[i], reverse=True)
+        for k in range(diff):
+            ints[order[k % n]] += 1
+    elif diff < 0:
+        for _ in range(-diff):
+            longest = max(range(n), key=lambda i: ints[i])
+            if ints[longest] > 1:
+                ints[longest] -= 1
+    return ints
+
+
 def _allocate_word_durations(
-    word_phonemes: list[list[tuple[str, int]]],
+    word_phonemes: list[list[tuple[str, int]]] | list[list[str]],
     word_frame_durs: list[int],
     config: DiffSingerBankConfig,
     predicted_ph_dur: Optional[Any] = None,
+    *,
+    dur_mode: str = "rel",
 ) -> list[int]:
-    """Allocate integer frame durations per phoneme so each word sums exactly to its musical frame length."""
+    """Allocate integer frame durations per phoneme so each word sums exactly to its musical frame length.
+
+    For rest-headed words (e.g. [SP, c1, ...]) produced by OpenUtau Consonant Anticipation,
+    onset consonants are strictly capped so they are never stretched proportionally with SP silence.
+    """
     all_durs: list[int] = []
     ph_offset = 0
 
-    for phs, target_frames in zip(word_phonemes, word_frame_durs):
+    for raw_phs, target_frames in zip(word_phonemes, word_frame_durs):
+        phs: list[str] = [p[0] if isinstance(p, tuple) else str(p) for p in raw_phs]
         n = len(phs)
         target = max(n, int(target_frames))
         if n == 1:
@@ -1241,9 +2338,51 @@ def _allocate_word_durations(
             if all(math.isfinite(x) and x > 0.0 for x in raw_slice):
                 weights = raw_slice
 
+        # Rest-headed word with anticipated onset consonants: [SP/AP, c1, ...]
+        if _is_rest_or_ap_phoneme(phs[0]):
+            num_cons = n - 1
+            if target <= n:
+                word_durs = [1] * n
+                word_durs[0] += target - n
+                all_durs.extend(word_durs)
+                ph_offset += n
+                continue
+
+            max_total_cons = min(target - 1, num_cons * 8)
+            if target <= 18:
+                max_total_cons = min(max_total_cons, max(num_cons, int(round(target * 0.45))))
+
+            if weights is None:
+                per_c = max(1, min(4, max_total_cons // max(1, num_cons)))
+                cons_durs = [per_c] * num_cons
+            elif dur_mode == "abs":
+                raw_cons = [max(1.0, w) for w in weights[1:]]
+                raw_sum = sum(raw_cons)
+                if raw_sum > max_total_cons:
+                    cons_durs = _quantize_proportional_ints(raw_cons, max_total_cons)
+                else:
+                    cons_durs = [max(1, int(round(x))) for x in raw_cons]
+                    while sum(cons_durs) > max_total_cons:
+                        longest = max(range(num_cons), key=lambda i: cons_durs[i])
+                        if cons_durs[longest] > 1:
+                            cons_durs[longest] -= 1
+                        else:
+                            break
+            else:
+                prop = _quantize_proportional_ints(weights, target)
+                cons_durs = prop[1:]
+                if sum(cons_durs) > max_total_cons:
+                    cons_durs = _quantize_proportional_ints([float(x) for x in cons_durs], max_total_cons)
+
+            sp_dur = max(1, target - sum(cons_durs))
+            word_durs = [sp_dur] + cons_durs
+            all_durs.extend(word_durs)
+            ph_offset += n
+            continue
+
         if weights is None:
             # Heuristic weights: consonants get compact onset (~4 frames), vowels absorb note sustain
-            vowel_indices = [i for i, (p, _) in enumerate(phs) if _is_vowel_phoneme(p, config)]
+            vowel_indices = [i for i, p in enumerate(phs) if _is_vowel_phoneme(p, config)]
             if not vowel_indices:
                 vowel_indices = [n - 1]
             cons_count = n - len(vowel_indices)
@@ -1252,7 +2391,7 @@ def _allocate_word_durations(
             rem = max(len(vowel_indices), target - per_cons * cons_count)
             base_v = rem // len(vowel_indices)
             extra = rem - base_v * len(vowel_indices)
-            word_durs: list[int] = []
+            word_durs = []
             v_seen = 0
             for idx in range(n):
                 if idx in vowel_indices:
@@ -1261,37 +2400,99 @@ def _allocate_word_durations(
                     v_seen += 1
                 else:
                     word_durs.append(per_cons)
-            # Reconcile exact sum
             diff = target - sum(word_durs)
             word_durs[vowel_indices[-1]] = max(1, word_durs[vowel_indices[-1]] + diff)
             all_durs.extend(word_durs)
             ph_offset += n
             continue
 
-        total_w = sum(weights)
-        if total_w <= 0:
-            weights = [1.0] * n
-            total_w = float(n)
-
-        # Quantize proportional durations to positive integers summing exactly to target
-        scaled = [max(1.0, (w / total_w) * target) for w in weights]
-        ints = [max(1, int(math.floor(x))) for x in scaled]
-        diff = target - sum(ints)
-        if diff > 0:
-            # Distribute remainder to entries with largest fractional parts
-            order = sorted(range(n), key=lambda i: scaled[i] - ints[i], reverse=True)
-            for k in range(diff):
-                ints[order[k % n]] += 1
-        elif diff < 0:
-            # Trim excess from longest phonemes while keeping >= 1
-            for _ in range(-diff):
-                longest = max(range(n), key=lambda i: ints[i])
-                if ints[longest] > 1:
-                    ints[longest] -= 1
+        ints = _quantize_proportional_ints(weights, target)
         all_durs.extend(ints)
         ph_offset += n
 
     return all_durs
+
+
+def _scale_frame_durations(durations: list[int], src_fps: float, dst_fps: float) -> list[int]:
+    """Rescale integer frame durations across differing sample_rate/hop_size without cumulative drift."""
+    if not durations or abs(src_fps - dst_fps) <= 1e-6 or src_fps <= 0.0 or dst_fps <= 0.0:
+        return list(durations)
+    ratio = dst_fps / src_fps
+    n = len(durations)
+    target_total = max(n, int(round(sum(durations) * ratio)))
+    out: list[int] = []
+    cum_src = 0
+    prev_dst = 0
+    for idx, d in enumerate(durations):
+        cum_src += d
+        remaining = n - idx - 1
+        ideal_dst = int(round(cum_src * ratio))
+        clamped_dst = max(prev_dst + 1, min(target_total - remaining, ideal_dst))
+        if idx == n - 1:
+            clamped_dst = target_total
+        out.append(clamped_dst - prev_dst)
+        prev_dst = clamped_dst
+    return out
+
+
+def _interp_1d_curve(arr: Any, target_len: int) -> Any:
+    """Linearly interpolate a 1D curve to target_len frames."""
+    import numpy as np
+
+    flat = np.asarray(arr, dtype=np.float32).reshape(-1)
+    if target_len <= 0:
+        return np.zeros((0,), dtype=np.float32)
+    if flat.size == target_len:
+        return flat.copy()
+    if flat.size == 0:
+        return np.zeros((target_len,), dtype=np.float32)
+    if flat.size == 1 or target_len == 1:
+        return np.full((target_len,), float(flat[0]), dtype=np.float32)
+    x_old = np.linspace(0.0, 1.0, flat.size, dtype=np.float64)
+    x_new = np.linspace(0.0, 1.0, target_len, dtype=np.float64)
+    return np.interp(x_new, x_old, flat.astype(np.float64)).astype(np.float32)
+
+
+def _build_safe_variance_fallback(
+    ph_names: list[str],
+    ph_is_rest: list[bool],
+    durations_list: list[int],
+    total_frames: int,
+    config: DiffSingerBankConfig,
+) -> dict[str, Any]:
+    """Build physically safe default dBFS variance curves (never 0.0 dB full-scale clipping)."""
+    import numpy as np
+
+    energy = np.full((total_frames,), -80.0, dtype=np.float32)
+    voicing = np.full((total_frames,), -80.0, dtype=np.float32)
+    breathiness = np.full((total_frames,), -80.0, dtype=np.float32)
+    tension = np.zeros((total_frames,), dtype=np.float32)
+
+    pos = 0
+    for ph_name, is_rest, dur in zip(ph_names, ph_is_rest, durations_list):
+        end = min(total_frames, pos + max(0, int(dur)))
+        if end <= pos:
+            continue
+        if is_rest or _is_sp_phoneme(ph_name):
+            energy[pos:end] = -80.0
+            voicing[pos:end] = -80.0
+            breathiness[pos:end] = -80.0
+        elif _is_vowel_phoneme(ph_name, config):
+            energy[pos:end] = -16.0
+            voicing[pos:end] = -16.0
+            breathiness[pos:end] = -48.0
+        else:
+            energy[pos:end] = -28.0
+            voicing[pos:end] = -42.0
+            breathiness[pos:end] = -42.0
+        pos = end
+
+    return {
+        "energy": energy[None, :],
+        "voicing": voicing[None, :],
+        "breathiness": breathiness[None, :],
+        "tension": tension[None, :],
+    }
 
 
 def _encode_pcm16_wav(waveform: Any, sample_rate: int) -> bytes:
@@ -1375,6 +2576,9 @@ class DiffSingerEngine:
 
     def _get_or_load_bank(self, bank_id: str) -> tuple[LoadedDiffSingerBank, int]:
         validate_bank_id(bank_id)
+        with self._session_lock:
+            gen_before = self._bank_gen.get(bank_id, 0)
+
         bank_dir = voicebank_manager.get_installed_bank_dir(bank_id)
         if bank_dir is None:
             raise FileNotFoundError(f"声库未安装: {bank_id}")
@@ -1384,11 +2588,11 @@ class DiffSingerEngine:
             raise RuntimeError(f"声库 {bank_id} 缺少声学模型 (acoustic.onnx / model.onnx)")
 
         with self._session_lock:
-            gen_before = self._bank_gen.get(bank_id, 0)
-            cached = self._bank_cache.get(bank_id)
-            if cached is not None and cached.config.mtime_sig == config.mtime_sig:
-                self._bank_cache.move_to_end(bank_id)
-                return cached, gen_before
+            if self._bank_gen.get(bank_id, 0) == gen_before:
+                cached = self._bank_cache.get(bank_id)
+                if cached is not None and cached.config.mtime_sig == config.mtime_sig:
+                    self._bank_cache.move_to_end(bank_id)
+                    return cached, gen_before
 
         # Build ONNX sessions outside _session_lock so other banks are not stalled during load
         acoustic_sess = _create_ort_session(config.acoustic_path)
@@ -1414,6 +2618,8 @@ class DiffSingerEngine:
                 config.dur_mode = "rel"
             else:
                 config.dur_mode = "abs"
+            if config.dur_config is not None:
+                config.dur_config.dur_type = config.dur_mode
 
         loaded = LoadedDiffSingerBank(
             config=config,
@@ -1476,8 +2682,7 @@ class DiffSingerEngine:
         sr = _safe_int(voc_cfg.get("sample_rate"), config.sample_rate or 44100, 8000, 96000)
         hop = _safe_int(voc_cfg.get("hop_size"), config.hop_size or 512, 32, 4096)
         mels = _safe_int(voc_cfg.get("num_mel_bins"), config.num_mel_bins or 128, 16, 512)
-        mbase_raw = str(voc_cfg.get("mel_base") or "e").strip().lower()
-        mbase = "10" if mbase_raw in ("10", "log10") else "e"
+        mbase = _parse_mel_base(voc_cfg.get("mel_base"))
 
         loaded = LoadedVocoder(
             vocoder_id=voc_key,
@@ -1593,14 +2798,14 @@ class DiffSingerEngine:
         base_sec = _tick_to_sec(valid_notes[0].start_pos)
         max_frames = int(_MAX_RENDER_SECONDS * frame_rate)
 
-        sp_token = _find_sp_token(config.phoneme_to_id)
+        sp_name = _find_sp_token(config.phoneme_to_id)[0]
         last_vowel = _default_vowel_token(lang, config)
 
-        # Build drift-free word/note sequence with SP lead-in, inter-note rests, and tail-out
-        word_phonemes: list[list[tuple[str, int]]] = [[sp_token]]
-        word_frame_durs: list[int] = [_LEAD_IN_FRAMES]
-        word_midis: list[float] = [float(max(24, min(108, int(valid_notes[0].key_number))))]
-        word_is_rest: list[bool] = [True]
+        # Step 1: Collect musical timeline items (Lead-in SP, notes, inter-note SP gaps, Tail-out SP)
+        # Each entry: [onset_phs, body_phs, dur_frames, midi_val, is_rest, item_lang]
+        raw_items: list[list[Any]] = [
+            [[], [sp_name], _LEAD_IN_FRAMES, float(max(24, min(108, int(valid_notes[0].key_number)))), True, lang]
+        ]
         cache_sig_notes: list[tuple[int, int, int, tuple[str, ...]]] = []
 
         cursor_frame = 0
@@ -1622,16 +2827,24 @@ class DiffSingerEngine:
             gap = start_f - cursor_frame
             midi_val = float(max(24, min(108, int(n.key_number))))
             if gap >= 2:
-                word_phonemes.append([sp_token])
-                word_frame_durs.append(gap)
-                word_midis.append(midi_val)
-                word_is_rest.append(True)
+                raw_items.append([[], [sp_name], gap, midi_val, True, lang])
             elif gap == 1:
                 start_f = cursor_frame
 
             dur_f = max(2, end_f - start_f)
             raw_lyr = n.custom_lyric if n.custom_lyric is not None else n.lyric
             explicit_ph = n.custom_phoneme if n.custom_phoneme is not None else n.phoneme
+            note_lang = lang
+            for probe in (explicit_ph, raw_lyr):
+                if isinstance(probe, str):
+                    p_str = probe.strip()
+                    if p_str and not any(ch.isspace() for ch in p_str):
+                        m_pfx = _CROSS_LANG_PREFIX_RE.fullmatch(p_str)
+                        if m_pfx:
+                            norm_p = normalize_lang_code(m_pfx.group(1))
+                            if norm_p in ("zh", "ja", "en"):
+                                note_lang = norm_p
+                                break
             phs, last_vowel = resolve_note_phonemes(
                 raw_lyr or "",
                 language=lang,
@@ -1640,25 +2853,70 @@ class DiffSingerEngine:
                 last_vowel_token=last_vowel,
                 config=config,
             )
-            # If a very short note has more phonemes than frames, compact to last vowel
-            if len(phs) > dur_f:
-                phs = phs[-dur_f:]
-            word_phonemes.append(phs)
-            word_frame_durs.append(dur_f)
-            word_midis.append(midi_val)
-            word_is_rest.append(False)
-            cache_sig_notes.append((start_f, dur_f, int(midi_val), tuple(p for p, _ in phs)))
+            ph_names_note = [p for p, _ in phs]
+            note_is_rest = all(_is_rest_or_ap_phoneme(p) for p in ph_names_note)
+            if note_is_rest:
+                onset_phs: list[str] = []
+                body_phs = ph_names_note[:dur_f]
+            else:
+                onset_phs, body_phs = _split_note_onset_and_body(ph_names_note, config)
+                if not body_phs:
+                    body_phs = ph_names_note[-1:]
+                    onset_phs = ph_names_note[:-1]
+                if len(body_phs) > dur_f:
+                    body_phs = body_phs[:dur_f]
+
+            raw_items.append([onset_phs, body_phs, dur_f, midi_val, note_is_rest, note_lang])
+            cache_sig_notes.append((start_f, dur_f, int(midi_val), tuple(ph_names_note)))
             cursor_frame = start_f + dur_f
 
         if not cache_sig_notes:
             raise ValueError("有效时间窗内没有可渲染音符")
 
-        word_phonemes.append([sp_token])
-        word_frame_durs.append(_TAIL_OUT_FRAMES)
-        word_midis.append(word_midis[-1])
-        word_is_rest.append(True)
+        # Ensure lead-in SP has enough headroom for Note 0's anticipated onset consonants
+        first_onset_count = len(raw_items[1][0]) if len(raw_items) > 1 else 0
+        if first_onset_count >= 2:
+            raw_items[0][2] = max(_LEAD_IN_FRAMES, 6 + 3 * first_onset_count)
 
-        # Resolve speaker name & embedding
+        raw_items.append([[], [sp_name], _TAIL_OUT_FRAMES, float(raw_items[-1][3]), True, lang])
+
+        # Step 2: Build PaddedNoteTimeline (fill rest MIDI from nearest voiced note, mark SP/AP rest=True)
+        note_dur_list: list[int] = [int(it[2]) for it in raw_items]
+        note_rest_list: list[bool] = [bool(it[4]) for it in raw_items]
+        note_midi_list: list[float] = _fill_rest_note_midis(
+            [float(it[3]) for it in raw_items],
+            note_dur_list,
+            note_rest_list,
+        )
+        for idx_it, m_val in enumerate(note_midi_list):
+            raw_items[idx_it][3] = m_val
+
+        # Step 3: Apply OpenUtau Consonant Anticipation to form WordDivAndDur groups
+        # Each phoneme entry is (ph_name, source_note_midi, ph_is_rest, ph_lang)
+        word_entries: list[list[tuple[str, float, bool, str]]] = [
+            [(p, note_midi_list[0], True, lang) for p in raw_items[0][1]]
+        ]
+        word_frame_durs: list[int] = [note_dur_list[0]]
+
+        for idx_it in range(1, len(raw_items)):
+            onset_phs, body_phs, dur_f, m_val, is_rest, item_lang = raw_items[idx_it]
+            leftover_onset: list[str] = []
+            if onset_phs:
+                spare = word_frame_durs[-1] - len(word_entries[-1])
+                move_n = min(len(onset_phs), max(0, spare))
+                for c_ph in onset_phs[:move_n]:
+                    word_entries[-1].append((c_ph, m_val, False, item_lang))
+                leftover_onset = onset_phs[move_n:]
+
+            cur_phs: list[tuple[str, float, bool, str]] = [
+                (p, m_val, False, item_lang) for p in leftover_onset
+            ] + [(p, m_val, is_rest, item_lang) for p in body_phs]
+            if len(cur_phs) > dur_f:
+                cur_phs = cur_phs[:dur_f]
+            word_entries.append(cur_phs)
+            word_frame_durs.append(dur_f)
+
+        # Resolve speaker name
         chosen_speaker = (
             speaker
             if speaker and (speaker in config.speaker_embeds or speaker in config.speakers)
@@ -1687,81 +2945,62 @@ class DiffSingerEngine:
                 self._wav_cache.move_to_end(cache_key)
                 return cached_wav
 
-        # Flatten phoneme-level arrays
-        tokens_list: list[int] = []
-        lang_ids_list: list[int] = []
+        # Flatten phoneme-level timeline arrays
+        ph_names_list: list[str] = []
         ph_midi_list: list[float] = []
+        ph_is_rest_list: list[bool] = []
+        ph_langs_list: list[str] = []
         word_div_list: list[int] = []
-        word_dur_list: list[int] = []
-        default_lang_id = config.languages_map.get(lang, 0)
+        word_phonemes_names: list[list[str]] = []
 
-        for phs, w_dur, w_midi, is_rest in zip(word_phonemes, word_frame_durs, word_midis, word_is_rest):
-            word_div_list.append(len(phs))
-            word_dur_list.append(w_dur)
-            for ph_name, tid in phs:
-                tokens_list.append(tid)
-                if is_rest or ph_name in ("SP", "AP", "PAD"):
-                    lang_ids_list.append(0)
-                else:
-                    if "/" in ph_name:
-                        pfx = ph_name.split("/", 1)[0].lower()
-                        lang_ids_list.append(config.languages_map.get(pfx, default_lang_id))
-                    else:
-                        lang_ids_list.append(default_lang_id)
-                ph_midi_list.append(w_midi)
+        for entries in word_entries:
+            word_div_list.append(len(entries))
+            word_phonemes_names.append([e[0] for e in entries])
+            for ph_name, p_midi, p_rest, p_lang in entries:
+                ph_names_list.append(ph_name)
+                ph_midi_list.append(p_midi)
+                ph_is_rest_list.append(p_rest)
+                ph_langs_list.append(p_lang)
 
-        num_phonemes = len(tokens_list)
-        total_frames = sum(word_frame_durs)
-
-        tokens_arr = np.array([tokens_list], dtype=np.int64)
-        languages_arr = np.array([lang_ids_list], dtype=np.int64)
         word_div_arr = np.array([word_div_list], dtype=np.int64)
-        word_dur_arr = np.array([word_dur_list], dtype=np.int64)
+        word_dur_arr = np.array([word_frame_durs], dtype=np.int64)
         ph_midi_arr = np.array([ph_midi_list], dtype=np.float32)
-        note_midi_arr = np.array([word_midis], dtype=np.float32)
-        note_rest_arr = np.array([word_is_rest], dtype=np.bool_)
-        note_dur_arr = np.array([word_frame_durs], dtype=np.int64)
-
-        spk_vec: Optional[Any] = None
-        if chosen_speaker and chosen_speaker in config.speaker_embeds:
-            spk_vec = config.speaker_embeds[chosen_speaker]
-        elif config.speaker_embeds:
-            spk_vec = next(iter(config.speaker_embeds.values()))
 
         # Run acoustic pipeline under bank infer_lock (never holding _session_lock!)
         with loaded_bank.infer_lock:
-            mel, f0_hz = self._run_bank_inference(
+            mel, f0_hz, sp_lead_frames = self._run_bank_inference(
                 loaded_bank=loaded_bank,
-                tokens_arr=tokens_arr,
-                languages_arr=languages_arr,
+                ph_names=ph_names_list,
+                ph_is_rest=ph_is_rest_list,
+                ph_langs=ph_langs_list,
+                word_phonemes_names=word_phonemes_names,
+                word_frame_durs=word_frame_durs,
                 word_div_arr=word_div_arr,
                 word_dur_arr=word_dur_arr,
                 ph_midi_arr=ph_midi_arr,
-                note_midi_arr=note_midi_arr,
-                note_rest_arr=note_rest_arr,
-                note_dur_arr=note_dur_arr,
-                word_phonemes=word_phonemes,
-                word_frame_durs=word_frame_durs,
-                word_midis=word_midis,
-                word_is_rest=word_is_rest,
-                spk_vec=spk_vec,
+                note_midi_list=note_midi_list,
+                note_dur_list=note_dur_list,
+                note_rest_list=note_rest_list,
+                default_lang=lang,
+                chosen_speaker=chosen_speaker,
                 fast_preview=fast_preview,
             )
 
-        # Convert mel log base if acoustic and vocoder differ
+        # Convert mel log base using exact OpenUtau constants when acoustic and vocoder differ
         if config.mel_base != loaded_vocoder.mel_base:
-            if config.mel_base == "e" and loaded_vocoder.mel_base == "10":
-                mel = mel / np.float32(math.log(10.0))
-            elif config.mel_base == "10" and loaded_vocoder.mel_base == "e":
-                mel = mel * np.float32(math.log(10.0))
+            if config.mel_base == "10" and loaded_vocoder.mel_base == "e":
+                mel = mel * np.float32(_MEL_10_TO_E)
+            elif config.mel_base == "e" and loaded_vocoder.mel_base == "10":
+                mel = mel * np.float32(_MEL_E_TO_10)
 
         # Run vocoder under vocoder infer_lock
         with loaded_vocoder.infer_lock:
             waveform = self._run_vocoder_inference(loaded_vocoder, mel, f0_hz)
 
-        # Trim acoustic SP lead-in samples so returned WAV starts exactly at note 0 (t=0s)
-        lead_in_samples = _LEAD_IN_FRAMES * loaded_vocoder.hop_size
-        if waveform.size > lead_in_samples + loaded_vocoder.hop_size:
+        # Trim ONLY leading SP silence frames so Note 0's anticipated onset consonant is preserved
+        sp_lead_sec = (max(0, int(sp_lead_frames)) * float(config.hop_size)) / float(config.sample_rate)
+        lead_in_samples = int(round(sp_lead_sec * float(loaded_vocoder.sample_rate)))
+        if lead_in_samples > 0 and waveform.size > lead_in_samples + loaded_vocoder.hop_size:
             waveform = waveform[lead_in_samples:].copy()
             fade_len = min(waveform.size, max(16, int(loaded_vocoder.sample_rate * 0.002)))
             waveform[:fade_len] *= np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
@@ -1785,8 +3024,11 @@ class DiffSingerEngine:
                         self._wav_cache.move_to_end(cache_key)
                         self._bank_cache_keys.setdefault(bank_id, set()).add(cache_key)
                         while (
-                            len(self._wav_cache) > _MAX_WAV_CACHE_ENTRIES
-                            or self._wav_cache_bytes > _MAX_WAV_CACHE_BYTES
+                            self._wav_cache
+                            and (
+                                len(self._wav_cache) > _MAX_WAV_CACHE_ENTRIES
+                                or self._wav_cache_bytes > _MAX_WAV_CACHE_BYTES
+                            )
                         ):
                             evicted_k, evicted_v = self._wav_cache.popitem(last=False)
                             self._wav_cache_bytes = max(0, self._wav_cache_bytes - len(evicted_v))
@@ -1803,10 +3045,14 @@ class DiffSingerEngine:
         languages_arr: Any,
         word_div_arr: Any,
         word_dur_arr: Any,
+        ph_dur_arr: Optional[Any] = None,
+        spk_vec: Optional[Any] = None,
         num_phonemes: int,
         num_frames: int,
         hidden_size: int,
     ) -> dict[str, Any]:
+        import numpy as np
+
         feed: dict[str, Any] = {}
         for inp in sess.get_inputs():
             name = inp.name
@@ -1814,10 +3060,19 @@ class DiffSingerEngine:
                 feed[name] = _adapt_array(tokens_arr, inp)
             elif name in ("languages", "lang_id", "lang"):
                 feed[name] = _adapt_array(languages_arr, inp)
+            elif name in ("ph_dur", "durations"):
+                if ph_dur_arr is not None:
+                    feed[name] = _adapt_array(ph_dur_arr, inp)
+                else:
+                    # Never fall back to all-zeros for ph_dur; provide safe positive unit frames
+                    feed[name] = _adapt_array(np.ones((1, max(1, num_phonemes)), dtype=np.int64), inp)
             elif name == "word_div":
                 feed[name] = _adapt_array(word_div_arr, inp)
             elif name == "word_dur":
                 feed[name] = _adapt_array(word_dur_arr, inp)
+            elif name == "spk_embed":
+                vec = spk_vec if spk_vec is not None else np.zeros((hidden_size,), dtype=np.float32)
+                feed[name] = _adapt_array(vec, inp, prefer_axis1=num_phonemes)
             else:
                 feed[name] = _build_default_tensor(
                     inp,
@@ -1833,41 +3088,78 @@ class DiffSingerEngine:
         self,
         *,
         loaded_bank: LoadedDiffSingerBank,
-        tokens_arr: Any,
-        languages_arr: Any,
+        ph_names: list[str],
+        ph_is_rest: list[bool],
+        ph_langs: Optional[list[str]] = None,
+        word_phonemes_names: list[list[str]],
+        word_frame_durs: list[int],
         word_div_arr: Any,
         word_dur_arr: Any,
         ph_midi_arr: Any,
-        note_midi_arr: Any,
-        note_rest_arr: Any,
-        note_dur_arr: Any,
-        word_phonemes: list[list[tuple[str, int]]],
-        word_frame_durs: list[int],
-        word_midis: list[float],
-        word_is_rest: list[bool],
-        spk_vec: Optional[Any],
+        note_midi_list: list[float],
+        note_dur_list: list[int],
+        note_rest_list: list[bool],
+        default_lang: str,
+        chosen_speaker: Optional[str],
         fast_preview: bool,
-    ) -> tuple[Any, Any]:
+    ) -> tuple[Any, Any, int]:
         import numpy as np
 
         config = loaded_bank.config
-        num_phonemes = int(tokens_arr.shape[1])
-        total_frames = int(sum(word_frame_durs))
+        main_mod = config.main_config or DiffSingerModuleConfig(
+            name="main",
+            module_dir=config.root_dir,
+            sample_rate=config.sample_rate,
+            hop_size=config.hop_size,
+            num_mel_bins=config.num_mel_bins,
+            hidden_size=config.hidden_size,
+            mel_base=config.mel_base,
+            dur_type=config.dur_mode,
+            use_continuous_acceleration=config.use_continuous_acceleration,
+            use_shallow_diffusion=config.use_shallow_diffusion,
+            use_variable_depth=config.use_variable_depth,
+            max_depth=config.max_depth,
+            k_step=config.k_step,
+            use_lang_id=config.use_lang_id,
+            phoneme_to_id=config.phoneme_to_id,
+            languages_map=config.languages_map,
+            lang_prefixes=config.lang_prefixes,
+            speakers=config.speakers,
+            speaker_embeds=config.speaker_embeds,
+        )
+        dur_mod = config.dur_config or main_mod
+        pitch_mod = config.pitch_config or main_mod
+        var_mod = config.variance_config or main_mod
 
-        # Stage 1: Linguistic encoder + Duration predictor (supports abs and rel modes)
+        num_phonemes = len(ph_names)
+        ac_fps = float(main_mod.sample_rate) / float(main_mod.hop_size)
+        dur_fps = float(dur_mod.sample_rate) / float(dur_mod.hop_size)
+        pitch_fps = float(pitch_mod.sample_rate) / float(pitch_mod.hop_size)
+        var_fps = float(var_mod.sample_rate) / float(var_mod.hop_size)
+
+        # Stage 1: Linguistic encoder + Duration predictor (using dsdur's independent vocab, langs, .emb)
+        dur_tokens_arr, dur_languages_arr = _encode_phonemes_for_module(
+            ph_names, ph_is_rest, default_lang, dur_mod, config, ph_langs=ph_langs
+        )
+        dur_spk_vec = _select_module_speaker_embed(dur_mod, chosen_speaker)
+        dur_word_durs_scaled = _scale_frame_durations(word_frame_durs, ac_fps, dur_fps)
+        dur_word_dur_arr = np.array([dur_word_durs_scaled], dtype=np.int64)
+        dur_total_frames = int(sum(dur_word_durs_scaled))
+
         ling_outputs: dict[str, Any] = {}
         predicted_ph_dur: Optional[Any] = None
         if loaded_bank.linguistic_session is not None:
             try:
                 ling_outputs = self._run_linguistic_session(
                     loaded_bank.linguistic_session,
-                    tokens_arr=tokens_arr,
-                    languages_arr=languages_arr,
+                    tokens_arr=dur_tokens_arr,
+                    languages_arr=dur_languages_arr,
                     word_div_arr=word_div_arr,
-                    word_dur_arr=word_dur_arr,
+                    word_dur_arr=dur_word_dur_arr,
+                    spk_vec=dur_spk_vec,
                     num_phonemes=num_phonemes,
-                    num_frames=total_frames,
-                    hidden_size=config.hidden_size,
+                    num_frames=dur_total_frames,
+                    hidden_size=dur_mod.hidden_size,
                 )
             except Exception as exc:
                 logger.warning("Linguistic ONNX stage failed, falling back to heuristic durations: %s", exc)
@@ -1880,24 +3172,24 @@ class DiffSingerEngine:
                     if name in ling_outputs:
                         dur_feed[name] = _adapt_array(ling_outputs[name], inp)
                     elif name == "tokens":
-                        dur_feed[name] = _adapt_array(tokens_arr, inp)
+                        dur_feed[name] = _adapt_array(dur_tokens_arr, inp)
                     elif name in ("languages", "lang_id"):
-                        dur_feed[name] = _adapt_array(languages_arr, inp)
+                        dur_feed[name] = _adapt_array(dur_languages_arr, inp)
                     elif name == "word_div":
                         dur_feed[name] = _adapt_array(word_div_arr, inp)
                     elif name == "word_dur":
-                        dur_feed[name] = _adapt_array(word_dur_arr, inp)
+                        dur_feed[name] = _adapt_array(dur_word_dur_arr, inp)
                     elif name in ("ph_midi", "midi"):
                         dur_feed[name] = _adapt_array(ph_midi_arr, inp)
                     elif name == "spk_embed":
-                        vec = spk_vec if spk_vec is not None else np.zeros((config.hidden_size,), dtype=np.float32)
+                        vec = dur_spk_vec if dur_spk_vec is not None else np.zeros((dur_mod.hidden_size,), dtype=np.float32)
                         dur_feed[name] = _adapt_array(vec, inp, prefer_axis1=num_phonemes)
                     else:
                         dur_feed[name] = _build_default_tensor(
                             inp,
                             num_phonemes=num_phonemes,
-                            num_frames=total_frames,
-                            hidden_size=config.hidden_size,
+                            num_frames=dur_total_frames,
+                            hidden_size=dur_mod.hidden_size,
                         )
                 dur_out_names = [o.name for o in loaded_bank.dur_session.get_outputs()]
                 dur_outputs = dict(zip(dur_out_names, loaded_bank.dur_session.run(dur_out_names, dur_feed)))
@@ -1906,94 +3198,149 @@ class DiffSingerEngine:
                     raw_dur = next(iter(dur_outputs.values()))
                 if raw_dur is not None:
                     predicted_ph_dur = np.asarray(raw_dur, dtype=np.float32).reshape(-1)
+                    if config.dur_mode == "abs" and abs(dur_fps - ac_fps) > 1e-6:
+                        predicted_ph_dur = predicted_ph_dur * np.float32(ac_fps / dur_fps)
             except Exception as exc:
                 logger.warning("Duration ONNX stage failed, using heuristic durations: %s", exc)
 
         durations_list = _allocate_word_durations(
-            word_phonemes=word_phonemes,
+            word_phonemes=word_phonemes_names,
             word_frame_durs=word_frame_durs,
             config=config,
             predicted_ph_dur=predicted_ph_dur,
+            dur_mode=config.dur_mode,
         )
         durations_arr = np.array([durations_list], dtype=np.int64)
         total_frames = int(np.sum(durations_arr))
+        sp_lead_frames = int(durations_list[0]) if durations_list and _is_sp_phoneme(ph_names[0]) else 0
 
-        # Construct smooth frame-level MIDI pitch and F0 (Hz) contour
-        midi_curve = np.zeros((total_frames,), dtype=np.float32)
+        # Build exact step-function base pitch MIDI curve from PaddedNoteTimeline
+        base_midi_ac = np.zeros((total_frames,), dtype=np.float32)
         pos = 0
-        for w_dur, w_midi in zip(word_frame_durs, word_midis):
-            end = min(total_frames, pos + w_dur)
-            midi_curve[pos:end] = w_midi
+        for n_dur, n_midi in zip(note_dur_list, note_midi_list):
+            end = min(total_frames, pos + n_dur)
+            base_midi_ac[pos:end] = n_midi
             pos = end
-        if pos < total_frames and word_midis:
-            midi_curve[pos:] = word_midis[-1]
+        if pos < total_frames and note_midi_list:
+            base_midi_ac[pos:] = note_midi_list[-1]
 
-        # Gentle 3-frame smoothing at pitch steps for natural portamento
-        if total_frames >= 5:
-            kernel = np.array([0.2, 0.6, 0.2], dtype=np.float32)
-            padded = np.pad(midi_curve, (1, 1), mode="edge")
-            midi_curve = np.convolve(padded, kernel, mode="valid").astype(np.float32)
-
+        midi_curve = base_midi_ac.copy()
+        pitch_predicted_ok = False
         f0_hz = (440.0 * np.power(2.0, (midi_curve - 69.0) / 12.0)).astype(np.float32)[None, :]
         pitch_midi_2d = midi_curve[None, :]
 
-        # Stage 2: Optional pitch predictor (pitch.onnx)
+        # Stage 2: Optional pitch predictor (using dspitch's independent vocab, langs, .emb, ph_dur, PaddedNoteTimeline)
         if loaded_bank.pitch_session is not None:
             try:
-                p_ling = ling_outputs
-                if (
-                    loaded_bank.pitch_linguistic_session is not None
-                    and loaded_bank.pitch_linguistic_session is not loaded_bank.linguistic_session
-                ):
-                    p_ling = self._run_linguistic_session(
-                        loaded_bank.pitch_linguistic_session,
-                        tokens_arr=tokens_arr,
-                        languages_arr=languages_arr,
-                        word_div_arr=word_div_arr,
-                        word_dur_arr=word_dur_arr,
-                        num_phonemes=num_phonemes,
-                        num_frames=total_frames,
-                        hidden_size=config.hidden_size,
+                pitch_tokens_arr, pitch_languages_arr = _encode_phonemes_for_module(
+                    ph_names, ph_is_rest, default_lang, pitch_mod, config, ph_langs=ph_langs
+                )
+                pitch_spk_vec = _select_module_speaker_embed(pitch_mod, chosen_speaker)
+                pitch_durs_list = _scale_frame_durations(durations_list, ac_fps, pitch_fps)
+                pitch_durs_arr = np.array([pitch_durs_list], dtype=np.int64)
+                pitch_total_frames = int(sum(pitch_durs_list))
+
+                # Group scaled phoneme durations back into words/notes so sum(note_dur) == sum(ph_dur) == pitch_total_frames
+                pitch_word_durs: list[int] = []
+                w_off = 0
+                for w_cnt in word_div_arr[0]:
+                    cnt = int(w_cnt)
+                    pitch_word_durs.append(int(sum(pitch_durs_list[w_off : w_off + cnt])))
+                    w_off += cnt
+                pitch_word_dur_arr = np.array([pitch_word_durs], dtype=np.int64)
+                pitch_note_dur_arr = np.array([pitch_word_durs], dtype=np.int64)
+                pitch_note_midi_arr = np.array([note_midi_list], dtype=np.float32)
+                pitch_note_rest_arr = np.array([note_rest_list], dtype=np.bool_)
+
+                pitch_base_midi = np.zeros((pitch_total_frames,), dtype=np.float32)
+                p_pos = 0
+                for p_nd, p_nm in zip(pitch_word_durs, note_midi_list):
+                    p_end = min(pitch_total_frames, p_pos + p_nd)
+                    pitch_base_midi[p_pos:p_end] = p_nm
+                    p_pos = p_end
+                if p_pos < pitch_total_frames and note_midi_list:
+                    pitch_base_midi[p_pos:] = note_midi_list[-1]
+                pitch_base_2d = pitch_base_midi[None, :]
+
+                p_ling: dict[str, Any] = {}
+                if loaded_bank.pitch_linguistic_session is not None:
+                    p_ling_inp_names = {i.name for i in loaded_bank.pitch_linguistic_session.get_inputs()}
+                    need_fresh_p_ling = (
+                        loaded_bank.pitch_linguistic_session is not loaded_bank.linguistic_session
+                        or "ph_dur" in p_ling_inp_names
+                        or "durations" in p_ling_inp_names
+                        or pitch_mod.phoneme_to_id != dur_mod.phoneme_to_id
+                        or pitch_mod.languages_map != dur_mod.languages_map
+                        or abs(pitch_fps - dur_fps) > 1e-6
+                        or not ling_outputs
                     )
+                    if need_fresh_p_ling:
+                        p_ling = self._run_linguistic_session(
+                            loaded_bank.pitch_linguistic_session,
+                            tokens_arr=pitch_tokens_arr,
+                            languages_arr=pitch_languages_arr,
+                            word_div_arr=word_div_arr,
+                            word_dur_arr=pitch_word_dur_arr,
+                            ph_dur_arr=pitch_durs_arr,
+                            spk_vec=pitch_spk_vec,
+                            num_phonemes=num_phonemes,
+                            num_frames=pitch_total_frames,
+                            hidden_size=pitch_mod.hidden_size,
+                        )
+                    else:
+                        p_ling = ling_outputs
+                else:
+                    p_ling = ling_outputs
+
                 p_steps = 8 if fast_preview else 16
+                p_inp_names = {inp.name for inp in loaded_bank.pitch_session.get_inputs()}
+                p_eff_cont: Optional[bool] = None
+                if "steps" in p_inp_names and "speedup" not in p_inp_names:
+                    p_eff_cont = True
+                elif "speedup" in p_inp_names and "steps" not in p_inp_names:
+                    p_eff_cont = False
+                p_sampling = build_diffusion_sampling_inputs(
+                    pitch_mod,
+                    target_steps=p_steps,
+                    needs_depth=("depth" in p_inp_names),
+                    continuous_override=p_eff_cont,
+                    respect_config_depth_flags=False,
+                )
+
                 p_feed: dict[str, Any] = {}
                 for inp in loaded_bank.pitch_session.get_inputs():
                     name = inp.name
                     if name in p_ling:
                         p_feed[name] = _adapt_array(p_ling[name], inp)
                     elif name == "tokens":
-                        p_feed[name] = _adapt_array(tokens_arr, inp)
+                        p_feed[name] = _adapt_array(pitch_tokens_arr, inp)
                     elif name in ("languages", "lang_id"):
-                        p_feed[name] = _adapt_array(languages_arr, inp)
+                        p_feed[name] = _adapt_array(pitch_languages_arr, inp)
                     elif name in ("ph_dur", "durations"):
-                        p_feed[name] = _adapt_array(durations_arr, inp)
+                        p_feed[name] = _adapt_array(pitch_durs_arr, inp)
                     elif name == "note_midi":
-                        p_feed[name] = _adapt_array(note_midi_arr, inp)
+                        p_feed[name] = _adapt_array(pitch_note_midi_arr, inp)
                     elif name == "note_rest":
-                        p_feed[name] = _adapt_array(note_rest_arr, inp)
+                        p_feed[name] = _adapt_array(pitch_note_rest_arr, inp)
                     elif name == "note_dur":
-                        p_feed[name] = _adapt_array(note_dur_arr, inp)
+                        p_feed[name] = _adapt_array(pitch_note_dur_arr, inp)
                     elif name in ("pitch", "base_pitch"):
-                        p_feed[name] = _adapt_array(pitch_midi_2d, inp)
+                        p_feed[name] = _adapt_array(pitch_base_2d, inp)
                     elif name == "expr":
-                        p_feed[name] = _adapt_array(np.ones((1, total_frames), dtype=np.float32), inp)
+                        p_feed[name] = _adapt_array(np.ones((1, pitch_total_frames), dtype=np.float32), inp)
                     elif name == "retake":
-                        p_feed[name] = _adapt_array(np.ones((1, total_frames), dtype=np.bool_), inp)
+                        p_feed[name] = _adapt_array(np.ones((1, pitch_total_frames), dtype=np.bool_), inp)
                     elif name == "spk_embed":
-                        vec = spk_vec if spk_vec is not None else np.zeros((config.hidden_size,), dtype=np.float32)
-                        p_feed[name] = _adapt_array(vec, inp, prefer_axis1=total_frames)
-                    elif name == "steps":
-                        p_feed[name] = _shape_scalar(p_steps, inp)
-                    elif name == "speedup":
-                        p_feed[name] = _shape_scalar(max(1, config.k_step // p_steps), inp)
-                    elif name == "depth":
-                        p_feed[name] = _shape_scalar(1.0 if "float" in inp.type.lower() else config.k_step, inp)
+                        vec = pitch_spk_vec if pitch_spk_vec is not None else np.zeros((pitch_mod.hidden_size,), dtype=np.float32)
+                        p_feed[name] = _adapt_array(vec, inp, prefer_axis1=pitch_total_frames)
+                    elif name in p_sampling:
+                        p_feed[name] = _shape_scalar(p_sampling[name].item(), inp)
                     else:
                         p_feed[name] = _build_default_tensor(
                             inp,
                             num_phonemes=num_phonemes,
-                            num_frames=total_frames,
-                            hidden_size=config.hidden_size,
+                            num_frames=pitch_total_frames,
+                            hidden_size=pitch_mod.hidden_size,
                         )
                 p_out_names = [o.name for o in loaded_bank.pitch_session.get_outputs()]
                 p_outs = dict(zip(p_out_names, loaded_bank.pitch_session.run(p_out_names, p_feed)))
@@ -2002,102 +3349,210 @@ class DiffSingerEngine:
                     pred_p = next(iter(p_outs.values()))
                 if pred_p is not None:
                     p_arr = np.asarray(pred_p, dtype=np.float32).reshape(-1)
-                    if p_arr.size == total_frames and np.all(np.isfinite(p_arr)):
+                    if p_arr.size > 0 and np.all(np.isfinite(p_arr)):
+                        if p_arr.size != total_frames:
+                            p_arr = _interp_1d_curve(p_arr, total_frames)
                         med = float(np.median(p_arr))
-                        if -24.0 <= med <= 24.0 and ("pitch" in p_feed or "base_pitch" in p_feed):
-                            midi_pred = np.clip(midi_curve + p_arr, 24.0, 108.0)
+                        if -24.0 <= med <= 24.0:
+                            midi_pred = np.clip(base_midi_ac + p_arr, 20.0, 115.0)
                             f0_hz = (440.0 * np.power(2.0, (midi_pred - 69.0) / 12.0)).astype(np.float32)[None, :]
                             pitch_midi_2d = midi_pred[None, :]
+                            pitch_predicted_ok = True
                         elif 20.0 <= med <= 115.0:
-                            midi_pred = np.clip(p_arr, 24.0, 108.0)
+                            midi_pred = np.clip(p_arr, 20.0, 115.0)
                             f0_hz = (440.0 * np.power(2.0, (midi_pred - 69.0) / 12.0)).astype(np.float32)[None, :]
                             pitch_midi_2d = midi_pred[None, :]
+                            pitch_predicted_ok = True
                         elif med > 115.0:
-                            f0_hz = np.clip(p_arr, 50.0, 2200.0).astype(np.float32)[None, :]
+                            f0_clipped = np.clip(p_arr, 50.0, 2200.0).astype(np.float32)
+                            f0_hz = f0_clipped[None, :]
+                            pitch_midi_2d = np.clip(69.0 + 12.0 * np.log2(f0_clipped / 440.0), 20.0, 115.0).astype(np.float32)[None, :]
+                            pitch_predicted_ok = True
             except Exception as exc:
                 logger.warning("Pitch ONNX stage failed, falling back to note pitch contour: %s", exc)
 
-        # Stage 3: Optional variance predictor (variance.onnx)
+        # Gentle 3-frame smoothing at pitch steps only when pitch.onnx did not produce a pitch contour
+        if not pitch_predicted_ok and total_frames >= 5:
+            kernel = np.array([0.2, 0.6, 0.2], dtype=np.float32)
+            padded = np.pad(base_midi_ac, (1, 1), mode="edge")
+            smoothed = np.convolve(padded, kernel, mode="valid").astype(np.float32)
+            f0_hz = (440.0 * np.power(2.0, (smoothed - 69.0) / 12.0)).astype(np.float32)[None, :]
+            pitch_midi_2d = smoothed[None, :]
+
+        # Stage 3: Optional variance predictor (using dsvariance's independent vocab, langs, .emb, ph_dur, resampling)
         variance_curves: dict[str, Any] = {}
         if loaded_bank.variance_session is not None:
             try:
-                v_ling = ling_outputs
-                if (
-                    loaded_bank.variance_linguistic_session is not None
-                    and loaded_bank.variance_linguistic_session is not loaded_bank.linguistic_session
-                ):
-                    v_ling = self._run_linguistic_session(
-                        loaded_bank.variance_linguistic_session,
-                        tokens_arr=tokens_arr,
-                        languages_arr=languages_arr,
-                        word_div_arr=word_div_arr,
-                        word_dur_arr=word_dur_arr,
-                        num_phonemes=num_phonemes,
-                        num_frames=total_frames,
-                        hidden_size=config.hidden_size,
+                var_tokens_arr, var_languages_arr = _encode_phonemes_for_module(
+                    ph_names, ph_is_rest, default_lang, var_mod, config, ph_langs=ph_langs
+                )
+                var_spk_vec = _select_module_speaker_embed(var_mod, chosen_speaker)
+                var_durs_list = _scale_frame_durations(durations_list, ac_fps, var_fps)
+                var_durs_arr = np.array([var_durs_list], dtype=np.int64)
+                var_total_frames = int(sum(var_durs_list))
+
+                var_word_durs: list[int] = []
+                w_off = 0
+                for w_cnt in word_div_arr[0]:
+                    cnt = int(w_cnt)
+                    var_word_durs.append(int(sum(var_durs_list[w_off : w_off + cnt])))
+                    w_off += cnt
+                var_word_dur_arr = np.array([var_word_durs], dtype=np.int64)
+
+                var_pitch_2d = (
+                    pitch_midi_2d
+                    if var_total_frames == total_frames
+                    else _interp_1d_curve(pitch_midi_2d, var_total_frames)[None, :]
+                )
+                var_f0_2d = (
+                    f0_hz
+                    if var_total_frames == total_frames
+                    else _interp_1d_curve(f0_hz, var_total_frames)[None, :]
+                )
+
+                v_ling: dict[str, Any] = {}
+                if loaded_bank.variance_linguistic_session is not None:
+                    v_ling_inp_names = {i.name for i in loaded_bank.variance_linguistic_session.get_inputs()}
+                    need_fresh_v_ling = (
+                        loaded_bank.variance_linguistic_session is not loaded_bank.linguistic_session
+                        or "ph_dur" in v_ling_inp_names
+                        or "durations" in v_ling_inp_names
+                        or var_mod.phoneme_to_id != dur_mod.phoneme_to_id
+                        or var_mod.languages_map != dur_mod.languages_map
+                        or abs(var_fps - dur_fps) > 1e-6
+                        or not ling_outputs
                     )
+                    if need_fresh_v_ling:
+                        v_ling = self._run_linguistic_session(
+                            loaded_bank.variance_linguistic_session,
+                            tokens_arr=var_tokens_arr,
+                            languages_arr=var_languages_arr,
+                            word_div_arr=word_div_arr,
+                            word_dur_arr=var_word_dur_arr,
+                            ph_dur_arr=var_durs_arr,
+                            spk_vec=var_spk_vec,
+                            num_phonemes=num_phonemes,
+                            num_frames=var_total_frames,
+                            hidden_size=var_mod.hidden_size,
+                        )
+                    else:
+                        v_ling = ling_outputs
+                else:
+                    v_ling = ling_outputs
+
                 v_steps = 8 if fast_preview else 16
+                v_inp_names = {inp.name for inp in loaded_bank.variance_session.get_inputs()}
+                v_eff_cont: Optional[bool] = None
+                if "steps" in v_inp_names and "speedup" not in v_inp_names:
+                    v_eff_cont = True
+                elif "speedup" in v_inp_names and "steps" not in v_inp_names:
+                    v_eff_cont = False
+                v_sampling = build_diffusion_sampling_inputs(
+                    var_mod,
+                    target_steps=v_steps,
+                    needs_depth=("depth" in v_inp_names),
+                    continuous_override=v_eff_cont,
+                    respect_config_depth_flags=False,
+                )
+
                 v_feed: dict[str, Any] = {}
                 for inp in loaded_bank.variance_session.get_inputs():
                     name = inp.name
                     if name in v_ling:
                         v_feed[name] = _adapt_array(v_ling[name], inp)
                     elif name == "tokens":
-                        v_feed[name] = _adapt_array(tokens_arr, inp)
+                        v_feed[name] = _adapt_array(var_tokens_arr, inp)
                     elif name in ("languages", "lang_id"):
-                        v_feed[name] = _adapt_array(languages_arr, inp)
+                        v_feed[name] = _adapt_array(var_languages_arr, inp)
                     elif name in ("ph_dur", "durations"):
-                        v_feed[name] = _adapt_array(durations_arr, inp)
+                        v_feed[name] = _adapt_array(var_durs_arr, inp)
                     elif name == "pitch":
-                        v_feed[name] = _adapt_array(pitch_midi_2d, inp)
+                        v_feed[name] = _adapt_array(var_pitch_2d, inp)
                     elif name == "f0":
-                        v_feed[name] = _adapt_array(f0_hz, inp)
+                        v_feed[name] = _adapt_array(var_f0_2d, inp)
                     elif name == "retake":
                         rank = len(inp.shape or ())
                         if rank == 3:
-                            ch = inp.shape[-1] if isinstance(inp.shape[-1], int) and inp.shape[-1] > 0 else 4
-                            v_feed[name] = np.ones((1, total_frames, ch), dtype=np.bool_)
+                            if isinstance(inp.shape[-1], int) and inp.shape[-1] > 0:
+                                ch = inp.shape[-1]
+                            else:
+                                ch = sum(
+                                    1
+                                    for flag in (
+                                        var_mod.predict_energy,
+                                        var_mod.predict_breathiness,
+                                        var_mod.predict_voicing,
+                                        var_mod.predict_tension,
+                                    )
+                                    if flag
+                                ) or 4
+                            v_feed[name] = np.ones((1, var_total_frames, ch), dtype=np.bool_)
                         else:
-                            v_feed[name] = _adapt_array(np.ones((1, total_frames), dtype=np.bool_), inp)
+                            v_feed[name] = _adapt_array(np.ones((1, var_total_frames), dtype=np.bool_), inp)
                     elif name == "spk_embed":
-                        vec = spk_vec if spk_vec is not None else np.zeros((config.hidden_size,), dtype=np.float32)
-                        v_feed[name] = _adapt_array(vec, inp, prefer_axis1=total_frames)
-                    elif name == "steps":
-                        v_feed[name] = _shape_scalar(v_steps, inp)
-                    elif name == "speedup":
-                        v_feed[name] = _shape_scalar(max(1, config.k_step // v_steps), inp)
-                    elif name == "depth":
-                        v_feed[name] = _shape_scalar(1.0 if "float" in inp.type.lower() else config.k_step, inp)
+                        vec = var_spk_vec if var_spk_vec is not None else np.zeros((var_mod.hidden_size,), dtype=np.float32)
+                        v_feed[name] = _adapt_array(vec, inp, prefer_axis1=var_total_frames)
+                    elif name in v_sampling:
+                        v_feed[name] = _shape_scalar(v_sampling[name].item(), inp)
                     else:
                         v_feed[name] = _build_default_tensor(
                             inp,
                             num_phonemes=num_phonemes,
-                            num_frames=total_frames,
-                            hidden_size=config.hidden_size,
+                            num_frames=var_total_frames,
+                            hidden_size=var_mod.hidden_size,
                         )
                 v_out_names = [o.name for o in loaded_bank.variance_session.get_outputs()]
                 v_outs = dict(zip(v_out_names, loaded_bank.variance_session.run(v_out_names, v_feed)))
+                explicit_disabled = {
+                    "energy": var_mod.has_explicit_predict_energy and not var_mod.predict_energy,
+                    "breathiness": var_mod.has_explicit_predict_breathiness and not var_mod.predict_breathiness,
+                    "voicing": var_mod.has_explicit_predict_voicing and not var_mod.predict_voicing,
+                    "tension": var_mod.has_explicit_predict_tension and not var_mod.predict_tension,
+                }
                 for key in ("energy", "breathiness", "voicing", "tension"):
+                    if explicit_disabled[key]:
+                        continue
                     val = v_outs.get(f"{key}_pred")
                     if val is None:
                         val = v_outs.get(key)
                     if val is not None:
-                        arr = np.asarray(val, dtype=np.float32)
-                        if np.all(np.isfinite(arr)):
-                            variance_curves[key] = arr.reshape(1, -1)
+                        arr = np.asarray(val, dtype=np.float32).reshape(-1)
+                        if arr.size > 0 and np.all(np.isfinite(arr)):
+                            if arr.size != total_frames:
+                                arr = _interp_1d_curve(arr, total_frames)
+                            if key == "tension":
+                                arr = np.clip(arr, -10.0, 10.0)
+                            else:
+                                arr = np.clip(arr, -96.0, 0.0)
+                            variance_curves[key] = arr.astype(np.float32)[None, :]
             except Exception as exc:
-                logger.warning("Variance ONNX stage failed, using neutral expression curves: %s", exc)
+                logger.warning("Variance ONNX stage failed, using safe physical fallback curves: %s", exc)
 
-        # Stage 4: Acoustic model (acoustic.onnx)
+        # Stage 4: Acoustic model (using main_mod's independent vocab, langs, .emb, sampling params, safe variance fallback)
+        ac_tokens_arr, ac_languages_arr = _encode_phonemes_for_module(
+            ph_names, ph_is_rest, default_lang, main_mod, config, ph_langs=ph_langs
+        )
+        ac_spk_vec = _select_module_speaker_embed(main_mod, chosen_speaker)
+        fallback_variance = _build_safe_variance_fallback(
+            ph_names, ph_is_rest, durations_list, total_frames, config
+        )
+
         steps_val = 8 if fast_preview else 20
-        depth_ratio = min(config.max_depth, 0.7 if fast_preview else config.max_depth)
-        if config.use_shallow_diffusion:
-            depth_ratio = min(depth_ratio, config.max_depth)
-        depth_steps_int = max(1, int(round(config.k_step * depth_ratio)))
-        # Ensure speedup cleanly divides depth_steps_int for discrete diffusion schedulers
-        target_speedup = max(1, depth_steps_int // steps_val)
-        while target_speedup > 1 and (depth_steps_int % target_speedup) != 0:
-            target_speedup -= 1
+        req_depth = min(main_mod.max_depth, 0.7) if fast_preview else main_mod.max_depth
+        ac_inp_names = {inp.name for inp in loaded_bank.acoustic_session.get_inputs()}
+        ac_eff_cont: Optional[bool] = None
+        if "steps" in ac_inp_names and "speedup" not in ac_inp_names:
+            ac_eff_cont = True
+        elif "speedup" in ac_inp_names and "steps" not in ac_inp_names:
+            ac_eff_cont = False
+        ac_sampling = build_diffusion_sampling_inputs(
+            main_mod,
+            target_steps=steps_val,
+            depth_override=req_depth,
+            needs_depth=("depth" in ac_inp_names),
+            continuous_override=ac_eff_cont,
+            respect_config_depth_flags=False,
+        )
 
         zeros_t = np.zeros((1, total_frames), dtype=np.float32)
         ones_t = np.ones((1, total_frames), dtype=np.float32)
@@ -2106,9 +3561,9 @@ class DiffSingerEngine:
         for inp in loaded_bank.acoustic_session.get_inputs():
             name = inp.name
             if name == "tokens":
-                ac_feed[name] = _adapt_array(tokens_arr, inp)
+                ac_feed[name] = _adapt_array(ac_tokens_arr, inp)
             elif name in ("languages", "lang_id"):
-                ac_feed[name] = _adapt_array(languages_arr, inp)
+                ac_feed[name] = _adapt_array(ac_languages_arr, inp)
             elif name in ("durations", "ph_dur"):
                 ac_feed[name] = _adapt_array(durations_arr, inp)
             elif name == "f0":
@@ -2116,26 +3571,19 @@ class DiffSingerEngine:
             elif name == "pitch":
                 ac_feed[name] = _adapt_array(pitch_midi_2d, inp)
             elif name == "spk_embed":
-                vec = spk_vec if spk_vec is not None else np.zeros((config.hidden_size,), dtype=np.float32)
+                vec = ac_spk_vec if ac_spk_vec is not None else np.zeros((main_mod.hidden_size,), dtype=np.float32)
                 ac_feed[name] = _adapt_array(vec, inp, prefer_axis1=total_frames)
             elif name == "gender":
                 ac_feed[name] = _adapt_array(zeros_t, inp)
             elif name == "velocity":
                 ac_feed[name] = _adapt_array(ones_t, inp)
             elif name in ("energy", "breathiness", "voicing", "tension"):
-                curve = variance_curves.get(name, zeros_t)
+                curve = variance_curves.get(name, fallback_variance[name])
                 if curve.shape[-1] != total_frames:
-                    curve = zeros_t
+                    curve = fallback_variance[name]
                 ac_feed[name] = _adapt_array(curve, inp)
-            elif name == "steps":
-                ac_feed[name] = _shape_scalar(steps_val, inp)
-            elif name == "depth":
-                if "float" in inp.type.lower() or "double" in inp.type.lower():
-                    ac_feed[name] = _shape_scalar(float(depth_ratio), inp)
-                else:
-                    ac_feed[name] = _shape_scalar(depth_steps_int, inp)
-            elif name == "speedup":
-                ac_feed[name] = _shape_scalar(target_speedup, inp)
+            elif name in ac_sampling:
+                ac_feed[name] = _shape_scalar(ac_sampling[name].item(), inp)
             elif name in ling_outputs:
                 ac_feed[name] = _adapt_array(ling_outputs[name], inp)
             else:
@@ -2143,7 +3591,7 @@ class DiffSingerEngine:
                     inp,
                     num_phonemes=num_phonemes,
                     num_frames=total_frames,
-                    hidden_size=config.hidden_size,
+                    hidden_size=main_mod.hidden_size,
                 )
 
         ac_out_names = [o.name for o in loaded_bank.acoustic_session.get_outputs()]
@@ -2157,7 +3605,9 @@ class DiffSingerEngine:
         mel = np.asarray(mel_raw, dtype=np.float32)
         if mel.ndim == 2:
             mel = mel[None, :, :]
-        if mel.ndim == 3 and mel.shape[1] == config.num_mel_bins and mel.shape[2] != config.num_mel_bins:
+        if mel.ndim != 3 or mel.shape[0] <= 0 or mel.shape[1] <= 0 or mel.shape[2] <= 0:
+            raise RuntimeError(f"声学模型返回的梅尔频谱维度非法: {tuple(mel.shape)}")
+        if mel.shape[1] == main_mod.num_mel_bins and mel.shape[2] != main_mod.num_mel_bins:
             mel = np.transpose(mel, (0, 2, 1))
         mel = np.nan_to_num(mel, nan=0.0, posinf=0.0, neginf=0.0)
 
@@ -2169,7 +3619,7 @@ class DiffSingerEngine:
             pad_n = mel_frames - f0_hz.shape[1]
             f0_hz = np.pad(f0_hz, ((0, 0), (0, pad_n)), mode="edge")
 
-        return np.ascontiguousarray(mel, dtype=np.float32), np.ascontiguousarray(f0_hz, dtype=np.float32)
+        return np.ascontiguousarray(mel, dtype=np.float32), np.ascontiguousarray(f0_hz, dtype=np.float32), sp_lead_frames
 
     def _run_vocoder_inference(self, loaded_vocoder: LoadedVocoder, mel: Any, f0_hz: Any) -> Any:
         import numpy as np

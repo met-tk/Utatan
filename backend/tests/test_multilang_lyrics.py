@@ -34,9 +34,12 @@ from app.japanese.analyzer import analyze_japanese_lyrics, analyze_lyrics_by_lan
 from app.japanese.multilang import (
     ARPABET_VOWELS,
     VALID_ARPABET_PHONEMES,
+    VALID_MANDARIN_PINYIN,
     english_word_to_syllables_and_phonemes,
     normalize_chinese_pinyin,
+    resolve_custom_lyric_phoneme,
     split_english_syllables,
+    split_mandarin_pinyin_sequence,
 )
 
 
@@ -600,3 +603,229 @@ def test_vsqx_multilang_cdata_sanitizes_closing_marker_and_control_chars():
     reimp_zh = import_project_from_bytes(zh_fname, zh_raw)
     assert reimp_zh.tracks and len(reimp_zh.tracks[0].notes) == 2
     assert reimp_zh.tracks[0].notes[1].lyric == "啊"
+
+
+# ---------------------------------------------------------------------------
+# 7. Mandarin concatenated pinyin, OpenUtau syntax, full Hanzi & linear perf
+# ---------------------------------------------------------------------------
+
+def test_chinese_valid_pinyin_inventory_and_concat_splitting():
+    # Complete 410+ standard Mandarin toneless valid pinyin set
+    assert len(VALID_MANDARIN_PINYIN) >= 410
+    for required in ("lv", "nv", "lve", "nve", "er", "ng", "zhuang", "guang", "xian", "yue"):
+        assert required in VALID_MANDARIN_PINYIN
+
+    # Concatenated, tone-numbered, tone-marked & apostrophe-separated pinyin
+    assert normalize_chinese_pinyin("nihao") == ["ni", "hao"]
+    assert normalize_chinese_pinyin("woaini") == ["wo", "ai", "ni"]
+    assert normalize_chinese_pinyin("yueguang") == ["yue", "guang"]
+    assert normalize_chinese_pinyin("zhuangtai") == ["zhuang", "tai"]
+    assert normalize_chinese_pinyin("ni3hao3") == ["ni", "hao"]
+    assert normalize_chinese_pinyin("wo3aini") == ["wo", "ai", "ni"]
+    assert normalize_chinese_pinyin("xi'an") == ["xi", "an"]
+    assert normalize_chinese_pinyin("tian'an") == ["tian", "an"]
+    assert normalize_chinese_pinyin("nv'er") == ["nv", "er"]
+    assert normalize_chinese_pinyin("nǐhǎo") == ["ni", "hao"]
+    assert normalize_chinese_pinyin("lüèwēi") == ["lve", "wei"]
+
+    # Single valid Mandarin pinyin MUST NOT be falsely split
+    assert split_mandarin_pinyin_sequence("xian") == ["xian"]
+    assert split_mandarin_pinyin_sequence("guang") == ["guang"]
+    assert split_mandarin_pinyin_sequence("zhuang") == ["zhuang"]
+    assert split_mandarin_pinyin_sequence("yue") == ["yue"]
+    assert normalize_chinese_pinyin("xian") == ["xian"]
+    assert normalize_chinese_pinyin("guang") == ["guang"]
+
+    # Unsplittable Latin / English words and contractions remain intact
+    assert split_mandarin_pinyin_sequence("love") == ["love"]
+    assert split_mandarin_pinyin_sequence("hello") == ["hello"]
+    assert normalize_chinese_pinyin("love") == ["love"]
+
+    rules_zh = VocalRulesConfig(lyric_language="zh", target_engine=EngineType.DIFFSINGER)
+    line = "nihao woaini yueguang zhuangtai ni3hao3 xi'an tian'an nv'er xian guang love don't"
+    res = analyze_lyrics_by_language(line, rules_zh)
+    expected_pairs = [
+        ("ni", "ni"), ("hao", "hao"),
+        ("wo", "wo"), ("ai", "ai"), ("ni", "ni"),
+        ("yue", "yue"), ("guang", "guang"),
+        ("zhuang", "zhuang"), ("tai", "tai"),
+        ("ni", "ni"), ("hao", "hao"),
+        ("xi", "xi"), ("an", "an"),
+        ("tian", "tian"), ("an", "an"),
+        ("nv", "nv"), ("er", "er"),
+        ("xian", "xian"),
+        ("guang", "guang"),
+        ("love", "love"),
+        ("don't", "dont"),
+    ]
+    assert [(m.display, m.kana) for m in res.morae] == expected_pairs
+
+    notes = _make_notes(len(expected_pairs))
+    rep = align_lyrics_to_notes(notes, line, rules_zh)
+    assert [(n.lyric, n.phoneme) for n in rep.notes] == expected_pairs
+
+
+def test_openutau_cross_lingual_prefixes_and_explicit_phoneme_blocks():
+    # Chinese mode: cross-lingual prefixes + explicit [phonemes] + standalone skip '/'
+    rules_zh = VocalRulesConfig(lyric_language="zh", target_engine=EngineType.DIFFSINGER)
+    zh_line = "你 zh/ba ja/to en/hello zh/你 ja/と / [sh ir] [zh/sh zh/ir] [hh ae l ow] 好"
+    zh_res = analyze_lyrics_by_language(zh_line, rules_zh)
+    assert [(m.kind, m.display, m.kana) for m in zh_res.morae] == [
+        ("normal", "你", "ni"),
+        ("normal", "zh/ba", "zh/ba"),
+        ("normal", "ja/to", "ja/to"),
+        ("normal", "en/hello", "en/hello"),
+        ("normal", "zh/你", "zh/ni"),
+        ("normal", "ja/と", "ja/to"),
+        ("skip", "/", "/"),
+        ("normal", "[sh ir]", "sh ir"),
+        ("normal", "[zh/sh zh/ir]", "zh/sh zh/ir"),
+        ("normal", "[hh ae l ow]", "hh ae l ow"),
+        ("normal", "好", "hao"),
+    ]
+
+    zh_rep = align_lyrics_to_notes(_make_notes(11), zh_line, rules_zh)
+    assert zh_rep.notes[1].lyric == "zh/ba" and zh_rep.notes[1].phoneme == "zh/ba"
+    assert zh_rep.notes[2].lyric == "ja/to" and zh_rep.notes[2].phoneme == "ja/to"
+    assert zh_rep.notes[3].lyric == "en/hello" and zh_rep.notes[3].phoneme == "en/hello"
+    assert zh_rep.notes[6].is_skipped is True and zh_rep.notes[6].lyric == ""
+    assert zh_rep.notes[7].lyric == "[sh ir]" and zh_rep.notes[7].phoneme == "sh ir"
+    assert zh_rep.notes[8].lyric == "[zh/sh zh/ir]" and zh_rep.notes[8].phoneme == "zh/sh zh/ir"
+    assert zh_rep.notes[9].lyric == "[hh ae l ow]" and zh_rep.notes[9].phoneme == "hh ae l ow"
+
+    # Non-language-prefix slashes MUST still parse as skip
+    skip_cases = [
+        ("你/好", [("normal", "你"), ("skip", "/"), ("normal", "好")]),
+        ("ni/hao", [("normal", "ni"), ("skip", "/"), ("normal", "hao")]),
+        ("zh / ba", [("normal", "zh"), ("skip", "/"), ("normal", "ba")]),
+    ]
+    for raw_in, exp_seq in skip_cases:
+        r = analyze_lyrics_by_language(raw_in, rules_zh)
+        assert [(m.kind, m.display) for m in r.morae] == exp_seq
+
+    # Inline CJK ruby vs space-separated standalone phoneme block
+    ruby_vs_ph = analyze_lyrics_by_language("银行[hang] [sh ir]", rules_zh)
+    assert [(m.display, m.kana) for m in ruby_vs_ph.morae] == [
+        ("银", "yin"),
+        ("行", "hang"),
+        ("[sh ir]", "sh ir"),
+    ]
+
+    # Round-trip preservation of [sh ir] boundary in auto_detect_structure
+    rt_rep = align_lyrics_to_notes(_make_notes(4), "你 [sh ir] zh/ba 好", rules_zh)
+    _, rt_slots = auto_detect_structure(rt_rep.notes, preserve_lyrics=True)
+    assert rt_slots[0].lyric_text == "你 [sh ir] zh/ba 好"
+
+    # English mode: cross-lingual prefixes + explicit [phonemes] + standalone skip '/'
+    rules_en = VocalRulesConfig(lyric_language="en", target_engine=EngineType.DIFFSINGER)
+    en_line = "hello zh/ba ja/to en/hello / [hh ae l ow] [zh/sh zh/ir] [sh ir]"
+    en_res = analyze_lyrics_by_language(en_line, rules_en)
+    assert [(m.kind, m.display, m.kana) for m in en_res.morae] == [
+        ("normal", "hel", "hh eh"),
+        ("normal", "lo", "l ow"),
+        ("normal", "zh/ba", "zh/ba"),
+        ("normal", "ja/to", "ja/to"),
+        ("normal", "en/hello", "en/hello"),
+        ("skip", "/", "/"),
+        ("normal", "[hh ae l ow]", "hh ae l ow"),
+        ("normal", "[zh/sh zh/ir]", "zh/sh zh/ir"),
+        ("normal", "[sh ir]", "sh ir"),
+    ]
+
+
+def test_chinese_full_hanzi_ranges_polyphone_alignment_and_custom_lyric_phonemes():
+    rules_zh = VocalRulesConfig(lyric_language="zh", target_engine=EngineType.DIFFSINGER)
+
+    # Simplified, Traditional, CJK Ext A, Compatibility Ideographs, lyric variants, iteration mark
+    hanzi_text = "你好世界妳為愛夢樂銀行㐀㐁㐂㶚䶮豈更﨑𠮷夜々嗯哼欸〇"
+    res = analyze_lyrics_by_language(hanzi_text, rules_zh)
+    assert res.total_morae == len(hanzi_text)
+    for ch, m in zip(hanzi_text, res.morae):
+        assert m.display == ch
+        assert m.kana in VALID_MANDARIN_PINYIN, f"Invalid pinyin for {ch!r}: {m.kana!r}"
+
+    # Verify specific Ext A, compatibility, variant, and iteration readings
+    by_idx = {i: m.kana for i, m in enumerate(res.morae)}
+    assert by_idx[hanzi_text.index("㐂")] == "xi"
+    assert by_idx[hanzi_text.index("䶮")] == "yan"
+    assert by_idx[hanzi_text.index("豈")] == "qi"
+    assert by_idx[hanzi_text.index("更")] == "geng"
+    assert by_idx[hanzi_text.index("﨑")] == "qi"
+    assert by_idx[hanzi_text.index("𠮷")] == "ji"
+    assert by_idx[hanzi_text.index("々")] == "ye"
+
+    # Polyphone override writes target_note.phoneme even when auto_fill_phonemes=False
+    rules_no_auto = VocalRulesConfig(
+        lyric_language="zh",
+        target_engine=EngineType.DIFFSINGER,
+        auto_fill_phonemes=False,
+    )
+    rep_poly = align_lyrics_to_notes(
+        _make_notes(4),
+        "银行 [sh ir] zh/ba",
+        rules_no_auto,
+        reading_overrides={"t_1": "xing"},
+    )
+    assert rep_poly.notes[0].lyric == "银" and rep_poly.notes[0].phoneme is None
+    assert rep_poly.notes[1].lyric == "行" and rep_poly.notes[1].phoneme == "xing"
+    assert rep_poly.notes[2].lyric == "[sh ir]" and rep_poly.notes[2].phoneme == "sh ir"
+    assert rep_poly.notes[3].lyric == "zh/ba" and rep_poly.notes[3].phoneme == "zh/ba"
+
+    # Single-note custom_lyric derivation for [sh ir], zh/ba, Hanzi, and inline ruby
+    assert resolve_custom_lyric_phoneme("[sh ir]", "zh", True) == "sh ir"
+    assert resolve_custom_lyric_phoneme("[zh/sh zh/ir]", "zh", True) == "zh/sh zh/ir"
+    assert resolve_custom_lyric_phoneme("[hh ae l ow]", "en", True) == "hh ae l ow"
+    assert resolve_custom_lyric_phoneme("zh/ba", "zh", True) == "zh/ba"
+    assert resolve_custom_lyric_phoneme("ja/to", "zh", True) == "ja/to"
+    assert resolve_custom_lyric_phoneme("en/hello", "zh", True) == "en/hello"
+    assert resolve_custom_lyric_phoneme("zh/你", "zh", True) == "zh/ni"
+    assert resolve_custom_lyric_phoneme("梦", "zh", True) == "meng"
+    assert resolve_custom_lyric_phoneme("䶮", "zh", True) == "yan"
+    assert resolve_custom_lyric_phoneme("﨑", "zh", True) == "qi"
+    assert resolve_custom_lyric_phoneme("行(hang)", "zh", True) == "hang"
+
+    custom_notes = _make_notes(6)
+    custom_notes[0].custom_lyric = "[sh ir]"
+    custom_notes[1].custom_lyric = "[zh/sh zh/ir]"
+    custom_notes[2].custom_lyric = "zh/ba"
+    custom_notes[3].custom_lyric = "ja/to"
+    custom_notes[4].custom_lyric = "梦"
+    custom_notes[5].custom_lyric = "行(hang)"
+    rep_custom = align_lyrics_to_notes(custom_notes, "", rules_zh)
+    assert [(n.lyric, n.phoneme) for n in rep_custom.notes] == [
+        ("[sh ir]", "sh ir"),
+        ("[zh/sh zh/ir]", "zh/sh zh/ir"),
+        ("zh/ba", "zh/ba"),
+        ("ja/to", "ja/to"),
+        ("梦", "meng"),
+        ("行(hang)", "hang"),
+    ]
+
+
+def test_chinese_concat_pinyin_and_openutau_linear_performance():
+    rules_zh = VocalRulesConfig(lyric_language="zh", target_engine=EngineType.DIFFSINGER)
+
+    # Boundary at 64 chars: <= 64 splits cleanly, > 64 skips DP without explosion
+    res_64 = analyze_lyrics_by_language("a" * 64, rules_zh)
+    assert res_64.total_morae == 64
+    res_65 = analyze_lyrics_by_language("a" * 65, rules_zh)
+    assert res_65.total_morae == 1
+
+    t0 = time.perf_counter()
+    r_long_concat = analyze_lyrics_by_language("nihao" * 2000, rules_zh)
+    r_long_words = analyze_lyrics_by_language("nihao " * 1000, rules_zh)
+    r_long_tones = analyze_lyrics_by_language("ni3hao3" * 500, rules_zh)
+    r_long_apos = analyze_lyrics_by_language("xi'an'" * 500, rules_zh)
+    r_bracket_flood = analyze_lyrics_by_language("[" * 6000 + "a" * 6000, rules_zh)
+    r_unclosed_ph = analyze_lyrics_by_language("[" + ("a " * 3000) + "]", rules_zh)
+    r_slash_flood = analyze_lyrics_by_language("zh/" * 2000, rules_zh)
+    elapsed = time.perf_counter() - t0
+
+    assert r_long_concat.total_morae == 1
+    assert r_long_words.total_morae == 2000
+    assert r_long_tones.total_morae == 1000
+    assert r_long_apos.total_morae == 1000
+    assert r_bracket_flood.total_morae == 1
+    assert r_unclosed_ph.total_morae == 3000
+    assert r_slash_flood.total_morae >= 1000
+    assert elapsed < 1.5, f"Adversarial Mandarin/OpenUtau parsing too slow: {elapsed:.3f}s"

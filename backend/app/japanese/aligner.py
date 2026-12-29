@@ -20,7 +20,7 @@ from app.core.models import (
     VocalRulesConfig,
 )
 from app.japanese.analyzer import analyze_lyrics_by_language
-from app.japanese.multilang import english_text_to_arpabet, normalize_chinese_pinyin
+from app.japanese.multilang import resolve_custom_lyric_phoneme
 from app.japanese.phonemes import (
     hiragana_to_katakana,
     kana_to_romaji,
@@ -135,7 +135,8 @@ def auto_detect_structure(
                         prev_p = pieces[idx_p - 1]
                         prev_ascii = prev_p[-1].isascii() and prev_p[-1].isalnum()
                         curr_ascii = piece[0].isascii() and piece[0].isalnum()
-                        if prev_ascii or curr_ascii:
+                        bracket_boundary = prev_p.endswith("]") or piece.startswith("[")
+                        if prev_ascii or curr_ascii or bracket_boundary:
                             out_parts.append(" ")
                     out_parts.append(piece)
                 lyric_guess = "".join(out_parts)
@@ -159,21 +160,11 @@ def _resolve_non_japanese_custom_phoneme(
     lyric_language: str,
     auto_fill: bool,
 ) -> Optional[str]:
-    if not auto_fill:
-        return None
-    s = lyric.strip()
-    if not s:
-        return None
-    if s in ("-", "ー"):
-        return "-"
-    if s == "br":
-        return "br"
-    if lyric_language == "zh":
-        pys = normalize_chinese_pinyin(s)
-        return " ".join(pys) if pys else s.lower()
-    if lyric_language == "en":
-        return english_text_to_arpabet(s)
-    return None
+    return resolve_custom_lyric_phoneme(
+        lyric=lyric,
+        lyric_language=lyric_language,
+        auto_fill=auto_fill,
+    )
 
 
 def align_lyrics_to_notes(
@@ -202,6 +193,13 @@ def align_lyrics_to_notes(
             m.id = f"{id_prefix}_{m.id}"
             if m.token_id:
                 m.token_id = f"{id_prefix}_{m.token_id}"
+
+    token_pos_by_id: dict[str, str] = {t.id: t.pos for t in analysis.tokens}
+    overridden_token_ids: set[str] = set()
+    if reading_overrides:
+        for raw_tid in reading_overrides:
+            overridden_token_ids.add(f"{id_prefix}_{raw_tid}" if id_prefix else raw_tid)
+            overridden_token_ids.add(raw_tid)
 
     sorted_notes = sorted(
         [n.model_copy(deep=True) for n in notes],
@@ -407,7 +405,15 @@ def align_lyrics_to_notes(
             else:
                 resolved_kana = mora.kana
                 display_lyric = mora.display
-                resolved_phoneme = (mora.kana or None) if rules.auto_fill_phonemes else None
+                is_explicit_reading = (
+                    mora.token_id in overridden_token_ids
+                    or token_pos_by_id.get(mora.token_id) in ("PHONEME", "RUBY", "LANG_PREFIX")
+                )
+                resolved_phoneme = (
+                    (mora.kana or None)
+                    if (rules.auto_fill_phonemes or is_explicit_reading)
+                    else None
+                )
 
         target_note.lyric = display_lyric
         target_note.is_slur = is_slur_note
@@ -544,6 +550,7 @@ def align_slots_to_notes(
             # Clear unassigned orphan notes unless manually locked/customized
             if n.custom_lyric is not None:
                 n.lyric = n.custom_lyric
+                n.is_slur = n.custom_lyric in ("-", "ー")
                 if n.custom_phoneme is not None:
                     n.phoneme = n.custom_phoneme
                 elif rules.lyric_language == "ja":

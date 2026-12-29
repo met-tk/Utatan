@@ -5,33 +5,47 @@ from __future__ import annotations
 import io
 import json
 import logging
+import math
 import re
 import tempfile
 import uuid
 import zipfile
+from bisect import bisect_right
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import mido
+import numpy as np
 import wanakana
 from lxml import etree
 from libresvip.extension.base import ReadOnlyConverterMixin
 from libresvip.extension.manager import plugin_manager
 from libresvip.model.base import (
     Note as SvipNote,
+    ParamCurve as SvipParamCurve,
+    Params as SvipParams,
+    Points as SvipPoints,
     Project as SvipProject,
     SingingTrack as SvipSingingTrack,
     SongTempo as SvipSongTempo,
     TimeSignature as SvipTimeSignature,
 )
+from libresvip.model.point import Point as SvipPoint
 
 from app.adapters.in_place_patcher import (
     ensure_vpr_japanese_phonemes,
     ensure_vsqx_japanese_phonemes,
     patch_ccs_bytes,
 )
+from app.audio.expression_curves import (
+    compute_absolute_pitch_blend_mask,
+    evaluate_control_points,
+    evaluate_freehand_curve,
+    evaluate_vibrato_cents,
+)
 from app.core.models import (
+    CurvePoint,
     EngineType,
     KanaProject,
     LyricLanguage,
@@ -39,6 +53,7 @@ from app.core.models import (
     TempoPoint,
     TimeSignaturePoint,
     TrackItem,
+    TrackParams,
     VocalRulesConfig,
 )
 from app.core.security import (
@@ -60,6 +75,580 @@ from app.japanese.phonemes import resolve_vocaloid_phoneme, slur_symbol_for_engi
 logger = logging.getLogger("utatan.format_hub")
 
 STANDARD_TPB = 480
+_SVIP_START_X = -192000
+_SVIP_END_X = 1073741823
+_SVIP_PITCH_BREAK = -100
+_MAX_CURVE_TICK = 1_000_000_000
+_MAX_IMPORT_CURVE_POINTS = 4000
+_MAX_EXPORT_PITCH_POINTS = 6000
+_EXPORT_PITCH_STEP_TICKS = 15
+_MAX_VSQX_RAW_CC_EVENTS = 200_000
+_USTX_PITCH_CURVE_MARKERS = (
+    b"abbr: pitd",
+    b"abbr: 'pitd'",
+    b'abbr: "pitd"',
+    b"abbr: pito",
+    b"abbr: 'pito'",
+    b'abbr: "pito"',
+    b"abbr: rpit",
+    b"abbr: 'rpit'",
+    b'abbr: "rpit"',
+)
+
+
+def _dynamics_db_to_svip_vol(db: float) -> int:
+    if not math.isfinite(db):
+        return 0
+    if db >= 0.0:
+        return int(round(max(0.0, min(12.0, db)) / 12.0 * 1000.0))
+    return int(round(max(-24.0, min(0.0, db)) / 24.0 * 1000.0))
+
+
+def _svip_vol_to_dynamics_db(val: int) -> float:
+    v = max(-1000, min(1000, int(val)))
+    if v >= 0:
+        return round(v / 1000.0 * 12.0, 4)
+    return round(v / 1000.0 * 24.0, 4)
+
+
+def _unit_bipolar_to_svip(val: float) -> int:
+    if not math.isfinite(val):
+        return 0
+    return int(round(max(-1.0, min(1.0, val)) * 1000.0))
+
+
+def _svip_to_unit_bipolar(val: int) -> float:
+    return round(max(-1000, min(1000, int(val))) / 1000.0, 4)
+
+
+def _downsample_curve_points(
+    points: list[CurvePoint],
+    max_points: int = _MAX_IMPORT_CURVE_POINTS,
+) -> list[CurvePoint]:
+    """Sort, deduplicate ticks, remove collinear flat runs, and uniformly cap to <= max_points."""
+    if not points:
+        return []
+    ordered = sorted(points, key=lambda p: p.tick)
+    dedup: list[CurvePoint] = []
+    for pt in ordered:
+        if dedup and dedup[-1].tick == pt.tick:
+            dedup[-1] = pt
+        else:
+            dedup.append(pt)
+
+    if len(dedup) > 2:
+        pruned: list[CurvePoint] = [dedup[0]]
+        for idx in range(1, len(dedup) - 1):
+            prev_v = pruned[-1].value
+            cur_v = dedup[idx].value
+            next_v = dedup[idx + 1].value
+            if abs(cur_v - prev_v) <= 1e-6 and abs(next_v - cur_v) <= 1e-6:
+                continue
+            pruned.append(dedup[idx])
+        pruned.append(dedup[-1])
+        dedup = pruned
+
+    n = len(dedup)
+    if n <= max_points:
+        return dedup
+    if max_points <= 1:
+        return [dedup[0]]
+
+    out: list[CurvePoint] = []
+    last_idx = -1
+    for i in range(max_points):
+        src_idx = round(i * (n - 1) / (max_points - 1))
+        if src_idx != last_idx:
+            out.append(dedup[src_idx])
+            last_idx = src_idx
+    return out
+
+
+def _build_note_base_pitch_evaluator(
+    notes: list[NoteItem],
+) -> Callable[[float], Optional[float]]:
+    """Build O(log N) base note pitch evaluator returning MIDI cents (key_number * 100)."""
+    active = sorted(
+        [n for n in notes if not n.is_skipped and n.length > 0],
+        key=lambda n: (n.start_pos, n.key_number),
+    )
+    if not active:
+        return lambda _tick: None
+
+    starts = [int(n.start_pos) for n in active]
+    ends = [int(n.start_pos) + max(1, int(n.length)) for n in active]
+    cents = [float(max(0, min(127, int(n.key_number)))) * 100.0 for n in active]
+    count = len(active)
+
+    def _eval(tick: float) -> Optional[float]:
+        idx = bisect_right(starts, tick) - 1
+        if idx < 0:
+            return cents[0] if (starts[0] - tick) <= 240.0 else None
+        if tick < ends[idx]:
+            return cents[idx]
+        if idx + 1 < count:
+            gap = starts[idx + 1] - ends[idx]
+            if gap <= 0:
+                return cents[idx + 1]
+            if gap <= 480:
+                ratio = max(0.0, min(1.0, (tick - ends[idx]) / float(gap)))
+                return cents[idx] + (cents[idx + 1] - cents[idx]) * ratio
+            if (tick - ends[idx]) <= 120.0:
+                return cents[idx]
+            if (starts[idx + 1] - tick) <= 120.0:
+                return cents[idx + 1]
+            return None
+        return cents[idx] if (tick - ends[idx]) <= 240.0 else None
+
+    return _eval
+
+
+def _build_tick_to_seconds_fn(
+    tempos: list[TempoPoint],
+    ticks_per_beat: int = STANDARD_TPB,
+) -> Callable[[np.ndarray], np.ndarray]:
+    """Build vectorized piecewise-linear tick -> seconds converter for vibrato phase integration."""
+    tpb = max(1, min(9600, int(ticks_per_beat or STANDARD_TPB)))
+    clean: list[tuple[int, float]] = []
+    for tp in sorted(tempos or [], key=lambda t: t.position):
+        bpm_val = max(20.0, min(400.0, float(tp.bpm))) if math.isfinite(tp.bpm) else 120.0
+        pos_val = max(0, min(10**9, int(tp.position)))
+        if clean and clean[-1][0] == pos_val:
+            clean[-1] = (pos_val, bpm_val)
+        else:
+            clean.append((pos_val, bpm_val))
+    if not clean or clean[0][0] > 0:
+        clean.insert(0, (0, clean[0][1] if clean else 120.0))
+
+    seg_ticks = np.asarray([p for p, _ in clean], dtype=np.float64)
+    seg_bpms = np.asarray([b for _, b in clean], dtype=np.float64)
+    seg_secs = np.zeros_like(seg_ticks)
+    for i in range(1, seg_ticks.size):
+        seg_secs[i] = seg_secs[i - 1] + (seg_ticks[i] - seg_ticks[i - 1]) * (60.0 / (seg_bpms[i - 1] * tpb))
+
+    def _convert(ticks_arr: np.ndarray) -> np.ndarray:
+        t = np.clip(np.asarray(ticks_arr, dtype=np.float64), 0.0, 1e9)
+        idx = np.clip(np.searchsorted(seg_ticks, t, side="right") - 1, 0, seg_ticks.size - 1)
+        return seg_secs[idx] + (t - seg_ticks[idx]) * (60.0 / (seg_bpms[idx] * tpb))
+
+    return _convert
+
+
+def _build_svip_scalar_curve(
+    points: list[CurvePoint],
+    mapper: Callable[[float], int],
+    first_bar_tick: int,
+) -> Optional[SvipParamCurve]:
+    """Encode an Utatan scalar curve into an OpenSVIP ParamCurve (-1000..1000, neutral 0)."""
+    if not points:
+        return None
+    reduced = _downsample_curve_points(points, max_points=_MAX_IMPORT_CURVE_POINTS)
+    mapped: list[tuple[int, int]] = []
+    has_non_zero = False
+    for pt in reduced:
+        tick = max(0, int(pt.tick))
+        if tick + first_bar_tick >= _SVIP_END_X - 2:
+            continue
+        sv_val = max(-1000, min(1000, int(mapper(pt.value))))
+        if sv_val != 0:
+            has_non_zero = True
+        mapped.append((tick, sv_val))
+    if not has_non_zero or not mapped:
+        return None
+
+    svip_pts: list[SvipPoint] = [SvipPoint.start_point(0)]
+    if mapped[0][1] != 0 and mapped[0][0] > 0:
+        svip_pts.append(SvipPoint(mapped[0][0] - 1 + first_bar_tick, 0))
+    for tick, sv_val in mapped:
+        svip_pts.append(SvipPoint(tick + first_bar_tick, sv_val))
+    if mapped[-1][1] != 0:
+        svip_pts.append(SvipPoint(mapped[-1][0] + 1 + first_bar_tick, 0))
+    svip_pts.append(SvipPoint.end_point(0))
+    return SvipParamCurve(points=SvipPoints(root=svip_pts))
+
+
+def _build_svip_edited_params(
+    track: TrackItem,
+    tempos: list[TempoPoint],
+    ticks_per_beat: int,
+    first_bar_tick: int,
+) -> Optional[SvipParams]:
+    """Convert TrackItem.params into LibreSVIP Params when active curves exist; otherwise return None."""
+    params = track.params
+    if params is None:
+        return None
+
+    curves = params.curves or {}
+    pitch_points = params.pitch_points or []
+    pitch_dev_pts = curves.get("pitch_dev") or []
+    pitch_abs_pts = curves.get("pitch_abs") or []
+    vib_depth_pts = curves.get("vibrato_depth") or []
+    vib_rate_pts = curves.get("vibrato_rate") or []
+
+    has_vib = any(math.isfinite(p.value) and p.value > 1e-4 for p in vib_depth_pts)
+    has_pitch_edit = (
+        (params.pitch_mode == "absolute" and (bool(pitch_points) or bool(pitch_abs_pts)))
+        or any(math.isfinite(p.value) and abs(p.value) > 1e-4 for p in pitch_points)
+        or any(math.isfinite(p.value) and abs(p.value) > 1e-4 for p in pitch_dev_pts)
+        or has_vib
+    )
+
+    vol_curve = _build_svip_scalar_curve(curves.get("dynamics") or [], _dynamics_db_to_svip_vol, first_bar_tick)
+    bre_curve = _build_svip_scalar_curve(curves.get("breathiness") or [], _unit_bipolar_to_svip, first_bar_tick)
+    gen_curve = _build_svip_scalar_curve(curves.get("gender") or [], _unit_bipolar_to_svip, first_bar_tick)
+    str_curve = _build_svip_scalar_curve(curves.get("tension") or [], _unit_bipolar_to_svip, first_bar_tick)
+
+    pitch_curve: Optional[SvipParamCurve] = None
+    if has_pitch_edit:
+        max_export_tick = min(_MAX_CURVE_TICK, _SVIP_END_X - first_bar_tick - 2)
+        active_notes = sorted(
+            [n for n in track.notes if not n.is_skipped and n.length > 0],
+            key=lambda n: (n.start_pos, n.key_number),
+        )
+        clusters: list[tuple[int, int]] = []
+        for n in active_notes:
+            n_start = min(max_export_tick, max(0, int(n.start_pos)))
+            n_end = min(max_export_tick, n_start + max(15, int(n.length)))
+            if n_end <= n_start:
+                continue
+            if clusters and n_start <= clusters[-1][1] + 240:
+                clusters[-1] = (clusters[-1][0], max(clusters[-1][1], n_end))
+            else:
+                clusters.append((n_start, n_end))
+
+        if not clusters and params.pitch_mode == "absolute":
+            abs_ticks = [p.tick for p in pitch_abs_pts] + [p.tick for p in pitch_points]
+            if abs_ticks:
+                c_lo = min(max_export_tick, max(0, int(min(abs_ticks))))
+                c_hi = min(max_export_tick, max(c_lo + 15, int(max(abs_ticks))))
+                if c_hi > c_lo:
+                    clusters.append((c_lo, c_hi))
+
+        if clusters:
+            total_span = sum(max(1, c_end - c_start) for c_start, c_end in clusters)
+            step = max(_EXPORT_PITCH_STEP_TICKS, math.ceil(total_span / max(1, _MAX_EXPORT_PITCH_POINTS)))
+            base_eval = _build_note_base_pitch_evaluator(active_notes)
+            tick_to_sec = _build_tick_to_seconds_fn(tempos, ticks_per_beat)
+
+            svip_pitch_pts: list[SvipPoint] = [SvipPoint.start_point(_SVIP_PITCH_BREAK)]
+            for c_start, c_end in clusters:
+                sample_ticks_list = list(range(c_start, c_end, step))
+                if not sample_ticks_list or sample_ticks_list[-1] != c_end:
+                    sample_ticks_list.append(c_end)
+                sample_ticks = np.asarray(sample_ticks_list, dtype=np.float64)
+
+                base_cents = np.empty((sample_ticks.size,), dtype=np.float64)
+                last_valid = 6000.0
+                for i, t_val in enumerate(sample_ticks_list):
+                    b = base_eval(float(t_val))
+                    if b is not None:
+                        last_valid = b
+                    base_cents[i] = last_valid
+
+                if has_vib:
+                    depth_vals = evaluate_freehand_curve(vib_depth_pts, sample_ticks, 0.0, 0.0, 300.0)
+                    rate_vals = (
+                        evaluate_freehand_curve(vib_rate_pts, sample_ticks, 5.5, 2.0, 12.0)
+                        if vib_rate_pts
+                        else np.full((sample_ticks.size,), 5.5, dtype=np.float64)
+                    )
+                    vib_cents = evaluate_vibrato_cents(depth_vals, rate_vals, tick_to_sec(sample_ticks))
+                else:
+                    vib_cents = np.zeros((sample_ticks.size,), dtype=np.float64)
+
+                if params.pitch_mode == "absolute":
+                    effective = base_cents.copy()
+                    if pitch_abs_pts:
+                        abs_vals = evaluate_freehand_curve(pitch_abs_pts, sample_ticks, 6000.0, 1200.0, 11500.0)
+                        abs_mask = compute_absolute_pitch_blend_mask(sample_ticks, pitch_abs_pts)
+                        effective = effective * (1.0 - abs_mask) + abs_vals * abs_mask
+                    if pitch_points:
+                        pt_vals = evaluate_control_points(pitch_points, sample_ticks, 6000.0, mode="absolute")
+                        pt_mask = compute_absolute_pitch_blend_mask(sample_ticks, pitch_points)
+                        effective = effective * (1.0 - pt_mask) + pt_vals * pt_mask
+                    effective = np.clip(effective + vib_cents, 1200.0, 11500.0)
+                else:
+                    pts_dev = (
+                        evaluate_control_points(pitch_points, sample_ticks, 0.0, mode="offset")
+                        if pitch_points
+                        else np.zeros((sample_ticks.size,), dtype=np.float64)
+                    )
+                    free_dev = (
+                        evaluate_freehand_curve(pitch_dev_pts, sample_ticks, 0.0, -1200.0, 1200.0)
+                        if pitch_dev_pts
+                        else np.zeros((sample_ticks.size,), dtype=np.float64)
+                    )
+                    effective = np.clip(base_cents + pts_dev + free_dev + vib_cents, 1200.0, 11500.0)
+
+                svip_pitch_pts.append(SvipPoint(c_start + first_bar_tick, _SVIP_PITCH_BREAK))
+                for t_int, cents_val in zip(sample_ticks_list, effective):
+                    svip_pitch_pts.append(SvipPoint(t_int + first_bar_tick, int(round(float(cents_val)))))
+                svip_pitch_pts.append(SvipPoint(c_end + first_bar_tick, _SVIP_PITCH_BREAK))
+
+            svip_pitch_pts.append(SvipPoint.end_point(_SVIP_PITCH_BREAK))
+            pitch_curve = SvipParamCurve(points=SvipPoints(root=svip_pitch_pts))
+
+    if not any((pitch_curve, vol_curve, bre_curve, gen_curve, str_curve)):
+        return None
+
+    return SvipParams(
+        pitch=pitch_curve or SvipParamCurve(),
+        volume=vol_curve or SvipParamCurve(),
+        breath=bre_curve or SvipParamCurve(),
+        gender=gen_curve or SvipParamCurve(),
+        strength=str_curve or SvipParamCurve(),
+    )
+
+
+def _svp_has_explicit_pitch_edits(content: bytes) -> bool:
+    """Return True if raw .svp JSON contains actual pitchDelta, vibratoEnv, pitchControls, or note pitch edits."""
+    try:
+        data = json.loads(content.rstrip(b"\x00").decode("utf-8"))
+    except Exception:
+        return True
+    if not isinstance(data, dict):
+        return False
+
+    def _group_has_pitch(group: Any) -> bool:
+        if not isinstance(group, dict):
+            return False
+        p_ctrls = group.get("pitchControls")
+        if isinstance(p_ctrls, list) and p_ctrls:
+            return True
+        g_params = group.get("parameters")
+        if isinstance(g_params, dict):
+            p_delta = g_params.get("pitchDelta")
+            if isinstance(p_delta, dict) and p_delta.get("points"):
+                return True
+            vib_env = g_params.get("vibratoEnv")
+            if isinstance(vib_env, dict):
+                v_pts = vib_env.get("points")
+                if isinstance(v_pts, list) and len(v_pts) >= 2:
+                    for val in v_pts[1::2]:
+                        if isinstance(val, (int, float)) and abs(float(val) - 1.0) > 1e-4:
+                            return True
+        for note in group.get("notes") or []:
+            if not isinstance(note, dict):
+                continue
+            attrs = note.get("attributes")
+            if not isinstance(attrs, dict):
+                continue
+            d_vbr = attrs.get("dF0Vbr")
+            if isinstance(d_vbr, (int, float)) and abs(float(d_vbr)) > 1e-4:
+                return True
+            for k in ("tF0Left", "tF0Right", "dF0Left", "dF0Right", "tF0Offset"):
+                if attrs.get(k) is not None:
+                    return True
+        return False
+
+    for trk in data.get("tracks") or []:
+        if isinstance(trk, dict) and _group_has_pitch(trk.get("mainGroup")):
+            return True
+    for lib_grp in data.get("library") or []:
+        if _group_has_pitch(lib_grp):
+            return True
+    return False
+
+
+def _ustx_has_explicit_pitch_edits(content: bytes) -> bool:
+    """Fast O(N) check for explicit OpenUtau pitch curves (pitd/pito/rpit) without heavy YAML parsing."""
+    return any(marker in content for marker in _USTX_PITCH_CURVE_MARKERS)
+
+
+def _extract_params_from_svip_track(
+    svip_trk: SvipSingingTrack,
+    notes: list[NoteItem],
+    first_bar_tick: int,
+    *,
+    allow_pitch: bool = True,
+) -> Optional[TrackParams]:
+    """Safely extract non-empty LibreSVIP edited_params into Utatan TrackParams (<= 4000 pts/channel)."""
+    ep = getattr(svip_trk, "edited_params", None)
+    if ep is None:
+        return None
+
+    curves: dict[str, list[CurvePoint]] = {}
+
+    def _extract_scalar(
+        param_curve: Optional[SvipParamCurve],
+        mapper: Callable[[int], float],
+    ) -> Optional[list[CurvePoint]]:
+        if param_curve is None or not param_curve.points or not param_curve.points.root:
+            return None
+        pts: list[CurvePoint] = []
+        has_non_zero = False
+        for raw_pt in param_curve.points.root:
+            if raw_pt.x <= _SVIP_START_X or raw_pt.x >= _SVIP_END_X or raw_pt.x < first_bar_tick:
+                continue
+            tick = int(raw_pt.x - first_bar_tick)
+            if tick > _MAX_CURVE_TICK:
+                continue
+            val = mapper(int(raw_pt.y))
+            if not math.isfinite(val):
+                continue
+            if abs(val) > 1e-4:
+                has_non_zero = True
+            pts.append(CurvePoint(tick=tick, value=val))
+        if not has_non_zero or not pts:
+            return None
+        return _downsample_curve_points(pts, max_points=_MAX_IMPORT_CURVE_POINTS)
+
+    dyn = _extract_scalar(ep.volume, _svip_vol_to_dynamics_db)
+    if dyn:
+        curves["dynamics"] = dyn
+    bre = _extract_scalar(ep.breath, _svip_to_unit_bipolar)
+    if bre:
+        curves["breathiness"] = bre
+    gen = _extract_scalar(ep.gender, _svip_to_unit_bipolar)
+    if gen:
+        curves["gender"] = gen
+    ten = _extract_scalar(ep.strength, _svip_to_unit_bipolar)
+    if ten:
+        curves["tension"] = ten
+
+    if allow_pitch and notes and ep.pitch is not None and ep.pitch.points and ep.pitch.points.root:
+        base_eval = _build_note_base_pitch_evaluator(notes)
+        dev_pts: list[CurvePoint] = []
+        has_meaningful_dev = False
+        in_segment = False
+        last_seg_tick = 0
+        for raw_pt in ep.pitch.points.root:
+            if raw_pt.x <= _SVIP_START_X or raw_pt.x >= _SVIP_END_X or raw_pt.x < first_bar_tick:
+                continue
+            tick = int(raw_pt.x - first_bar_tick)
+            if tick > _MAX_CURVE_TICK:
+                continue
+            if raw_pt.y == _SVIP_PITCH_BREAK or raw_pt.y <= 0:
+                if in_segment:
+                    dev_pts.append(CurvePoint(tick=min(_MAX_CURVE_TICK, max(last_seg_tick, tick)), value=0.0))
+                    in_segment = False
+                continue
+            base = base_eval(float(tick))
+            if base is None:
+                continue
+            dev = round(max(-1200.0, min(1200.0, float(raw_pt.y) - base)), 2)
+            if abs(dev) >= 3.0:
+                has_meaningful_dev = True
+            if not in_segment:
+                if tick > 0 and abs(dev) > 1e-4:
+                    dev_pts.append(CurvePoint(tick=tick - 1, value=0.0))
+                in_segment = True
+            dev_pts.append(CurvePoint(tick=tick, value=dev))
+            last_seg_tick = tick
+        if in_segment and dev_pts and abs(dev_pts[-1].value) > 1e-4:
+            dev_pts.append(CurvePoint(tick=min(_MAX_CURVE_TICK, last_seg_tick + 1), value=0.0))
+        if has_meaningful_dev and dev_pts:
+            curves["pitch_dev"] = _downsample_curve_points(dev_pts, max_points=_MAX_IMPORT_CURVE_POINTS)
+
+    if not curves:
+        return None
+    return TrackParams(pitch_mode="offset", curves=curves)
+
+
+def _vsqx_ctrl_to_svip_internal(
+    val: int,
+    default_val: int,
+    min_val: int,
+    max_val: int,
+    *,
+    reverse: bool = False,
+) -> int:
+    """Mirror LibreSVIP SimpleControllerHandler external->internal [-1000, 1000] mapping."""
+    clamped = max(min_val, min(max_val, int(val)))
+    if clamped >= default_val:
+        denom = max_val - default_val
+        mapped = 0 if denom == 0 else round((clamped - default_val) / denom * 1000.0)
+    else:
+        denom = default_val - min_val
+        mapped = 0 if denom == 0 else round((clamped - default_val) / denom * 1000.0)
+    if reverse:
+        mapped = -mapped
+    return max(-1000, min(1000, int(mapped)))
+
+
+def _extract_vsqx_part_params(
+    parts: list[Any],
+    *,
+    is_vsq4: bool,
+    pos_tag: str,
+    scale: float,
+    effective_prefix: int,
+) -> Optional[TrackParams]:
+    """Extract VSQ3 <mCtrl> / VSQ4 <cc> pitch & expression curves into TrackParams safely."""
+    ctrl_tag = "cc" if is_vsq4 else "mCtrl"
+    val_tag = "v" if is_vsq4 else "attr"
+
+    pit_events: list[tuple[int, int, int]] = []  # (abs_tick, kind: 0=PBS / 1=PIT, value)
+    dyn_pts: list[CurvePoint] = []
+    bre_pts: list[CurvePoint] = []
+    gen_pts: list[CurvePoint] = []
+    ten_pts: list[CurvePoint] = []
+
+    raw_count = 0
+    for part_el in parts:
+        part_pos = round(_child_int(part_el, pos_tag, 0) * scale)
+        for cc_el in _find_children(part_el, ctrl_tag):
+            raw_count += 1
+            if raw_count > _MAX_VSQX_RAW_CC_EVENTS:
+                break
+            rel_t = round(_child_int(cc_el, pos_tag, 0) * scale)
+            abs_t = min(_MAX_CURVE_TICK, max(0, (part_pos + rel_t) - effective_prefix))
+            v_el = _find_child(cc_el, val_tag)
+            if v_el is None or not v_el.text:
+                continue
+            cid = (v_el.attrib.get("id") or "").strip().upper()
+            try:
+                raw_val = int(round(float(v_el.text.strip())))
+            except (ValueError, OverflowError):
+                continue
+
+            if cid in ("S", "PBS"):
+                pit_events.append((abs_t, 0, max(1, min(24, raw_val))))
+            elif cid in ("P", "PIT"):
+                pit_events.append((abs_t, 1, max(-8192, min(8191, raw_val))))
+            elif cid in ("D", "DYN"):
+                internal = _vsqx_ctrl_to_svip_internal(raw_val, 64, 0, 127, reverse=False)
+                dyn_pts.append(CurvePoint(tick=abs_t, value=_svip_vol_to_dynamics_db(internal)))
+            elif cid in ("B", "BRE"):
+                internal = _vsqx_ctrl_to_svip_internal(raw_val, 0, 0, 127, reverse=False)
+                bre_pts.append(CurvePoint(tick=abs_t, value=_svip_to_unit_bipolar(internal)))
+            elif cid in ("G", "GEN"):
+                internal = _vsqx_ctrl_to_svip_internal(raw_val, 64, 0, 127, reverse=True)
+                gen_pts.append(CurvePoint(tick=abs_t, value=_svip_to_unit_bipolar(internal)))
+            elif cid in ("R", "BRI"):
+                internal = _vsqx_ctrl_to_svip_internal(raw_val, 0, 0, 127, reverse=False)
+                ten_pts.append(CurvePoint(tick=abs_t, value=_svip_to_unit_bipolar(internal)))
+
+    curves: dict[str, list[CurvePoint]] = {}
+
+    if pit_events:
+        pit_events.sort(key=lambda item: (item[0], item[1]))
+        current_pbs = 2
+        pitch_pts: list[CurvePoint] = []
+        has_pitch = False
+        for abs_t, kind, val in pit_events:
+            if kind == 0:
+                current_pbs = val
+            else:
+                dev = round(max(-1200.0, min(1200.0, (val / 8191.0) * current_pbs * 100.0)), 2)
+                if abs(dev) >= 1.0:
+                    has_pitch = True
+                pitch_pts.append(CurvePoint(tick=abs_t, value=dev))
+        if has_pitch and pitch_pts:
+            curves["pitch_dev"] = _downsample_curve_points(pitch_pts, max_points=_MAX_IMPORT_CURVE_POINTS)
+
+    for key, pts in (
+        ("dynamics", dyn_pts),
+        ("breathiness", bre_pts),
+        ("gender", gen_pts),
+        ("tension", ten_pts),
+    ):
+        if pts and any(abs(p.value) > 1e-4 for p in pts):
+            curves[key] = _downsample_curve_points(pts, max_points=_MAX_IMPORT_CURVE_POINTS)
+
+    if not curves:
+        return None
+    return TrackParams(pitch_mode="offset", curves=curves)
 
 # Studio track accent colors assigned automatically to multi-track vocal parts
 TRACK_PALETTE: tuple[str, ...] = (
@@ -528,6 +1117,13 @@ def _import_vsqx_native(content: bytes, name: str, source_path: Optional[str] = 
         note_items.sort(key=lambda x: (x.start_pos, x.key_number))
         raw_lyr = " ".join((n.lyric if not n.is_slur else "-") for n in note_items if n.lyric)
         secs, sls = auto_detect_structure(note_items, preserve_lyrics=True)
+        trk_params = _extract_vsqx_part_params(
+            parts,
+            is_vsq4=is_vsq4,
+            pos_tag=pos_tag,
+            scale=scale,
+            effective_prefix=effective_prefix,
+        )
         tracks.append(
             TrackItem(
                 id=f"trk_{t_idx}",
@@ -541,6 +1137,7 @@ def _import_vsqx_native(content: bytes, name: str, source_path: Optional[str] = 
                 sections=secs,
                 slots=sls,
                 raw_lyric_text=raw_lyr,
+                params=trk_params,
             )
         )
 
@@ -796,6 +1393,24 @@ def import_project_from_bytes(
         for ts in (svip_proj.time_signature_list or [])
     ] or [TimeSignaturePoint(bar_index=0, numerator=4, denominator=4)]
 
+    if plugin_id == "ustx":
+        svip_first_bar_tick = STANDARD_TPB * 4
+        allow_svip_pitch = _ustx_has_explicit_pitch_edits(content)
+    elif plugin_id == "svp":
+        svip_first_bar_tick = (
+            round(svip_proj.time_signature_list[0].bar_length())
+            if svip_proj.time_signature_list
+            else STANDARD_TPB * 4
+        )
+        allow_svip_pitch = _svp_has_explicit_pitch_edits(content)
+    else:
+        svip_first_bar_tick = (
+            round(svip_proj.time_signature_list[0].bar_length())
+            if svip_proj.time_signature_list
+            else STANDARD_TPB * 4
+        )
+        allow_svip_pitch = True
+
     tracks: list[TrackItem] = []
     singing_idx = 0
     for trk in svip_proj.track_list:
@@ -824,6 +1439,12 @@ def import_project_from_bytes(
                 (n.lyric if not n.is_slur else "-") for n in note_items if n.lyric
             )
             secs, sls = auto_detect_structure(note_items, preserve_lyrics=True)
+            trk_params = _extract_params_from_svip_track(
+                trk,
+                note_items,
+                svip_first_bar_tick,
+                allow_pitch=allow_svip_pitch,
+            )
             tracks.append(
                 TrackItem(
                     id=f"trk_{singing_idx}",
@@ -837,6 +1458,7 @@ def import_project_from_bytes(
                     sections=secs,
                     slots=sls,
                     raw_lyric_text=raw_lyr,
+                    params=trk_params,
                 )
             )
             singing_idx += 1
@@ -1445,6 +2067,21 @@ def _build_svip_project(
         is_ascii_lyric = False
         is_synthv = target_engine == EngineType.SYNTHV
 
+    tempos = [
+        SvipSongTempo(position=max(0, int(t.position)), bpm=float(t.bpm))
+        for t in project.tempos
+    ] or [SvipSongTempo(position=0, bpm=120.0)]
+
+    time_sigs = [
+        SvipTimeSignature(
+            bar_index=max(0, int(ts.bar_index)),
+            numerator=int(ts.numerator),
+            denominator=int(ts.denominator),
+        )
+        for ts in project.time_signatures
+    ] or [SvipTimeSignature(bar_index=0, numerator=4, denominator=4)]
+
+    first_bar_tick = round(time_sigs[0].bar_length())
     proj_lang: LyricLanguage = project.rules.lyric_language
     svip_tracks: list[SvipSingingTrack] = []
     for trk in project.tracks:
@@ -1522,28 +2159,26 @@ def _build_svip_project(
             )
             if not note.is_slur:
                 prev_lyric = lyr
-        svip_tracks.append(
-            SvipSingingTrack(
-                title=_sanitize_xml_cdata_text(trk.name or "Vocal", fallback="Vocal") if is_vocaloid else (trk.name or "Vocal"),
-                mute=trk.muted,
-                solo=trk.solo,
-                note_list=svip_notes,
-            )
-        )
 
-    tempos = [
-        SvipSongTempo(position=max(0, int(t.position)), bpm=float(t.bpm))
-        for t in project.tempos
-    ] or [SvipSongTempo(position=0, bpm=120.0)]
-
-    time_sigs = [
-        SvipTimeSignature(
-            bar_index=max(0, int(ts.bar_index)),
-            numerator=int(ts.numerator),
-            denominator=int(ts.denominator),
+        edited_params = _build_svip_edited_params(
+            trk,
+            project.tempos,
+            project.ticks_per_beat,
+            first_bar_tick,
         )
-        for ts in project.time_signatures
-    ] or [SvipTimeSignature(bar_index=0, numerator=4, denominator=4)]
+        track_kwargs: dict[str, Any] = {
+            "title": (
+                _sanitize_xml_cdata_text(trk.name or "Vocal", fallback="Vocal")
+                if is_vocaloid
+                else (trk.name or "Vocal")
+            ),
+            "mute": trk.muted,
+            "solo": trk.solo,
+            "note_list": svip_notes,
+        }
+        if edited_params is not None:
+            track_kwargs["edited_params"] = edited_params
+        svip_tracks.append(SvipSingingTrack(**track_kwargs))
 
     return SvipProject(
         song_tempo_list=tempos,

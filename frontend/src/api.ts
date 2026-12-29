@@ -1,6 +1,7 @@
 import type {
   BuiltinSingerStatus,
   EngineType,
+  ExpressionCurvesResponse,
   ExtendedFormatInfo,
   InstalledDiffSingerBank,
   KanaProject,
@@ -15,6 +16,7 @@ import type {
   StudioSettings,
   TempoPoint,
   ThemePresetId,
+  TrackParams,
   UpdateState,
   VocalRulesConfig,
   VoicebankCatalogState,
@@ -489,13 +491,23 @@ export async function renderBuiltinSingerWavApi(
     notes: NoteItem[];
     tempos: TempoPoint[];
     ticks_per_beat: number;
+    params?: TrackParams | null;
   },
   signal?: AbortSignal
 ): Promise<ArrayBuffer> {
+  const body: Record<string, unknown> = {
+    singer_id: params.singer_id,
+    notes: params.notes,
+    tempos: params.tempos,
+    ticks_per_beat: params.ticks_per_beat,
+  };
+  if (params.params) {
+    body.params = params.params;
+  }
   const res = await fetch("/api/voicebank/builtin/render", {
     method: "POST",
     headers: await authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify(params),
+    body: JSON.stringify(body),
     signal,
   });
   if (!res.ok) throw new Error(await extractErrorMessage(res));
@@ -624,23 +636,108 @@ export async function renderDiffSingerWavApi(
     tempos: TempoPoint[];
     ticks_per_beat: number;
     fast_preview?: boolean;
+    params?: TrackParams | null;
   },
   signal?: AbortSignal
 ): Promise<ArrayBuffer> {
+  const body: Record<string, unknown> = {
+    bank_id: params.bank_id,
+    speaker: params.speaker ?? null,
+    language: params.language,
+    notes: params.notes,
+    tempos: params.tempos,
+    ticks_per_beat: params.ticks_per_beat,
+    fast_preview: Boolean(params.fast_preview),
+  };
+  if (params.params) {
+    body.params = params.params;
+  }
   const res = await fetch("/api/voicebank/diffsinger/render", {
     method: "POST",
     headers: await authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({
-      bank_id: params.bank_id,
-      speaker: params.speaker ?? null,
-      language: params.language,
-      notes: params.notes,
-      tempos: params.tempos,
-      ticks_per_beat: params.ticks_per_beat,
-      fast_preview: Boolean(params.fast_preview),
-    }),
+    body: JSON.stringify(body),
     signal,
   });
   if (!res.ok) throw new Error(await extractErrorMessage(res));
   return res.arrayBuffer();
+}
+
+export interface ExpressionCurvesRequestParams {
+  engine: "diffsinger" | "voicevox";
+  bank_id?: string | null;
+  speaker?: string | null;
+  singer_id?: number | null;
+  language?: LyricLanguage;
+  notes: NoteItem[];
+  tempos: TempoPoint[];
+  ticks_per_beat: number;
+  params?: TrackParams | null;
+}
+
+export async function fetchExpressionCurvesApi(
+  req: ExpressionCurvesRequestParams,
+  signal?: AbortSignal
+): Promise<ExpressionCurvesResponse> {
+  const body: Record<string, unknown> = {
+    engine: req.engine,
+    bank_id: req.bank_id ?? null,
+    speaker: req.speaker ?? null,
+    singer_id: req.singer_id ?? null,
+    language: req.language ?? "ja",
+    notes: req.notes,
+    tempos: req.tempos,
+    ticks_per_beat: req.ticks_per_beat,
+  };
+  if (req.params) {
+    body.params = req.params;
+  }
+  const res = await fetch("/api/audio/expression-curves", {
+    method: "POST",
+    headers: await authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(body),
+    signal,
+  });
+  return handleJson<ExpressionCurvesResponse>(res);
+}
+
+export interface AiRetakeRequestParams {
+  bank_id: string;
+  speaker?: string | null;
+  language?: LyricLanguage;
+  notes: NoteItem[];
+  tempos: TempoPoint[];
+  ticks_per_beat: number;
+  params?: TrackParams | null;
+  start_tick: number;
+  end_tick: number;
+  target: "pitch" | "variance" | "both";
+  seed: number;
+}
+
+export async function triggerAiRetakeApi(
+  req: AiRetakeRequestParams,
+  signal?: AbortSignal
+): Promise<ExpressionCurvesResponse> {
+  const body: Record<string, unknown> = {
+    bank_id: req.bank_id,
+    speaker: req.speaker ?? null,
+    language: req.language ?? "ja",
+    notes: req.notes,
+    tempos: req.tempos,
+    ticks_per_beat: req.ticks_per_beat,
+    start_tick: Math.max(0, Math.round(req.start_tick)),
+    end_tick: Math.max(0, Math.round(req.end_tick)),
+    target: req.target,
+    seed: Math.max(1, Math.round(req.seed)),
+  };
+  if (req.params) {
+    body.params = req.params;
+  }
+  const res = await fetch("/api/audio/ai-retake", {
+    method: "POST",
+    headers: await authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(body),
+    signal,
+  });
+  return handleJson<ExpressionCurvesResponse>(res);
 }

@@ -17,7 +17,89 @@ export type SokuonStrategy = "native" | "shorten_prev" | "phoneme_cl" | "drop";
 export type ChoonStrategy = "slur" | "expand_vowel" | "keep";
 export type KanaOutputMode = "hiragana" | "katakana" | "romaji";
 export type LyricLanguage = "ja" | "zh" | "en";
-export type EditTool = "select" | "split" | "merge" | "draw" | "slot_slice";
+export type EditTool =
+  | "select"
+  | "split"
+  | "merge"
+  | "draw"
+  | "slot_slice"
+  | "pitch_pen"
+  | "pitch_anchor"
+  | "pitch_smooth"
+  | "pitch_eraser";
+
+export type CurveChannelKey =
+  | "pitch_dev"
+  | "pitch_abs"
+  | "vibrato_depth"
+  | "vibrato_rate"
+  | "expr"
+  | "dynamics"
+  | "tension"
+  | "breathiness"
+  | "voicing"
+  | "gender"
+  | "velocity"
+  | "growl"
+  | "timbre_morph";
+
+export type ExpressionLaneKey = CurveChannelKey | "note_velocity";
+
+export interface PitchControlPoint {
+  id: string;
+  tick: number;
+  value: number;
+  interp: "pchip" | "linear" | "ease";
+}
+
+export interface CurvePoint {
+  tick: number;
+  value: number;
+}
+
+export interface PhonemeTimingOverride {
+  note_id: string;
+  consonant_scale: number;
+  vowel_offset_ms: number;
+}
+
+export interface AiRetakeRegion {
+  id: string;
+  start_tick: number;
+  end_tick: number;
+  target: "pitch" | "variance" | "both";
+  seed: number;
+  take_index: number;
+}
+
+export interface TrackParams {
+  pitch_mode: "offset" | "absolute";
+  pitch_points: PitchControlPoint[];
+  curves: Partial<Record<CurveChannelKey, CurvePoint[]>>;
+  morph_target_speaker?: string | null;
+  phoneme_overrides: Record<string, PhonemeTimingOverride>;
+  retake_regions: AiRetakeRegion[];
+  active_seed: number;
+}
+
+export interface ExpressionCapabilities {
+  native_channels: CurveChannelKey[];
+  dsp_channels: CurveChannelKey[];
+  speakers: string[];
+  supports_retake: boolean;
+  supports_phoneme_timing: boolean;
+}
+
+export interface ExpressionCurvesResponse {
+  sample_step_ticks: number;
+  start_tick: number;
+  end_tick: number;
+  base_pitch_cents: Array<[number, number]>;
+  final_pitch_cents: Array<[number, number]>;
+  base_variance: Record<string, Array<[number, number]>>;
+  capabilities: ExpressionCapabilities;
+  applied_region?: AiRetakeRegion;
+}
 
 export const LYRIC_LANGUAGE_LABELS: Record<LyricLanguage, string> = {
   ja: "日语",
@@ -211,6 +293,7 @@ export interface TrackItem {
   anchor_note_index: number;
   slur_spans: Record<string, number>;
   reading_overrides: Record<string, string>;
+  params?: TrackParams | null;
 }
 
 export const TRACK_COLORS = [

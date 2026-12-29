@@ -16,6 +16,17 @@ const base = (size = 15) => ({
   strokeLinejoin: "round" as const,
 });
 
+const baseCurve = (size = 16) => ({
+  width: size,
+  height: size,
+  viewBox: "0 0 24 24",
+  fill: "none",
+  stroke: "currentColor",
+  strokeWidth: 1.6,
+  strokeLinecap: "round" as const,
+  strokeLinejoin: "round" as const,
+});
+
 export const IconLogo: React.FC<IconProps> = ({ size = 20, className }) => (
   <svg width={size} height={size} viewBox="0 0 1024 1024" fill="none" className={className}>
     <defs>
@@ -538,5 +549,67 @@ export const IconReplace: React.FC<IconProps> = ({ size = 12, className }) => (
     <path d="M4 11V9.5A2.5 2.5 0 0 1 6.5 7H20" />
     <path d="m7.5 20.5-3.5-3.5 3.5-3.5" />
     <path d="M20 13v1.5a2.5 2.5 0 0 1-2.5 2.5H4" />
+  </svg>
+);
+
+export const IconPitchPen: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg {...baseCurve(size)} className={className}>
+    <path d="M3.5 18.8c2.2 0 3.1-4.1 5.4-4.1 1.7 0 2.5 2.2 4.3 2.2 1.4 0 2.4-.8 3.3-1.9" />
+    <path d="M13.5 12.6 19.1 7a1.75 1.75 0 0 0-2.48-2.48l-5.6 5.6-.82 3.3 3.3-.82Z" />
+  </svg>
+);
+
+export const IconPitchAnchor: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg {...baseCurve(size)} className={className}>
+    <path d="M4 17.5C7 17.5 8 13.8 9.8 12.6" />
+    <path d="M14.2 11.4C16 10.2 17 6.5 20 6.5" />
+    <circle cx="12" cy="12" r="2.35" />
+    <circle cx="4.2" cy="17.5" r="1.4" fill="currentColor" stroke="none" />
+    <circle cx="19.8" cy="6.5" r="1.4" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export const IconSmoothBrush: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg {...baseCurve(size)} className={className}>
+    <path d="M3.5 15.2c2.4-4.8 5.2-4.8 8.5 0s6.1 4.8 8.5 0" />
+    <path d="M5.2 9.4c2-3.2 4.4-3.2 6.8 0s4.8 3.2 6.8 0" opacity="0.48" />
+  </svg>
+);
+
+export const IconEraser: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg {...baseCurve(size)} className={className}>
+    <path d="M7.5 19.5h12" />
+    <path d="m14.2 5.2 4.9 4.9a1.55 1.55 0 0 1 0 2.2l-6.3 6.3a1.55 1.55 0 0 1-1.1.45H7.5a1.55 1.55 0 0 1-1.1-.45L4.6 16.8a1.55 1.55 0 0 1 0-2.2l7.4-7.4a1.55 1.55 0 0 1 2.2 0Z" />
+    <path d="m9.4 9.9 4.7 4.7" />
+  </svg>
+);
+
+export const IconPitchWave: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg {...baseCurve(size)} className={className}>
+    <path d="M3.5 16h5.2" opacity="0.42" />
+    <path d="M14.2 8.5h6.3" opacity="0.42" />
+    <path d="M3.5 16c2.6 0 4.1-1.2 5.7-4s2.9-3.8 5.1-3.8c1.6 0 2.4 1.5 3.6 1.5 1 0 1.8-.9 2.6-2.4" />
+    <circle cx="11.9" cy="10.1" r="1.4" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export const IconRetakeDice: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg {...baseCurve(size)} className={className}>
+    <rect x="4" y="4" width="16" height="16" rx="3.2" />
+    <circle cx="8.5" cy="8.5" r="1.15" fill="currentColor" stroke="none" />
+    <circle cx="15.5" cy="8.5" r="1.15" fill="currentColor" stroke="none" />
+    <circle cx="12" cy="12" r="1.15" fill="currentColor" stroke="none" />
+    <circle cx="8.5" cy="15.5" r="1.15" fill="currentColor" stroke="none" />
+    <circle cx="15.5" cy="15.5" r="1.15" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export const IconExpressionLanes: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg {...baseCurve(size)} className={className}>
+    <circle cx="4.5" cy="7.5" r="1.3" fill="currentColor" stroke="none" />
+    <circle cx="4.5" cy="16.5" r="1.3" fill="currentColor" stroke="none" />
+    <path d="M3.5 12h17" opacity="0.3" />
+    <path d="M8.2 9.1c2-3.4 4.3-3.4 6.3 0 1.4 2.2 3.1 1.7 5.8-2.3" />
+    <path d="M8.2 17.8c2.6 0 4.1-3.6 6.8-3.6 1.9 0 3.1 2.3 5.3 2.3" />
   </svg>
 );

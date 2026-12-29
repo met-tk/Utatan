@@ -3,11 +3,129 @@
 from __future__ import annotations
 
 from enum import Enum
+import math
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 LyricLanguage = Literal["ja", "zh", "en"]
+
+CurveChannelKey = Literal[
+    "pitch_dev",
+    "pitch_abs",
+    "vibrato_depth",
+    "vibrato_rate",
+    "expr",
+    "dynamics",
+    "tension",
+    "breathiness",
+    "voicing",
+    "gender",
+    "velocity",
+    "growl",
+    "timbre_morph",
+]
+
+MAX_CURVE_POINTS_PER_CHANNEL = 8000
+MAX_PITCH_CONTROL_POINTS = 4000
+MAX_RETAKE_REGIONS = 64
+MAX_PHONEME_OVERRIDES = 2000
+MAX_CURVE_CHANNELS = 32
+
+
+def _ensure_finite_float(v: float) -> float:
+    if isinstance(v, bool) or not math.isfinite(float(v)):
+        raise ValueError("Value must be a finite number")
+    return float(v)
+
+
+class PitchControlPoint(BaseModel):
+    id: str = Field(min_length=1, max_length=128)
+    tick: int = Field(ge=0, le=1_000_000_000)
+    value: float = Field(ge=-1200.0, le=11500.0)
+    interp: Literal["pchip", "linear", "ease"] = "pchip"
+
+    @field_validator("value")
+    @classmethod
+    def _validate_value_finite(cls, v: float) -> float:
+        return _ensure_finite_float(v)
+
+
+class CurvePoint(BaseModel):
+    tick: int = Field(ge=0, le=1_000_000_000)
+    value: float
+
+    @field_validator("value")
+    @classmethod
+    def _validate_value_finite(cls, v: float) -> float:
+        return _ensure_finite_float(v)
+
+
+class PhonemeTimingOverride(BaseModel):
+    note_id: str = Field(min_length=1, max_length=128)
+    consonant_scale: float = Field(default=1.0, ge=0.3, le=2.5)
+    vowel_offset_ms: float = Field(default=0.0, ge=-120.0, le=120.0)
+
+    @field_validator("consonant_scale", "vowel_offset_ms")
+    @classmethod
+    def _validate_timing_finite(cls, v: float) -> float:
+        return _ensure_finite_float(v)
+
+
+class AiRetakeRegion(BaseModel):
+    id: str = Field(min_length=1, max_length=128)
+    start_tick: int = Field(ge=0, le=1_000_000_000)
+    end_tick: int = Field(ge=0, le=1_000_000_000)
+    target: Literal["pitch", "variance", "both"] = "pitch"
+    seed: int = Field(default=1, ge=0, le=2147483647)
+    take_index: int = Field(default=0, ge=0, le=32)
+
+
+class TrackParams(BaseModel):
+    pitch_mode: Literal["offset", "absolute"] = "offset"
+    pitch_points: list[PitchControlPoint] = Field(default_factory=list)
+    curves: dict[str, list[CurvePoint]] = Field(default_factory=dict)
+    morph_target_speaker: Optional[str] = Field(default=None, max_length=128)
+    phoneme_overrides: dict[str, PhonemeTimingOverride] = Field(default_factory=dict)
+    retake_regions: list[AiRetakeRegion] = Field(default_factory=list)
+    active_seed: int = Field(default=0, ge=0, le=2147483647)
+
+    @field_validator("pitch_points")
+    @classmethod
+    def _validate_pitch_points_limit(cls, v: list[PitchControlPoint]) -> list[PitchControlPoint]:
+        if len(v) > MAX_PITCH_CONTROL_POINTS:
+            raise ValueError(f"pitch_points exceeds maximum limit of {MAX_PITCH_CONTROL_POINTS}")
+        return v
+
+    @field_validator("curves")
+    @classmethod
+    def _validate_curves_limit(cls, v: dict[str, list[CurvePoint]]) -> dict[str, list[CurvePoint]]:
+        if len(v) > MAX_CURVE_CHANNELS:
+            raise ValueError(f"curves exceeds maximum channel count of {MAX_CURVE_CHANNELS}")
+        for ch_key, pts in v.items():
+            if not isinstance(ch_key, str) or not ch_key or len(ch_key) > 64:
+                raise ValueError("Invalid curve channel key")
+            if len(pts) > MAX_CURVE_POINTS_PER_CHANNEL:
+                raise ValueError(
+                    f"Curve channel '{ch_key}' exceeds maximum point limit of {MAX_CURVE_POINTS_PER_CHANNEL}"
+                )
+        return v
+
+    @field_validator("phoneme_overrides")
+    @classmethod
+    def _validate_phoneme_overrides_limit(
+        cls, v: dict[str, PhonemeTimingOverride]
+    ) -> dict[str, PhonemeTimingOverride]:
+        if len(v) > MAX_PHONEME_OVERRIDES:
+            raise ValueError(f"phoneme_overrides exceeds maximum limit of {MAX_PHONEME_OVERRIDES}")
+        return v
+
+    @field_validator("retake_regions")
+    @classmethod
+    def _validate_retake_regions_limit(cls, v: list[AiRetakeRegion]) -> list[AiRetakeRegion]:
+        if len(v) > MAX_RETAKE_REGIONS:
+            raise ValueError(f"retake_regions exceeds maximum limit of {MAX_RETAKE_REGIONS}")
+        return v
 
 
 class EngineType(str, Enum):
@@ -94,6 +212,7 @@ class PhraseSlot(BaseModel):
     lyric_language: Optional[LyricLanguage] = None
     slur_spans: dict[str, int] = Field(default_factory=dict)
     reading_overrides: dict[str, str] = Field(default_factory=dict)
+    params: Optional[TrackParams] = None
 
 
 class NoteItem(BaseModel):
@@ -146,6 +265,7 @@ class TrackItem(BaseModel):
     anchor_note_index: int = 0
     slur_spans: dict[str, int] = Field(default_factory=dict)
     reading_overrides: dict[str, str] = Field(default_factory=dict)
+    params: Optional[TrackParams] = None
 
 
 class EditorState(BaseModel):

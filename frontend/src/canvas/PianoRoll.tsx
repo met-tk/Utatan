@@ -9,22 +9,47 @@ import {
   IconTrash,
 } from "../components/Icons";
 import type {
-  AuditionMode,
+  AiRetakeRegion,
+  CurveChannelKey,
+  CurvePoint,
   EditTool,
   EngineMeta,
+  ExpressionCurvesResponse,
+  ExpressionLaneKey,
   LyricLanguage,
   NoteItem,
   PhraseSlot,
+  PitchControlPoint,
   SectionItem,
   SlotAlignmentDetail,
   TempoPoint,
   ThemePalette,
+  TrackParams,
 } from "../types";
 import {
   MIN_NOTE_TICKS,
   quantizeFloor,
   resolveMonophonicOverlap,
 } from "../utils/noteOverlap";
+import {
+  buildFallbackBasePitch,
+  CURVE_CHANNEL_META,
+  DRAWER_LANE_ORDER,
+  eraseCurveRegion,
+  evaluateCompositePitchAtTicks,
+  evaluateControlPoints,
+  evaluateFreehandCurve,
+  evaluateFreehandCurveBatch,
+  evaluateSampledSeries,
+  formatChannelValue,
+  getControlPointsBox,
+  isCurveChannelKey,
+  normalizeTrackParams,
+  paintCurveStroke,
+  scaleControlPointsInBox,
+  smoothCurveRegion,
+  type ControlPointBox,
+} from "../utils/pitchCurve";
 
 interface GhostTrackLayer {
   id: string;
@@ -52,7 +77,6 @@ interface PianoRollProps {
   gridOpacity: number;
   spotlightDim: number;
   noteRadius: number;
-  auditionMode: AuditionMode;
   lyricLanguage?: LyricLanguage;
   tool: EditTool;
   gridTicks: number;
@@ -101,6 +125,23 @@ interface PianoRollProps {
   onDeleteSlot: (slotId: string) => void;
   onZoomXChange: (nextZoom: number) => void;
   onRowHeightChange: (nextH: number) => void;
+  trackParams?: TrackParams | null;
+  expressionPreview?: ExpressionCurvesResponse | null;
+  showPitchOverlay?: boolean;
+  activeCurveLanes?: ExpressionLaneKey[];
+  expressionDrawerHeight?: number;
+  isRetaking?: boolean;
+  onCommitTrackParams?: (nextParams: TrackParams) => void;
+  onPreviewTrackParams?: (nextParams: TrackParams) => void;
+  onActiveCurveLanesChange?: (lanes: ExpressionLaneKey[]) => void;
+  onExpressionDrawerHeightChange?: (nextH: number) => void;
+  onTogglePitchOverlay?: () => void;
+  onTriggerAiRetake?: (
+    startTick: number,
+    endTick: number,
+    target: "pitch" | "variance" | "both"
+  ) => void;
+  onSelectRetakeTake?: (regionId: string, takeIndex: number) => void;
 }
 
 const KEY_WIDTH = 64;
@@ -112,13 +153,75 @@ const HEADER_H = RULER_H + SECTION_H + SLOT_H; // 72px unified multi-lane timeli
 const MIN_WAVE_LANE_H = 28;
 const MAX_WAVE_LANE_H = 160;
 const DEFAULT_WAVE_LANE_H = 44;
-const VELOCITY_H = 74;
+const MIN_DRAWER_H = 120;
+const MAX_DRAWER_H = 360;
+const DEFAULT_DRAWER_H = 172;
+const DRAWER_RESIZE_H = 5;
+const DRAWER_TOOLBAR_H = 26;
 const MIN_PITCH = 36;
 const MAX_PITCH = 96;
 const BLACK_KEYS = new Set([1, 3, 6, 8, 10]);
 
-// Crisp custom studio stylus SVG cursor for Draw tool (hotspot accurately pinned to nib tip at 2, 22)
+// Crisp custom studio stylus SVG cursors (hotspot pinned precisely to nib tip)
 const DRAW_PEN_CURSOR = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M2 22L4.6 14.4L16.3 2.7C17.2 1.8 18.7 1.8 19.6 2.7L21.3 4.4C22.2 5.3 22.2 6.8 21.3 7.7L9.6 19.4L2 22Z' fill='%23ffffff' stroke='%230f172a' stroke-width='1.6' stroke-linejoin='round'/%3E%3Cpath d='M13.8 5.2L18.8 10.2' stroke='%230f172a' stroke-width='1.5'/%3E%3Cpath d='M4.6 14.4L9.6 19.4' stroke='%230f172a' stroke-width='1.4'/%3E%3Cpath d='M2 22L4.9 15.2L8.8 19.1L2 22Z' fill='%232dd4bf'/%3E%3C/svg%3E") 2 22, crosshair`;
+const PITCH_PEN_CURSOR = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M2 22L5.2 13.8L16.8 2.2C17.6 1.4 18.9 1.4 19.7 2.2L21.8 4.3C22.6 5.1 22.6 6.4 21.8 7.2L10.2 18.8L2 22Z' fill='%230f172a' stroke='%232dd4bf' stroke-width='1.5' stroke-linejoin='round'/%3E%3Cpath d='M2 22L5.5 14.5L9.5 18.5L2 22Z' fill='%232dd4bf'/%3E%3Ccircle cx='2.3' cy='21.7' r='1.3' fill='%23ffffff'/%3E%3C/svg%3E") 2 22, crosshair`;
+const PITCH_ERASER_CURSOR = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M4.5 17.5L13.5 8.5L18.5 13.5L12 20H7L4.5 17.5Z' fill='%23fb7185' stroke='%230f172a' stroke-width='1.5' stroke-linejoin='round'/%3E%3Cpath d='M13.5 8.5L16.5 5.5L21.5 10.5L18.5 13.5L13.5 8.5Z' fill='%23ffffff' stroke='%230f172a' stroke-width='1.5' stroke-linejoin='round'/%3E%3C/svg%3E") 5 19, crosshair`;
+const PITCH_SMOOTH_CURSOR = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='8' fill='none' stroke='%2338bdf8' stroke-width='1.5' stroke-dasharray='3 2'/%3E%3Cpath d='M7 13.5C9 9.5 15 14.5 17 10.5' fill='none' stroke='%23ffffff' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E") 12 12, crosshair`;
+
+function isPitchTool(t: EditTool): boolean {
+  return (
+    t === "pitch_pen" ||
+    t === "pitch_anchor" ||
+    t === "pitch_smooth" ||
+    t === "pitch_eraser"
+  );
+}
+
+const MiniIconVibrato: React.FC<{ size?: number }> = ({ size = 13 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
+    <path d="M2.5 12c1.8-5.5 3.6-5.5 5.4 0s3.6 5.5 5.4 0 3.6-5.5 5.4 0c.9 2.6 1.8 3.6 2.8 2.4" />
+  </svg>
+);
+
+const MiniIconRetake: React.FC<{ size?: number }> = ({ size = 12 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
+    <rect x="4" y="4" width="16" height="16" rx="3.5" />
+    <circle cx="9" cy="9" r="1.2" fill="currentColor" stroke="none" />
+    <circle cx="15" cy="9" r="1.2" fill="currentColor" stroke="none" />
+    <circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" />
+    <circle cx="9" cy="15" r="1.2" fill="currentColor" stroke="none" />
+    <circle cx="15" cy="15" r="1.2" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+const MiniIconPitchWave: React.FC<{ size?: number }> = ({ size = 12 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
+    <path d="M3 16c3 0 4-9 8-9s5 10 10 5" />
+    <circle cx="11" cy="7" r="1.8" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+const MiniIconClose: React.FC<{ size?: number }> = ({ size = 10 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round">
+    <path d="M6 6l12 12M18 6 6 18" />
+  </svg>
+);
+
+const MiniIconPlus: React.FC<{ size?: number }> = ({ size = 10 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round">
+    <path d="M12 5v14M5 12h14" />
+  </svg>
+);
+
+const MiniIconConsonant: React.FC<{ size?: number }> = ({ size = 12 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
+    <path d="M4 6v12" />
+    <path d="M20 6v12" />
+    <path d="M8 12h8" />
+    <path d="m10.5 9.5-2.5 2.5 2.5 2.5" />
+    <path d="m13.5 9.5 2.5 2.5-2.5 2.5" />
+  </svg>
+);
 
 /** Exact real-piano vertical key bounds [topY, botY] for any white-key MIDI pitch. */
 function getWhiteKeyBounds(
@@ -178,6 +281,67 @@ interface SlotContextState {
   slot: PhraseSlot;
   tick: number;
 }
+
+interface AnchorMenuState {
+  x: number;
+  y: number;
+  point: PitchControlPoint;
+}
+
+type BoxHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
+
+type DrawerDragMode =
+  | { kind: "none" }
+  | {
+      kind: "curve_paint";
+      pointerId: number;
+      laneIdx: number;
+      channel: CurveChannelKey;
+      originParams: TrackParams;
+      samples: CurvePoint[];
+      isRightErase: boolean;
+      lastShift: boolean;
+      lastErase: boolean;
+      startX: number;
+      startY: number;
+      hudX: number;
+      hudY: number;
+      hudText: string;
+    }
+  | {
+      kind: "curve_smooth";
+      pointerId: number;
+      laneIdx: number;
+      channel: CurveChannelKey;
+      originParams: TrackParams;
+      samples: CurvePoint[];
+      radiusTicks: number;
+      cursorX: number;
+      cursorY: number;
+    }
+  | {
+      kind: "curve_eraser";
+      pointerId: number;
+      laneIdx: number;
+      channel: CurveChannelKey;
+      originParams: TrackParams;
+      minTick: number;
+      maxTick: number;
+      cursorX: number;
+      cursorY: number;
+    }
+  | {
+      kind: "drawer_velocity";
+      pointerId: number;
+      laneIdx: number;
+    }
+  | {
+      kind: "drawer_resize";
+      pointerId: number;
+      startClientY: number;
+      originH: number;
+      currentH: number;
+    };
 
 type DragMode =
   | { kind: "none" }
@@ -276,6 +440,71 @@ type DragMode =
     }
   | {
       kind: "velocity";
+    }
+  | {
+      kind: "pitch_pen";
+      pointerId: number;
+      channel: "pitch_dev" | "pitch_abs";
+      originParams: TrackParams;
+      samples: CurvePoint[];
+      isRightErase: boolean;
+      lastShift: boolean;
+      lastErase: boolean;
+      startX: number;
+      startY: number;
+      hudX: number;
+      hudY: number;
+      hudText: string;
+    }
+  | {
+      kind: "pitch_smooth";
+      pointerId: number;
+      channel: "pitch_dev" | "pitch_abs";
+      originParams: TrackParams;
+      samples: CurvePoint[];
+      radiusTicks: number;
+      cursorX: number;
+      cursorY: number;
+    }
+  | {
+      kind: "pitch_eraser";
+      pointerId: number;
+      channel: "pitch_dev" | "pitch_abs";
+      originParams: TrackParams;
+      minTick: number;
+      maxTick: number;
+      cursorX: number;
+      cursorY: number;
+    }
+  | {
+      kind: "anchor_move";
+      pointerId: number;
+      originParams: TrackParams;
+      originPoints: Map<string, { tick: number; value: number }>;
+      startClientX: number;
+      startClientY: number;
+      mode: "offset" | "absolute";
+      hudX: number;
+      hudY: number;
+      hudText: string;
+    }
+  | {
+      kind: "anchor_box_scale";
+      pointerId: number;
+      originParams: TrackParams;
+      handle: BoxHandle;
+      oldBox: ControlPointBox;
+      oldScreenBox: { x0: number; y0: number; x1: number; y1: number };
+      selectedIds: Set<string>;
+      mode: "offset" | "absolute";
+    }
+  | {
+      kind: "anchor_marquee";
+      pointerId: number;
+      x0: number;
+      y0: number;
+      x1: number;
+      y1: number;
     };
 
 function quantize(tick: number, grid: number): number {
@@ -342,9 +571,20 @@ function formatOffsetMs(ms: number): string {
 
 function defaultCursorForTool(tool: EditTool): string {
   if (tool === "draw") return DRAW_PEN_CURSOR;
+  if (tool === "pitch_pen") return PITCH_PEN_CURSOR;
+  if (tool === "pitch_smooth") return PITCH_SMOOTH_CURSOR;
+  if (tool === "pitch_eraser") return PITCH_ERASER_CURSOR;
+  if (tool === "pitch_anchor") return "default";
   if (tool === "split" || tool === "slot_slice") return "crosshair";
   if (tool === "merge") return "copy";
   return "default";
+}
+
+function cursorForBoxHandle(handle: BoxHandle): string {
+  if (handle === "n" || handle === "s") return "ns-resize";
+  if (handle === "e" || handle === "w") return "ew-resize";
+  if (handle === "nw" || handle === "se") return "nwse-resize";
+  return "nesw-resize";
 }
 
 export const PianoRoll: React.FC<PianoRollProps> = ({
@@ -365,7 +605,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   gridOpacity,
   spotlightDim,
   noteRadius,
-  auditionMode,
   lyricLanguage = "ja",
   tool,
   gridTicks,
@@ -408,10 +647,27 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   onDeleteSlot,
   onZoomXChange,
   onRowHeightChange,
+  trackParams = null,
+  expressionPreview = null,
+  showPitchOverlay = false,
+  activeCurveLanes,
+  expressionDrawerHeight,
+  isRetaking = false,
+  onCommitTrackParams,
+  onPreviewTrackParams,
+  onActiveCurveLanesChange,
+  onExpressionDrawerHeightChange,
+  onTogglePitchOverlay,
+  onTriggerAiRetake,
+  onSelectRetakeTake,
 }) => {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pitchCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const drawerCanvasWrapRef = useRef<HTMLDivElement | null>(null);
+  const drawerCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const drawerPlayheadRef = useRef<HTMLCanvasElement | null>(null);
 
   const [scrollX, setScrollX] = useState(0);
   const [scrollY, setScrollY] = useState((MAX_PITCH - 76) * rowHeight);
@@ -429,8 +685,23 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const inlineComposingRef = useRef<boolean>(false);
   const [slotMenu, setSlotMenu] = useState<SlotContextState | null>(null);
   const [hoveredGhost, setHoveredGhost] = useState<{ trackIndex: number; noteId: string } | null>(null);
+  const [selectedPointIds, setSelectedPointIds] = useState<Set<string>>(() => new Set());
+  const [anchorMenu, setAnchorMenu] = useState<AnchorMenuState | null>(null);
+  const [bubbleConsonantDraft, setBubbleConsonantDraft] = useState<number | null>(null);
+  useEffect(() => {
+    setBubbleConsonantDraft(null);
+  }, [bubble?.note.id]);
+  const [internalActiveLanes, setInternalActiveLanes] = useState<ExpressionLaneKey[]>(["pitch_dev"]);
+  const [internalDrawerH, setInternalDrawerH] = useState<number>(DEFAULT_DRAWER_H);
+  const [previewDrawerH, setPreviewDrawerH] = useState<number | null>(null);
 
   const dragRef = useRef<DragMode>({ kind: "none" });
+  const drawerDragRef = useRef<DrawerDragMode>({ kind: "none" });
+  const drawerHoverRef = useRef<{ x: number; y: number; laneIdx: number } | null>(null);
+  const normalizedTrackParams = useMemo(() => normalizeTrackParams(trackParams), [trackParams]);
+  const liveTrackParamsRef = useRef<TrackParams>(normalizedTrackParams);
+  const curveRafRef = useRef<number | null>(null);
+  const pendingPreviewParamsRef = useRef<TrackParams | null>(null);
   const sustainActiveRef = useRef<boolean>(false);
   const latestPreviewNotesRef = useRef<NoteItem[] | null>(null);
   const latestPreviewRangeRef = useRef<{ start: number; end: number } | null>(null);
@@ -477,6 +748,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       if (wavePreviewTimerRef.current !== null) {
         window.clearTimeout(wavePreviewTimerRef.current);
         wavePreviewTimerRef.current = null;
+      }
+      if (curveRafRef.current !== null) {
+        window.cancelAnimationFrame(curveRafRef.current);
+        curveRafRef.current = null;
       }
       if (sustainActiveRef.current) {
         sustainActiveRef.current = false;
@@ -551,9 +826,32 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const activeSections = previewSections ?? sections;
   const effectivePlayRange = previewRange ?? playRange;
 
+  const effectiveActiveLanes = useMemo<ExpressionLaneKey[]>(() => {
+    const raw =
+      activeCurveLanes && activeCurveLanes.length > 0 ? activeCurveLanes : internalActiveLanes;
+    const seen = new Set<ExpressionLaneKey>();
+    const out: ExpressionLaneKey[] = [];
+    for (const k of raw) {
+      if (CURVE_CHANNEL_META[k] && !seen.has(k)) {
+        seen.add(k);
+        out.push(k);
+        if (out.length >= 3) break;
+      }
+    }
+    return out.length > 0 ? out : ["pitch_dev"];
+  }, [activeCurveLanes, internalActiveLanes]);
+
+  const drawerH = Math.max(
+    MIN_DRAWER_H,
+    Math.min(MAX_DRAWER_H, Math.round(previewDrawerH ?? expressionDrawerHeight ?? internalDrawerH))
+  );
+  const drawerPaneH = showVelocity ? Math.min(drawerH, Math.max(MIN_DRAWER_H, viewport.height - effectiveHeaderH - 80)) : 0;
+  const drawerLanesAreaH = Math.max(48, drawerPaneH - DRAWER_RESIZE_H - DRAWER_TOOLBAR_H);
+  const drawerCanvasW = Math.max(120, viewport.width - KEY_WIDTH);
+  const pitchOverlayVisible = Boolean(showPitchOverlay || isPitchTool(tool));
+
   const pxPerTick = 0.16 * zoomX;
-  const velPaneH = showVelocity ? VELOCITY_H : 0;
-  const rollBottom = viewport.height - velPaneH;
+  const rollBottom = Math.max(effectiveHeaderH + 40, viewport.height - drawerPaneH);
 
   const latestLayoutRef = useRef({ pxPerTick, rowHeight, rollBottom, effectiveHeaderH });
   latestLayoutRef.current = { pxPerTick, rowHeight, rollBottom, effectiveHeaderH };
@@ -580,6 +878,160 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     },
     [effectiveHeaderH, rowHeight, scrollY]
   );
+
+  const centsToY = useCallback(
+    (cents: number) => effectiveHeaderH + (MAX_PITCH - cents / 100 + 0.5) * rowHeight - scrollY,
+    [effectiveHeaderH, rowHeight, scrollY]
+  );
+
+  const yToCents = useCallback(
+    (y: number) => {
+      const raw = (MAX_PITCH + 0.5 - (y - effectiveHeaderH + scrollY) / rowHeight) * 100;
+      return Math.max(2400, Math.min(10800, raw));
+    },
+    [effectiveHeaderH, rowHeight, scrollY]
+  );
+
+  const getBasePitchAtTick = useCallback(
+    (tick: number) => {
+      const fromAi = evaluateSampledSeries(expressionPreview?.base_pitch_cents, tick);
+      if (fromAi !== null) return fromAi;
+      return buildFallbackBasePitch(activeNotes, tick);
+    },
+    [expressionPreview?.base_pitch_cents, activeNotes]
+  );
+
+  const getControlPointScreenPos = useCallback(
+    (pt: PitchControlPoint, mode: "offset" | "absolute") => {
+      const px = tickToX(pt.tick);
+      const cents = mode === "absolute" ? pt.value : getBasePitchAtTick(pt.tick) + pt.value;
+      const py = centsToY(cents);
+      return { x: px, y: py };
+    },
+    [tickToX, centsToY, getBasePitchAtTick]
+  );
+
+  const getSelectedControlPointsScreenBox = useCallback(
+    (points: PitchControlPoint[], selIds: Set<string>, mode: "offset" | "absolute") => {
+      if (selIds.size < 2) return null;
+      let x0 = Infinity;
+      let y0 = Infinity;
+      let x1 = -Infinity;
+      let y1 = -Infinity;
+      let count = 0;
+      for (const pt of points) {
+        if (!selIds.has(pt.id)) continue;
+        const pos = getControlPointScreenPos(pt, mode);
+        if (pos.x < x0) x0 = pos.x;
+        if (pos.x > x1) x1 = pos.x;
+        if (pos.y < y0) y0 = pos.y;
+        if (pos.y > y1) y1 = pos.y;
+        count++;
+      }
+      if (count < 2) return null;
+      return { x0, y0, x1, y1 };
+    },
+    [getControlPointScreenPos]
+  );
+
+  const hitTestAnchorBoxHandle = useCallback(
+    (
+      x: number,
+      y: number,
+      points: PitchControlPoint[],
+      selIds: Set<string>,
+      mode: "offset" | "absolute"
+    ): BoxHandle | null => {
+      const sb = getSelectedControlPointsScreenBox(points, selIds, mode);
+      if (!sb) return null;
+      const pad = 10;
+      const bx0 = sb.x0 - pad;
+      const by0 = sb.y0 - pad;
+      const bx1 = sb.x1 + pad;
+      const by1 = sb.y1 + pad;
+      const mx = (bx0 + bx1) * 0.5;
+      const my = (by0 + by1) * 0.5;
+      const handles: Array<{ id: BoxHandle; hx: number; hy: number }> = [
+        { id: "nw", hx: bx0, hy: by0 },
+        { id: "n", hx: mx, hy: by0 },
+        { id: "ne", hx: bx1, hy: by0 },
+        { id: "e", hx: bx1, hy: my },
+        { id: "se", hx: bx1, hy: by1 },
+        { id: "s", hx: mx, hy: by1 },
+        { id: "sw", hx: bx0, hy: by1 },
+        { id: "w", hx: bx0, hy: my },
+      ];
+      for (const h of handles) {
+        if (Math.hypot(x - h.hx, y - h.hy) <= 8) return h.id;
+      }
+      return null;
+    },
+    [getSelectedControlPointsScreenBox]
+  );
+
+  const hitTestControlPoint = useCallback(
+    (x: number, y: number, points: PitchControlPoint[], mode: "offset" | "absolute") => {
+      if (x < KEY_WIDTH || y < effectiveHeaderH || y > rollBottom) return null;
+      let best: PitchControlPoint | null = null;
+      let bestDist = 10;
+      for (let i = points.length - 1; i >= 0; i--) {
+        const pt = points[i];
+        const pos = getControlPointScreenPos(pt, mode);
+        const d = Math.hypot(x - pos.x, y - pos.y);
+        if (d <= bestDist) {
+          bestDist = d;
+          best = pt;
+        }
+      }
+      return best;
+    },
+    [effectiveHeaderH, rollBottom, getControlPointScreenPos]
+  );
+
+  const updateActiveLanes = useCallback(
+    (next: ExpressionLaneKey[]) => {
+      const clamped = next.slice(0, 3);
+      const safe: ExpressionLaneKey[] = clamped.length > 0 ? clamped : ["pitch_dev"];
+      if (!activeCurveLanes) {
+        setInternalActiveLanes(safe);
+      }
+      onActiveCurveLanesChange?.(safe);
+    },
+    [activeCurveLanes, onActiveCurveLanesChange]
+  );
+
+  const isAnyCurveDragActive = () => {
+    const dk = dragRef.current.kind;
+    const ddk = drawerDragRef.current.kind;
+    return (
+      dk === "pitch_pen" ||
+      dk === "pitch_smooth" ||
+      dk === "pitch_eraser" ||
+      dk === "anchor_move" ||
+      dk === "anchor_box_scale" ||
+      ddk === "curve_paint" ||
+      ddk === "curve_smooth" ||
+      ddk === "curve_eraser"
+    );
+  };
+
+  // Sync liveTrackParamsRef with incoming props when not actively mid-stroke
+  useEffect(() => {
+    if (!isAnyCurveDragActive()) {
+      liveTrackParamsRef.current = normalizedTrackParams;
+    }
+    setSelectedPointIds((prev) => {
+      if (prev.size === 0) return prev;
+      const validIds = new Set(normalizedTrackParams.pitch_points.map((p) => p.id));
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [normalizedTrackParams]);
 
   // Smoothly scroll viewport ONLY when a new focusTickTrigger.seq arrives (never re-fires on zoom/resize!)
   useEffect(() => {
@@ -647,6 +1099,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     rowHeight,
     rollBottom,
     effectiveHeaderH,
+    showVelocity,
+    drawerCanvasW,
+    drawerLanesAreaH,
     accent: engineMeta.accent,
     isLight: themePalette.isLight,
     noteRadius,
@@ -660,6 +1115,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     rowHeight,
     rollBottom,
     effectiveHeaderH,
+    showVelocity,
+    drawerCanvasW,
+    drawerLanesAreaH,
     accent: engineMeta.accent,
     isLight: themePalette.isLight,
     noteRadius,
@@ -668,82 +1126,114 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
   const drawPlayheadOverlay = useCallback((tick: number, playing: boolean) => {
     const ov = overlayCanvasRef.current;
-    if (!ov) return;
     const st = overlayStateRef.current;
     const dpr = window.devicePixelRatio || 1;
-    const targetW = Math.floor(st.viewport.width * dpr);
-    const targetH = Math.floor(st.viewport.height * dpr);
-    if (ov.width !== targetW || ov.height !== targetH) {
-      ov.width = targetW;
-      ov.height = targetH;
-    }
-    const ctx = ov.getContext("2d");
-    if (!ctx) return;
 
-    ctx.save();
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const W = st.viewport.width;
-    const H = st.viewport.height;
-    ctx.clearRect(0, 0, W, H);
-
-    const phX = Math.round(KEY_WIDTH + tick * st.pxPerTick - st.scrollX) + 0.5;
-
-    // Highlight active sounding notes & piano key lightly during playback
-    if (playing) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(KEY_WIDTH, st.effectiveHeaderH, W - KEY_WIDTH, st.rollBottom - st.effectiveHeaderH);
-      ctx.clip();
-      let soundingPitch: number | null = null;
-      for (let i = 0; i < st.activeNotes.length; i++) {
-        const n = st.activeNotes[i];
-        if (n.is_skipped) continue;
-        if (tick < n.start_pos || tick > n.start_pos + n.length) continue;
-        if (soundingPitch === null) soundingPitch = n.key_number;
-        const nx = KEY_WIDTH + n.start_pos * st.pxPerTick - st.scrollX;
-        const nw = Math.max(10, n.length * st.pxPerTick);
-        const ny = st.effectiveHeaderH + (MAX_PITCH - n.key_number) * st.rowHeight - st.scrollY + 1.5;
-        const nh = st.rowHeight - 3;
-        if (nx + nw < KEY_WIDTH || nx > W || ny + nh < st.effectiveHeaderH || ny > st.rollBottom) continue;
-        ctx.fillStyle = st.isLight ? "rgba(255,255,255,0.34)" : "rgba(255,255,255,0.28)";
-        ctx.strokeStyle = st.isLight ? "#0f172a" : "#ffffff";
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.roundRect(nx, ny, nw, nh, st.noteRadius);
-        ctx.fill();
-        ctx.stroke();
+    if (ov) {
+      const targetW = Math.floor(st.viewport.width * dpr);
+      const targetH = Math.floor(st.viewport.height * dpr);
+      if (ov.width !== targetW || ov.height !== targetH) {
+        ov.width = targetW;
+        ov.height = targetH;
       }
-      ctx.restore();
+      const ctx = ov.getContext("2d");
+      if (ctx) {
+        ctx.save();
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const W = st.viewport.width;
+        const H = st.viewport.height;
+        ctx.clearRect(0, 0, W, H);
 
-      if (soundingPitch !== null) {
-        const ky = st.effectiveHeaderH + (MAX_PITCH - soundingPitch) * st.rowHeight - st.scrollY;
-        const clampedTop = Math.max(st.effectiveHeaderH, ky);
-        const clampedBot = Math.min(st.rollBottom, ky + st.rowHeight);
-        if (clampedBot > clampedTop) {
-          ctx.fillStyle = `${st.accent}48`;
-          ctx.fillRect(0, clampedTop, KEY_WIDTH - 1, clampedBot - clampedTop);
+        const phX = Math.round(KEY_WIDTH + tick * st.pxPerTick - st.scrollX) + 0.5;
+
+        // Highlight active sounding notes & piano key lightly during playback
+        if (playing) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(KEY_WIDTH, st.effectiveHeaderH, W - KEY_WIDTH, st.rollBottom - st.effectiveHeaderH);
+          ctx.clip();
+          let soundingPitch: number | null = null;
+          for (let i = 0; i < st.activeNotes.length; i++) {
+            const n = st.activeNotes[i];
+            if (n.is_skipped) continue;
+            if (tick < n.start_pos || tick > n.start_pos + n.length) continue;
+            if (soundingPitch === null) soundingPitch = n.key_number;
+            const nx = KEY_WIDTH + n.start_pos * st.pxPerTick - st.scrollX;
+            const nw = Math.max(10, n.length * st.pxPerTick);
+            const ny = st.effectiveHeaderH + (MAX_PITCH - n.key_number) * st.rowHeight - st.scrollY + 1.5;
+            const nh = st.rowHeight - 3;
+            if (nx + nw < KEY_WIDTH || nx > W || ny + nh < st.effectiveHeaderH || ny > st.rollBottom) continue;
+            ctx.fillStyle = st.isLight ? "rgba(255,255,255,0.34)" : "rgba(255,255,255,0.28)";
+            ctx.strokeStyle = st.isLight ? "#0f172a" : "#ffffff";
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.roundRect(nx, ny, nw, nh, st.noteRadius);
+            ctx.fill();
+            ctx.stroke();
+          }
+          ctx.restore();
+
+          if (soundingPitch !== null) {
+            const ky = st.effectiveHeaderH + (MAX_PITCH - soundingPitch) * st.rowHeight - st.scrollY;
+            const clampedTop = Math.max(st.effectiveHeaderH, ky);
+            const clampedBot = Math.min(st.rollBottom, ky + st.rowHeight);
+            if (clampedBot > clampedTop) {
+              ctx.fillStyle = `${st.accent}48`;
+              ctx.fillRect(0, clampedTop, KEY_WIDTH - 1, clampedBot - clampedTop);
+            }
+          }
         }
+
+        // Playhead vertical laser line (sweeps through waveform lane & roll) + ruler cap
+        if (phX >= KEY_WIDTH && phX <= W) {
+          ctx.strokeStyle = st.accent;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.moveTo(phX, HEADER_H);
+          ctx.lineTo(phX, st.rollBottom);
+          ctx.stroke();
+
+          ctx.fillStyle = st.accent;
+          ctx.beginPath();
+          ctx.moveTo(phX - 5, RULER_H - 9);
+          ctx.lineTo(phX + 5, RULER_H - 9);
+          ctx.lineTo(phX, RULER_H);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
       }
     }
 
-    // Playhead vertical laser line (sweeps through waveform lane & roll) + ruler cap
-    if (phX >= KEY_WIDTH && phX <= W) {
-      ctx.strokeStyle = st.accent;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(phX, HEADER_H);
-      ctx.lineTo(phX, st.rollBottom);
-      ctx.stroke();
-
-      ctx.fillStyle = st.accent;
-      ctx.beginPath();
-      ctx.moveTo(phX - 5, RULER_H - 9);
-      ctx.lineTo(phX + 5, RULER_H - 9);
-      ctx.lineTo(phX, RULER_H);
-      ctx.closePath();
-      ctx.fill();
+    // Synced 60fps playhead vertical laser inside expression drawer canvas
+    const dp = drawerPlayheadRef.current;
+    if (dp && st.showVelocity) {
+      const dw = Math.max(120, Math.floor(st.drawerCanvasW));
+      const dh = Math.max(40, Math.floor(st.drawerLanesAreaH));
+      const targetDW = Math.floor(dw * dpr);
+      const targetDH = Math.floor(dh * dpr);
+      if (dp.width !== targetDW || dp.height !== targetDH) {
+        dp.width = targetDW;
+        dp.height = targetDH;
+      }
+      const dctx = dp.getContext("2d");
+      if (dctx) {
+        dctx.save();
+        dctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        dctx.clearRect(0, 0, dw, dh);
+        const lx = Math.round(tick * st.pxPerTick - st.scrollX) + 0.5;
+        if (lx >= 0 && lx <= dw) {
+          dctx.strokeStyle = st.accent;
+          dctx.lineWidth = 1.4;
+          dctx.globalAlpha = 0.85;
+          dctx.beginPath();
+          dctx.moveTo(lx, 0);
+          dctx.lineTo(lx, dh);
+          dctx.stroke();
+        }
+        dctx.restore();
+      }
     }
-    ctx.restore();
   }, []);
 
   // Subscribe directly to audioEngine 60fps playhead pub/sub (zero React state updates during playback!)
@@ -777,6 +1267,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     rowHeight,
     rollBottom,
     effectiveHeaderH,
+    showVelocity,
+    drawerCanvasW,
+    drawerLanesAreaH,
     engineMeta.accent,
     themePalette.isLight,
     drawPlayheadOverlay,
@@ -1508,86 +2001,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
     ctx.restore(); // End main roll clip
 
-    // 3. Optional Bottom Velocity Micro-Lane (Continuous Bar/Beat Grid + Tactile Stems)
-    if (showVelocity) {
-      ctx.save();
+    // 3. Bottom region reserved cleanly for Multi-Channel Expression Drawer (.expr-drawer)
+    if (showVelocity && drawerPaneH > 0) {
       ctx.fillStyle = themePalette.railBg;
-      ctx.fillRect(KEY_WIDTH, rollBottom, W - KEY_WIDTH, VELOCITY_H);
-      ctx.strokeStyle = "rgba(255,255,255,0.08)";
-      ctx.beginPath();
-      ctx.moveTo(0, rollBottom + 0.5);
-      ctx.lineTo(W, rollBottom + 0.5);
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.rect(KEY_WIDTH, rollBottom, W - KEY_WIDTH, VELOCITY_H);
-      ctx.clip();
-
-      // Continuous vertical bar & beat grid lines through velocity lane
-      for (let t = Math.floor(startTickVis / ticksPerBeat) * ticksPerBeat; t <= endTickVis; t += ticksPerBeat) {
-        const vxLine = Math.round(tickToX(t)) + 0.5;
-        if (vxLine < KEY_WIDTH) continue;
-        const isBar = t % ticksPerBar === 0;
-        ctx.strokeStyle = isBar ? `rgba(${gridRgb},0.11)` : `rgba(${gridRgb},0.04)`;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(vxLine, rollBottom);
-        ctx.lineTo(vxLine, H);
-        ctx.stroke();
-      }
-
-      // Subtle mid reference line
-      ctx.strokeStyle = `rgba(${gridRgb},0.06)`;
-      ctx.beginPath();
-      ctx.moveTo(KEY_WIDTH, rollBottom + VELOCITY_H * 0.5);
-      ctx.lineTo(W, rollBottom + VELOCITY_H * 0.5);
-      ctx.stroke();
-
-      for (const n of activeNotes) {
-        const vx = Math.round(tickToX(n.start_pos)) + 5;
-        if (vx < KEY_WIDTH - 4 || vx > W + 4) continue;
-        const norm = Math.max(0.05, Math.min(1, (n.velocity || 80) / 127));
-        const barH = norm * (VELOCITY_H - 16);
-        const topY = H - 6 - barH;
-        const isSel = selectedNoteIds.has(n.id);
-        const dimmed = Boolean(spotlight && activeSlotId && n.slot_id !== activeSlotId && !isSel);
-
-        ctx.globalAlpha = dimmed ? Math.max(0.15, spotlightDim * 0.78) : 0.94;
-        ctx.strokeStyle = isSel ? (isLight ? "#0f172a" : "#ffffff") : accent;
-        ctx.lineWidth = isSel ? 3 : 2.4;
-        ctx.beginPath();
-        ctx.moveTo(vx, H - 6);
-        ctx.lineTo(vx, topY);
-        ctx.stroke();
-
-        if (isSel) {
-          ctx.fillStyle = `${accent}44`;
-          ctx.beginPath();
-          ctx.arc(vx, topY, 6, 0, Math.PI * 2);
-          ctx.fill();
-        }
-        ctx.fillStyle = isSel ? (isLight ? "#0f172a" : "#ffffff") : shadeHex(accent, 12);
-        ctx.beginPath();
-        ctx.arc(vx, topY, isSel ? 3.5 : 3, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.restore();
-
-      // Left gutter icon for velocity lane (pure 3-bar vector glyph, zero text)
-      ctx.fillStyle = themePalette.railBg;
-      ctx.fillRect(0, rollBottom, KEY_WIDTH, VELOCITY_H);
-      ctx.strokeStyle = "#768091";
-      ctx.lineWidth = 1.4;
-      const gcx = KEY_WIDTH / 2;
-      const gcy = rollBottom + VELOCITY_H / 2 + 5;
-      ctx.beginPath();
-      ctx.moveTo(gcx - 5, gcy);
-      ctx.lineTo(gcx - 5, gcy - 6);
-      ctx.moveTo(gcx, gcy);
-      ctx.lineTo(gcx, gcy - 11);
-      ctx.moveTo(gcx + 5, gcy);
-      ctx.lineTo(gcx + 5, gcy - 8);
-      ctx.stroke();
+      ctx.fillRect(0, rollBottom, W, H - rollBottom);
     }
 
     // 4. Unified 3-Lane Header: Measure Ruler + Sticky Section Lane + Sticky Phrase Slot Lane
@@ -2303,6 +2720,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     gridTicks,
     showPhonemes,
     showVelocity,
+    drawerPaneH,
     spotlight,
     effectivePlayRange,
     pressedKey,
@@ -2322,6 +2740,864 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     hitTestNote,
     hitTestKeyboardPitch,
   ]);
+
+  // Helper: map value <-> Y inside a specific stacked lane in the expression drawer
+  const getDrawerLaneRect = useCallback(
+    (laneIdx: number) => {
+      const count = Math.max(1, effectiveActiveLanes.length);
+      const laneH = drawerLanesAreaH / count;
+      const yTop = laneIdx * laneH;
+      const yBot = yTop + laneH;
+      const padTop = Math.min(8, Math.max(4, laneH * 0.1));
+      const padBot = Math.min(8, Math.max(4, laneH * 0.1));
+      return { yTop, yBot, laneH, padTop, padBot, usableH: Math.max(12, laneH - padTop - padBot) };
+    },
+    [effectiveActiveLanes.length, drawerLanesAreaH]
+  );
+
+  const valToDrawerLaneY = useCallback(
+    (laneIdx: number, laneKey: ExpressionLaneKey, val: number) => {
+      const { yBot, padBot, usableH } = getDrawerLaneRect(laneIdx);
+      const meta = CURVE_CHANNEL_META[laneKey];
+      const norm = Math.max(0, Math.min(1, (val - meta.min) / Math.max(1e-6, meta.max - meta.min)));
+      return yBot - padBot - norm * usableH;
+    },
+    [getDrawerLaneRect]
+  );
+
+  const drawerLaneYToVal = useCallback(
+    (laneIdx: number, laneKey: ExpressionLaneKey, y: number) => {
+      const { yBot, padBot, usableH } = getDrawerLaneRect(laneIdx);
+      const meta = CURVE_CHANNEL_META[laneKey];
+      const norm = Math.max(0, Math.min(1, (yBot - padBot - y) / usableH));
+      return meta.min + norm * (meta.max - meta.min);
+    },
+    [getDrawerLaneRect]
+  );
+
+  // Dedicated 60fps Pitch Curve Overlay Renderer (separate transparent layer above notes, below playhead)
+  const drawPitchOverlayCanvas = useCallback(() => {
+    const cv = pitchCanvasRef.current;
+    if (!cv) return;
+    const dpr = window.devicePixelRatio || 1;
+    const W = viewport.width;
+    const H = viewport.height;
+    const targetW = Math.floor(W * dpr);
+    const targetH = Math.floor(H * dpr);
+    if (cv.width !== targetW || cv.height !== targetH) {
+      cv.width = targetW;
+      cv.height = targetH;
+    }
+    const ctx = cv.getContext("2d");
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    if (!pitchOverlayVisible || rollBottom <= effectiveHeaderH) {
+      ctx.restore();
+      return;
+    }
+
+    const params = liveTrackParamsRef.current;
+    const isLight = themePalette.isLight;
+    const pitchColor =
+      params.pitch_mode === "absolute"
+        ? isLight
+          ? "#0284c7"
+          : "#38bdf8"
+        : isLight
+          ? "#0d9488"
+          : "#2dd4bf";
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(KEY_WIDTH, effectiveHeaderH, W - KEY_WIDTH, rollBottom - effectiveHeaderH);
+    ctx.clip();
+
+    // 1. AI Retake Regions translucent highlight bands
+    if (params.retake_regions.length > 0) {
+      for (const reg of params.retake_regions) {
+        const rx0 = tickToX(reg.start_tick);
+        const rx1 = tickToX(reg.end_tick);
+        if (rx1 < KEY_WIDTH || rx0 > W) continue;
+        const cx0 = Math.max(KEY_WIDTH, rx0);
+        const cx1 = Math.min(W, rx1);
+        const rw = Math.max(2, cx1 - cx0);
+        ctx.fillStyle = isLight ? "rgba(139, 92, 246, 0.08)" : "rgba(167, 139, 250, 0.11)";
+        ctx.fillRect(cx0, effectiveHeaderH, rw, rollBottom - effectiveHeaderH);
+        ctx.fillStyle = isLight ? "rgba(124, 58, 237, 0.68)" : "rgba(192, 132, 252, 0.78)";
+        ctx.fillRect(cx0, effectiveHeaderH, rw, 2);
+        if (rw >= 28) {
+          const tag = `T${reg.take_index + 1}`;
+          ctx.font = `700 9px "JetBrains Mono", Consolas, monospace`;
+          ctx.fillStyle = isLight ? "#6d28d9" : "#d8b4fe";
+          ctx.textAlign = "left";
+          ctx.textBaseline = "top";
+          ctx.fillText(tag, cx0 + 4, effectiveHeaderH + 4);
+        }
+      }
+    }
+
+    // Determine visible horizontal span with pitch content
+    const hasNotes = activeNotes.length > 0;
+    const hasUserPitchEdits =
+      params.pitch_points.length > 0 ||
+      Boolean(params.curves.pitch_dev && params.curves.pitch_dev.length > 0) ||
+      Boolean(params.curves.pitch_abs && params.curves.pitch_abs.length > 0);
+    // Ignore stale AI preview series when track has no notes at all (prevents phantom curve on empty canvas)
+    const activeBasePitchSeries = hasNotes ? expressionPreview?.base_pitch_cents : undefined;
+
+    if (hasNotes || hasUserPitchEdits) {
+      let songMinTick = Infinity;
+      let songMaxTick = -Infinity;
+      if (hasNotes) {
+        songMinTick = Math.min(songMinTick, activeNotes[0].start_pos - 120);
+        for (let i = 0; i < activeNotes.length; i++) {
+          const n = activeNotes[i];
+          if (n.start_pos < songMinTick) songMinTick = n.start_pos - 120;
+          const endT = n.start_pos + n.length;
+          if (endT > songMaxTick) songMaxTick = endT + 180;
+        }
+      }
+      if (params.pitch_points.length > 0) {
+        songMinTick = Math.min(songMinTick, params.pitch_points[0].tick - 120);
+        songMaxTick = Math.max(
+          songMaxTick,
+          params.pitch_points[params.pitch_points.length - 1].tick + 120
+        );
+      }
+      const devPts = params.curves.pitch_dev;
+      if (devPts && devPts.length > 0) {
+        songMinTick = Math.min(songMinTick, devPts[0].tick - 60);
+        songMaxTick = Math.max(songMaxTick, devPts[devPts.length - 1].tick + 60);
+      }
+      const absPts = params.curves.pitch_abs;
+      if (absPts && absPts.length > 0) {
+        songMinTick = Math.min(songMinTick, absPts[0].tick - 60);
+        songMaxTick = Math.max(songMaxTick, absPts[absPts.length - 1].tick + 60);
+      }
+      songMinTick = Math.max(0, songMinTick);
+
+      const visStartTick = Math.max(songMinTick, Math.floor(xToTick(KEY_WIDTH)));
+      const visEndTick = Math.min(songMaxTick, Math.ceil(xToTick(W)));
+
+      if (visEndTick > visStartTick) {
+        const pxSpan = Math.max(1, (visEndTick - visStartTick) * pxPerTick);
+        const sampleCount = Math.max(2, Math.min(640, Math.ceil(pxSpan / 2)));
+        const sampleTicks = new Float64Array(sampleCount);
+        const tickStep = (visEndTick - visStartTick) / (sampleCount - 1);
+        for (let i = 0; i < sampleCount; i++) {
+          sampleTicks[i] = visStartTick + i * tickStep;
+        }
+
+        const { base, final } = evaluateCompositePitchAtTicks(
+          sampleTicks,
+          activeNotes,
+          params,
+          activeBasePitchSeries,
+          tempoTimeline,
+          ticksPerBeat
+        );
+
+        // 2. AI Baseline Pitch fine dashed curve
+        ctx.save();
+        ctx.strokeStyle = isLight ? "rgba(15, 23, 42, 0.36)" : "rgba(226, 232, 240, 0.38)";
+        ctx.lineWidth = 1.15;
+        ctx.setLineDash([4, 3.5]);
+        ctx.beginPath();
+        for (let i = 0; i < sampleCount; i++) {
+          const sx = tickToX(sampleTicks[i]);
+          const sy = centsToY(base[i]);
+          if (i === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.stroke();
+        ctx.restore();
+
+        // 3. Final Effective Pitch high-contrast glowing curve
+        ctx.save();
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        // Outer luminous halo
+        ctx.strokeStyle = `${pitchColor}44`;
+        ctx.lineWidth = 5.5;
+        ctx.beginPath();
+        for (let i = 0; i < sampleCount; i++) {
+          const sx = tickToX(sampleTicks[i]);
+          const sy = centsToY(final[i]);
+          if (i === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.stroke();
+
+        // Crisp core line
+        ctx.strokeStyle = pitchColor;
+        ctx.lineWidth = 2.05;
+        ctx.stroke();
+
+        // Fine white inner specular thread on dark themes for studio legibility
+        if (!isLight) {
+          ctx.strokeStyle = "rgba(255, 255, 255, 0.55)";
+          ctx.lineWidth = 0.75;
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+
+    // 4. Shift straight-line preview guide while painting with pitch_pen
+    const drag = dragRef.current;
+    if (drag.kind === "pitch_pen" && drag.lastShift && !drag.lastErase) {
+      ctx.save();
+      ctx.strokeStyle = isLight ? "#0f172a" : "#ffffff";
+      ctx.lineWidth = 1.3;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(drag.startX, drag.startY);
+      ctx.lineTo(drag.hudX, drag.hudY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = pitchColor;
+      ctx.beginPath();
+      ctx.arc(drag.startX, drag.startY, 3.2, 0, Math.PI * 2);
+      ctx.arc(drag.hudX, drag.hudY, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 5. Smart Pitch Control Points (PCHIP circle / Linear diamond / Ease rounded square)
+    if (params.pitch_points.length > 0) {
+      for (const pt of params.pitch_points) {
+        const pos = getControlPointScreenPos(pt, params.pitch_mode);
+        if (pos.x < KEY_WIDTH - 10 || pos.x > W + 10 || pos.y < effectiveHeaderH - 10 || pos.y > rollBottom + 10) {
+          continue;
+        }
+        const isSel = selectedPointIds.has(pt.id);
+        const r = isSel ? 5.2 : 4.2;
+
+        ctx.save();
+        if (isSel) {
+          ctx.fillStyle = `${pitchColor}45`;
+          ctx.beginPath();
+          ctx.arc(pos.x, pos.y, r + 4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        ctx.fillStyle = isSel ? "#ffffff" : pitchColor;
+        ctx.strokeStyle = isSel ? pitchColor : isLight ? "#0f172a" : "#09090b";
+        ctx.lineWidth = isSel ? 2.0 : 1.5;
+
+        ctx.beginPath();
+        if (pt.interp === "linear") {
+          ctx.moveTo(pos.x, pos.y - r - 0.8);
+          ctx.lineTo(pos.x + r + 0.8, pos.y);
+          ctx.lineTo(pos.x, pos.y + r + 0.8);
+          ctx.lineTo(pos.x - r - 0.8, pos.y);
+          ctx.closePath();
+        } else if (pt.interp === "ease") {
+          ctx.roundRect(pos.x - r, pos.y - r, r * 2, r * 2, 2);
+        } else {
+          ctx.arc(pos.x, pos.y, r, 0, Math.PI * 2);
+        }
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // 6. Multi-Select Control Point Bounding Box & 8 Interactive Scale Handles
+    if (selectedPointIds.size >= 2) {
+      const sb = getSelectedControlPointsScreenBox(
+        params.pitch_points,
+        selectedPointIds,
+        params.pitch_mode
+      );
+      if (sb) {
+        const pad = 10;
+        const bx0 = sb.x0 - pad;
+        const by0 = sb.y0 - pad;
+        const bx1 = sb.x1 + pad;
+        const by1 = sb.y1 + pad;
+        const mx = (bx0 + bx1) * 0.5;
+        const my = (by0 + by1) * 0.5;
+
+        ctx.save();
+        ctx.fillStyle = `${pitchColor}12`;
+        ctx.strokeStyle = pitchColor;
+        ctx.lineWidth = 1.15;
+        ctx.setLineDash([4, 3]);
+        ctx.fillRect(bx0, by0, bx1 - bx0, by1 - by0);
+        ctx.strokeRect(bx0, by0, bx1 - bx0, by1 - by0);
+        ctx.setLineDash([]);
+
+        const handleCoords: Array<[number, number]> = [
+          [bx0, by0],
+          [mx, by0],
+          [bx1, by0],
+          [bx1, my],
+          [bx1, by1],
+          [mx, by1],
+          [bx0, by1],
+          [bx0, my],
+        ];
+        for (const [hx, hy] of handleCoords) {
+          ctx.fillStyle = isLight ? "#ffffff" : "#0b0e14";
+          ctx.strokeStyle = pitchColor;
+          ctx.lineWidth = 1.5;
+          ctx.fillRect(hx - 3.5, hy - 3.5, 7, 7);
+          ctx.strokeRect(hx - 3.5, hy - 3.5, 7, 7);
+        }
+        ctx.restore();
+      }
+    }
+
+    // 7. Anchor Marquee Box
+    if (drag.kind === "anchor_marquee") {
+      ctx.save();
+      ctx.fillStyle = `${pitchColor}1c`;
+      ctx.strokeStyle = pitchColor;
+      ctx.lineWidth = 1;
+      ctx.fillRect(
+        Math.min(drag.x0, drag.x1),
+        Math.min(drag.y0, drag.y1),
+        Math.abs(drag.x1 - drag.x0),
+        Math.abs(drag.y1 - drag.y0)
+      );
+      ctx.strokeRect(
+        Math.min(drag.x0, drag.x1),
+        Math.min(drag.y0, drag.y1),
+        Math.abs(drag.x1 - drag.x0),
+        Math.abs(drag.y1 - drag.y0)
+      );
+      ctx.restore();
+    }
+
+    // 8. Soft Brush Halo for Smooth / Eraser / Alt-Erase
+    let brushHalo: { x: number; y: number; r: number; color: string } | null = null;
+    if (drag.kind === "pitch_smooth") {
+      brushHalo = {
+        x: drag.cursorX,
+        y: drag.cursorY,
+        r: Math.max(16, Math.min(60, drag.radiusTicks * pxPerTick)),
+        color: "#38bdf8",
+      };
+    } else if (drag.kind === "pitch_eraser") {
+      brushHalo = { x: drag.cursorX, y: drag.cursorY, r: 22, color: "#fb7185" };
+    } else if (drag.kind === "pitch_pen" && drag.lastErase) {
+      brushHalo = { x: drag.hudX, y: drag.hudY, r: 20, color: "#fb7185" };
+    } else if (
+      drag.kind === "none" &&
+      hoverPos &&
+      hoverPos.x >= KEY_WIDTH &&
+      hoverPos.y >= effectiveHeaderH &&
+      hoverPos.y <= rollBottom
+    ) {
+      if (tool === "pitch_smooth") {
+        brushHalo = { x: hoverPos.x, y: hoverPos.y, r: 30, color: "#38bdf8" };
+      } else if (tool === "pitch_eraser") {
+        brushHalo = { x: hoverPos.x, y: hoverPos.y, r: 22, color: "#fb7185" };
+      }
+    }
+    if (brushHalo) {
+      ctx.save();
+      ctx.fillStyle = `${brushHalo.color}18`;
+      ctx.strokeStyle = `${brushHalo.color}b8`;
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.arc(brushHalo.x, brushHalo.y, brushHalo.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 9. Live Floating Value Pill while painting or moving anchors
+    let liveHud: { x: number; y: number; text: string; color: string } | null = null;
+    if (drag.kind === "pitch_pen") {
+      liveHud = {
+        x: drag.hudX,
+        y: drag.hudY,
+        text: drag.hudText,
+        color: drag.lastErase ? "#fb7185" : pitchColor,
+      };
+    } else if (drag.kind === "anchor_move") {
+      liveHud = {
+        x: drag.hudX,
+        y: drag.hudY,
+        text: drag.hudText,
+        color: pitchColor,
+      };
+    }
+    if (liveHud && liveHud.text) {
+      ctx.save();
+      ctx.font = `700 10px "JetBrains Mono", Consolas, monospace`;
+      const tw = ctx.measureText(liveHud.text).width;
+      const pw = Math.ceil(tw + 12);
+      const ph = 18;
+      const px = Math.max(KEY_WIDTH + 6, Math.min(W - pw - 6, liveHud.x + 12));
+      const py = Math.max(effectiveHeaderH + 4, Math.min(rollBottom - ph - 4, liveHud.y - 24));
+      ctx.fillStyle = isLight ? "rgba(15, 23, 42, 0.9)" : "rgba(10, 14, 22, 0.92)";
+      ctx.strokeStyle = liveHud.color;
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.roundRect(px, py, pw, ph, 4.5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "#f8fafc";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(liveHud.text, px + pw / 2, py + ph / 2 + 0.5);
+      ctx.restore();
+    }
+
+    ctx.restore();
+    ctx.restore();
+  }, [
+    viewport,
+    pitchOverlayVisible,
+    rollBottom,
+    effectiveHeaderH,
+    themePalette.isLight,
+    activeNotes,
+    expressionPreview?.base_pitch_cents,
+    tempoTimeline,
+    ticksPerBeat,
+    pxPerTick,
+    tickToX,
+    xToTick,
+    centsToY,
+    getControlPointScreenPos,
+    getSelectedControlPointsScreenBox,
+    selectedPointIds,
+    hoverPos,
+    tool,
+  ]);
+
+  // Dedicated 60fps Multi-Channel Expression Drawer Renderer (1..3 parallel stacked lanes)
+  const drawExpressionDrawerCanvas = useCallback(() => {
+    const cv = drawerCanvasRef.current;
+    if (!cv || !showVelocity) return;
+    const dpr = window.devicePixelRatio || 1;
+    const W = Math.max(120, Math.floor(drawerCanvasW));
+    const H = Math.max(40, Math.floor(drawerLanesAreaH));
+    const targetW = Math.floor(W * dpr);
+    const targetH = Math.floor(H * dpr);
+    if (cv.width !== targetW || cv.height !== targetH) {
+      cv.width = targetW;
+      cv.height = targetH;
+    }
+    const ctx = cv.getContext("2d");
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    const isLight = themePalette.isLight;
+    const gridRgb = isLight ? "15,23,42" : "255,255,255";
+    const ticksPerBar = ticksPerBeat * 4;
+    const params = liveTrackParamsRef.current;
+    const accent = engineMeta.accent;
+
+    ctx.fillStyle = themePalette.railBg;
+    ctx.fillRect(0, 0, W, H);
+
+    // Continuous vertical bar & beat grid lines strictly aligned to Piano Roll above
+    const visStartTick = Math.max(0, Math.floor(scrollX / pxPerTick / ticksPerBeat) * ticksPerBeat);
+    const visEndTick = (scrollX + W) / pxPerTick + ticksPerBeat;
+    for (let t = visStartTick; t <= visEndTick; t += ticksPerBeat) {
+      const lx = Math.round(t * pxPerTick - scrollX) + 0.5;
+      if (lx < 0 || lx > W) continue;
+      const isBar = t % ticksPerBar === 0;
+      ctx.strokeStyle = isBar
+        ? `rgba(${gridRgb},${isLight ? 0.14 : 0.11})`
+        : `rgba(${gridRgb},${isLight ? 0.055 : 0.04})`;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(lx, 0);
+      ctx.lineTo(lx, H);
+      ctx.stroke();
+    }
+
+    // Build shared viewport sample ticks once for all curve lanes
+    const laneStartTick = Math.max(0, scrollX / pxPerTick);
+    const laneEndTick = (scrollX + W) / pxPerTick;
+    const sampleCount = Math.max(2, Math.min(520, Math.ceil(W / 2)));
+    const sampleTicks = new Float64Array(sampleCount);
+    const dtTick = (laneEndTick - laneStartTick) / (sampleCount - 1);
+    for (let i = 0; i < sampleCount; i++) {
+      sampleTicks[i] = laneStartTick + i * dtTick;
+    }
+
+    const dDrag = drawerDragRef.current;
+    const dHover = drawerHoverRef.current;
+
+    for (let laneIdx = 0; laneIdx < effectiveActiveLanes.length; laneIdx++) {
+      const laneKey = effectiveActiveLanes[laneIdx];
+      const meta = CURVE_CHANNEL_META[laneKey];
+      const rect = getDrawerLaneRect(laneIdx);
+      const { yTop, yBot, laneH } = rect;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, yTop, W, laneH);
+      ctx.clip();
+
+      // Subtle alternating lane background tint for multi-lane legibility
+      if (laneIdx % 2 === 1) {
+        ctx.fillStyle = isLight ? "rgba(15, 23, 42, 0.025)" : "rgba(255, 255, 255, 0.018)";
+        ctx.fillRect(0, yTop, W, laneH);
+      }
+
+      // Lane top separator hairline
+      if (laneIdx > 0) {
+        ctx.strokeStyle = isLight ? "rgba(15, 23, 42, 0.14)" : "rgba(255, 255, 255, 0.09)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, Math.round(yTop) + 0.5);
+        ctx.lineTo(W, Math.round(yTop) + 0.5);
+        ctx.stroke();
+      }
+
+      // Default reference centerline
+      const refY = Math.round(valToDrawerLaneY(laneIdx, laneKey, meta.defaultVal)) + 0.5;
+      ctx.strokeStyle = isLight ? "rgba(15, 23, 42, 0.14)" : "rgba(255, 255, 255, 0.1)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(0, refY);
+      ctx.lineTo(W, refY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Render lane content
+      if (laneKey === "note_velocity") {
+        // Upgraded note velocity stems aligned pixel-for-pixel with notes
+        for (const n of activeNotes) {
+          const vx = Math.round(n.start_pos * pxPerTick - scrollX) + 5;
+          if (vx < -6 || vx > W + 6) continue;
+          const topY = valToDrawerLaneY(laneIdx, "note_velocity", n.velocity || 88);
+          const baseY = yBot - rect.padBot;
+          const isSel = selectedNoteIds.has(n.id);
+          const dimmed = Boolean(spotlight && activeSlotId && n.slot_id !== activeSlotId && !isSel);
+
+          ctx.globalAlpha = dimmed ? Math.max(0.18, spotlightDim * 0.8) : 0.94;
+          ctx.strokeStyle = isSel ? (isLight ? "#0f172a" : "#ffffff") : accent;
+          ctx.lineWidth = isSel ? 2.8 : 2.2;
+          ctx.beginPath();
+          ctx.moveTo(vx, baseY);
+          ctx.lineTo(vx, topY);
+          ctx.stroke();
+
+          if (isSel) {
+            ctx.fillStyle = `${accent}44`;
+            ctx.beginPath();
+            ctx.arc(vx, topY, 5.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.fillStyle = isSel ? (isLight ? "#0f172a" : "#ffffff") : shadeHex(accent, 12);
+          ctx.beginPath();
+          ctx.arc(vx, topY, isSel ? 3.2 : 2.7, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+      } else {
+        // Continuous curve channel
+        const ch = laneKey;
+        // 1) Optional AI predicted variance baseline (dashed subtle hint; suppressed when track has no notes)
+        const baseVarSeries =
+          activeNotes.length > 0
+            ? (expressionPreview?.base_variance?.[ch] ??
+              (ch === "dynamics" ? expressionPreview?.base_variance?.energy : undefined))
+            : undefined;
+        if (baseVarSeries && baseVarSeries.length > 1) {
+          ctx.save();
+          ctx.strokeStyle = isLight ? "rgba(15, 23, 42, 0.25)" : "rgba(255, 255, 255, 0.22)";
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          let started = false;
+          for (let i = 0; i < sampleCount; i++) {
+            const v = evaluateSampledSeries(baseVarSeries, sampleTicks[i]);
+            if (v === null) continue;
+            const sx = sampleTicks[i] * pxPerTick - scrollX;
+            const sy = valToDrawerLaneY(laneIdx, ch, v);
+            if (!started) {
+              ctx.moveTo(sx, sy);
+              started = true;
+            } else {
+              ctx.lineTo(sx, sy);
+            }
+          }
+          if (started) ctx.stroke();
+          ctx.restore();
+        }
+
+        // 2) Active user curve points
+        const curvePts = params.curves[ch];
+        const vals = evaluateFreehandCurveBatch(
+          curvePts,
+          sampleTicks,
+          meta.defaultVal,
+          meta.min,
+          meta.max
+        );
+
+        // Filled translucent ribbon between curve and defaultVal baseline
+        if (curvePts && curvePts.length > 0) {
+          ctx.save();
+          const fillGrad = ctx.createLinearGradient(0, yTop, 0, yBot);
+          fillGrad.addColorStop(0, `${meta.color}42`);
+          fillGrad.addColorStop(0.5, `${meta.color}20`);
+          fillGrad.addColorStop(1, `${meta.color}42`);
+          ctx.fillStyle = fillGrad;
+          ctx.beginPath();
+          ctx.moveTo(sampleTicks[0] * pxPerTick - scrollX, refY);
+          for (let i = 0; i < sampleCount; i++) {
+            ctx.lineTo(sampleTicks[i] * pxPerTick - scrollX, valToDrawerLaneY(laneIdx, ch, vals[i]));
+          }
+          ctx.lineTo(sampleTicks[sampleCount - 1] * pxPerTick - scrollX, refY);
+          ctx.closePath();
+          ctx.fill();
+
+          // Crisp colored curve stroke
+          ctx.strokeStyle = meta.color;
+          ctx.lineWidth = 1.85;
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          ctx.beginPath();
+          for (let i = 0; i < sampleCount; i++) {
+            const sx = sampleTicks[i] * pxPerTick - scrollX;
+            const sy = valToDrawerLaneY(laneIdx, ch, vals[i]);
+            if (i === 0) ctx.moveTo(sx, sy);
+            else ctx.lineTo(sx, sy);
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Control point dots mirrored softly on pitch lanes
+        if ((ch === "pitch_dev" || ch === "pitch_abs") && params.pitch_points.length > 0) {
+          const matchMode =
+            (ch === "pitch_dev" && params.pitch_mode === "offset") ||
+            (ch === "pitch_abs" && params.pitch_mode === "absolute");
+          if (matchMode) {
+            ctx.save();
+            for (const pt of params.pitch_points) {
+              const px = pt.tick * pxPerTick - scrollX;
+              if (px < -6 || px > W + 6) continue;
+              const py = valToDrawerLaneY(laneIdx, ch, pt.value);
+              ctx.fillStyle = selectedPointIds.has(pt.id) ? "#ffffff" : meta.color;
+              ctx.strokeStyle = isLight ? "#0f172a" : "#09090b";
+              ctx.lineWidth = 1.2;
+              ctx.beginPath();
+              ctx.arc(px, py, 3, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
+        }
+      }
+
+      // Shift straight-line preview inside active lane
+      if (
+        dDrag.kind === "curve_paint" &&
+        dDrag.laneIdx === laneIdx &&
+        dDrag.lastShift &&
+        !dDrag.lastErase
+      ) {
+        ctx.save();
+        ctx.strokeStyle = isLight ? "#0f172a" : "#ffffff";
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(dDrag.startX, dDrag.startY);
+        ctx.lineTo(dDrag.hudX, dDrag.hudY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+
+      // Brush halo inside this lane (smooth / eraser / Alt-erase)
+      let laneHalo: { x: number; y: number; r: number; color: string } | null = null;
+      if (dDrag.kind === "curve_smooth" && dDrag.laneIdx === laneIdx) {
+        laneHalo = {
+          x: dDrag.cursorX,
+          y: dDrag.cursorY,
+          r: Math.max(14, Math.min(48, dDrag.radiusTicks * pxPerTick)),
+          color: "#38bdf8",
+        };
+      } else if (dDrag.kind === "curve_eraser" && dDrag.laneIdx === laneIdx) {
+        laneHalo = { x: dDrag.cursorX, y: dDrag.cursorY, r: 18, color: "#fb7185" };
+      } else if (dDrag.kind === "curve_paint" && dDrag.laneIdx === laneIdx && dDrag.lastErase) {
+        laneHalo = { x: dDrag.hudX, y: dDrag.hudY, r: 18, color: "#fb7185" };
+      } else if (
+        dDrag.kind === "none" &&
+        dHover &&
+        dHover.laneIdx === laneIdx &&
+        (tool === "pitch_smooth" || tool === "pitch_eraser")
+      ) {
+        laneHalo = {
+          x: dHover.x,
+          y: dHover.y,
+          r: tool === "pitch_smooth" ? 24 : 18,
+          color: tool === "pitch_smooth" ? "#38bdf8" : "#fb7185",
+        };
+      }
+      if (laneHalo) {
+        ctx.save();
+        ctx.fillStyle = `${laneHalo.color}18`;
+        ctx.strokeStyle = `${laneHalo.color}b8`;
+        ctx.lineWidth = 1.15;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.arc(laneHalo.x, laneHalo.y, laneHalo.r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Ultra-minimal top-left channel micro pill inside lane (colored dot + 1 char)
+      ctx.save();
+      ctx.fillStyle = isLight ? "rgba(255, 255, 255, 0.78)" : "rgba(9, 11, 16, 0.72)";
+      ctx.beginPath();
+      ctx.roundRect(5, yTop + 4, 28, 15, 4);
+      ctx.fill();
+      ctx.fillStyle = meta.color;
+      ctx.beginPath();
+      ctx.arc(12, yTop + 11.5, 2.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = isLight ? "#1e293b" : "#e2e8f0";
+      ctx.font = `700 9.5px "Yu Gothic UI", "Inter", sans-serif`;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(meta.shortLabel, 17.5, yTop + 12);
+
+      // Quiet scale limit readout on far right edge
+      if (laneH >= 48) {
+        ctx.fillStyle = isLight ? "rgba(51, 65, 85, 0.45)" : "rgba(148, 163, 184, 0.42)";
+        ctx.font = `600 8px "JetBrains Mono", Consolas, monospace`;
+        ctx.textAlign = "right";
+        ctx.textBaseline = "top";
+        ctx.fillText(formatChannelValue(laneKey, meta.max), W - 5, yTop + 3);
+        ctx.textBaseline = "bottom";
+        ctx.fillText(formatChannelValue(laneKey, meta.min), W - 5, yBot - 2);
+      }
+      ctx.restore();
+
+      // Live floating numeric value pill right next to pen tip ONLY while drawing
+      if (dDrag.kind === "curve_paint" && dDrag.laneIdx === laneIdx && dDrag.hudText) {
+        ctx.save();
+        ctx.font = `700 9.5px "JetBrains Mono", Consolas, monospace`;
+        const tw = ctx.measureText(dDrag.hudText).width;
+        const pw = Math.ceil(tw + 10);
+        const ph = 16;
+        const px = Math.max(38, Math.min(W - pw - 6, dDrag.hudX + 10));
+        const py = Math.max(yTop + 3, Math.min(yBot - ph - 3, dDrag.hudY - 20));
+        ctx.fillStyle = isLight ? "rgba(15, 23, 42, 0.9)" : "rgba(10, 14, 22, 0.92)";
+        ctx.strokeStyle = dDrag.lastErase ? "#fb7185" : meta.color;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(px, py, pw, ph, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#f8fafc";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(dDrag.hudText, px + pw / 2, py + ph / 2 + 0.5);
+        ctx.restore();
+      }
+
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }, [
+    showVelocity,
+    drawerCanvasW,
+    drawerLanesAreaH,
+    themePalette,
+    ticksPerBeat,
+    engineMeta.accent,
+    scrollX,
+    pxPerTick,
+    effectiveActiveLanes,
+    getDrawerLaneRect,
+    valToDrawerLaneY,
+    activeNotes,
+    selectedNoteIds,
+    spotlight,
+    activeSlotId,
+    spotlightDim,
+    expressionPreview?.base_variance,
+    selectedPointIds,
+    tool,
+  ]);
+
+  const drawPitchOverlayRef = useRef(drawPitchOverlayCanvas);
+  drawPitchOverlayRef.current = drawPitchOverlayCanvas;
+  const drawDrawerRef = useRef(drawExpressionDrawerCanvas);
+  drawDrawerRef.current = drawExpressionDrawerCanvas;
+  const onPreviewTrackParamsRef = useRef(onPreviewTrackParams);
+  onPreviewTrackParamsRef.current = onPreviewTrackParams;
+
+  // Coalesce 120Hz-500Hz stylus samples into locked 60fps rAF repaints
+  const scheduleCurveRedraw = useCallback((previewParams?: TrackParams) => {
+    if (previewParams) {
+      pendingPreviewParamsRef.current = previewParams;
+    }
+    if (curveRafRef.current !== null) return;
+    curveRafRef.current = window.requestAnimationFrame(() => {
+      curveRafRef.current = null;
+      drawPitchOverlayRef.current();
+      drawDrawerRef.current();
+      if (pendingPreviewParamsRef.current) {
+        const next = pendingPreviewParamsRef.current;
+        pendingPreviewParamsRef.current = null;
+        onPreviewTrackParamsRef.current?.(next);
+      }
+    });
+  }, []);
+
+  // Redraw pitch overlay & drawer canvases whenever relevant props/view state change
+  useEffect(() => {
+    drawPitchOverlayCanvas();
+  }, [drawPitchOverlayCanvas, normalizedTrackParams]);
+
+  useEffect(() => {
+    drawExpressionDrawerCanvas();
+  }, [drawExpressionDrawerCanvas, normalizedTrackParams]);
+
+  // Delete / Backspace removes selected PCHIP control points; Escape clears selection
+  useEffect(() => {
+    if (selectedPointIds.size === 0 && !anchorMenu) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (document.activeElement as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "Escape") {
+        setSelectedPointIds(new Set());
+        setAnchorMenu(null);
+        return;
+      }
+      if ((e.key === "Delete" || e.key === "Backspace") && selectedPointIds.size > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        const cur = normalizeTrackParams(liveTrackParamsRef.current);
+        const nextPts = cur.pitch_points.filter((p) => !selectedPointIds.has(p.id));
+        const nextParams: TrackParams = { ...cur, pitch_points: nextPts };
+        liveTrackParamsRef.current = nextParams;
+        setSelectedPointIds(new Set());
+        setAnchorMenu(null);
+        onCommitTrackParams?.(nextParams);
+        scheduleCurveRedraw();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [selectedPointIds, anchorMenu, onCommitTrackParams, scheduleCurveRedraw]);
 
   // Split note cleanly
   const splitNoteAt = useCallback(
@@ -2379,15 +3655,17 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     [notes, onCommitNotes, onSelectNotes]
   );
 
-  // Paint velocity directly under pointer
-  const paintVelocityAt = useCallback(
-    (x: number, y: number, baseNotes: NoteItem[]): NoteItem[] => {
-      const ratio = Math.max(0.05, Math.min(1, (viewport.height - 5 - y) / (VELOCITY_H - 14)));
-      const newVel = Math.max(1, Math.min(127, Math.round(ratio * 127)));
+  // Paint note velocity directly inside a drawer velocity lane
+  const paintDrawerVelocityAt = useCallback(
+    (laneX: number, laneY: number, laneIdx: number, baseNotes: NoteItem[]): NoteItem[] => {
+      const newVel = Math.max(
+        1,
+        Math.min(127, Math.round(drawerLaneYToVal(laneIdx, "note_velocity", laneY)))
+      );
       let changed = false;
       const next = baseNotes.map((n) => {
-        const vx = tickToX(n.start_pos) + 4;
-        if (Math.abs(x - vx) <= 14) {
+        const vx = n.start_pos * pxPerTick - scrollX + 5;
+        if (Math.abs(laneX - vx) <= 14) {
           changed = true;
           return { ...n, velocity: newVel };
         }
@@ -2395,13 +3673,118 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       });
       return changed ? next : baseNotes;
     },
-    [viewport.height, tickToX]
+    [drawerLaneYToVal, pxPerTick, scrollX]
   );
 
-  const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const samplePitchPenAt = useCallback(
+    (x: number, y: number, originParams: TrackParams): CurvePoint => {
+      const tick = Math.max(0, Math.round(xToTick(x)));
+      const cursorCents = yToCents(y);
+      if (originParams.pitch_mode === "absolute") {
+        return { tick, value: Math.round(cursorCents * 10) / 10 };
+      }
+      const baseCents = getBasePitchAtTick(tick);
+      const ctrlOffset =
+        originParams.pitch_points.length > 0
+          ? evaluateControlPoints(originParams.pitch_points, tick, 0, "fade")
+          : 0;
+      const dev = Math.max(-1200, Math.min(1200, cursorCents - baseCents - ctrlOffset));
+      return { tick, value: Math.round(dev * 10) / 10 };
+    },
+    [xToTick, yToCents, getBasePitchAtTick]
+  );
+
+  const applyPitchSmoothToParams = useCallback(
+    (
+      originParams: TrackParams,
+      samples: CurvePoint[],
+      channel: "pitch_dev" | "pitch_abs",
+      radiusTicks: number,
+      simplify: boolean
+    ): TrackParams => {
+      const existingCurve = originParams.curves[channel] ?? [];
+      const nextCurves = { ...originParams.curves };
+      if (existingCurve.length >= 3) {
+        const smoothed = smoothCurveRegion(
+          existingCurve,
+          samples,
+          channel,
+          radiusTicks,
+          0.55,
+          simplify
+        );
+        if (smoothed.length > 0) nextCurves[channel] = smoothed;
+        else delete nextCurves[channel];
+      }
+
+      // Also gently relax control points under the smooth brush
+      let nextPoints = originParams.pitch_points;
+      if (originParams.pitch_points.length >= 2 && samples.length > 0) {
+        let bMin = samples[0].tick;
+        let bMax = samples[0].tick;
+        for (const s of samples) {
+          if (s.tick < bMin) bMin = s.tick;
+          if (s.tick > bMax) bMax = s.tick;
+        }
+        const pts = originParams.pitch_points;
+        nextPoints = pts.map((pt, idx) => {
+          if (pt.tick < bMin - radiusTicks || pt.tick > bMax + radiusTicks) return pt;
+          const prevVal = idx > 0 ? pts[idx - 1].value : pt.value;
+          const nextVal = idx < pts.length - 1 ? pts[idx + 1].value : pt.value;
+          const target = (prevVal + pt.value * 2 + nextVal) * 0.25;
+          const dist = pt.tick < bMin ? bMin - pt.tick : pt.tick > bMax ? pt.tick - bMax : 0;
+          const weight = Math.max(0, 1 - dist / Math.max(1, radiusTicks)) * 0.45;
+          return {
+            ...pt,
+            value: Math.round((pt.value + (target - pt.value) * weight) * 10) / 10,
+          };
+        });
+      }
+
+      return { ...originParams, curves: nextCurves, pitch_points: nextPoints };
+    },
+    []
+  );
+
+  const applyPitchEraseToParams = useCallback(
+    (
+      originParams: TrackParams,
+      minTick: number,
+      maxTick: number,
+      channel: "pitch_dev" | "pitch_abs"
+    ): TrackParams => {
+      const meta = CURVE_CHANNEL_META[channel];
+      const existingCurve = originParams.curves[channel] ?? [];
+      const nextCurves = { ...originParams.curves };
+      if (existingCurve.length > 0) {
+        const erased = eraseCurveRegion(existingCurve, minTick, maxTick, meta.defaultVal, 18);
+        if (erased.length > 0) nextCurves[channel] = erased;
+        else delete nextCurves[channel];
+      }
+      const nextPoints = originParams.pitch_points.filter(
+        (pt) => pt.tick < minTick - 12 || pt.tick > maxTick + 12
+      );
+      return { ...originParams, curves: nextCurves, pitch_points: nextPoints };
+    },
+    []
+  );
+
+  const commitTrackParamsDirect = useCallback(
+    (nextParams: TrackParams) => {
+      const norm = normalizeTrackParams(nextParams);
+      liveTrackParamsRef.current = norm;
+      pendingPreviewParamsRef.current = null;
+      scheduleCurveRedraw();
+      onCommitTrackParams?.(norm);
+    },
+    [onCommitTrackParams, scheduleCurveRedraw]
+  );
+
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     setBubble(null);
     setSlotMenu(null);
     setInlineEdit(null);
+    setAnchorMenu(null);
 
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
@@ -2410,6 +3793,11 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     // Middle mouse button: free 2D canvas pan (horizontal + vertical)
     if (e.button === 1) {
       e.preventDefault();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore synthetic capture failures
+      }
       dragRef.current = {
         kind: "pan",
         startClientX: e.clientX,
@@ -2421,10 +3809,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       return;
     }
 
-    // Velocity lane painting
-    if (showVelocity && y > rollBottom && x >= KEY_WIDTH) {
-      dragRef.current = { kind: "velocity" };
-      setPreviewNotesSynced(paintVelocityAt(x, y, activeNotes));
+    // Ignore clicks below rollBottom (handled by .expr-drawer)
+    if (showVelocity && y > rollBottom) {
       return;
     }
 
@@ -2560,6 +3946,266 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       return;
     }
 
+    // =========================================================================
+    // Pitch Curve Tools inside Piano Roll (Silky 60fps Pointer Capture Engine)
+    // =========================================================================
+    if (tool === "pitch_pen") {
+      if (e.button !== 0 && e.button !== 2) return;
+      e.preventDefault();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      const originParams = normalizeTrackParams(liveTrackParamsRef.current);
+      const channel: "pitch_dev" | "pitch_abs" =
+        originParams.pitch_mode === "absolute" ? "pitch_abs" : "pitch_dev";
+      const isRightErase = e.button === 2;
+      const isErase = isRightErase || e.altKey;
+      const firstSample = samplePitchPenAt(x, y, originParams);
+      const samples: CurvePoint[] = [firstSample];
+      const nextCurve = paintCurveStroke(originParams.curves[channel] ?? [], samples, channel, {
+        straightLine: e.shiftKey,
+        erase: isErase,
+        simplify: false,
+      });
+      const nextCurves = { ...originParams.curves };
+      if (nextCurve.length > 0) nextCurves[channel] = nextCurve;
+      else delete nextCurves[channel];
+      const nextParams: TrackParams = { ...originParams, curves: nextCurves };
+      liveTrackParamsRef.current = nextParams;
+
+      dragRef.current = {
+        kind: "pitch_pen",
+        pointerId: e.pointerId,
+        channel,
+        originParams,
+        samples,
+        isRightErase,
+        lastShift: e.shiftKey,
+        lastErase: isErase,
+        startX: x,
+        startY: y,
+        hudX: x,
+        hudY: y,
+        hudText: isErase ? "ERASE" : formatChannelValue(channel, firstSample.value),
+      };
+      if (canvasRef.current) {
+        canvasRef.current.style.cursor = isErase ? PITCH_ERASER_CURSOR : PITCH_PEN_CURSOR;
+      }
+      scheduleCurveRedraw(nextParams);
+      return;
+    }
+
+    if (tool === "pitch_smooth") {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      const originParams = normalizeTrackParams(liveTrackParamsRef.current);
+      const channel: "pitch_dev" | "pitch_abs" =
+        originParams.pitch_mode === "absolute" ? "pitch_abs" : "pitch_dev";
+      const radiusTicks = Math.max(45, Math.min(360, Math.round(30 / pxPerTick)));
+      const samples: CurvePoint[] = [{ tick: Math.max(0, Math.round(xToTick(x))), value: 0 }];
+      const nextParams = applyPitchSmoothToParams(originParams, samples, channel, radiusTicks, false);
+      liveTrackParamsRef.current = nextParams;
+      dragRef.current = {
+        kind: "pitch_smooth",
+        pointerId: e.pointerId,
+        channel,
+        originParams,
+        samples,
+        radiusTicks,
+        cursorX: x,
+        cursorY: y,
+      };
+      scheduleCurveRedraw(nextParams);
+      return;
+    }
+
+    if (tool === "pitch_eraser") {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      const originParams = normalizeTrackParams(liveTrackParamsRef.current);
+      const channel: "pitch_dev" | "pitch_abs" =
+        originParams.pitch_mode === "absolute" ? "pitch_abs" : "pitch_dev";
+      const tk = Math.max(0, Math.round(xToTick(x)));
+      const padTick = Math.max(18, Math.round(14 / pxPerTick));
+      const minTick = Math.max(0, tk - padTick);
+      const maxTick = tk + padTick;
+      const nextParams = applyPitchEraseToParams(originParams, minTick, maxTick, channel);
+      liveTrackParamsRef.current = nextParams;
+      dragRef.current = {
+        kind: "pitch_eraser",
+        pointerId: e.pointerId,
+        channel,
+        originParams,
+        minTick,
+        maxTick,
+        cursorX: x,
+        cursorY: y,
+      };
+      scheduleCurveRedraw(nextParams);
+      return;
+    }
+
+    if (tool === "pitch_anchor") {
+      const originParams = normalizeTrackParams(liveTrackParamsRef.current);
+      const pts = originParams.pitch_points;
+      const mode = originParams.pitch_mode;
+
+      // Right-click on a control point opens interp/delete micro popover
+      if (e.button === 2) {
+        const hitPt = hitTestControlPoint(x, y, pts, mode);
+        if (hitPt) {
+          setSelectedPointIds(new Set([hitPt.id]));
+          setAnchorMenu({
+            x: Math.min(window.innerWidth - 150, Math.max(12, e.clientX + 6)),
+            y: Math.min(window.innerHeight - 60, Math.max(12, e.clientY + 6)),
+            point: hitPt,
+          });
+        }
+        return;
+      }
+
+      if (e.button !== 0) return;
+
+      // 1. Check multi-select bounding box scale handle
+      if (selectedPointIds.size >= 2) {
+        const handle = hitTestAnchorBoxHandle(x, y, pts, selectedPointIds, mode);
+        if (handle) {
+          const oldBox = getControlPointsBox(pts, selectedPointIds);
+          const oldScreenBox = getSelectedControlPointsScreenBox(pts, selectedPointIds, mode);
+          if (oldBox && oldScreenBox) {
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              // ignore
+            }
+            dragRef.current = {
+              kind: "anchor_box_scale",
+              pointerId: e.pointerId,
+              originParams,
+              handle,
+              oldBox,
+              oldScreenBox,
+              selectedIds: new Set(selectedPointIds),
+              mode,
+            };
+            if (canvasRef.current) canvasRef.current.style.cursor = cursorForBoxHandle(handle);
+            return;
+          }
+        }
+      }
+
+      // 2. Check clicking an individual control point
+      const hitPt = hitTestControlPoint(x, y, pts, mode);
+      if (hitPt) {
+        // Alt+Click quick deletes control point
+        if (e.altKey) {
+          const nextPts = pts.filter((p) => p.id !== hitPt.id);
+          const nextSel = new Set(selectedPointIds);
+          nextSel.delete(hitPt.id);
+          setSelectedPointIds(nextSel);
+          commitTrackParamsDirect({ ...originParams, pitch_points: nextPts });
+          return;
+        }
+
+        let nextSel: Set<string>;
+        if (e.shiftKey) {
+          nextSel = new Set(selectedPointIds);
+          if (nextSel.has(hitPt.id)) nextSel.delete(hitPt.id);
+          else nextSel.add(hitPt.id);
+        } else if (selectedPointIds.has(hitPt.id)) {
+          nextSel = new Set(selectedPointIds);
+        } else {
+          nextSel = new Set([hitPt.id]);
+        }
+        setSelectedPointIds(nextSel);
+
+        const originPoints = new Map<string, { tick: number; value: number }>();
+        for (const p of pts) {
+          if (nextSel.has(p.id)) originPoints.set(p.id, { tick: p.tick, value: p.value });
+        }
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+        dragRef.current = {
+          kind: "anchor_move",
+          pointerId: e.pointerId,
+          originParams,
+          originPoints,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          mode,
+          hudX: x,
+          hudY: y,
+          hudText: formatChannelValue(mode === "absolute" ? "pitch_abs" : "pitch_dev", hitPt.value),
+        };
+        if (canvasRef.current) canvasRef.current.style.cursor = "grabbing";
+        scheduleCurveRedraw();
+        return;
+      }
+
+      // 3. Clicking inside multi-select box moves all selected anchors together
+      if (selectedPointIds.size >= 2) {
+        const sb = getSelectedControlPointsScreenBox(pts, selectedPointIds, mode);
+        if (sb && x >= sb.x0 - 10 && x <= sb.x1 + 10 && y >= sb.y0 - 10 && y <= sb.y1 + 10) {
+          const originPoints = new Map<string, { tick: number; value: number }>();
+          for (const p of pts) {
+            if (selectedPointIds.has(p.id)) originPoints.set(p.id, { tick: p.tick, value: p.value });
+          }
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // ignore
+          }
+          dragRef.current = {
+            kind: "anchor_move",
+            pointerId: e.pointerId,
+            originParams,
+            originPoints,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            mode,
+            hudX: x,
+            hudY: y,
+            hudText: `${originPoints.size}pt`,
+          };
+          if (canvasRef.current) canvasRef.current.style.cursor = "grabbing";
+          return;
+        }
+      }
+
+      // 4. Empty space: start anchor marquee selection
+      setSelectedPointIds(new Set());
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      dragRef.current = {
+        kind: "anchor_marquee",
+        pointerId: e.pointerId,
+        x0: x,
+        y0: y,
+        x1: x,
+        y1: y,
+      };
+      scheduleCurveRedraw();
+      return;
+    }
+
     // Slot slice tool directly on main canvas
     if (tool === "slot_slice" && x >= KEY_WIDTH) {
       const sliceTick = quantize(xToTick(x), gridTicks || 120);
@@ -2578,8 +4224,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           onSelectNotes(new Set([hit.note.id]));
         }
         setBubble({
-          x: Math.min(window.innerWidth - 190, e.clientX + 6),
-          y: Math.min(window.innerHeight - 170, e.clientY + 6),
+          x: Math.min(window.innerWidth - 210, e.clientX + 6),
+          y: Math.min(window.innerHeight - 210, e.clientY + 6),
           note: hit.note,
           noteIndex: hit.index,
         });
@@ -2651,8 +4297,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       if (hit.zone === "candidate") {
         onSelectNotes(new Set([hit.note.id]));
         setBubble({
-          x: Math.min(window.innerWidth - 190, e.clientX + 4),
-          y: Math.min(window.innerHeight - 170, e.clientY + 8),
+          x: Math.min(window.innerWidth - 210, e.clientX + 4),
+          y: Math.min(window.innerHeight - 210, e.clientY + 8),
           note: hit.note,
           noteIndex: hit.index,
         });
@@ -2784,6 +4430,33 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         return;
       }
 
+      if (isPitchTool(tool) && x >= KEY_WIDTH && y >= effectiveHeaderH && y <= rollBottom) {
+        onHoverNote(null);
+        setHoveredGhost((prev) => (prev ? null : prev));
+        if (canvasRef.current) {
+          if (tool === "pitch_anchor") {
+            const p = liveTrackParamsRef.current;
+            const handleHit =
+              selectedPointIds.size >= 2
+                ? hitTestAnchorBoxHandle(x, y, p.pitch_points, selectedPointIds, p.pitch_mode)
+                : null;
+            if (handleHit) {
+              canvasRef.current.style.cursor = cursorForBoxHandle(handleHit);
+            } else if (hitTestControlPoint(x, y, p.pitch_points, p.pitch_mode)) {
+              canvasRef.current.style.cursor = "grab";
+            } else {
+              canvasRef.current.style.cursor = "default";
+            }
+          } else {
+            canvasRef.current.style.cursor = defaultCursorForTool(tool);
+          }
+        }
+        if (tool === "pitch_smooth" || tool === "pitch_eraser") {
+          scheduleCurveRedraw();
+        }
+        return;
+      }
+
       const hit = hitTestNote(x, y);
       onHoverNote(hit ? hit.note : null);
       const ghostHit =
@@ -2808,8 +4481,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           canvasRef.current.style.cursor = "ew-resize";
         } else if (x < KEY_WIDTH && y >= effectiveHeaderH && y <= rollBottom) {
           canvasRef.current.style.cursor = "pointer";
-        } else if (showVelocity && y > rollBottom && x >= KEY_WIDTH) {
-          canvasRef.current.style.cursor = "ns-resize";
         } else if (hitSl && (hitSl.edge === "left" || hitSl.edge === "right")) {
           canvasRef.current.style.cursor = "ew-resize";
         } else if (hitSec && (hitSec.edge === "left" || hitSec.edge === "right")) {
@@ -2838,6 +4509,156 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           canvasRef.current.style.cursor = "default";
         }
       }
+      return;
+    }
+
+    if (drag.kind === "pitch_pen") {
+      const clampedX = Math.max(KEY_WIDTH, Math.min(viewport.width, x));
+      const clampedY = Math.max(effectiveHeaderH, Math.min(rollBottom, y));
+      const sample = samplePitchPenAt(clampedX, clampedY, drag.originParams);
+      drag.samples.push(sample);
+      drag.lastShift = _shiftKey;
+      const nextCurve = paintCurveStroke(
+        drag.originParams.curves[drag.channel] ?? [],
+        drag.samples,
+        drag.channel,
+        {
+          straightLine: drag.lastShift,
+          erase: drag.lastErase,
+          simplify: false,
+        }
+      );
+      const nextCurves = { ...drag.originParams.curves };
+      if (nextCurve.length > 0) nextCurves[drag.channel] = nextCurve;
+      else delete nextCurves[drag.channel];
+      const nextParams: TrackParams = { ...drag.originParams, curves: nextCurves };
+      liveTrackParamsRef.current = nextParams;
+      drag.hudX = clampedX;
+      drag.hudY = clampedY;
+      drag.hudText = drag.lastErase ? "ERASE" : formatChannelValue(drag.channel, sample.value);
+      scheduleCurveRedraw(nextParams);
+      return;
+    }
+
+    if (drag.kind === "pitch_smooth") {
+      const clampedX = Math.max(KEY_WIDTH, Math.min(viewport.width, x));
+      const clampedY = Math.max(effectiveHeaderH, Math.min(rollBottom, y));
+      drag.samples.push({ tick: Math.max(0, Math.round(xToTick(clampedX))), value: 0 });
+      drag.cursorX = clampedX;
+      drag.cursorY = clampedY;
+      const nextParams = applyPitchSmoothToParams(
+        drag.originParams,
+        drag.samples,
+        drag.channel,
+        drag.radiusTicks,
+        false
+      );
+      liveTrackParamsRef.current = nextParams;
+      scheduleCurveRedraw(nextParams);
+      return;
+    }
+
+    if (drag.kind === "pitch_eraser") {
+      const clampedX = Math.max(KEY_WIDTH, Math.min(viewport.width, x));
+      const clampedY = Math.max(effectiveHeaderH, Math.min(rollBottom, y));
+      const tk = Math.max(0, Math.round(xToTick(clampedX)));
+      const padTick = Math.max(18, Math.round(14 / pxPerTick));
+      drag.minTick = Math.min(drag.minTick, Math.max(0, tk - padTick));
+      drag.maxTick = Math.max(drag.maxTick, tk + padTick);
+      drag.cursorX = clampedX;
+      drag.cursorY = clampedY;
+      const nextParams = applyPitchEraseToParams(
+        drag.originParams,
+        drag.minTick,
+        drag.maxTick,
+        drag.channel
+      );
+      liveTrackParamsRef.current = nextParams;
+      scheduleCurveRedraw(nextParams);
+      return;
+    }
+
+    if (drag.kind === "anchor_move") {
+      const dtRaw = (clientX - drag.startClientX) / pxPerTick;
+      const dt = Math.round(dtRaw);
+      const dCents = -((clientY - drag.startClientY) / rowHeight) * 100;
+      const loVal = drag.mode === "absolute" ? 2400 : -1200;
+      const hiVal = drag.mode === "absolute" ? 10800 : 1200;
+      let sampleVal: number | null = null;
+      const nextPts = drag.originParams.pitch_points
+        .map((pt) => {
+          const orig = drag.originPoints.get(pt.id);
+          if (!orig) return pt;
+          const nextTick = Math.max(0, Math.round(orig.tick + dt));
+          const nextVal = Math.max(loVal, Math.min(hiVal, Math.round((orig.value + dCents) * 10) / 10));
+          if (sampleVal === null) sampleVal = nextVal;
+          return { ...pt, tick: nextTick, value: nextVal };
+        })
+        .sort((a, b) => a.tick - b.tick);
+      const nextParams: TrackParams = { ...drag.originParams, pitch_points: nextPts };
+      liveTrackParamsRef.current = nextParams;
+      drag.hudX = x;
+      drag.hudY = y;
+      if (sampleVal !== null && drag.originPoints.size === 1) {
+        drag.hudText = formatChannelValue(drag.mode === "absolute" ? "pitch_abs" : "pitch_dev", sampleVal);
+      }
+      scheduleCurveRedraw(nextParams);
+      return;
+    }
+
+    if (drag.kind === "anchor_box_scale") {
+      const loVal = drag.mode === "absolute" ? 2400 : -1200;
+      const hiVal = drag.mode === "absolute" ? 10800 : 1200;
+      const newBox: ControlPointBox = { ...drag.oldBox };
+      const h = drag.handle;
+      const curTick = Math.max(0, Math.round(xToTick(x)));
+
+      if (h === "w" || h === "nw" || h === "sw") {
+        newBox.minTick = Math.min(drag.oldBox.maxTick, curTick);
+      }
+      if (h === "e" || h === "ne" || h === "se") {
+        newBox.maxTick = Math.max(drag.oldBox.minTick, curTick);
+      }
+      if (h === "n" || h === "nw" || h === "ne") {
+        const dyCents = -((y - (drag.oldScreenBox.y0 - 10)) / rowHeight) * 100;
+        newBox.maxVal = Math.max(loVal, Math.min(hiVal, drag.oldBox.maxVal + dyCents));
+      }
+      if (h === "s" || h === "sw" || h === "se") {
+        const dyCents = -((y - (drag.oldScreenBox.y1 + 10)) / rowHeight) * 100;
+        newBox.minVal = Math.max(loVal, Math.min(hiVal, drag.oldBox.minVal + dyCents));
+      }
+
+      const scaledPts = scaleControlPointsInBox(
+        drag.originParams.pitch_points,
+        drag.selectedIds,
+        drag.oldBox,
+        newBox,
+        loVal,
+        hiVal
+      );
+      const nextParams: TrackParams = { ...drag.originParams, pitch_points: scaledPts };
+      liveTrackParamsRef.current = nextParams;
+      scheduleCurveRedraw(nextParams);
+      return;
+    }
+
+    if (drag.kind === "anchor_marquee") {
+      drag.x1 = x;
+      drag.y1 = y;
+      const minX = Math.min(drag.x0, drag.x1);
+      const maxX = Math.max(drag.x0, drag.x1);
+      const minY = Math.min(drag.y0, drag.y1);
+      const maxY = Math.max(drag.y0, drag.y1);
+      const p = liveTrackParamsRef.current;
+      const inside = new Set<string>();
+      for (const pt of p.pitch_points) {
+        const pos = getControlPointScreenPos(pt, p.pitch_mode);
+        if (pos.x >= minX && pos.x <= maxX && pos.y >= minY && pos.y <= maxY) {
+          inside.add(pt.id);
+        }
+      }
+      setSelectedPointIds(inside);
+      scheduleCurveRedraw();
       return;
     }
 
@@ -2965,7 +4786,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     if (drag.kind === "velocity") {
-      setPreviewNotesSynced(paintVelocityAt(x, y, latestPreviewNotesRef.current ?? notes));
       return;
     }
 
@@ -3049,7 +4869,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           } else if (onUpdatePitchSustain) {
             onUpdatePitchSustain(previewPitch);
           } else {
-            audioEngine.triggerPreview(previewPitch, 0.18, 0.65, auditionMode, "あ");
+            onPreviewKeyboardKey(previewPitch);
           }
           drag.lastPreviewPitch = previewPitch;
         }
@@ -3177,8 +4997,113 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
   };
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
+    const drag = dragRef.current;
+
+    // High-frequency stylus/mouse coalesced event capture for silky freehand pitch curves
+    if (drag.kind === "pitch_pen" || drag.kind === "pitch_smooth" || drag.kind === "pitch_eraser") {
+      const coalesced =
+        typeof e.nativeEvent.getCoalescedEvents === "function"
+          ? e.nativeEvent.getCoalescedEvents()
+          : [];
+      const evList = coalesced.length > 0 ? coalesced : [e.nativeEvent];
+
+      if (drag.kind === "pitch_pen") {
+        const isErase = drag.isRightErase || e.altKey;
+        drag.lastErase = isErase;
+        drag.lastShift = e.shiftKey;
+        let lastX = Math.max(KEY_WIDTH, Math.min(viewport.width, e.clientX - rect.left));
+        let lastY = Math.max(effectiveHeaderH, Math.min(rollBottom, e.clientY - rect.top));
+        let lastVal = 0;
+        for (let i = 0; i < evList.length; i++) {
+          const ce = evList[i];
+          const cx = Math.max(KEY_WIDTH, Math.min(viewport.width, ce.clientX - rect.left));
+          const cy = Math.max(effectiveHeaderH, Math.min(rollBottom, ce.clientY - rect.top));
+          const sample = samplePitchPenAt(cx, cy, drag.originParams);
+          drag.samples.push(sample);
+          lastX = cx;
+          lastY = cy;
+          lastVal = sample.value;
+        }
+        const nextCurve = paintCurveStroke(
+          drag.originParams.curves[drag.channel] ?? [],
+          drag.samples,
+          drag.channel,
+          {
+            straightLine: drag.lastShift,
+            erase: drag.lastErase,
+            simplify: false,
+          }
+        );
+        const nextCurves = { ...drag.originParams.curves };
+        if (nextCurve.length > 0) nextCurves[drag.channel] = nextCurve;
+        else delete nextCurves[drag.channel];
+        const nextParams: TrackParams = { ...drag.originParams, curves: nextCurves };
+        liveTrackParamsRef.current = nextParams;
+        drag.hudX = lastX;
+        drag.hudY = lastY;
+        drag.hudText = isErase ? "ERASE" : formatChannelValue(drag.channel, lastVal);
+        if (canvasRef.current) {
+          canvasRef.current.style.cursor = isErase ? PITCH_ERASER_CURSOR : PITCH_PEN_CURSOR;
+        }
+        scheduleCurveRedraw(nextParams);
+        return;
+      }
+
+      if (drag.kind === "pitch_smooth") {
+        let lastX = Math.max(KEY_WIDTH, Math.min(viewport.width, e.clientX - rect.left));
+        let lastY = Math.max(effectiveHeaderH, Math.min(rollBottom, e.clientY - rect.top));
+        for (let i = 0; i < evList.length; i++) {
+          const ce = evList[i];
+          const cx = Math.max(KEY_WIDTH, Math.min(viewport.width, ce.clientX - rect.left));
+          const cy = Math.max(effectiveHeaderH, Math.min(rollBottom, ce.clientY - rect.top));
+          drag.samples.push({ tick: Math.max(0, Math.round(xToTick(cx))), value: 0 });
+          lastX = cx;
+          lastY = cy;
+        }
+        drag.cursorX = lastX;
+        drag.cursorY = lastY;
+        const nextParams = applyPitchSmoothToParams(
+          drag.originParams,
+          drag.samples,
+          drag.channel,
+          drag.radiusTicks,
+          false
+        );
+        liveTrackParamsRef.current = nextParams;
+        scheduleCurveRedraw(nextParams);
+        return;
+      }
+
+      if (drag.kind === "pitch_eraser") {
+        const padTick = Math.max(18, Math.round(14 / pxPerTick));
+        let lastX = Math.max(KEY_WIDTH, Math.min(viewport.width, e.clientX - rect.left));
+        let lastY = Math.max(effectiveHeaderH, Math.min(rollBottom, e.clientY - rect.top));
+        for (let i = 0; i < evList.length; i++) {
+          const ce = evList[i];
+          const cx = Math.max(KEY_WIDTH, Math.min(viewport.width, ce.clientX - rect.left));
+          const cy = Math.max(effectiveHeaderH, Math.min(rollBottom, ce.clientY - rect.top));
+          const tk = Math.max(0, Math.round(xToTick(cx)));
+          drag.minTick = Math.min(drag.minTick, Math.max(0, tk - padTick));
+          drag.maxTick = Math.max(drag.maxTick, tk + padTick);
+          lastX = cx;
+          lastY = cy;
+        }
+        drag.cursorX = lastX;
+        drag.cursorY = lastY;
+        const nextParams = applyPitchEraseToParams(
+          drag.originParams,
+          drag.minTick,
+          drag.maxTick,
+          drag.channel
+        );
+        liveTrackParamsRef.current = nextParams;
+        scheduleCurveRedraw(nextParams);
+        return;
+      }
+    }
+
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
     processPointerMove(e.clientX, e.clientY, x, y, e.shiftKey, e.ctrlKey || e.metaKey);
@@ -3194,6 +5119,67 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
     if (canvasRef.current) {
       canvasRef.current.style.cursor = defaultCursorForTool(tool);
+      if ("pointerId" in drag && typeof drag.pointerId === "number") {
+        try {
+          if (canvasRef.current.hasPointerCapture(drag.pointerId)) {
+            canvasRef.current.releasePointerCapture(drag.pointerId);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (drag.kind === "pitch_pen") {
+      const nextCurve = paintCurveStroke(
+        drag.originParams.curves[drag.channel] ?? [],
+        drag.samples,
+        drag.channel,
+        {
+          straightLine: drag.lastShift,
+          erase: drag.lastErase,
+          simplify: true,
+        }
+      );
+      const nextCurves = { ...drag.originParams.curves };
+      if (nextCurve.length > 0) nextCurves[drag.channel] = nextCurve;
+      else delete nextCurves[drag.channel];
+      const finalParams: TrackParams = { ...drag.originParams, curves: nextCurves };
+      commitTrackParamsDirect(finalParams);
+      return;
+    }
+
+    if (drag.kind === "pitch_smooth") {
+      const finalParams = applyPitchSmoothToParams(
+        drag.originParams,
+        drag.samples,
+        drag.channel,
+        drag.radiusTicks,
+        true
+      );
+      commitTrackParamsDirect(finalParams);
+      return;
+    }
+
+    if (drag.kind === "pitch_eraser") {
+      const finalParams = applyPitchEraseToParams(
+        drag.originParams,
+        drag.minTick,
+        drag.maxTick,
+        drag.channel
+      );
+      commitTrackParamsDirect(finalParams);
+      return;
+    }
+
+    if (drag.kind === "anchor_move" || drag.kind === "anchor_box_scale") {
+      commitTrackParamsDirect(liveTrackParamsRef.current);
+      return;
+    }
+
+    if (drag.kind === "anchor_marquee") {
+      scheduleCurveRedraw();
+      return;
     }
 
     if (drag.kind === "pan" || drag.kind === "keyboard") {
@@ -3304,10 +5290,22 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   pointerMoveHandlerRef.current = processPointerMove;
   const finishInteractionRef = useRef(finishInteraction);
   finishInteractionRef.current = finishInteraction;
+  const finishDrawerRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     const onWindowMouseMove = (ev: MouseEvent) => {
-      if (dragRef.current.kind === "none") return;
+      const k = dragRef.current.kind;
+      if (
+        k === "none" ||
+        k === "pitch_pen" ||
+        k === "pitch_smooth" ||
+        k === "pitch_eraser" ||
+        k === "anchor_move" ||
+        k === "anchor_box_scale" ||
+        k === "anchor_marquee"
+      ) {
+        return;
+      }
       const canvas = canvasRef.current;
       if (!canvas || ev.target === canvas) return;
       const rect = canvas.getBoundingClientRect();
@@ -3334,26 +5332,34 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         );
       }
     };
-    const onWindowMouseUp = () => {
+    const onWindowPointerUp = () => {
       if (dragRef.current.kind !== "none" || sustainActiveRef.current) {
         finishInteractionRef.current();
+      }
+      if (drawerDragRef.current.kind !== "none") {
+        finishDrawerRef.current();
       }
     };
     const onWindowBlur = () => {
       if (dragRef.current.kind !== "none" || sustainActiveRef.current) {
         finishInteractionRef.current();
       }
+      if (drawerDragRef.current.kind !== "none") {
+        finishDrawerRef.current();
+      }
     };
     window.addEventListener("mousemove", onWindowMouseMove);
     window.addEventListener("keydown", onWindowKeyChange);
     window.addEventListener("keyup", onWindowKeyChange);
-    window.addEventListener("mouseup", onWindowMouseUp);
+    window.addEventListener("pointerup", onWindowPointerUp);
+    window.addEventListener("mouseup", onWindowPointerUp);
     window.addEventListener("blur", onWindowBlur);
     return () => {
       window.removeEventListener("mousemove", onWindowMouseMove);
       window.removeEventListener("keydown", onWindowKeyChange);
       window.removeEventListener("keyup", onWindowKeyChange);
-      window.removeEventListener("mouseup", onWindowMouseUp);
+      window.removeEventListener("pointerup", onWindowPointerUp);
+      window.removeEventListener("mouseup", onWindowPointerUp);
       window.removeEventListener("blur", onWindowBlur);
     };
   }, []);
@@ -3383,6 +5389,42 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     if (x < KEY_WIDTH || y < effectiveHeaderH || y > rollBottom) return;
+
+    // Double-click in pitch_anchor mode inserts a new PCHIP smart control point right on the cursor
+    if (tool === "pitch_anchor") {
+      const originParams = normalizeTrackParams(liveTrackParamsRef.current);
+      const tick = Math.max(0, Math.round(xToTick(x)));
+      const cursorCents = yToCents(y);
+      let val: number;
+      if (originParams.pitch_mode === "absolute") {
+        val = Math.round(cursorCents * 10) / 10;
+      } else {
+        const baseCents = getBasePitchAtTick(tick);
+        const devMeta = CURVE_CHANNEL_META.pitch_dev;
+        const devCents = evaluateFreehandCurve(
+          originParams.curves.pitch_dev,
+          tick,
+          devMeta.defaultVal,
+          devMeta.min,
+          devMeta.max
+        );
+        val = Math.max(-1200, Math.min(1200, Math.round((cursorCents - baseCents - devCents) * 10) / 10));
+      }
+      const newPt: PitchControlPoint = {
+        id: `pt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        tick,
+        value: val,
+        interp: "pchip",
+      };
+      const nextPts = [...originParams.pitch_points, newPt].sort((a, b) => a.tick - b.tick);
+      setSelectedPointIds(new Set([newPt.id]));
+      commitTrackParamsDirect({ ...originParams, pitch_points: nextPts });
+      return;
+    }
+
+    // Ignore double-click note creation when using pen/smooth/eraser pitch tools
+    if (isPitchTool(tool)) return;
+
     const hit = hitTestNote(x, y);
     if (hit) {
       // Double-click note opens inline lyric & phoneme editor (VOCALOID/SynthV style!)
@@ -3534,6 +5576,641 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     return () => el.removeEventListener("wheel", listener);
   }, []);
 
+  // Forward horizontal scroll & Ctrl+Wheel horizontal zoom on expression drawer canvas
+  useEffect(() => {
+    const el = drawerCanvasRef.current;
+    if (!el || !showVelocity) return;
+    const listener = (ev: WheelEvent) => {
+      ev.preventDefault();
+      const rawDelta = Math.abs(ev.deltaY) >= Math.abs(ev.deltaX) ? ev.deltaY : ev.deltaX;
+      if (ev.ctrlKey || ev.metaKey) {
+        if (rawDelta === 0) return;
+        const curZoom = liveZoomXRef.current;
+        const curScrollX = liveScrollXRef.current;
+        const factor = rawDelta < 0 ? 1.2 : 1 / 1.2;
+        const nextZoom = Math.max(0.1, Math.min(12.0, curZoom * factor));
+        if (nextZoom !== curZoom) {
+          const rect = el.getBoundingClientRect();
+          const relX = Math.max(0, ev.clientX - rect.left);
+          const anchorTick = (relX + curScrollX) / (0.16 * curZoom);
+          const nextScrollX = Math.max(0, anchorTick * (0.16 * nextZoom) - relX);
+          liveZoomXRef.current = nextZoom;
+          liveScrollXRef.current = nextScrollX;
+          setScrollX(nextScrollX);
+          onZoomXChange(nextZoom);
+        }
+        return;
+      }
+      const delta = Math.abs(ev.deltaX) > Math.abs(ev.deltaY) ? ev.deltaX : ev.deltaY;
+      const nextX = Math.max(0, liveScrollXRef.current + delta);
+      liveScrollXRef.current = nextX;
+      setScrollX(nextX);
+    };
+    el.addEventListener("wheel", listener, { passive: false });
+    return () => el.removeEventListener("wheel", listener);
+  }, [showVelocity, onZoomXChange]);
+
+  // =========================================================================
+  // Multi-Channel Expression Drawer Interactions (Silky Stylus + Mouse Paint)
+  // =========================================================================
+  const finishDrawerInteraction = useCallback(() => {
+    const dDrag = drawerDragRef.current;
+    if (dDrag.kind === "none") return;
+    drawerDragRef.current = { kind: "none" };
+
+    if (drawerCanvasRef.current && "pointerId" in dDrag && typeof dDrag.pointerId === "number") {
+      try {
+        if (drawerCanvasRef.current.hasPointerCapture(dDrag.pointerId)) {
+          drawerCanvasRef.current.releasePointerCapture(dDrag.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (dDrag.kind === "drawer_resize") {
+      const nextH = dDrag.currentH;
+      setPreviewDrawerH(null);
+      if (!expressionDrawerHeight) {
+        setInternalDrawerH(nextH);
+      }
+      if (nextH !== dDrag.originH) {
+        onExpressionDrawerHeightChange?.(nextH);
+      }
+      return;
+    }
+
+    if (dDrag.kind === "drawer_velocity") {
+      const pending = latestPreviewNotesRef.current;
+      setPreviewNotesSynced(null);
+      if (pending) {
+        onCommitNotes(resolveMonophonicOverlap(pending));
+      }
+      return;
+    }
+
+    if (dDrag.kind === "curve_paint") {
+      const nextCurve = paintCurveStroke(
+        dDrag.originParams.curves[dDrag.channel] ?? [],
+        dDrag.samples,
+        dDrag.channel,
+        {
+          straightLine: dDrag.lastShift,
+          erase: dDrag.lastErase,
+          simplify: true,
+        }
+      );
+      const nextCurves = { ...dDrag.originParams.curves };
+      if (nextCurve.length > 0) nextCurves[dDrag.channel] = nextCurve;
+      else delete nextCurves[dDrag.channel];
+      commitTrackParamsDirect({ ...dDrag.originParams, curves: nextCurves });
+      return;
+    }
+
+    if (dDrag.kind === "curve_smooth") {
+      const existing = dDrag.originParams.curves[dDrag.channel] ?? [];
+      const smoothed = smoothCurveRegion(
+        existing,
+        dDrag.samples,
+        dDrag.channel,
+        dDrag.radiusTicks,
+        0.55,
+        true
+      );
+      const nextCurves = { ...dDrag.originParams.curves };
+      if (smoothed.length > 0) nextCurves[dDrag.channel] = smoothed;
+      else delete nextCurves[dDrag.channel];
+      commitTrackParamsDirect({ ...dDrag.originParams, curves: nextCurves });
+      return;
+    }
+
+    if (dDrag.kind === "curve_eraser") {
+      const meta = CURVE_CHANNEL_META[dDrag.channel];
+      const existing = dDrag.originParams.curves[dDrag.channel] ?? [];
+      const erased = eraseCurveRegion(existing, dDrag.minTick, dDrag.maxTick, meta.defaultVal, 18);
+      const nextCurves = { ...dDrag.originParams.curves };
+      if (erased.length > 0) nextCurves[dDrag.channel] = erased;
+      else delete nextCurves[dDrag.channel];
+      commitTrackParamsDirect({ ...dDrag.originParams, curves: nextCurves });
+    }
+  }, [
+    expressionDrawerHeight,
+    onExpressionDrawerHeightChange,
+    onCommitNotes,
+    setPreviewNotesSynced,
+    commitTrackParamsDirect,
+  ]);
+
+  const handleDrawerPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    setBubble(null);
+    setSlotMenu(null);
+    setInlineEdit(null);
+    setAnchorMenu(null);
+    if (e.button !== 0 && e.button !== 2) return;
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+    const y = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+    const laneCount = Math.max(1, effectiveActiveLanes.length);
+    const laneIdx = Math.max(0, Math.min(laneCount - 1, Math.floor((y / Math.max(1, rect.height)) * laneCount)));
+    const laneKey = effectiveActiveLanes[laneIdx];
+
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+
+    if (laneKey === "note_velocity") {
+      if (e.button !== 0) return;
+      drawerDragRef.current = { kind: "drawer_velocity", pointerId: e.pointerId, laneIdx };
+      setPreviewNotesSynced(paintDrawerVelocityAt(x, y, laneIdx, activeNotes));
+      return;
+    }
+
+    const channel: CurveChannelKey = laneKey;
+    const originParams = normalizeTrackParams(liveTrackParamsRef.current);
+    const tick = Math.max(0, Math.round((x + scrollX) / pxPerTick));
+
+    if (tool === "pitch_smooth" && e.button === 0 && !e.altKey) {
+      const radiusTicks = Math.max(45, Math.min(360, Math.round(24 / pxPerTick)));
+      const samples: CurvePoint[] = [{ tick, value: 0 }];
+      const smoothed = smoothCurveRegion(
+        originParams.curves[channel] ?? [],
+        samples,
+        channel,
+        radiusTicks,
+        0.55,
+        false
+      );
+      const nextCurves = { ...originParams.curves };
+      if (smoothed.length > 0) nextCurves[channel] = smoothed;
+      else delete nextCurves[channel];
+      const nextParams: TrackParams = { ...originParams, curves: nextCurves };
+      liveTrackParamsRef.current = nextParams;
+      drawerDragRef.current = {
+        kind: "curve_smooth",
+        pointerId: e.pointerId,
+        laneIdx,
+        channel,
+        originParams,
+        samples,
+        radiusTicks,
+        cursorX: x,
+        cursorY: y,
+      };
+      scheduleCurveRedraw(nextParams);
+      return;
+    }
+
+    if (tool === "pitch_eraser" && e.button === 0) {
+      const padTick = Math.max(18, Math.round(14 / pxPerTick));
+      const minTick = Math.max(0, tick - padTick);
+      const maxTick = tick + padTick;
+      const meta = CURVE_CHANNEL_META[channel];
+      const erased = eraseCurveRegion(
+        originParams.curves[channel] ?? [],
+        minTick,
+        maxTick,
+        meta.defaultVal,
+        18
+      );
+      const nextCurves = { ...originParams.curves };
+      if (erased.length > 0) nextCurves[channel] = erased;
+      else delete nextCurves[channel];
+      const nextParams: TrackParams = { ...originParams, curves: nextCurves };
+      liveTrackParamsRef.current = nextParams;
+      drawerDragRef.current = {
+        kind: "curve_eraser",
+        pointerId: e.pointerId,
+        laneIdx,
+        channel,
+        originParams,
+        minTick,
+        maxTick,
+        cursorX: x,
+        cursorY: y,
+      };
+      scheduleCurveRedraw(nextParams);
+      return;
+    }
+
+    // Default in EVERY expression lane: immediate silky freehand pen paint!
+    const isRightErase = e.button === 2;
+    const isErase = isRightErase || e.altKey;
+    const val = drawerLaneYToVal(laneIdx, channel, y);
+    const samples: CurvePoint[] = [{ tick, value: val }];
+    const nextCurve = paintCurveStroke(originParams.curves[channel] ?? [], samples, channel, {
+      straightLine: e.shiftKey,
+      erase: isErase,
+      simplify: false,
+    });
+    const nextCurves = { ...originParams.curves };
+    if (nextCurve.length > 0) nextCurves[channel] = nextCurve;
+    else delete nextCurves[channel];
+    const nextParams: TrackParams = { ...originParams, curves: nextCurves };
+    liveTrackParamsRef.current = nextParams;
+
+    drawerDragRef.current = {
+      kind: "curve_paint",
+      pointerId: e.pointerId,
+      laneIdx,
+      channel,
+      originParams,
+      samples,
+      isRightErase,
+      lastShift: e.shiftKey,
+      lastErase: isErase,
+      startX: x,
+      startY: y,
+      hudX: x,
+      hudY: y,
+      hudText: isErase ? "ERASE" : formatChannelValue(channel, val),
+    };
+    scheduleCurveRedraw(nextParams);
+  };
+
+  const handleDrawerPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+    const y = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+    const laneCount = Math.max(1, effectiveActiveLanes.length);
+    const hoverLaneIdx = Math.max(
+      0,
+      Math.min(laneCount - 1, Math.floor((y / Math.max(1, rect.height)) * laneCount))
+    );
+    drawerHoverRef.current = { x, y, laneIdx: hoverLaneIdx };
+
+    const dDrag = drawerDragRef.current;
+    if (dDrag.kind === "none") {
+      if (tool === "pitch_smooth" || tool === "pitch_eraser") {
+        scheduleCurveRedraw();
+      }
+      return;
+    }
+
+    if (dDrag.kind === "drawer_velocity") {
+      setPreviewNotesSynced(
+        paintDrawerVelocityAt(x, y, dDrag.laneIdx, latestPreviewNotesRef.current ?? notes)
+      );
+      return;
+    }
+
+    const coalesced =
+      typeof e.nativeEvent.getCoalescedEvents === "function"
+        ? e.nativeEvent.getCoalescedEvents()
+        : [];
+    const evList = coalesced.length > 0 ? coalesced : [e.nativeEvent];
+
+    if (dDrag.kind === "curve_paint") {
+      const isErase = dDrag.isRightErase || e.altKey;
+      dDrag.lastErase = isErase;
+      dDrag.lastShift = e.shiftKey;
+      let lastX = x;
+      let lastY = y;
+      let lastVal = drawerLaneYToVal(dDrag.laneIdx, dDrag.channel, y);
+      for (let i = 0; i < evList.length; i++) {
+        const ce = evList[i];
+        const cx = Math.max(0, Math.min(rect.width, ce.clientX - rect.left));
+        const cy = Math.max(0, Math.min(rect.height, ce.clientY - rect.top));
+        const tk = Math.max(0, Math.round((cx + scrollX) / pxPerTick));
+        const v = drawerLaneYToVal(dDrag.laneIdx, dDrag.channel, cy);
+        dDrag.samples.push({ tick: tk, value: v });
+        lastX = cx;
+        lastY = cy;
+        lastVal = v;
+      }
+      const nextCurve = paintCurveStroke(
+        dDrag.originParams.curves[dDrag.channel] ?? [],
+        dDrag.samples,
+        dDrag.channel,
+        {
+          straightLine: dDrag.lastShift,
+          erase: dDrag.lastErase,
+          simplify: false,
+        }
+      );
+      const nextCurves = { ...dDrag.originParams.curves };
+      if (nextCurve.length > 0) nextCurves[dDrag.channel] = nextCurve;
+      else delete nextCurves[dDrag.channel];
+      const nextParams: TrackParams = { ...dDrag.originParams, curves: nextCurves };
+      liveTrackParamsRef.current = nextParams;
+      dDrag.hudX = lastX;
+      dDrag.hudY = lastY;
+      dDrag.hudText = isErase ? "ERASE" : formatChannelValue(dDrag.channel, lastVal);
+      scheduleCurveRedraw(nextParams);
+      return;
+    }
+
+    if (dDrag.kind === "curve_smooth") {
+      let lastX = x;
+      let lastY = y;
+      for (let i = 0; i < evList.length; i++) {
+        const ce = evList[i];
+        const cx = Math.max(0, Math.min(rect.width, ce.clientX - rect.left));
+        const cy = Math.max(0, Math.min(rect.height, ce.clientY - rect.top));
+        const tk = Math.max(0, Math.round((cx + scrollX) / pxPerTick));
+        dDrag.samples.push({ tick: tk, value: 0 });
+        lastX = cx;
+        lastY = cy;
+      }
+      dDrag.cursorX = lastX;
+      dDrag.cursorY = lastY;
+      const smoothed = smoothCurveRegion(
+        dDrag.originParams.curves[dDrag.channel] ?? [],
+        dDrag.samples,
+        dDrag.channel,
+        dDrag.radiusTicks,
+        0.55,
+        false
+      );
+      const nextCurves = { ...dDrag.originParams.curves };
+      if (smoothed.length > 0) nextCurves[dDrag.channel] = smoothed;
+      else delete nextCurves[dDrag.channel];
+      const nextParams: TrackParams = { ...dDrag.originParams, curves: nextCurves };
+      liveTrackParamsRef.current = nextParams;
+      scheduleCurveRedraw(nextParams);
+      return;
+    }
+
+    if (dDrag.kind === "curve_eraser") {
+      const padTick = Math.max(18, Math.round(14 / pxPerTick));
+      let lastX = x;
+      let lastY = y;
+      for (let i = 0; i < evList.length; i++) {
+        const ce = evList[i];
+        const cx = Math.max(0, Math.min(rect.width, ce.clientX - rect.left));
+        const cy = Math.max(0, Math.min(rect.height, ce.clientY - rect.top));
+        const tk = Math.max(0, Math.round((cx + scrollX) / pxPerTick));
+        dDrag.minTick = Math.min(dDrag.minTick, Math.max(0, tk - padTick));
+        dDrag.maxTick = Math.max(dDrag.maxTick, tk + padTick);
+        lastX = cx;
+        lastY = cy;
+      }
+      dDrag.cursorX = lastX;
+      dDrag.cursorY = lastY;
+      const meta = CURVE_CHANNEL_META[dDrag.channel];
+      const erased = eraseCurveRegion(
+        dDrag.originParams.curves[dDrag.channel] ?? [],
+        dDrag.minTick,
+        dDrag.maxTick,
+        meta.defaultVal,
+        18
+      );
+      const nextCurves = { ...dDrag.originParams.curves };
+      if (erased.length > 0) nextCurves[dDrag.channel] = erased;
+      else delete nextCurves[dDrag.channel];
+      const nextParams: TrackParams = { ...dDrag.originParams, curves: nextCurves };
+      liveTrackParamsRef.current = nextParams;
+      scheduleCurveRedraw(nextParams);
+    }
+  };
+
+  const handleDrawerResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    drawerDragRef.current = {
+      kind: "drawer_resize",
+      pointerId: e.pointerId,
+      startClientY: e.clientY,
+      originH: drawerH,
+      currentH: drawerH,
+    };
+    setPreviewDrawerH(drawerH);
+  };
+
+  const handleDrawerResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const dDrag = drawerDragRef.current;
+    if (dDrag.kind !== "drawer_resize") return;
+    const nextH = Math.max(
+      MIN_DRAWER_H,
+      Math.min(MAX_DRAWER_H, Math.round(dDrag.originH - (e.clientY - dDrag.startClientY)))
+    );
+    dDrag.currentH = nextH;
+    setPreviewDrawerH(nextH);
+  };
+
+  const handleDrawerResizePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const dDrag = drawerDragRef.current;
+    if (dDrag.kind !== "drawer_resize") return;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+    finishDrawerInteraction();
+  };
+
+  // Compute best target tick range for one-click AI Retake
+  const resolveRetakeRange = useCallback((): { start: number; end: number } | null => {
+    if (selectedNoteIds.size > 0) {
+      let s = Infinity;
+      let e = -Infinity;
+      for (const n of notes) {
+        if (!selectedNoteIds.has(n.id)) continue;
+        if (n.start_pos < s) s = n.start_pos;
+        if (n.start_pos + n.length > e) e = n.start_pos + n.length;
+      }
+      if (Number.isFinite(s) && e > s) return { start: s, end: e };
+    }
+    if (effectivePlayRange && effectivePlayRange.end > effectivePlayRange.start) {
+      return { start: effectivePlayRange.start, end: effectivePlayRange.end };
+    }
+    if (activeSlotId) {
+      const sl = slots.find((item) => item.id === activeSlotId);
+      if (sl && sl.end_tick > sl.start_tick) {
+        return { start: sl.start_tick, end: sl.end_tick };
+      }
+    }
+    if (notes.length > 0) {
+      let s = Infinity;
+      let e = -Infinity;
+      for (const n of notes) {
+        if (n.start_pos < s) s = n.start_pos;
+        if (n.start_pos + n.length > e) e = n.start_pos + n.length;
+      }
+      if (Number.isFinite(s) && e > s) return { start: s, end: e };
+    }
+    return null;
+  }, [selectedNoteIds, notes, effectivePlayRange, activeSlotId, slots]);
+
+  // Quick note fade-in vibrato toggle (from right-click note context bubble)
+  const toggleNoteQuickVibrato = useCallback(
+    (note: NoteItem) => {
+      const cur = normalizeTrackParams(liveTrackParamsRef.current);
+      const startTick = note.start_pos;
+      const endTick = note.start_pos + note.length;
+      const existingDepth = cur.curves.vibrato_depth ?? [];
+      const midTick = Math.round(startTick + note.length * 0.6);
+      const curDepthAtMid = evaluateFreehandCurve(existingDepth, midTick, 0, 0, 300);
+
+      const nextCurves = { ...cur.curves };
+      if (curDepthAtMid > 8) {
+        const cleared = eraseCurveRegion(existingDepth, startTick, endTick, 0, 12);
+        if (cleared.length > 0) nextCurves.vibrato_depth = cleared;
+        else delete nextCurves.vibrato_depth;
+      } else {
+        const fadeIn = Math.round(startTick + note.length * 0.22);
+        const peakStart = Math.round(startTick + note.length * 0.48);
+        const peakEnd = Math.round(startTick + note.length * 0.88);
+        const stroke: CurvePoint[] = [
+          { tick: startTick, value: 0 },
+          { tick: fadeIn, value: 0 },
+          { tick: peakStart, value: 58 },
+          { tick: peakEnd, value: 52 },
+          { tick: endTick, value: 0 },
+        ];
+        nextCurves.vibrato_depth = paintCurveStroke(existingDepth, stroke, "vibrato_depth", {
+          simplify: true,
+          transitionTicks: 12,
+        });
+        const existingRate = cur.curves.vibrato_rate ?? [];
+        const rateStroke: CurvePoint[] = [
+          { tick: startTick, value: 5.5 },
+          { tick: endTick, value: 6.2 },
+        ];
+        nextCurves.vibrato_rate = paintCurveStroke(existingRate, rateStroke, "vibrato_rate", {
+          simplify: true,
+          transitionTicks: 12,
+        });
+      }
+      commitTrackParamsDirect({ ...cur, curves: nextCurves });
+    },
+    [commitTrackParamsDirect]
+  );
+
+  // Per-note consonant duration scale update (0.3x ~ 2.5x)
+  const updateNoteConsonantScale = useCallback(
+    (noteId: string, nextScale: number, commit: boolean) => {
+      const clamped = Math.round(Math.max(0.3, Math.min(2.5, nextScale)) * 100) / 100;
+      const cur = normalizeTrackParams(liveTrackParamsRef.current);
+      const nextOverrides = { ...cur.phoneme_overrides };
+      const existing = nextOverrides[noteId];
+      const vowelOff = existing?.vowel_offset_ms ?? 0;
+      if (Math.abs(clamped - 1.0) < 0.01 && Math.abs(vowelOff) < 0.1) {
+        delete nextOverrides[noteId];
+      } else {
+        nextOverrides[noteId] = {
+          note_id: noteId,
+          consonant_scale: clamped,
+          vowel_offset_ms: vowelOff,
+        };
+      }
+      const nextParams: TrackParams = { ...cur, phoneme_overrides: nextOverrides };
+      if (commit) {
+        commitTrackParamsDirect(nextParams);
+      } else {
+        liveTrackParamsRef.current = nextParams;
+        scheduleCurveRedraw(nextParams);
+      }
+    },
+    [commitTrackParamsDirect, scheduleCurveRedraw]
+  );
+
+  finishDrawerRef.current = finishDrawerInteraction;
+
+  const sidebarLaneList = useMemo<ExpressionLaneKey[]>(() => {
+    if (normalizedTrackParams.pitch_mode === "absolute") {
+      return ["pitch_abs", ...DRAWER_LANE_ORDER];
+    }
+    return DRAWER_LANE_ORDER;
+  }, [normalizedTrackParams.pitch_mode]);
+
+  const nativeChannelSet = useMemo(
+    () => new Set<CurveChannelKey>(expressionPreview?.capabilities?.native_channels ?? []),
+    [expressionPreview?.capabilities?.native_channels]
+  );
+
+  const dspChannelSet = useMemo(
+    () => new Set<CurveChannelKey>(expressionPreview?.capabilities?.dsp_channels ?? []),
+    [expressionPreview?.capabilities?.dsp_channels]
+  );
+
+  const availableSpeakers = expressionPreview?.capabilities?.speakers ?? [];
+  const retakeRange = useMemo(() => resolveRetakeRange(), [resolveRetakeRange]);
+  const primaryLane = effectiveActiveLanes[0] ?? "pitch_dev";
+  const drawerCursor =
+    tool === "pitch_smooth"
+      ? PITCH_SMOOTH_CURSOR
+      : tool === "pitch_eraser"
+        ? PITCH_ERASER_CURSOR
+        : PITCH_PEN_CURSOR;
+
+  const handleTogglePitchMode = () => {
+    const cur = normalizeTrackParams(liveTrackParamsRef.current);
+    const nextMode = cur.pitch_mode === "absolute" ? "offset" : "absolute";
+    const nextParams: TrackParams = { ...cur, pitch_mode: nextMode };
+    commitTrackParamsDirect(nextParams);
+    // Keep primary pitch lane aligned with mode if user is currently viewing pitch
+    if (nextMode === "absolute" && effectiveActiveLanes[0] === "pitch_dev") {
+      updateActiveLanes(["pitch_abs", ...effectiveActiveLanes.slice(1)]);
+    } else if (nextMode === "offset" && effectiveActiveLanes[0] === "pitch_abs") {
+      updateActiveLanes(["pitch_dev", ...effectiveActiveLanes.slice(1)]);
+    }
+  };
+
+  const handleClearPrimaryLane = () => {
+    if (primaryLane === "note_velocity") {
+      const targetIds = selectedNoteIds.size > 0 ? selectedNoteIds : null;
+      onCommitNotes(
+        notes.map((n) => (!targetIds || targetIds.has(n.id) ? { ...n, velocity: 88 } : n))
+      );
+      return;
+    }
+    const cur = normalizeTrackParams(liveTrackParamsRef.current);
+    const nextCurves = { ...cur.curves };
+    delete nextCurves[primaryLane];
+    let nextPoints = cur.pitch_points;
+    if (
+      (primaryLane === "pitch_dev" && cur.pitch_mode === "offset") ||
+      (primaryLane === "pitch_abs" && cur.pitch_mode === "absolute")
+    ) {
+      nextPoints = [];
+      setSelectedPointIds(new Set());
+    }
+    commitTrackParamsDirect({ ...cur, curves: nextCurves, pitch_points: nextPoints });
+  };
+
+  const handleSidebarChannelClick = (laneKey: ExpressionLaneKey, multiToggle: boolean) => {
+    const existsIdx = effectiveActiveLanes.indexOf(laneKey);
+    if (multiToggle) {
+      if (existsIdx >= 0) {
+        if (effectiveActiveLanes.length > 1) {
+          updateActiveLanes(effectiveActiveLanes.filter((k) => k !== laneKey));
+        }
+      } else if (effectiveActiveLanes.length < 3) {
+        updateActiveLanes([...effectiveActiveLanes, laneKey]);
+      } else {
+        updateActiveLanes([effectiveActiveLanes[0], effectiveActiveLanes[1], laneKey]);
+      }
+      return;
+    }
+    if (existsIdx === 0) return;
+    const rest = effectiveActiveLanes.filter((k) => k !== laneKey);
+    updateActiveLanes([laneKey, ...rest].slice(0, Math.max(1, effectiveActiveLanes.length)));
+  };
+
+  const activeRetakeRegion: AiRetakeRegion | null = useMemo(() => {
+    const list = normalizedTrackParams.retake_regions;
+    if (!list || list.length === 0) return null;
+    if (retakeRange) {
+      const match = list.find(
+        (r) => r.start_tick <= retakeRange.end && r.end_tick >= retakeRange.start
+      );
+      if (match) return match;
+    }
+    return list[list.length - 1];
+  }, [normalizedTrackParams.retake_regions, retakeRange]);
+
   return (
     <div
       ref={wrapRef}
@@ -3545,25 +6222,488 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       data-header-h={effectiveHeaderH}
       data-wave-height={waveLaneH}
       data-backing-offset-ms={Math.round(effectiveBackingOffsetMs)}
+      data-drawer-height={showVelocity ? drawerPaneH : 0}
       onContextMenu={(e) => e.preventDefault()}
     >
       <canvas
         ref={canvasRef}
         className="piano-roll-canvas"
-        onMouseDown={handleMouseDown}
-        onMouseMove={handleMouseMove}
-        onMouseUp={finishInteraction}
+        style={{ touchAction: "none" }}
+        onPointerDown={handleCanvasPointerDown}
+        onPointerMove={handleCanvasPointerMove}
+        onPointerUp={finishInteraction}
+        onPointerCancel={finishInteraction}
+        onLostPointerCapture={finishInteraction}
         onAuxClick={(e) => {
           if (e.button === 1) e.preventDefault();
         }}
-        onMouseLeave={() => {
-          onHoverNote(null);
-          setHoveredGhost(null);
-          setHoverPos(null);
+        onPointerLeave={() => {
+          if (dragRef.current.kind === "none") {
+            onHoverNote(null);
+            setHoveredGhost(null);
+            setHoverPos(null);
+            if (tool === "pitch_smooth" || tool === "pitch_eraser") {
+              scheduleCurveRedraw();
+            }
+          }
         }}
         onDoubleClick={handleDoubleClick}
       />
+      <canvas
+        ref={pitchCanvasRef}
+        className="piano-roll-pitch-canvas"
+        style={{
+          position: "absolute",
+          inset: 0,
+          width: "100%",
+          height: "100%",
+          pointerEvents: "none",
+          zIndex: 3,
+        }}
+      />
       <canvas ref={overlayCanvasRef} className="piano-roll-overlay-canvas" />
+
+      {/* Multi-Channel Expression Curve Drawer (Draggable 120px~360px, Up to 3 Parallel Lanes) */}
+      {showVelocity && drawerPaneH > 0 && (
+        <div
+          className="expr-drawer"
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            bottom: 0,
+            height: drawerPaneH,
+            zIndex: 6,
+            display: "flex",
+            flexDirection: "column",
+            background: themePalette.railBg,
+            borderTop: themePalette.isLight
+              ? "1px solid rgba(15, 23, 42, 0.14)"
+              : "1px solid rgba(255, 255, 255, 0.08)",
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          {/* Top Resize Divider */}
+          <div
+            className="expr-resize-handle"
+            style={{
+              height: DRAWER_RESIZE_H,
+              minHeight: DRAWER_RESIZE_H,
+              cursor: "ns-resize",
+              touchAction: "none",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+            data-tip="拖拽调节曲线抽屉高度"
+            onPointerDown={handleDrawerResizePointerDown}
+            onPointerMove={handleDrawerResizePointerMove}
+            onPointerUp={handleDrawerResizePointerUp}
+            onPointerCancel={handleDrawerResizePointerUp}
+          />
+
+          {/* Compact Micro Toolbar (Pure Icons & 1-2 Char Badges) */}
+          <div
+            className="expr-toolbar"
+            style={{
+              height: DRAWER_TOOLBAR_H,
+              minHeight: DRAWER_TOOLBAR_H,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
+              padding: "0 8px 0 6px",
+              borderBottom: themePalette.isLight
+                ? "1px solid rgba(15, 23, 42, 0.09)"
+                : "1px solid rgba(255, 255, 255, 0.06)",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+              {/* Pitch Mode Toggle (Offset / Absolute) */}
+              <button
+                type="button"
+                className={`expr-chip ${normalizedTrackParams.pitch_mode === "absolute" ? "active" : ""}`}
+                data-tip={
+                  normalizedTrackParams.pitch_mode === "absolute"
+                    ? "当前为绝对音高模式，点击切换回相对偏移模式"
+                    : "当前为相对偏移模式，点击切换至绝对音高模式"
+                }
+                onClick={handleTogglePitchMode}
+              >
+                {normalizedTrackParams.pitch_mode === "absolute" ? "绝对" : "偏移"}
+              </button>
+
+              {/* Active Parallel Lanes Chips (Up to 3) */}
+              {effectiveActiveLanes.map((lk) => {
+                const m = CURVE_CHANNEL_META[lk];
+                const canClose = effectiveActiveLanes.length > 1;
+                return (
+                  <span
+                    key={lk}
+                    className="expr-chip active"
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 3,
+                      borderColor: `${m.color}66`,
+                    }}
+                    title={`${m.name} (${m.enName})`}
+                  >
+                    <span
+                      style={{
+                        width: 5,
+                        height: 5,
+                        borderRadius: "999px",
+                        background: m.color,
+                        display: "inline-block",
+                      }}
+                    />
+                    <span>{m.shortLabel}</span>
+                    {canClose && (
+                      <button
+                        type="button"
+                        aria-label="Close Lane"
+                        style={{
+                          border: "none",
+                          background: "transparent",
+                          color: "inherit",
+                          padding: 0,
+                          cursor: "pointer",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          opacity: 0.72,
+                        }}
+                        onClick={() =>
+                          updateActiveLanes(effectiveActiveLanes.filter((k) => k !== lk))
+                        }
+                      >
+                        <MiniIconClose size={9} />
+                      </button>
+                    )}
+                  </span>
+                );
+              })}
+
+              {/* Timbre Morph Target Speaker Selector (multi-speaker DiffSinger banks) */}
+              {availableSpeakers.length >= 2 && (
+                <select
+                  className="expr-chip"
+                  aria-label="Timbre Morph Speaker"
+                  title="音色融合目标声线 (Timbre Morph Target)"
+                  value={normalizedTrackParams.morph_target_speaker ?? ""}
+                  onChange={(e) => {
+                    const cur = normalizeTrackParams(liveTrackParamsRef.current);
+                    commitTrackParamsDirect({
+                      ...cur,
+                      morph_target_speaker: e.target.value || null,
+                    });
+                  }}
+                >
+                  <option value="">融:默认</option>
+                  {availableSpeakers.map((spk) => (
+                    <option key={spk} value={spk}>
+                      {spk}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+              {/* AI Retake Trigger & Take Switcher */}
+              {onTriggerAiRetake && (expressionPreview?.capabilities?.supports_retake ?? true) && (
+                <>
+                  <button
+                    type="button"
+                    className={`expr-chip ${isRetaking ? "active" : ""}`}
+                    disabled={isRetaking || !retakeRange}
+                    data-tip="选区 AI 重抽音高变体 (Retake Pitch)"
+                    onClick={() => {
+                      if (retakeRange) onTriggerAiRetake(retakeRange.start, retakeRange.end, "pitch");
+                    }}
+                  >
+                    <MiniIconRetake size={11} />
+                    <span>音</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`expr-chip ${isRetaking ? "active" : ""}`}
+                    disabled={isRetaking || !retakeRange}
+                    data-tip="选区 AI 重抽表现力张力 (Retake Variance)"
+                    onClick={() => {
+                      if (retakeRange) onTriggerAiRetake(retakeRange.start, retakeRange.end, "variance");
+                    }}
+                  >
+                    <MiniIconRetake size={11} />
+                    <span>表</span>
+                  </button>
+                  {activeRetakeRegion && (
+                    <button
+                      type="button"
+                      className="expr-chip active"
+                      data-tip="点击在当前重抽选区的不同 Take 版本间切换"
+                      onClick={() => {
+                        const nextTake = (activeRetakeRegion.take_index + 1) % 6;
+                        if (onSelectRetakeTake) {
+                          onSelectRetakeTake(activeRetakeRegion.id, nextTake);
+                        } else if (onTriggerAiRetake) {
+                          onTriggerAiRetake(
+                            activeRetakeRegion.start_tick,
+                            activeRetakeRegion.end_tick,
+                            activeRetakeRegion.target
+                          );
+                        }
+                      }}
+                    >
+                      T{activeRetakeRegion.take_index + 1}
+                    </button>
+                  )}
+                </>
+              )}
+
+              {/* Toggle Pitch Overlay on Piano Roll */}
+              {onTogglePitchOverlay && (
+                <button
+                  type="button"
+                  className={`expr-chip ${showPitchOverlay ? "active" : ""}`}
+                  aria-label="Toggle Pitch Overlay"
+                  data-tip={showPitchOverlay ? "隐藏卷帘窗音高曲线叠层" : "显示卷帘窗音高曲线叠层"}
+                  onClick={onTogglePitchOverlay}
+                >
+                  <MiniIconPitchWave size={12} />
+                </button>
+              )}
+
+              {/* Clear Primary Channel */}
+              <button
+                type="button"
+                className="expr-chip"
+                aria-label="Clear Channel"
+                data-tip={`清空当前通道 (${CURVE_CHANNEL_META[primaryLane].name})`}
+                onClick={handleClearPrimaryLane}
+              >
+                <IconTrash size={11} />
+              </button>
+            </div>
+          </div>
+
+          {/* Drawer Body: Left 64px Channel Rail + Right Pixel-Aligned Multi-Lane Canvas */}
+          <div style={{ flex: 1, minHeight: 0, display: "flex", overflow: "hidden" }}>
+            <div
+              className="expr-sidebar"
+              style={{
+                width: KEY_WIDTH,
+                minWidth: KEY_WIDTH,
+                maxWidth: KEY_WIDTH,
+                overflowY: "auto",
+                overflowX: "hidden",
+                display: "flex",
+                flexDirection: "column",
+                gap: 2,
+                padding: "3px 3px 4px",
+                borderRight: themePalette.isLight
+                  ? "1px solid rgba(15, 23, 42, 0.12)"
+                  : "1px solid rgba(255, 255, 255, 0.06)",
+              }}
+            >
+              {sidebarLaneList.map((laneKey) => {
+                const meta = CURVE_CHANNEL_META[laneKey];
+                const isOpen = effectiveActiveLanes.includes(laneKey);
+                const isPrimary = effectiveActiveLanes[0] === laneKey;
+                const isCurveCh = isCurveChannelKey(laneKey);
+                const isNative = !isCurveCh || nativeChannelSet.has(laneKey);
+                const isDsp = isCurveCh && !isNative && dspChannelSet.has(laneKey);
+                const hasData = isCurveCh
+                  ? Boolean(
+                      (normalizedTrackParams.curves[laneKey] &&
+                        normalizedTrackParams.curves[laneKey]!.length > 0) ||
+                        ((laneKey === "pitch_dev" || laneKey === "pitch_abs") &&
+                          normalizedTrackParams.pitch_points.length > 0)
+                    )
+                  : false;
+
+                const capTag = !isCurveCh
+                  ? "音符属性"
+                  : isNative
+                    ? "声库原生"
+                    : isDsp
+                      ? "DSP增强"
+                      : "通用曲线";
+                const rangeStr = `${formatChannelValue(laneKey, meta.min)} ~ ${formatChannelValue(laneKey, meta.max)}`;
+                const fullTitle = `${meta.name} (${meta.enName}) [${rangeStr}] | ${capTag} | 单击切换 / Ctrl+点击叠开多轨`;
+
+                return (
+                  <div
+                    key={laneKey}
+                    className={`expr-lane-btn ${isPrimary ? "primary active" : isOpen ? "active" : ""} ${hasData ? "has-data" : ""}`}
+                    title={fullTitle}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      height: 20,
+                      minHeight: 20,
+                      padding: "0 3px 0 4px",
+                      borderRadius: 4,
+                      cursor: "pointer",
+                      borderLeft: hasData ? `2px solid ${meta.color}` : "2px solid transparent",
+                    }}
+                    onClick={(ev) => handleSidebarChannelClick(laneKey, ev.ctrlKey || ev.metaKey)}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <span
+                        style={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: "999px",
+                          display: "inline-block",
+                          flexShrink: 0,
+                          background: isDsp ? "transparent" : meta.color,
+                          border: isDsp ? `1.5px solid ${meta.color}` : `1px solid ${meta.color}`,
+                          opacity: isNative || isDsp || !expressionPreview ? 1 : 0.45,
+                        }}
+                      />
+                      <span style={{ fontSize: 10.5, fontWeight: 700, lineHeight: 1 }}>
+                        {meta.shortLabel}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={isOpen ? "Remove Parallel Lane" : "Add Parallel Lane"}
+                      title={isOpen ? "收起该泳道" : "叠加并行泳道 (最多3轨)"}
+                      style={{
+                        border: "none",
+                        background: "transparent",
+                        color: "inherit",
+                        padding: 0,
+                        width: 13,
+                        height: 13,
+                        cursor: "pointer",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        opacity: isOpen ? 0.85 : 0.4,
+                      }}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        handleSidebarChannelClick(laneKey, true);
+                      }}
+                    >
+                      {isOpen && effectiveActiveLanes.length > 1 ? (
+                        <MiniIconClose size={8} />
+                      ) : (
+                        <MiniIconPlus size={9} />
+                      )}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div
+              ref={drawerCanvasWrapRef}
+              className="expr-canvas-wrap"
+              style={{
+                flex: 1,
+                minWidth: 0,
+                position: "relative",
+                overflow: "hidden",
+              }}
+            >
+              <canvas
+                ref={drawerCanvasRef}
+                className="expr-canvas"
+                style={{
+                  display: "block",
+                  width: "100%",
+                  height: "100%",
+                  touchAction: "none",
+                  cursor: drawerCursor,
+                }}
+                onPointerDown={handleDrawerPointerDown}
+                onPointerMove={handleDrawerPointerMove}
+                onPointerUp={finishDrawerInteraction}
+                onPointerCancel={finishDrawerInteraction}
+                onLostPointerCapture={finishDrawerInteraction}
+                onPointerLeave={() => {
+                  drawerHoverRef.current = null;
+                  if (tool === "pitch_smooth" || tool === "pitch_eraser") {
+                    scheduleCurveRedraw();
+                  }
+                }}
+              />
+              <canvas
+                ref={drawerPlayheadRef}
+                className="expr-playhead-canvas"
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  width: "100%",
+                  height: "100%",
+                  pointerEvents: "none",
+                }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Right-Click Smart Pitch Control Point Micro Popover */}
+      {anchorMenu && (
+        <div
+          className="candidate-bubble expr-popover"
+          style={{ left: anchorMenu.x, top: anchorMenu.y, minWidth: 122 }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div className="bubble-actions" style={{ borderTop: "none", paddingTop: 0 }}>
+            {(
+              [
+                { id: "pchip", label: "P", tip: "单调三次样条 (PCHIP，零过冲)" },
+                { id: "linear", label: "L", tip: "线性折线插值 (Linear)" },
+                { id: "ease", label: "E", tip: "平滑余弦缓动 (Ease)" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className={`icon-btn ${anchorMenu.point.interp === opt.id ? "active" : ""}`}
+                data-tip={opt.tip}
+                onClick={() => {
+                  const cur = normalizeTrackParams(liveTrackParamsRef.current);
+                  const nextPts = cur.pitch_points.map((p) =>
+                    p.id === anchorMenu.point.id ? { ...p, interp: opt.id } : p
+                  );
+                  commitTrackParamsDirect({ ...cur, pitch_points: nextPts });
+                  setAnchorMenu(null);
+                }}
+              >
+                {opt.label}
+              </button>
+            ))}
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Delete Control Point"
+              data-tip="删除此音高控制点"
+              onClick={() => {
+                const cur = normalizeTrackParams(liveTrackParamsRef.current);
+                const nextPts = cur.pitch_points.filter((p) => p.id !== anchorMenu.point.id);
+                setSelectedPointIds((prev) => {
+                  const next = new Set(prev);
+                  next.delete(anchorMenu.point.id);
+                  return next;
+                });
+                commitTrackParamsDirect({ ...cur, pitch_points: nextPts });
+                setAnchorMenu(null);
+              }}
+            >
+              <IconTrash size={13} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Inline Double-Click Lyric & Phoneme Micro Editor */}
       {inlineEdit && (() => {
@@ -3576,6 +6716,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           <div
             className="inline-note-editor"
             style={{ left: inlineEdit.x, top: inlineEdit.y }}
+            onPointerDown={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
           >
             <div className="note-lang-row">
@@ -3726,6 +6867,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           <div
             className="candidate-bubble"
             style={{ left: bubble.x, top: bubble.y }}
+            onPointerDown={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
           >
             {bubble.note.reading_candidates.length > 1 &&
@@ -3826,6 +6968,115 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 <IconTrash size={14} />
               </button>
             </div>
+
+            {/* Compact Per-Note Consonant Timing Micro Slider + 1-Click Quick Vibrato */}
+            {(() => {
+              const ov = normalizedTrackParams.phoneme_overrides[bubble.note.id];
+              const cScale = bubbleConsonantDraft ?? ov?.consonant_scale ?? 1.0;
+              const midTick = Math.round(bubble.note.start_pos + bubble.note.length * 0.6);
+              const hasVib =
+                evaluateFreehandCurve(
+                  normalizedTrackParams.curves.vibrato_depth,
+                  midTick,
+                  0,
+                  0,
+                  300
+                ) > 8;
+              return (
+                <div
+                  className="note-expr-micro-row"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingTop: 4,
+                    borderTop: "1px solid var(--border-hairline)",
+                  }}
+                >
+                  <span
+                    style={{
+                      color: "var(--text-muted)",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      flexShrink: 0,
+                    }}
+                    data-tip="辅音时长倍率 (0.3x ~ 2.5x)"
+                  >
+                    <MiniIconConsonant size={12} />
+                  </span>
+                  <input
+                    type="range"
+                    min={0.3}
+                    max={2.5}
+                    step={0.05}
+                    value={cScale}
+                    aria-label="Consonant Duration Scale"
+                    style={{ width: 68, margin: 0, accentColor: engineMeta.accent }}
+                    onChange={(ev) => {
+                      const nextV = parseFloat(ev.target.value);
+                      setBubbleConsonantDraft(nextV);
+                      updateNoteConsonantScale(bubble.note.id, nextV, false);
+                    }}
+                    onPointerUp={(ev) => {
+                      const nextV = parseFloat((ev.currentTarget as HTMLInputElement).value);
+                      setBubbleConsonantDraft(null);
+                      updateNoteConsonantScale(bubble.note.id, nextV, true);
+                    }}
+                    onKeyUp={(ev) => {
+                      if (
+                        ev.key === "ArrowLeft" ||
+                        ev.key === "ArrowRight" ||
+                        ev.key === "ArrowUp" ||
+                        ev.key === "ArrowDown" ||
+                        ev.key === "Home" ||
+                        ev.key === "End" ||
+                        ev.key === "PageUp" ||
+                        ev.key === "PageDown"
+                      ) {
+                        const nextV = parseFloat((ev.currentTarget as HTMLInputElement).value);
+                        setBubbleConsonantDraft(null);
+                        updateNoteConsonantScale(bubble.note.id, nextV, true);
+                      }
+                    }}
+                    onBlur={(ev) => {
+                      if (bubbleConsonantDraft !== null) {
+                        const nextV = parseFloat((ev.currentTarget as HTMLInputElement).value);
+                        setBubbleConsonantDraft(null);
+                        updateNoteConsonantScale(bubble.note.id, nextV, true);
+                      }
+                    }}
+                    onDoubleClick={() => {
+                      setBubbleConsonantDraft(null);
+                      updateNoteConsonantScale(bubble.note.id, 1.0, true);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className={`expr-chip ${Math.abs(cScale - 1.0) > 0.01 ? "active" : ""}`}
+                    data-tip="点击还原辅音倍率为 1.0x"
+                    style={{ minWidth: 30, fontSize: 9.5, padding: "0 3px" }}
+                    onClick={() => {
+                      setBubbleConsonantDraft(null);
+                      updateNoteConsonantScale(bubble.note.id, 1.0, true);
+                    }}
+                  >
+                    {cScale.toFixed(1)}x
+                  </button>
+                  <button
+                    type="button"
+                    className={`icon-btn ${hasVib ? "active" : ""}`}
+                    aria-label="Quick Vibrato"
+                    data-tip={hasVib ? "清除此音符颤音" : "为此音符一键添加渐入颤音"}
+                    onClick={() => {
+                      toggleNoteQuickVibrato(bubble.note);
+                      setBubble(null);
+                    }}
+                  >
+                    <MiniIconVibrato size={13} />
+                  </button>
+                </div>
+              );
+            })()}
           </div>
         );
       })()}
@@ -3835,6 +7086,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         <div
           className="candidate-bubble"
           style={{ left: slotMenu.x, top: slotMenu.y, minWidth: 108 }}
+          onPointerDown={(e) => e.stopPropagation()}
           onMouseDown={(e) => e.stopPropagation()}
         >
           <div className="bubble-actions" style={{ borderTop: "none", paddingTop: 0 }}>

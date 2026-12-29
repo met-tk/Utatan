@@ -9,7 +9,7 @@
  * and tooltip badges all update automatically.
  */
 
-export type ShortcutCategory = "note" | "tool" | "transport" | "project" | "view";
+export type ShortcutCategory = "note" | "tool" | "curve" | "transport" | "project" | "view";
 
 export type ShortcutActionId =
   | "note.delete"
@@ -34,6 +34,11 @@ export type ShortcutActionId =
   | "tool.merge"
   | "tool.draw"
   | "tool.slotSlice"
+  | "tool.pitchPen"
+  | "tool.pitchAnchor"
+  | "tool.pitchSmooth"
+  | "tool.pitchEraser"
+  | "curve.aiRetake"
   | "transport.playPause"
   | "transport.toggleLoop"
   | "transport.toggleRange"
@@ -45,6 +50,7 @@ export type ShortcutActionId =
   | "view.toggleDeck"
   | "view.toggleNotepad"
   | "view.toggleVelocity"
+  | "view.togglePitchOverlay"
   | "view.toggleSpotlight"
   | "view.togglePhonemes";
 
@@ -62,6 +68,7 @@ export type ResolvedKeymap = Record<ShortcutActionId, string>;
 export const SHORTCUT_CATEGORY_LABELS: Record<ShortcutCategory, string> = {
   note: "音符编辑",
   tool: "编辑工具",
+  curve: "曲线与表现力",
   transport: "播放与走带",
   project: "工程与撤销",
   view: "工作区视图",
@@ -70,6 +77,7 @@ export const SHORTCUT_CATEGORY_LABELS: Record<ShortcutCategory, string> = {
 export const SHORTCUT_CATEGORIES_ORDER: readonly ShortcutCategory[] = [
   "note",
   "tool",
+  "curve",
   "transport",
   "project",
   "view",
@@ -101,6 +109,13 @@ export const SHORTCUT_ACTIONS: readonly ShortcutActionDef[] = [
   { id: "tool.merge", category: "tool", label: "音符合并工具", defaultKey: "3" },
   { id: "tool.draw", category: "tool", label: "音符绘制工具", defaultKey: "4" },
   { id: "tool.slotSlice", category: "tool", label: "乐句槽位切分工具", defaultKey: "5" },
+  { id: "tool.pitchPen", category: "tool", label: "音高画笔工具", defaultKey: "6" },
+  { id: "tool.pitchAnchor", category: "tool", label: "智能音高锚点工具", defaultKey: "7" },
+  { id: "tool.pitchSmooth", category: "tool", label: "曲线平滑笔工具", defaultKey: "8" },
+  { id: "tool.pitchEraser", category: "tool", label: "曲线橡皮擦工具", defaultKey: "9" },
+
+  // Expression & Curves
+  { id: "curve.aiRetake", category: "curve", label: "选区 AI 重抽表现力", defaultKey: "Shift+R" },
 
   // Transport
   { id: "transport.playPause", category: "transport", label: "播放 / 暂停", defaultKey: "Space" },
@@ -117,7 +132,8 @@ export const SHORTCUT_ACTIONS: readonly ShortcutActionDef[] = [
   { id: "view.toggleTrackDock", category: "view", label: "展开 / 收起多轨轨道台", defaultKey: "T" },
   { id: "view.toggleDeck", category: "view", label: "展开 / 收起乐句槽位栏", defaultKey: "B" },
   { id: "view.toggleNotepad", category: "view", label: "展开 / 收起歌词本 / 笔记本", defaultKey: "N" },
-  { id: "view.toggleVelocity", category: "view", label: "展开 / 收起力度轨", defaultKey: "V" },
+  { id: "view.toggleVelocity", category: "view", label: "展开 / 收起表现力曲线面板", defaultKey: "V" },
+  { id: "view.togglePitchOverlay", category: "view", label: "显示 / 隐藏音高曲线叠层", defaultKey: "G" },
   { id: "view.toggleSpotlight", category: "view", label: "当前乐句聚光灯开关", defaultKey: "F" },
   { id: "view.togglePhonemes", category: "view", label: "显示 / 隐藏音素标注", defaultKey: "H" },
 ];

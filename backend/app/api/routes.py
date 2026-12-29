@@ -11,8 +11,9 @@ import re
 import stat
 import threading
 import time
+import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from urllib.parse import quote
 
 import anyio
@@ -42,6 +43,8 @@ from app.audio.embedded_singer import embedded_singer
 from app.audio.utau_voicebank import UtauVoicebank, load_utau_voicebank, render_utau_audition_wav
 from app.audio.voicevox_client import list_voicevox_singers, render_voicevox_singing_wav
 from app.core.models import (
+    MAX_RETAKE_REGIONS,
+    AiRetakeRegion,
     AlignmentReport,
     EditorState,
     EngineType,
@@ -54,6 +57,7 @@ from app.core.models import (
     SectionItem,
     StructuredAlignmentReport,
     TempoPoint,
+    TrackParams,
     VocalRulesConfig,
 )
 from app.core.runtime_paths import get_session_data_dir, get_version
@@ -411,9 +415,16 @@ class VoicevoxRenderRequest(BaseModel):
 
 class BuiltinSingerRenderRequest(BaseModel):
     singer_id: Optional[int] = None
-    notes: list[NoteItem]
-    tempos: list[TempoPoint] = Field(default_factory=lambda: [TempoPoint(position=0, bpm=128.0)])
-    ticks_per_beat: int = 480
+    notes: list[NoteItem] = Field(max_length=MAX_DIFFSINGER_RENDER_NOTES)
+    tempos: list[TempoPoint] = Field(
+        default_factory=lambda: [TempoPoint(position=0, bpm=128.0)],
+        max_length=2000,
+    )
+    ticks_per_beat: int = Field(default=480, ge=1, le=9600)
+    params: Optional[TrackParams] = None
+
+
+AiRenderRequest = BuiltinSingerRenderRequest
 
 
 class VoicebankCatalogRefreshRequest(BaseModel):
@@ -456,6 +467,33 @@ class DiffSingerRenderRequest(BaseModel):
     )
     ticks_per_beat: int = Field(default=480, ge=1, le=9600)
     fast_preview: bool = False
+    params: Optional[TrackParams] = None
+
+
+class ExpressionCurvesRequest(BaseModel):
+    engine: Literal["diffsinger", "voicevox"]
+    bank_id: Optional[str] = Field(default=None, max_length=64)
+    speaker: Optional[str] = Field(default=None, max_length=128)
+    singer_id: Optional[int] = None
+    language: LyricLanguage = "ja"
+    notes: list[NoteItem] = Field(default_factory=list, max_length=MAX_DIFFSINGER_RENDER_NOTES)
+    tempos: list[TempoPoint] = Field(default_factory=list, max_length=2000)
+    ticks_per_beat: int = Field(default=480, ge=1, le=9600)
+    params: Optional[TrackParams] = None
+
+
+class AiRetakeRequest(BaseModel):
+    bank_id: str = Field(min_length=1, max_length=64)
+    speaker: Optional[str] = Field(default=None, max_length=128)
+    language: LyricLanguage = "ja"
+    notes: list[NoteItem] = Field(max_length=MAX_DIFFSINGER_RENDER_NOTES)
+    tempos: list[TempoPoint] = Field(default_factory=list, max_length=2000)
+    ticks_per_beat: int = Field(default=480, ge=1, le=9600)
+    params: Optional[TrackParams] = None
+    start_tick: int = Field(ge=0, le=1_000_000_000)
+    end_tick: int = Field(ge=0, le=1_000_000_000)
+    target: Literal["pitch", "variance", "both"] = "pitch"
+    seed: int = Field(default=1, ge=1, le=2147483647)
 
 
 class AnalyzeRequest(BaseModel):
@@ -1182,14 +1220,21 @@ def get_builtin_singer_status() -> dict[str, object]:
 
 
 @router.post("/voicebank/builtin/render")
-def render_builtin_singer_preview(req: BuiltinSingerRenderRequest) -> Response:
+@router.post("/audio/render-ai")
+async def render_builtin_singer_preview(req: BuiltinSingerRenderRequest) -> Response:
     """Synthesize Japanese singing audio in-process using embedded VOICEVOX Core + s0.vvm."""
+    tempos = req.tempos or [TempoPoint(position=0, bpm=128.0)]
+    render_kwargs: dict[str, Any] = {
+        "notes": req.notes,
+        "tempos": tempos,
+        "singer_id": req.singer_id,
+        "ticks_per_beat": req.ticks_per_beat,
+    }
+    if req.params is not None:
+        render_kwargs["params"] = req.params
     try:
-        wav_bytes = embedded_singer.render_notes_to_wav(
-            notes=req.notes,
-            tempos=req.tempos,
-            singer_id=req.singer_id,
-            ticks_per_beat=req.ticks_per_beat,
+        wav_bytes = await anyio.to_thread.run_sync(
+            functools.partial(embedded_singer.render_notes_to_wav, **render_kwargs)
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1264,6 +1309,7 @@ async def import_local_diffsinger_voicebank(req: DiffSingerLocalImportRequest) -
 
 
 @router.post("/voicebank/diffsinger/render")
+@router.post("/audio/render-diffsinger")
 async def render_diffsinger_preview(req: DiffSingerRenderRequest) -> Response:
     """Synthesize multilingual singing audio via OpenUtau DiffSinger ONNX in a worker thread."""
     try:
@@ -1271,18 +1317,22 @@ async def render_diffsinger_preview(req: DiffSingerRenderRequest) -> Response:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    tempos = req.tempos or [TempoPoint(position=0, bpm=128.0)]
+    render_kwargs: dict[str, Any] = {
+        "bank_id": clean_id,
+        "notes": req.notes,
+        "tempos": tempos,
+        "speaker": req.speaker,
+        "language": req.language,
+        "ticks_per_beat": req.ticks_per_beat,
+        "fast_preview": req.fast_preview,
+    }
+    if req.params is not None:
+        render_kwargs["params"] = req.params
+
     try:
         wav_bytes = await anyio.to_thread.run_sync(
-            functools.partial(
-                diffsinger_engine.render_notes_to_wav,
-                bank_id=clean_id,
-                notes=req.notes,
-                tempos=req.tempos,
-                speaker=req.speaker,
-                language=req.language,
-                ticks_per_beat=req.ticks_per_beat,
-                fast_preview=req.fast_preview,
-            )
+            functools.partial(diffsinger_engine.render_notes_to_wav, **render_kwargs)
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1295,6 +1345,141 @@ async def render_diffsinger_preview(req: DiffSingerRenderRequest) -> Response:
         raise HTTPException(status_code=500, detail="DiffSinger 音频合成失败") from exc
 
     return Response(content=wav_bytes, media_type="audio/wav")
+
+
+@router.post("/audio/expression-curves")
+async def predict_expression_curves(req: ExpressionCurvesRequest) -> dict[str, Any]:
+    """Predict lightweight AI baseline pitch and variance expression curves without vocoder synthesis."""
+    tempos = req.tempos or [TempoPoint(position=0, bpm=128.0)]
+
+    if req.engine == "diffsinger":
+        if not req.bank_id:
+            raise HTTPException(status_code=400, detail="DiffSinger 曲线预测需要指定有效的 bank_id")
+        try:
+            clean_id = validate_bank_id(req.bank_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            return await anyio.to_thread.run_sync(
+                functools.partial(
+                    diffsinger_engine.predict_expression_curves,
+                    bank_id=clean_id,
+                    notes=req.notes,
+                    tempos=tempos,
+                    speaker=req.speaker,
+                    language=req.language,
+                    ticks_per_beat=req.ticks_per_beat,
+                    params=req.params,
+                )
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("DiffSinger expression curve prediction failed")
+            raise HTTPException(status_code=500, detail="DiffSinger 表现力曲线预测失败") from exc
+
+    try:
+        return await anyio.to_thread.run_sync(
+            functools.partial(
+                embedded_singer.predict_expression_curves,
+                notes=req.notes,
+                tempos=tempos,
+                singer_id=req.singer_id,
+                ticks_per_beat=req.ticks_per_beat,
+                params=req.params,
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Embedded AI singing engine unavailable") from exc
+    except Exception as exc:
+        logger.exception("Embedded singer expression curve prediction failed")
+        raise HTTPException(status_code=500, detail="内置歌姬表现力曲线预测失败") from exc
+
+
+@router.post("/audio/ai-retake")
+async def trigger_ai_retake(req: AiRetakeRequest) -> dict[str, Any]:
+    """Apply a regional AI retake seed to DiffSinger expression curves and return updated curves + region."""
+    if req.end_tick <= req.start_tick:
+        raise HTTPException(status_code=400, detail="AI 重抽选区结束位置必须大于起始位置")
+    if not req.notes:
+        raise HTTPException(status_code=400, detail="音符列表为空，无法执行 AI 重抽")
+
+    try:
+        clean_id = validate_bank_id(req.bank_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    tempos = req.tempos or [TempoPoint(position=0, bpm=128.0)]
+    merged_params = req.params.model_copy(deep=True) if req.params is not None else TrackParams()
+
+    hit_idx: Optional[int] = None
+    for idx, region in enumerate(merged_params.retake_regions):
+        if (
+            region.start_tick == req.start_tick
+            and region.end_tick == req.end_tick
+            and region.target == req.target
+        ):
+            hit_idx = idx
+            break
+
+    if hit_idx is not None:
+        prev_region = merged_params.retake_regions[hit_idx]
+        applied_region = AiRetakeRegion(
+            id=prev_region.id,
+            start_tick=req.start_tick,
+            end_tick=req.end_tick,
+            target=req.target,
+            seed=req.seed,
+            take_index=min(32, int(prev_region.take_index) + 1),
+        )
+        merged_params.retake_regions[hit_idx] = applied_region
+    else:
+        applied_region = AiRetakeRegion(
+            id=f"rtk_{uuid.uuid4().hex[:10]}",
+            start_tick=req.start_tick,
+            end_tick=req.end_tick,
+            target=req.target,
+            seed=req.seed,
+            take_index=0,
+        )
+        if len(merged_params.retake_regions) >= MAX_RETAKE_REGIONS:
+            merged_params.retake_regions = merged_params.retake_regions[-(MAX_RETAKE_REGIONS - 1) :]
+        merged_params.retake_regions.append(applied_region)
+
+    try:
+        result = await anyio.to_thread.run_sync(
+            functools.partial(
+                diffsinger_engine.predict_expression_curves,
+                bank_id=clean_id,
+                notes=req.notes,
+                tempos=tempos,
+                speaker=req.speaker,
+                language=req.language,
+                ticks_per_beat=req.ticks_per_beat,
+                params=merged_params,
+            )
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("DiffSinger AI retake failed")
+        raise HTTPException(status_code=500, detail="DiffSinger AI 重抽失败") from exc
+
+    return {
+        **result,
+        "applied_region": applied_region.model_dump(),
+    }
 
 
 @router.delete("/voicebank/{bank_id}")

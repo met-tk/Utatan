@@ -3,16 +3,28 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import math
 import threading
+import wave
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from app.core.models import NoteItem, TempoPoint
+from app.audio.expression_curves import (
+    CURVE_CHANNEL_SPECS,
+    apply_vocal_expression_dsp,
+    compute_absolute_pitch_blend_mask,
+    compute_params_signature,
+    evaluate_control_points,
+    evaluate_freehand_curve,
+    evaluate_vibrato_cents,
+    has_active_expression,
+)
+from app.core.models import NoteItem, TempoPoint, TrackParams
 from app.core.runtime_paths import get_voicevox_runtime_dir
 from app.japanese.analyzer import split_hiragana_to_morae
 from app.japanese.phonemes import (
@@ -31,6 +43,16 @@ _MAX_RENDER_SECONDS = 75.0
 _MAX_NOTES = 600
 _MAX_CACHE_ENTRIES = 128
 _MAX_CACHED_WAV_BYTES = 16 * 1024 * 1024
+_MAX_PREVIEW_CURVE_POINTS = 6000
+_DEFAULT_PREVIEW_STEP_TICKS = 15
+_VOICEVOX_VOWEL_PHONEMES = frozenset({"a", "i", "u", "e", "o", "A", "I", "U", "E", "O", "N"})
+_VOICEVOX_CAPABILITIES: dict[str, Any] = {
+    "native_channels": ["pitch_dev", "pitch_abs", "dynamics"],
+    "dsp_channels": ["vibrato_depth", "vibrato_rate", "tension", "breathiness", "voicing", "gender", "growl"],
+    "speakers": [],
+    "supports_retake": False,
+    "supports_phoneme_timing": True,
+}
 
 RUNTIME_ROOT = get_voicevox_runtime_dir()
 
@@ -362,17 +384,13 @@ class EmbeddedVoicevoxEngine:
             ],
         }
 
-    def render_notes_to_wav(
+    def _build_score_and_timeline(
         self,
         notes: list[NoteItem],
         tempos: list[TempoPoint],
-        singer_id: Optional[int] = None,
+        *,
         ticks_per_beat: int = 480,
-    ) -> bytes:
-        """Synthesize Utatan notes directly into a 24kHz PCM16 WAV via in-process VOICEVOX Core."""
-        if not self.ensure_loaded():
-            raise RuntimeError(self._load_error or "Embedded AI singing engine is not available")
-
+    ) -> dict[str, Any]:
         from voicevox_core import Note, Score
 
         valid_notes = sorted(
@@ -381,12 +399,6 @@ class EmbeddedVoicevoxEngine:
         )[:_MAX_NOTES]
         if not valid_notes:
             raise ValueError("No active notes to synthesize")
-
-        chosen_singer = (
-            int(singer_id)
-            if singer_id is not None and int(singer_id) in self._valid_singer_ids
-            else self._default_singer_id
-        )
 
         tpb = max(1, min(9600, int(ticks_per_beat or 480)))
 
@@ -404,7 +416,6 @@ class EmbeddedVoicevoxEngine:
             first_bpm = clean_tempos[0][1] if clean_tempos else 120.0
             clean_tempos.insert(0, (0, first_bpm))
 
-        # Precompute cumulative seconds at each tempo point: (tick, bpm, sec_at_tick)
         tempo_segments: list[tuple[int, float, float]] = []
         acc_sec = 0.0
         for idx_t, (pos_t, bpm_t) in enumerate(clean_tempos):
@@ -425,18 +436,39 @@ class EmbeddedVoicevoxEngine:
             seg_tick, seg_bpm, seg_sec = tempo_segments[lo]
             return seg_sec + (clamped - seg_tick) * (60.0 / (seg_bpm * tpb))
 
+        def _sec_to_tick(sec: float) -> float:
+            s = float(sec)
+            if s <= tempo_segments[0][2]:
+                seg_tick, seg_bpm, seg_sec = tempo_segments[0]
+                return max(0.0, min(float(_MAX_TICK), seg_tick + (s - seg_sec) * (seg_bpm * tpb / 60.0)))
+            lo, hi = 0, len(tempo_segments) - 1
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if tempo_segments[mid][2] <= s:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            seg_tick, seg_bpm, seg_sec = tempo_segments[lo]
+            return max(0.0, min(float(_MAX_TICK), seg_tick + (s - seg_sec) * (seg_bpm * tpb / 60.0)))
+
         base_sec = _tick_to_sec(valid_notes[0].start_pos)
         max_frames = int(_MAX_RENDER_SECONDS * VOICEVOX_FRAME_RATE)
 
-        # Build drift-free cumulative-frame singing score
         score_notes: list[Any] = [Note(LEAD_IN_FRAMES, "")]
         cache_sig_items: list[tuple[int, int, int, str]] = []
+        vv_id_to_note_id: dict[str, str] = {}
+        note_ids_rendered: list[str] = []
+        start_tick = max(0, int(valid_notes[0].start_pos))
+        end_tick = start_tick
         cursor_frame = 0
         last_hira = "あ"
+        first_key = max(12, min(108, int(valid_notes[0].key_number)))
 
-        for n in valid_notes:
-            note_start_sec = _tick_to_sec(n.start_pos) - base_sec
-            note_end_sec = _tick_to_sec(n.start_pos + min(_MAX_TICK, max(1, int(n.length)))) - base_sec
+        for idx_n, n in enumerate(valid_notes):
+            n_start = max(0, min(_MAX_TICK, int(n.start_pos)))
+            n_end = min(_MAX_TICK, n_start + max(1, int(n.length)))
+            note_start_sec = _tick_to_sec(n_start) - base_sec
+            note_end_sec = _tick_to_sec(n_end) - base_sec
             if not (math.isfinite(note_start_sec) and math.isfinite(note_end_sec)):
                 continue
             start_frame = max(0, int(round(note_start_sec * VOICEVOX_FRAME_RATE)))
@@ -445,7 +477,6 @@ class EmbeddedVoicevoxEngine:
                 break
             end_frame = min(end_frame, max_frames)
 
-            # Prevent overlap / backward frames cleanly
             if start_frame < cursor_frame:
                 start_frame = cursor_frame
             if end_frame - start_frame < 2:
@@ -455,7 +486,6 @@ class EmbeddedVoicevoxEngine:
             if gap_frames >= 2:
                 score_notes.append(Note(gap_frames, ""))
             elif gap_frames == 1:
-                # Absorb 1-frame micro-gap (~10ms) smoothly into the upcoming note
                 start_frame = cursor_frame
 
             dur_frames = max(2, end_frame - start_frame)
@@ -463,21 +493,296 @@ class EmbeddedVoicevoxEngine:
             mora_kata, last_hira = normalize_singing_mora(raw_lyr, n.is_slur, last_hira)
             midi_key = max(12, min(108, int(n.key_number)))
 
-            score_notes.append(Note(dur_frames, mora_kata, key=midi_key))
+            vv_note_id = f"u{idx_n}"
+            vv_id_to_note_id[vv_note_id] = n.id
+            score_notes.append(Note(dur_frames, mora_kata, key=midi_key, id=vv_note_id))
             cache_sig_items.append((start_frame, dur_frames, midi_key, mora_kata))
+            note_ids_rendered.append(n.id)
+            if n_end > end_tick:
+                end_tick = n_end
             cursor_frame = start_frame + dur_frames
 
         if not cache_sig_items:
             raise ValueError("No renderable notes inside active window")
 
         score_notes.append(Note(TAIL_OUT_FRAMES, ""))
+        return {
+            "score": Score(score_notes),
+            "cache_sig_items": cache_sig_items,
+            "vv_id_to_note_id": vv_id_to_note_id,
+            "note_ids_rendered": note_ids_rendered,
+            "base_sec": base_sec,
+            "start_tick": start_tick,
+            "end_tick": max(start_tick + 1, end_tick),
+            "sec_to_tick": _sec_to_tick,
+            "fallback_midi": float(first_key),
+        }
 
-        # Check bounded LRU cache first (instant replay/loop!)
-        cache_payload = json.dumps(
-            {"s": chosen_singer, "t": self._teacher_style_id, "n": cache_sig_items},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
+    def _apply_expression_to_query(
+        self,
+        query: Any,
+        params: Optional[TrackParams],
+        timeline: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Mutate VOICEVOX FrameAudioQuery in-place for phoneme timing, f0, and volume; return DSP curves."""
+        import numpy as np
+
+        f0_orig = np.asarray(list(query.f0), dtype=np.float64)
+        vol_orig = np.asarray(list(query.volume), dtype=np.float64)
+        n_frames = f0_orig.size
+
+        idx = np.arange(n_frames, dtype=np.float64)
+        rel_sec = (idx - float(LEAD_IN_FRAMES)) / float(VOICEVOX_FRAME_RATE)
+        abs_sec = float(timeline["base_sec"]) + rel_sec
+        sec_to_tick = timeline["sec_to_tick"]
+        frame_ticks = np.array([sec_to_tick(float(s)) for s in abs_sec], dtype=np.float64)
+
+        if not has_active_expression(params) or params is None:
+            return {
+                "active": False,
+                "frame_ticks": frame_ticks,
+                "f0_orig": f0_orig,
+                "f0_final": f0_orig.copy(),
+                "vol_orig": vol_orig,
+                "dsp_curves": {},
+            }
+
+        # 1. Phoneme timing overrides (preserving total frame_length sum across each note's phonemes)
+        if params.phoneme_overrides:
+            vv_map: dict[str, str] = timeline["vv_id_to_note_id"]
+            phs = query.phonemes
+            i = 0
+            while i < len(phs):
+                vv_id = getattr(phs[i], "note_id", None)
+                orig_nid = vv_map.get(str(vv_id)) if vv_id is not None else None
+                if not orig_nid or orig_nid not in params.phoneme_overrides:
+                    i += 1
+                    continue
+                j = i + 1
+                while j < len(phs) and getattr(phs[j], "note_id", None) == vv_id:
+                    j += 1
+                ov = params.phoneme_overrides[orig_nid]
+                if abs(ov.consonant_scale - 1.0) > 1e-4 or abs(ov.vowel_offset_ms) > 1e-3:
+                    group = [phs[k] for k in range(i, j)]
+                    cons = [p for p in group if str(p.phoneme) not in _VOICEVOX_VOWEL_PHONEMES and str(p.phoneme) != "pau"]
+                    vowels = [p for p in group if str(p.phoneme) in _VOICEVOX_VOWEL_PHONEMES]
+                    if cons and vowels:
+                        orig_c = sum(int(p.frame_length) for p in cons)
+                        orig_v = sum(int(p.frame_length) for p in vowels)
+                        total_g = orig_c + orig_v
+                        shift_f = int(round((float(ov.vowel_offset_ms) / 1000.0) * VOICEVOX_FRAME_RATE))
+                        desired_c = max(len(cons), int(round(orig_c * float(ov.consonant_scale))) + shift_f)
+                        new_c = max(len(cons), min(total_g - len(vowels), desired_c))
+                        new_v = total_g - new_c
+                        # Distribute new_c across consonants (>= 1 each)
+                        rem_c = new_c
+                        for ci, cp in enumerate(cons):
+                            if ci == len(cons) - 1:
+                                cp.frame_length = max(1, rem_c)
+                            else:
+                                share = max(1, min(rem_c - (len(cons) - ci - 1), int(round(new_c * int(cp.frame_length) / max(1, orig_c)))))
+                                cp.frame_length = share
+                                rem_c -= share
+                        rem_v = new_v
+                        for vi, vp in enumerate(vowels):
+                            if vi == len(vowels) - 1:
+                                vp.frame_length = max(1, rem_v)
+                            else:
+                                share = max(1, min(rem_v - (len(vowels) - vi - 1), int(round(new_v * int(vp.frame_length) / max(1, orig_v)))))
+                                vp.frame_length = share
+                                rem_v -= share
+                i = j
+
+        curves = params.curves or {}
+
+        def _eval_ch(ch: str) -> Any:
+            spec = CURVE_CHANNEL_SPECS[ch]
+            return evaluate_freehand_curve(
+                curves.get(ch, []), frame_ticks, spec["default"], spec["min"], spec["max"]
+            )
+
+        # 2. Pitch modification (strictly preserving unvoiced f0 <= 0 Hz frames!)
+        voiced = f0_orig > 20.0
+        f0_final = f0_orig.copy()
+        if np.any(voiced):
+            base_midi = np.full((n_frames,), float(timeline["fallback_midi"]), dtype=np.float64)
+            base_midi[voiced] = 69.0 + 12.0 * np.log2(f0_orig[voiced] / 440.0)
+
+            vib_depth = _eval_ch("vibrato_depth")
+            vib_rate = _eval_ch("vibrato_rate")
+            vib_cents = evaluate_vibrato_cents(vib_depth, vib_rate, rel_sec)
+
+            if params.pitch_mode == "absolute":
+                abs_pts = curves.get("pitch_abs", [])
+                has_ctrl = bool(params.pitch_points)
+                has_abs = bool(abs_pts)
+                merged_midi = base_midi.copy()
+                if has_ctrl:
+                    ctrl_c = evaluate_control_points(params.pitch_points, frame_ticks, 6000.0, mode="absolute")
+                    ctrl_m = compute_absolute_pitch_blend_mask(frame_ticks, params.pitch_points)
+                    merged_midi = (1.0 - ctrl_m) * merged_midi + ctrl_m * (ctrl_c / 100.0)
+                if has_abs:
+                    abs_c = evaluate_freehand_curve(abs_pts, frame_ticks, 6000.0, 2400.0, 10800.0)
+                    abs_m = compute_absolute_pitch_blend_mask(frame_ticks, abs_pts)
+                    merged_midi = (1.0 - abs_m) * merged_midi + abs_m * (abs_c / 100.0)
+                final_midi = np.clip(merged_midi + vib_cents / 100.0, 20.0, 115.0)
+            else:
+                pts_c = (
+                    evaluate_control_points(params.pitch_points, frame_ticks, 0.0, mode="offset")
+                    if params.pitch_points
+                    else np.zeros((n_frames,), dtype=np.float64)
+                )
+                dev_c = _eval_ch("pitch_dev") if curves.get("pitch_dev") else np.zeros((n_frames,), dtype=np.float64)
+                final_midi = np.clip(base_midi + (pts_c + dev_c + vib_cents) / 100.0, 20.0, 115.0)
+
+            f0_final[voiced] = 440.0 * np.power(2.0, (final_midi[voiced] - 69.0) / 12.0)
+            # Keep unvoiced frames strictly untouched (0.0 Hz)
+            f0_final[~voiced] = f0_orig[~voiced]
+            query.f0 = [float(x) for x in f0_final]
+
+        # 3. Dynamics -> 50% native VOICEVOX frame volume + 50% post DSP gain for accurate dB tracking
+        dyn_db = _eval_ch("dynamics")
+        dsp_curves: dict[str, Any] = {}
+        if np.any(np.abs(dyn_db) > 1e-4):
+            vol_scale = np.power(10.0, (0.5 * dyn_db) / 20.0)
+            new_vol = np.clip(vol_orig * vol_scale, 0.0, 4.0)
+            query.volume = [float(x) for x in new_vol]
+            dsp_curves["dynamics_db"] = (0.5 * dyn_db).astype(np.float32)
+
+        dsp_curves["growl"] = _eval_ch("growl").astype(np.float32)
+        dsp_curves["tension_dsp"] = _eval_ch("tension").astype(np.float32)
+        dsp_curves["breathiness_dsp"] = _eval_ch("breathiness").astype(np.float32)
+        dsp_curves["voicing_dsp"] = _eval_ch("voicing").astype(np.float32)
+        dsp_curves["gender_dsp"] = _eval_ch("gender").astype(np.float32)
+
+        return {
+            "active": True,
+            "frame_ticks": frame_ticks,
+            "f0_orig": f0_orig,
+            "f0_final": f0_final,
+            "vol_orig": vol_orig,
+            "dsp_curves": dsp_curves,
+        }
+
+    def predict_expression_curves(
+        self,
+        notes: list[NoteItem],
+        tempos: list[TempoPoint],
+        *,
+        singer_id: Optional[int] = None,
+        ticks_per_beat: int = 480,
+        params: Optional[TrackParams] = None,
+    ) -> dict[str, Any]:
+        """Predict VOICEVOX base & final expression curves via create_sing_frame_audio_query (no frame_synthesis)."""
+        if not self.ensure_loaded():
+            raise RuntimeError(self._load_error or "Embedded AI singing engine is not available")
+
+        import numpy as np
+
+        _ = singer_id  # teacher model generates frame query across all VOICEVOX singers
+        timeline = self._build_score_and_timeline(notes, tempos, ticks_per_beat=ticks_per_beat)
+        with self._synth_lock:
+            try:
+                query = self._synthesizer.create_sing_frame_audio_query(
+                    timeline["score"], self._teacher_style_id
+                )
+            except Exception as exc:
+                logger.exception("Embedded VOICEVOX curve query failed")
+                raise RuntimeError("Embedded AI curve prediction failed") from exc
+
+        applied = self._apply_expression_to_query(query, params, timeline)
+        frame_ticks = applied["frame_ticks"]
+        f0_orig = applied["f0_orig"]
+        f0_final = applied["f0_final"]
+        vol_orig = applied["vol_orig"]
+
+        def _f0_to_continuous_midi(f0_arr: Any) -> Any:
+            voiced = f0_arr > 20.0
+            if not np.any(voiced):
+                return np.full((f0_arr.size,), float(timeline["fallback_midi"]), dtype=np.float64)
+            v_idx = np.nonzero(voiced)[0]
+            v_midi = 69.0 + 12.0 * np.log2(f0_arr[v_idx] / 440.0)
+            all_idx = np.arange(f0_arr.size, dtype=np.float64)
+            return np.interp(all_idx, v_idx.astype(np.float64), v_midi)
+
+        base_midi = _f0_to_continuous_midi(f0_orig)
+        final_midi = _f0_to_continuous_midi(f0_final)
+
+        start_tick = int(timeline["start_tick"])
+        end_tick = int(timeline["end_tick"])
+        span = max(1, end_tick - start_tick)
+        step = max(
+            _DEFAULT_PREVIEW_STEP_TICKS,
+            int(math.ceil(span / float(_MAX_PREVIEW_CURVE_POINTS - 1))),
+        )
+        sample_ticks = np.arange(start_tick, end_tick + 1, step, dtype=np.int64)
+        if sample_ticks.size == 0 or int(sample_ticks[-1]) < end_tick:
+            if sample_ticks.size < _MAX_PREVIEW_CURVE_POINTS:
+                sample_ticks = np.append(sample_ticks, np.int64(end_tick))
+        if sample_ticks.size > _MAX_PREVIEW_CURVE_POINTS:
+            sample_ticks = sample_ticks[:_MAX_PREVIEW_CURVE_POINTS]
+
+        sample_ticks_f = sample_ticks.astype(np.float64)
+        base_m_s = np.interp(sample_ticks_f, frame_ticks, base_midi)
+        final_m_s = np.interp(sample_ticks_f, frame_ticks, final_midi)
+
+        # Normalize VOICEVOX volume curve to relative dB in [-24, 12]
+        vol_ref = max(0.05, float(np.percentile(vol_orig[vol_orig > 0.01], 85)) if np.any(vol_orig > 0.01) else 0.2)
+        vol_db = np.clip(20.0 * np.log10(np.maximum(vol_orig, 1e-4) / vol_ref), -24.0, 12.0)
+        dyn_s = np.interp(sample_ticks_f, frame_ticks, vol_db)
+
+        return {
+            "sample_step_ticks": int(step),
+            "start_tick": start_tick,
+            "end_tick": end_tick,
+            "base_pitch_cents": [[int(t), round(float(m * 100.0), 2)] for t, m in zip(sample_ticks, base_m_s)],
+            "final_pitch_cents": [[int(t), round(float(m * 100.0), 2)] for t, m in zip(sample_ticks, final_m_s)],
+            "base_variance": {
+                "dynamics": [[int(t), round(float(d), 4)] for t, d in zip(sample_ticks, dyn_s)],
+            },
+            "capabilities": {
+                "native_channels": list(_VOICEVOX_CAPABILITIES["native_channels"]),
+                "dsp_channels": list(_VOICEVOX_CAPABILITIES["dsp_channels"]),
+                "speakers": [],
+                "supports_retake": False,
+                "supports_phoneme_timing": True,
+            },
+        }
+
+    def render_notes_to_wav(
+        self,
+        notes: list[NoteItem],
+        tempos: list[TempoPoint],
+        singer_id: Optional[int] = None,
+        ticks_per_beat: int = 480,
+        params: Optional[TrackParams] = None,
+    ) -> bytes:
+        """Synthesize Utatan notes directly into a 24kHz PCM16 WAV via in-process VOICEVOX Core."""
+        if not self.ensure_loaded():
+            raise RuntimeError(self._load_error or "Embedded AI singing engine is not available")
+
+        timeline = self._build_score_and_timeline(notes, tempos, ticks_per_beat=ticks_per_beat)
+        chosen_singer = (
+            int(singer_id)
+            if singer_id is not None and int(singer_id) in self._valid_singer_ids
+            else self._default_singer_id
+        )
+
+        # Check bounded LRU cache first (cache key unchanged when params is None or neutral)
+        expr_sig = compute_params_signature(
+            params,
+            timeline["start_tick"],
+            timeline["end_tick"],
+            relevant_note_ids=timeline["note_ids_rendered"],
+        )
+        cache_obj: dict[str, Any] = {
+            "s": chosen_singer,
+            "t": self._teacher_style_id,
+            "n": timeline["cache_sig_items"],
+        }
+        if expr_sig:
+            cache_obj["e"] = expr_sig
+        cache_payload = json.dumps(cache_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         cache_key = hashlib.sha256(cache_payload).hexdigest()
 
         with self._cache_lock:
@@ -486,14 +791,51 @@ class EmbeddedVoicevoxEngine:
                 self._wav_cache.move_to_end(cache_key)
                 return cached
 
-        score = Score(score_notes)
         with self._synth_lock:
             try:
-                query = self._synthesizer.create_sing_frame_audio_query(score, self._teacher_style_id)
+                query = self._synthesizer.create_sing_frame_audio_query(
+                    timeline["score"], self._teacher_style_id
+                )
+                applied = self._apply_expression_to_query(query, params, timeline)
                 wav_bytes = bytes(self._synthesizer.frame_synthesis(query, chosen_singer))
             except Exception as exc:
                 logger.exception("Embedded VOICEVOX singing synthesis failed")
                 raise RuntimeError("Embedded AI singing synthesis failed") from exc
+
+        # Apply post-synthesis physical glottal & expression DSP only when active
+        dsp_curves = applied.get("dsp_curves") or {}
+        if applied.get("active") and dsp_curves:
+            import numpy as np
+
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf_in:
+                sr = wf_in.getframerate()
+                n_ch = wf_in.getnchannels()
+                samp_w = wf_in.getsampwidth()
+                raw_pcm = wf_in.readframes(wf_in.getnframes())
+            if samp_w == 2 and n_ch == 1 and raw_pcm:
+                pcm_f32 = np.frombuffer(raw_pcm, dtype="<i2").astype(np.float32) / 32768.0
+                hop_sz = max(1, int(round(float(sr) / VOICEVOX_FRAME_RATE)))
+                processed = apply_vocal_expression_dsp(
+                    pcm_f32,
+                    sr,
+                    hop_sz,
+                    applied["f0_final"],
+                    dynamics_db=dsp_curves.get("dynamics_db"),
+                    growl=dsp_curves.get("growl"),
+                    tension_dsp=dsp_curves.get("tension_dsp"),
+                    breathiness_dsp=dsp_curves.get("breathiness_dsp"),
+                    voicing_dsp=dsp_curves.get("voicing_dsp"),
+                    gender_dsp=dsp_curves.get("gender_dsp"),
+                )
+                if processed is not pcm_f32:
+                    out_pcm = np.clip(processed * 32767.0, -32768.0, 32767.0).astype("<i2")
+                    out_buf = io.BytesIO()
+                    with wave.open(out_buf, "wb") as wf_out:
+                        wf_out.setnchannels(1)
+                        wf_out.setsampwidth(2)
+                        wf_out.setframerate(sr)
+                        wf_out.writeframes(out_pcm.tobytes())
+                    wav_bytes = out_buf.getvalue()
 
         if len(wav_bytes) <= _MAX_CACHED_WAV_BYTES:
             with self._cache_lock:

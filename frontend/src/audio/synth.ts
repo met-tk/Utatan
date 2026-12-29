@@ -11,7 +11,18 @@
  * 4. 200ms lookahead Web Audio scheduler for piano / formant / hybrid modes & metronome.
  * 5. Zero-React-re-render 60fps playhead pub/sub bus driving PianoRoll overlay canvas directly.
  */
-import type { AuditionMode, NoteItem, TempoPoint, TrackItem } from "../types";
+import type {
+  AiRetakeRegion,
+  AuditionMode,
+  CurveChannelKey,
+  CurvePoint,
+  NoteItem,
+  PhonemeTimingOverride,
+  PitchControlPoint,
+  TempoPoint,
+  TrackItem,
+  TrackParams,
+} from "../types";
 
 function midiToFreq(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);
@@ -153,8 +164,41 @@ interface PhraseChunk {
   startSec: number;
   endSec: number;
   leadInSec: number;
+  params: TrackParams | null;
   cacheKey: string;
 }
+
+const CURVE_CHANNEL_ORDER: readonly CurveChannelKey[] = [
+  "pitch_dev",
+  "pitch_abs",
+  "vibrato_depth",
+  "vibrato_rate",
+  "expr",
+  "dynamics",
+  "tension",
+  "breathiness",
+  "voicing",
+  "gender",
+  "velocity",
+  "growl",
+  "timbre_morph",
+];
+
+const CURVE_CHANNEL_DEFAULTS: Record<CurveChannelKey, number> = {
+  pitch_dev: 0,
+  pitch_abs: 6000,
+  vibrato_depth: 0,
+  vibrato_rate: 5.5,
+  expr: 1.0,
+  dynamics: 0,
+  tension: 0,
+  breathiness: 0,
+  voicing: 1.0,
+  gender: 0,
+  velocity: 1.0,
+  growl: 0,
+  timbre_morph: 0,
+};
 
 function fnv1aHash(str: string): string {
   let h = 2166136261;
@@ -163,6 +207,508 @@ function fnv1aHash(str: string): string {
     h = Math.imul(h, 16777619);
   }
   return (h >>> 0).toString(36);
+}
+
+function round3(v: number): number {
+  return Math.round(v * 1000) / 1000;
+}
+
+function cleanSortedCurvePoints(raw: CurvePoint[] | undefined): CurvePoint[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const valid: CurvePoint[] = [];
+  for (const pt of raw) {
+    if (
+      pt &&
+      typeof pt.tick === "number" &&
+      Number.isFinite(pt.tick) &&
+      typeof pt.value === "number" &&
+      Number.isFinite(pt.value)
+    ) {
+      valid.push({ tick: Math.max(0, Math.round(pt.tick)), value: pt.value });
+    }
+  }
+  if (valid.length <= 1) return valid;
+  let sorted = true;
+  for (let i = 1; i < valid.length; i++) {
+    if (valid[i].tick < valid[i - 1].tick) {
+      sorted = false;
+      break;
+    }
+  }
+  if (!sorted) {
+    valid.sort((a, b) => a.tick - b.tick);
+  }
+  const dedup: CurvePoint[] = [];
+  for (const pt of valid) {
+    if (dedup.length > 0 && dedup[dedup.length - 1].tick === pt.tick) {
+      dedup[dedup.length - 1] = pt;
+    } else {
+      dedup.push(pt);
+    }
+  }
+  return dedup;
+}
+
+function lerpCurveAt(a: CurvePoint, b: CurvePoint, tick: number): number {
+  const span = b.tick - a.tick;
+  if (span <= 0) return b.value;
+  const t = Math.max(0, Math.min(1, (tick - a.tick) / span));
+  return a.value + (b.value - a.value) * t;
+}
+
+function sliceFreehandCurveWindow(
+  rawPoints: CurvePoint[] | undefined,
+  winStart: number,
+  winEnd: number,
+  defaultVal: number,
+  alwaysActive: boolean
+): CurvePoint[] | null {
+  const pts = cleanSortedCurvePoints(rawPoints);
+  if (pts.length === 0) return null;
+
+  let prev: CurvePoint | null = null;
+  let next: CurvePoint | null = null;
+  const interior: CurvePoint[] = [];
+
+  for (const pt of pts) {
+    if (pt.tick < winStart) {
+      prev = pt;
+    } else if (pt.tick > winEnd) {
+      if (!next) next = pt;
+      break;
+    } else {
+      interior.push(pt);
+    }
+  }
+
+  const out: CurvePoint[] = [];
+
+  if (prev && (interior.length > 0 || next)) {
+    const rightRef = interior.length > 0 ? interior[0] : next!;
+    if (rightRef.tick > winStart) {
+      const vStart = lerpCurveAt(prev, rightRef, winStart);
+      if (
+        alwaysActive ||
+        Math.abs(vStart - defaultVal) > 1e-4 ||
+        (interior.length > 0 && Math.abs(prev.value - defaultVal) > 1e-4)
+      ) {
+        out.push({ tick: winStart, value: round3(vStart) });
+      }
+    }
+  }
+
+  for (const pt of interior) {
+    if (out.length > 0 && out[out.length - 1].tick === pt.tick) {
+      out[out.length - 1] = { tick: pt.tick, value: round3(pt.value) };
+    } else {
+      out.push({ tick: pt.tick, value: round3(pt.value) });
+    }
+  }
+
+  if (next && (interior.length > 0 || prev)) {
+    const leftRef = interior.length > 0 ? interior[interior.length - 1] : prev!;
+    if (leftRef.tick < winEnd) {
+      const vEnd = lerpCurveAt(leftRef, next, winEnd);
+      if (
+        alwaysActive ||
+        Math.abs(vEnd - defaultVal) > 1e-4 ||
+        (interior.length > 0 && Math.abs(next.value - defaultVal) > 1e-4)
+      ) {
+        if (out.length > 0 && out[out.length - 1].tick === winEnd) {
+          out[out.length - 1] = { tick: winEnd, value: round3(vEnd) };
+        } else {
+          out.push({ tick: winEnd, value: round3(vEnd) });
+        }
+      }
+    }
+  }
+
+  if (out.length === 0) return null;
+  if (!alwaysActive && !out.some((p) => Math.abs(p.value - defaultVal) > 1e-4)) {
+    return null;
+  }
+  return out;
+}
+
+function buildTrackParamsSignature(p: TrackParams, windowRange?: [number, number]): string {
+  const parts: string[] = [
+    `m:${p.pitch_mode}`,
+    `s:${p.active_seed || 0}`,
+    `sp:${p.morph_target_speaker ?? ""}`,
+  ];
+  if (windowRange) {
+    parts.push(`w:${windowRange[0]}-${windowRange[1]}`);
+  }
+  if (p.pitch_points.length > 0) {
+    parts.push(
+      "pp:" +
+        p.pitch_points
+          .map((pt) => `${Math.round(pt.tick)},${pt.value.toFixed(2)},${pt.interp}`)
+          .join("|")
+    );
+  }
+  for (const ch of CURVE_CHANNEL_ORDER) {
+    const pts = p.curves[ch];
+    if (pts && pts.length > 0) {
+      parts.push(
+        `c:${ch}=${pts.map((pt) => `${Math.round(pt.tick)}:${pt.value.toFixed(3)}`).join(",")}`
+      );
+    }
+  }
+  const phKeys = Object.keys(p.phoneme_overrides).sort();
+  if (phKeys.length > 0) {
+    parts.push(
+      "ph:" +
+        phKeys
+          .map((nid) => {
+            const ov = p.phoneme_overrides[nid];
+            return `${nid}:${ov.consonant_scale.toFixed(3)}:${ov.vowel_offset_ms.toFixed(1)}`;
+          })
+          .join("|")
+    );
+  }
+  if (p.retake_regions.length > 0) {
+    parts.push(
+      "rt:" +
+        p.retake_regions
+          .map(
+            (r) =>
+              `${Math.round(r.start_tick)}-${Math.round(r.end_tick)}:${r.target}:${r.seed}:${Math.max(0, Math.round(r.take_index || 0))}`
+          )
+          .join("|")
+    );
+  }
+  return fnv1aHash(parts.join("#"));
+}
+
+/** Check whether a track carries any non-neutral curve, pitch anchor, phoneme override, or retake edit. */
+export function hasActiveTrackParams(rawParams: TrackParams | null | undefined): boolean {
+  if (!rawParams) return false;
+  if (typeof rawParams.active_seed === "number" && rawParams.active_seed > 0) return true;
+  if (
+    Array.isArray(rawParams.retake_regions) &&
+    rawParams.retake_regions.some(
+      (r) =>
+        r &&
+        typeof r.seed === "number" &&
+        Number.isFinite(r.seed) &&
+        r.seed >= 0 &&
+        r.end_tick > r.start_tick
+    )
+  ) {
+    return true;
+  }
+  const pitchMode = rawParams.pitch_mode === "absolute" ? "absolute" : "offset";
+  if (Array.isArray(rawParams.pitch_points) && rawParams.pitch_points.length > 0) {
+    if (pitchMode === "absolute" || rawParams.pitch_points.some((p) => Number.isFinite(p.value) && Math.abs(p.value) > 1e-4)) {
+      return true;
+    }
+  }
+  if (rawParams.curves && typeof rawParams.curves === "object") {
+    for (const ch of CURVE_CHANNEL_ORDER) {
+      const pts = rawParams.curves[ch];
+      if (!Array.isArray(pts) || pts.length === 0) continue;
+      if (ch === "pitch_abs") {
+        if (pitchMode === "absolute") return true;
+        continue;
+      }
+      const def = CURVE_CHANNEL_DEFAULTS[ch];
+      if (pts.some((p) => p && Number.isFinite(p.value) && Math.abs(p.value - def) > 1e-4)) {
+        return true;
+      }
+    }
+  }
+  if (rawParams.phoneme_overrides && typeof rawParams.phoneme_overrides === "object") {
+    for (const ov of Object.values(rawParams.phoneme_overrides)) {
+      if (
+        ov &&
+        ((Number.isFinite(ov.consonant_scale) && Math.abs(ov.consonant_scale - 1.0) > 1e-4) ||
+          (Number.isFinite(ov.vowel_offset_ms) && Math.abs(ov.vowel_offset_ms) > 1e-3))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Extract the exact sub-slice of TrackParams affecting [startTick - 480, endTick + 480]
+ * and compute a stable short hash so editing phrase #3 invalidates ONLY phrase #3's audio cache.
+ */
+export function sliceTrackParamsForWindow(
+  rawParams: TrackParams | null | undefined,
+  startTick: number,
+  endTick: number,
+  noteIds: Set<string>
+): { params: TrackParams | null; sig: string } {
+  if (!rawParams) return { params: null, sig: "" };
+
+  const winStart = Math.max(0, Math.floor(startTick) - 480);
+  const winEnd = Math.ceil(endTick) + 480;
+  const pitchMode: "offset" | "absolute" = rawParams.pitch_mode === "absolute" ? "absolute" : "offset";
+
+  const pitchPoints: PitchControlPoint[] = [];
+  if (Array.isArray(rawParams.pitch_points) && rawParams.pitch_points.length > 0) {
+    const cleanedAll: PitchControlPoint[] = [];
+    for (let idx = 0; idx < rawParams.pitch_points.length; idx++) {
+      const pt = rawParams.pitch_points[idx];
+      if (
+        pt &&
+        typeof pt.tick === "number" &&
+        Number.isFinite(pt.tick) &&
+        typeof pt.value === "number" &&
+        Number.isFinite(pt.value)
+      ) {
+        const cleanId = typeof pt.id === "string" && pt.id.trim() ? pt.id.trim() : `pt_${idx}`;
+        cleanedAll.push({
+          id: cleanId,
+          tick: Math.max(0, Math.round(pt.tick)),
+          value: round3(pt.value),
+          interp: pt.interp === "linear" || pt.interp === "ease" ? pt.interp : "pchip",
+        });
+      }
+    }
+    cleanedAll.sort((a, b) => a.tick - b.tick);
+
+    const leftOutside: PitchControlPoint[] = [];
+    const inside: PitchControlPoint[] = [];
+    const rightOutside: PitchControlPoint[] = [];
+    for (const pt of cleanedAll) {
+      if (pt.tick < winStart) {
+        leftOutside.push(pt);
+      } else if (pt.tick > winEnd) {
+        rightOutside.push(pt);
+      } else {
+        inside.push(pt);
+      }
+    }
+
+    // Keep up to 2 nearest outside anchors on each side whenever inside points exist
+    // OR a spline segment spans across [winStart, winEnd] (both sides present) so PCHIP
+    // endpoint derivatives & boundary transitions match full-track evaluation exactly.
+    const spansWindow = leftOutside.length > 0 && rightOutside.length > 0;
+    if (inside.length > 0 || spansWindow) {
+      const leftAnchors = leftOutside.slice(-2);
+      const rightAnchors = rightOutside.slice(0, 2);
+      pitchPoints.push(...leftAnchors, ...inside, ...rightAnchors);
+    }
+  }
+  const hasPitchPoints =
+    pitchMode === "absolute"
+      ? pitchPoints.length > 0
+      : pitchPoints.some((p) => Math.abs(p.value) > 1e-4);
+
+  const slicedCurves: Partial<Record<CurveChannelKey, CurvePoint[]>> = {};
+  let activeCurveCount = 0;
+  if (rawParams.curves && typeof rawParams.curves === "object") {
+    for (const ch of CURVE_CHANNEL_ORDER) {
+      if (ch === "pitch_abs" && pitchMode !== "absolute") continue;
+      const alwaysActive = ch === "pitch_abs" && pitchMode === "absolute";
+      const sliced = sliceFreehandCurveWindow(
+        rawParams.curves[ch],
+        winStart,
+        winEnd,
+        CURVE_CHANNEL_DEFAULTS[ch],
+        alwaysActive
+      );
+      if (sliced && sliced.length > 0) {
+        slicedCurves[ch] = sliced;
+        activeCurveCount++;
+      }
+    }
+  }
+
+  const slicedPhonemeOverrides: Record<string, PhonemeTimingOverride> = {};
+  let phonemeOverrideCount = 0;
+  if (rawParams.phoneme_overrides && typeof rawParams.phoneme_overrides === "object") {
+    for (const [nid, ov] of Object.entries(rawParams.phoneme_overrides)) {
+      if (!ov || !noteIds.has(nid)) continue;
+      const cScale = Number.isFinite(ov.consonant_scale) ? ov.consonant_scale : 1.0;
+      const vOff = Number.isFinite(ov.vowel_offset_ms) ? ov.vowel_offset_ms : 0.0;
+      if (Math.abs(cScale - 1.0) > 1e-4 || Math.abs(vOff) > 1e-3) {
+        slicedPhonemeOverrides[nid] = {
+          note_id: nid,
+          consonant_scale: round3(cScale),
+          vowel_offset_ms: round3(vOff),
+        };
+        phonemeOverrideCount++;
+      }
+    }
+  }
+
+  const slicedRetakes: AiRetakeRegion[] = [];
+  if (Array.isArray(rawParams.retake_regions)) {
+    for (let idx = 0; idx < rawParams.retake_regions.length; idx++) {
+      const r = rawParams.retake_regions[idx];
+      if (
+        r &&
+        Number.isFinite(r.start_tick) &&
+        Number.isFinite(r.end_tick) &&
+        r.end_tick > r.start_tick &&
+        r.end_tick > winStart &&
+        r.start_tick < winEnd &&
+        typeof r.seed === "number" &&
+        Number.isFinite(r.seed) &&
+        r.seed >= 0
+      ) {
+        const cleanId = typeof r.id === "string" && r.id.trim() ? r.id.trim() : `rt_${idx}`;
+        slicedRetakes.push({
+          id: cleanId,
+          start_tick: Math.max(0, Math.round(r.start_tick)),
+          end_tick: Math.max(0, Math.round(r.end_tick)),
+          target: r.target === "variance" || r.target === "both" ? r.target : "pitch",
+          seed: Math.round(r.seed),
+          take_index: Math.max(0, Math.round(r.take_index || 0)),
+        });
+      }
+    }
+    slicedRetakes.sort((a, b) => a.start_tick - b.start_tick || a.end_tick - b.end_tick);
+  }
+
+  const activeSeed =
+    typeof rawParams.active_seed === "number" &&
+    Number.isFinite(rawParams.active_seed) &&
+    rawParams.active_seed > 0
+      ? Math.round(rawParams.active_seed)
+      : 0;
+
+  if (
+    !hasPitchPoints &&
+    activeCurveCount === 0 &&
+    phonemeOverrideCount === 0 &&
+    slicedRetakes.length === 0 &&
+    activeSeed === 0
+  ) {
+    return { params: null, sig: "" };
+  }
+
+  const morphSpeaker = slicedCurves.timbre_morph
+    ? (rawParams.morph_target_speaker ?? null)
+    : null;
+
+  const sliced: TrackParams = {
+    pitch_mode: pitchMode,
+    pitch_points: hasPitchPoints ? pitchPoints : [],
+    curves: slicedCurves,
+    morph_target_speaker: morphSpeaker,
+    phoneme_overrides: slicedPhonemeOverrides,
+    retake_regions: slicedRetakes,
+    active_seed: activeSeed,
+  };
+
+  return {
+    params: sliced,
+    sig: buildTrackParamsSignature(sliced, [winStart, winEnd]),
+  };
+}
+
+/**
+ * Extract local expression curves around a single note, remapping ticks onto [0, previewLengthTicks]
+ * so auditioning a note with growl / tension / gender / vibrato / pitch_dev reflects its exact timbre.
+ */
+export function extractNotePreviewParams(
+  rawParams: TrackParams | null | undefined,
+  note: NoteItem,
+  previewLengthTicks = 960
+): { params: TrackParams | null; sig: string } {
+  if (!rawParams || note.length <= 0) return { params: null, sig: "" };
+
+  const nStart = Math.max(0, Math.round(note.start_pos));
+  const nLen = Math.max(1, Math.round(note.length));
+  const nEnd = nStart + nLen;
+  const scale = previewLengthTicks / nLen;
+  const remapTick = (tick: number): number =>
+    Math.max(0, Math.min(previewLengthTicks, Math.round((tick - nStart) * scale)));
+
+  const slicedCurves: Partial<Record<CurveChannelKey, CurvePoint[]>> = {};
+  let activeCurveCount = 0;
+  if (rawParams.curves && typeof rawParams.curves === "object") {
+    for (const ch of CURVE_CHANNEL_ORDER) {
+      if (ch === "pitch_abs") continue;
+      const sliced = sliceFreehandCurveWindow(
+        rawParams.curves[ch],
+        nStart,
+        nEnd,
+        CURVE_CHANNEL_DEFAULTS[ch],
+        false
+      );
+      if (sliced && sliced.length > 0) {
+        const remapped: CurvePoint[] = [];
+        for (const pt of sliced) {
+          const rt = remapTick(pt.tick);
+          if (remapped.length > 0 && remapped[remapped.length - 1].tick === rt) {
+            remapped[remapped.length - 1] = { tick: rt, value: pt.value };
+          } else {
+            remapped.push({ tick: rt, value: pt.value });
+          }
+        }
+        slicedCurves[ch] = remapped;
+        activeCurveCount++;
+      }
+    }
+  }
+
+  const pitchPoints: PitchControlPoint[] = [];
+  if (rawParams.pitch_mode !== "absolute" && Array.isArray(rawParams.pitch_points)) {
+    for (let idx = 0; idx < rawParams.pitch_points.length; idx++) {
+      const pt = rawParams.pitch_points[idx];
+      if (
+        pt &&
+        Number.isFinite(pt.tick) &&
+        Number.isFinite(pt.value) &&
+        pt.tick >= nStart &&
+        pt.tick <= nEnd
+      ) {
+        const cleanId = typeof pt.id === "string" && pt.id.trim() ? pt.id.trim() : `pt_${idx}`;
+        pitchPoints.push({
+          id: cleanId,
+          tick: remapTick(pt.tick),
+          value: round3(pt.value),
+          interp: pt.interp === "linear" || pt.interp === "ease" ? pt.interp : "pchip",
+        });
+      }
+    }
+    pitchPoints.sort((a, b) => a.tick - b.tick);
+  }
+  const hasPitchPoints = pitchPoints.some((p) => Math.abs(p.value) > 1e-4);
+
+  const phonemeOverrides: Record<string, PhonemeTimingOverride> = {};
+  const rawOv = rawParams.phoneme_overrides?.[note.id];
+  let hasPhonemeOverride = false;
+  if (rawOv) {
+    const cScale = Number.isFinite(rawOv.consonant_scale) ? rawOv.consonant_scale : 1.0;
+    const vOff = Number.isFinite(rawOv.vowel_offset_ms) ? rawOv.vowel_offset_ms : 0.0;
+    if (Math.abs(cScale - 1.0) > 1e-4 || Math.abs(vOff) > 1e-3) {
+      phonemeOverrides[note.id] = {
+        note_id: note.id,
+        consonant_scale: round3(cScale),
+        vowel_offset_ms: round3(vOff),
+      };
+      hasPhonemeOverride = true;
+    }
+  }
+
+  if (!hasPitchPoints && activeCurveCount === 0 && !hasPhonemeOverride) {
+    return { params: null, sig: "" };
+  }
+
+  const previewParams: TrackParams = {
+    pitch_mode: "offset",
+    pitch_points: hasPitchPoints ? pitchPoints : [],
+    curves: slicedCurves,
+    morph_target_speaker: slicedCurves.timbre_morph
+      ? (rawParams.morph_target_speaker ?? null)
+      : null,
+    phoneme_overrides: phonemeOverrides,
+    retake_regions: [],
+    active_seed: 0,
+  };
+
+  return {
+    params: previewParams,
+    sig: buildTrackParamsSignature(previewParams),
+  };
 }
 
 /**
@@ -220,6 +766,13 @@ function buildTrackPhraseChunks(
     const lastEndTick = g.reduce((m, x) => Math.max(m, x.start_pos + x.length), first.start_pos + first.length);
     const startSec = timeline.tickToSec(first.start_pos);
     const endSec = timeline.tickToSec(lastEndTick);
+    const chunkNoteIds = new Set(g.map((x) => x.id));
+    const { params: chunkParams, sig: paramsSig } = sliceTrackParamsForWindow(
+      track.params,
+      first.start_pos,
+      lastEndTick,
+      chunkNoteIds
+    );
     const bodySig = g
       .map((x) => {
         const effLyric = (x.custom_lyric || x.lyric || "").trim();
@@ -232,7 +785,8 @@ function buildTrackPhraseChunks(
         return `${x.start_pos},${x.length},${x.key_number}|${effLyric}|${effPhoneme}|${effLang}|${x.is_slur ? 1 : 0}`;
       })
       .join(";");
-    const cacheKey = `${mode}:${voiceId}:${fnv1aHash(timeline.sig)}:${fnv1aHash(bodySig)}:${g.length}`;
+    const paramsSuffix = paramsSig ? `:p:${paramsSig}` : "";
+    const cacheKey = `${mode}:${voiceId}:${fnv1aHash(timeline.sig)}:${fnv1aHash(bodySig)}:${g.length}${paramsSuffix}`;
     return {
       trackId: track.id,
       voiceId,
@@ -242,6 +796,7 @@ function buildTrackPhraseChunks(
       startSec,
       endSec,
       leadInSec,
+      params: chunkParams,
       cacheKey,
     };
   });
@@ -261,9 +816,20 @@ export interface SustainedPreviewParams {
   lyric: string;
   rendered?: {
     cacheKey: string;
-    fetchWav: () => Promise<ArrayBuffer>;
+    groupKey: string;
+    midi: number;
+    fetchWav: (signal?: AbortSignal) => Promise<ArrayBuffer>;
     trimStartSec?: number;
+    maxOneShotSec?: number;
   };
+}
+
+export interface PreviewPrewarmItem {
+  cacheKey: string;
+  groupKey: string;
+  midi: number;
+  trimStartSec?: number;
+  fetchWav: (signal: AbortSignal) => Promise<ArrayBuffer>;
 }
 
 export interface MultiTrackPlaybackParams {
@@ -281,8 +847,18 @@ export interface MultiTrackPlaybackParams {
   backingVolume: number;
   backingOffsetMs?: number;
   backingMuted?: boolean;
-  fetchAiChunk?: (singerId: number, notes: NoteItem[], signal: AbortSignal) => Promise<ArrayBuffer>;
-  fetchUtauChunk?: (voicebankId: string, notes: NoteItem[], signal: AbortSignal) => Promise<ArrayBuffer>;
+  fetchAiChunk?: (
+    singerId: number,
+    notes: NoteItem[],
+    signal: AbortSignal,
+    params?: TrackParams | null
+  ) => Promise<ArrayBuffer>;
+  fetchUtauChunk?: (
+    voicebankId: string,
+    notes: NoteItem[],
+    signal: AbortSignal,
+    params?: TrackParams | null
+  ) => Promise<ArrayBuffer>;
   onBufferingChange?: (buffering: boolean) => void;
   onStop?: (finalTick: number) => void;
   onEnded: (resetTick: number) => void;
@@ -290,8 +866,11 @@ export interface MultiTrackPlaybackParams {
 
 export interface RenderedPreviewParams {
   cacheKey: string;
-  fetchWav: () => Promise<ArrayBuffer>;
+  groupKey?: string;
+  midi?: number;
+  fetchWav: (signal?: AbortSignal) => Promise<ArrayBuffer>;
   trimStartSec?: number;
+  maxDurationSec?: number;
   velocityNorm?: number;
   fallbackMidi: number;
   fallbackLyric: string;
@@ -299,11 +878,19 @@ export interface RenderedPreviewParams {
 
 type PlayheadListener = (tick: number, playing: boolean) => void;
 
-const MAX_PREVIEW_CACHE = 96;
+const MAX_PREVIEW_CACHE = 128;
 const MAX_CHUNK_CACHE = 256;
 const LOOKAHEAD_INTERVAL_MS = 50;
 const LOOKAHEAD_WINDOW_SEC = 0.28;
 const BACKING_PEAKS_PER_SEC = 200;
+
+interface PreviewCacheEntry {
+  buffer: AudioBuffer;
+  groupKey?: string;
+  midi?: number;
+  trimStartSec: number;
+  isAnchor?: boolean;
+}
 
 const FADE_CURVE_SAMPLES = 32;
 const FADE_IN_CURVE = new Float32Array(FADE_CURVE_SAMPLES);
@@ -337,6 +924,7 @@ interface SustainedLoopRig {
   activeSources: Set<AudioBufferSourceNode>;
   activeNodes: Set<AudioNode>;
   timerId: number | null;
+  startedAt: number;
   released: boolean;
 }
 
@@ -363,17 +951,26 @@ export class StudioAudioEngine {
   private scheduledNodes: AudioNode[] = [];
   private trackGains: Map<string, GainNode> = new Map();
   private previewNodes: AudioNode[] = [];
-  private previewCache: Map<string, AudioBuffer> = new Map();
+  private previewCache: Map<string, PreviewCacheEntry> = new Map();
   private chunkCache: Map<string, AudioBuffer> = new Map();
   private inFlightChunks: Map<string, { promise: Promise<AudioBuffer | null>; signal: AbortSignal }> = new Map();
 
   private playheadListeners: Set<PlayheadListener> = new Set();
   private playbackAbort: AbortController | null = null;
   private prewarmAbort: AbortController | null = null;
+  private previewPrewarmSeq = 0;
+  private previewPrewarmQueueCancelled = false;
+  private previewPrewarmAbort: AbortController | null = null;
+  private previewInFlightByGroup: Map<string, Promise<PreviewCacheEntry | null>> = new Map();
   private playSeq = 0;
   private previewSeq = 0;
   private sustainSeq = 0;
   private sustainActive = false;
+  private sustainStartedAtMs = 0;
+  private sustainPlayedRendered = false;
+  private sustainReleaseOneShotSeq: number | null = null;
+  private sustainTailRig: SustainedLoopRig | null = null;
+  private sustainTailTimer: number | null = null;
   private sustainMidi: number | null = null;
   private sustainMode: AuditionMode | null = null;
   private sustainLyric = "";
@@ -388,8 +985,21 @@ export class StudioAudioEngine {
   private activeTimeline: TempoTimeline | null = null;
   private startAudioTime = 0;
   private startSec = 0;
+  private activePlaybackParams: MultiTrackPlaybackParams | null = null;
+  private activeRenderMode: "ai" | "utau" | null = null;
+  private activeLeadInSec = 0;
+  private activeScheduledChunks: Map<
+    string,
+    {
+      trackId: string;
+      cacheKey: string;
+      src: AudioBufferSourceNode;
+      env: GainNode;
+    }
+  > = new Map();
+  private activeTrackChunkKeys: Map<string, Set<string>> = new Map();
 
-  private ensureContext(): AudioContext {
+  private ensureContext(resumeIfSuspended = true): AudioContext {
     if (!this.ctx) {
       const AudioCtx =
         window.AudioContext ||
@@ -408,8 +1018,8 @@ export class StudioAudioEngine {
       this.masterLimiter.connect(this.masterGain);
       this.masterGain.connect(this.ctx.destination);
     }
-    if (this.ctx.state === "suspended") {
-      void this.ctx.resume();
+    if (resumeIfSuspended && this.ctx.state === "suspended") {
+      void this.ctx.resume().catch(() => {});
     }
     if (!this.noiseBuffer && this.ctx) {
       const len = Math.floor(this.ctx.sampleRate * 0.06);
@@ -764,12 +1374,161 @@ export class StudioAudioEngine {
     this.backingSyncedOffsetMs = safeMs;
   }
 
-  private putCachedPreview(key: string, buf: AudioBuffer): void {
+  private putCachedPreview(key: string, entry: PreviewCacheEntry): void {
+    const existing = this.previewCache.get(key);
+    const merged: PreviewCacheEntry = existing
+      ? {
+          ...entry,
+          isAnchor: Boolean(entry.isAnchor || existing.isAnchor),
+        }
+      : entry;
     this.previewCache.delete(key);
-    this.previewCache.set(key, buf);
-    if (this.previewCache.size > MAX_PREVIEW_CACHE) {
-      const oldestKey = this.previewCache.keys().next().value;
-      if (oldestKey !== undefined) this.previewCache.delete(oldestKey);
+    this.previewCache.set(key, merged);
+    while (this.previewCache.size > MAX_PREVIEW_CACHE) {
+      let evictKey: string | undefined;
+      for (const [k, v] of this.previewCache.entries()) {
+        if (!v.isAnchor) {
+          evictKey = k;
+          break;
+        }
+      }
+      if (evictKey === undefined) {
+        evictKey = this.previewCache.keys().next().value;
+      }
+      if (evictKey === undefined) break;
+      this.previewCache.delete(evictKey);
+    }
+  }
+
+  private getExactCachedPreview(key: string): PreviewCacheEntry | null {
+    const hit = this.previewCache.get(key);
+    if (!hit) return null;
+    this.previewCache.delete(key);
+    this.previewCache.set(key, hit);
+    return hit;
+  }
+
+  private findNearestCachedPreview(
+    groupKey: string | undefined,
+    targetMidi: number | undefined
+  ): PreviewCacheEntry | null {
+    if (!groupKey || typeof targetMidi !== "number" || !Number.isFinite(targetMidi)) {
+      return null;
+    }
+    let best: PreviewCacheEntry | null = null;
+    let bestDist = 37; // Max ±36 semitones -> playbackRate clamped to [0.25, 4.0]
+    for (const entry of this.previewCache.values()) {
+      if (entry.groupKey !== groupKey || typeof entry.midi !== "number") continue;
+      const dist = Math.abs(entry.midi - targetMidi);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = entry;
+        if (dist === 0) break;
+      }
+    }
+    return best;
+  }
+
+  private computePitchRatio(baseMidi: number, targetMidi: number): number {
+    const raw = Math.pow(2, (targetMidi - baseMidi) / 12);
+    if (!Number.isFinite(raw)) return 1.0;
+    return Math.max(0.25, Math.min(4.0, raw));
+  }
+
+  public clearPreviewCache(prefix?: string): void {
+    this.cancelPreviewPrewarm(true);
+    if (!prefix) {
+      this.previewCache.clear();
+      return;
+    }
+    for (const [k, v] of Array.from(this.previewCache.entries())) {
+      if (k.startsWith(prefix) || (v.groupKey && v.groupKey.startsWith(prefix))) {
+        this.previewCache.delete(k);
+      }
+    }
+  }
+
+  public cancelPreviewPrewarm(abortInFlight = false): void {
+    this.previewPrewarmQueueCancelled = true;
+    this.previewPrewarmSeq++;
+    if (abortInFlight && this.previewPrewarmAbort) {
+      this.previewPrewarmAbort.abort();
+      this.previewPrewarmAbort = null;
+      this.previewInFlightByGroup.clear();
+    }
+  }
+
+  /**
+   * Silently pre-render anchor default-vowel samples (e.g., C4/F4/C5) for the active voicebank
+   * so writing notes immediately plays the real singer's vowel with <5ms latency and zero synth buzz.
+   */
+  public prewarmPreviewSamples(items: PreviewPrewarmItem[]): void {
+    if (items.length === 0) return;
+    if (this.isPlaying || this.playbackAbort !== null) return;
+
+    const mySeq = ++this.previewPrewarmSeq;
+    this.previewPrewarmQueueCancelled = false;
+    if (this.previewPrewarmAbort) {
+      this.previewPrewarmAbort.abort();
+    }
+    const ctrl = new AbortController();
+    this.previewPrewarmAbort = ctrl;
+
+    void (async () => {
+      for (const item of items) {
+        if (
+          mySeq !== this.previewPrewarmSeq ||
+          this.previewPrewarmQueueCancelled ||
+          ctrl.signal.aborted ||
+          this.isPlaying ||
+          this.playbackAbort !== null
+        ) {
+          return;
+        }
+        if (this.previewCache.has(item.cacheKey)) {
+          continue;
+        }
+        const runOne = (async (): Promise<PreviewCacheEntry | null> => {
+          try {
+            const raw = await item.fetchWav(ctrl.signal);
+            if (ctrl.signal.aborted) return null;
+            const ctx = this.ensureContext(false);
+            const decoded = await ctx.decodeAudioData(raw.slice(0));
+            if (ctrl.signal.aborted) return null;
+            const entry: PreviewCacheEntry = {
+              buffer: decoded,
+              groupKey: item.groupKey,
+              midi: item.midi,
+              trimStartSec: item.trimStartSec ?? 0,
+              isAnchor: true,
+            };
+            this.putCachedPreview(item.cacheKey, entry);
+            return entry;
+          } catch {
+            return null;
+          }
+        })();
+
+        this.previewInFlightByGroup.set(item.groupKey, runOne);
+        try {
+          await runOne;
+        } finally {
+          if (this.previewInFlightByGroup.get(item.groupKey) === runOne) {
+            this.previewInFlightByGroup.delete(item.groupKey);
+          }
+        }
+      }
+    })();
+  }
+
+  private clearSustainTailRig(fadeSec: number): void {
+    if (this.sustainTailTimer !== null) {
+      window.clearTimeout(this.sustainTailTimer);
+      this.sustainTailTimer = null;
+    }
+    if (this.sustainTailRig) {
+      this.releaseLoopRig(this.sustainTailRig, fadeSec);
+      this.sustainTailRig = null;
     }
   }
 
@@ -1193,8 +1952,10 @@ export class StudioAudioEngine {
     buf: AudioBuffer,
     trimStartSec: number,
     velocityNorm: number,
-    fadeInSec: number
+    fadeInSec: number,
+    playbackRate = 1.0
   ): SustainedLoopRig {
+    const rate = Math.max(0.25, Math.min(4.0, Number.isFinite(playbackRate) ? playbackRate : 1.0));
     const region = this.analyzeLoopRegion(buf, trimStartSec);
     const now = ctx.currentTime;
     const peak = Math.max(0.25, Math.min(1.5, (velocityNorm || 0.82) * 1.45));
@@ -1209,15 +1970,18 @@ export class StudioAudioEngine {
       activeSources: new Set(),
       activeNodes: new Set([masterGain]),
       timerId: null,
+      startedAt: now,
       released: false,
     };
 
     if (!region.canLoop) {
       const src = ctx.createBufferSource();
       src.buffer = buf;
-      const playDur = Math.max(0.05, buf.duration - region.safeTrimStart);
+      src.playbackRate.setValueAtTime(rate, now);
+      const playRealDur = Math.max(0.05, (buf.duration - region.safeTrimStart) / rate);
       src.connect(masterGain);
-      src.start(now, region.safeTrimStart, playDur);
+      src.start(now, region.safeTrimStart);
+      src.stop(now + playRealDur + 0.006);
       rig.activeSources.add(src);
       rig.activeNodes.add(src);
       src.onended = () => {
@@ -1233,18 +1997,30 @@ export class StudioAudioEngine {
     }
 
     const { safeTrimStart, loopStart, loopEnd, xfadeSec } = region;
-    const loopLen = loopEnd - loopStart;
-    const headDur = Math.max(xfadeSec + 0.01, loopEnd - safeTrimStart);
+    const loopBufLen = loopEnd - loopStart;
+    const headBufDur = Math.max(xfadeSec + 0.01, loopEnd - safeTrimStart);
+    const loopRealLen = Math.max(0.04, loopBufLen / rate);
+    const headRealDur = Math.max(0.04, headBufDur / rate);
+    const xfadeRealSec = Math.max(
+      0.012,
+      Math.min(0.055, xfadeSec / rate, loopRealLen * 0.4, headRealDur * 0.45)
+    );
 
-    // 1. Initial onset + vowel body up to loopEnd, fading out over final xfadeSec
+    // 1. Initial onset + vowel body up to loopEnd, fading out over final xfadeRealSec
     const headSrc = ctx.createBufferSource();
     headSrc.buffer = buf;
+    headSrc.playbackRate.setValueAtTime(rate, now);
     const headGain = ctx.createGain();
     headGain.gain.setValueAtTime(1.0, now);
-    headGain.gain.setValueCurveAtTime(FADE_OUT_CURVE, now + headDur - xfadeSec, xfadeSec);
+    headGain.gain.setValueCurveAtTime(
+      FADE_OUT_CURVE,
+      now + Math.max(0.004, headRealDur - xfadeRealSec),
+      xfadeRealSec
+    );
     headSrc.connect(headGain);
     headGain.connect(masterGain);
-    headSrc.start(now, safeTrimStart, Math.min(buf.duration - safeTrimStart, headDur + 0.005));
+    headSrc.start(now, safeTrimStart);
+    headSrc.stop(now + headRealDur + 0.006);
     rig.activeSources.add(headSrc);
     rig.activeNodes.add(headSrc);
     rig.activeNodes.add(headGain);
@@ -1261,22 +2037,27 @@ export class StudioAudioEngine {
     };
 
     // 2. Seamless equal-power overlapping crossfade grains across [loopStart, loopEnd]
-    const loopStep = loopLen - xfadeSec;
-    let nextGrainTime = now + headDur - xfadeSec;
-    const lookaheadSec = Math.max(0.28, loopStep * 0.9);
+    const loopRealStep = Math.max(0.015, loopRealLen - xfadeRealSec);
+    let nextGrainTime = now + Math.max(0.004, headRealDur - xfadeRealSec);
+    const lookaheadSec = Math.max(0.28, loopRealStep * 1.2);
 
     const scheduleLoopGrain = (when: number) => {
       if (rig.released) return;
       const src = ctx.createBufferSource();
       src.buffer = buf;
+      src.playbackRate.setValueAtTime(rate, when);
       const g = ctx.createGain();
       g.gain.setValueAtTime(0.0, when);
-      g.gain.setValueCurveAtTime(FADE_IN_CURVE, when, xfadeSec);
-      g.gain.setValueCurveAtTime(FADE_OUT_CURVE, when + loopLen - xfadeSec, xfadeSec);
+      g.gain.setValueCurveAtTime(FADE_IN_CURVE, when, xfadeRealSec);
+      g.gain.setValueCurveAtTime(
+        FADE_OUT_CURVE,
+        when + Math.max(0.004, loopRealLen - xfadeRealSec),
+        xfadeRealSec
+      );
       src.connect(g);
       g.connect(masterGain);
-      const maxDur = Math.max(0.01, Math.min(buf.duration - loopStart, loopLen + 0.005));
-      src.start(when, loopStart, maxDur);
+      src.start(when, loopStart);
+      src.stop(when + loopRealLen + 0.006);
       rig.activeSources.add(src);
       rig.activeNodes.add(src);
       rig.activeNodes.add(g);
@@ -1301,12 +2082,12 @@ export class StudioAudioEngine {
       }
       while (nextGrainTime < cur + lookaheadSec) {
         scheduleLoopGrain(nextGrainTime);
-        nextGrainTime += loopStep;
+        nextGrainTime += loopRealStep;
       }
     };
 
     pump();
-    rig.timerId = window.setInterval(pump, 50);
+    rig.timerId = window.setInterval(pump, 40);
     return rig;
   }
 
@@ -1319,37 +2100,57 @@ export class StudioAudioEngine {
     if (!rendered) return;
     const vel = params.velocityNorm ?? 0.82;
     const trim = rendered.trimStartSec ?? 0;
+    const maxOneShotSec = rendered.maxOneShotSec ?? 0.38;
 
     const execute = async () => {
-      if (!this.sustainActive || this.sustainSeq !== mySeq) return;
+      const stillHeld = this.sustainActive && this.sustainSeq === mySeq;
+      const pendingQuickClick = !this.sustainActive && this.sustainReleaseOneShotSeq === mySeq;
+      if (!stillHeld && !pendingQuickClick) return;
       try {
         const ctx = this.ensureContext();
         const raw = await rendered.fetchWav();
-        if (!this.sustainActive || this.sustainSeq !== mySeq) return;
         const decoded = await ctx.decodeAudioData(raw.slice(0));
-        if (!this.sustainActive || this.sustainSeq !== mySeq) return;
 
-        this.putCachedPreview(rendered.cacheKey, decoded);
-        const bus = this.getBusInput();
-        if (this.sustainSynthRig) {
-          this.releaseSynthRig(this.sustainSynthRig, 0.035);
-          this.sustainSynthRig = null;
+        // Always store the freshly rendered vocal in cache so future interactions are instant
+        this.putCachedPreview(rendered.cacheKey, {
+          buffer: decoded,
+          groupKey: rendered.groupKey,
+          midi: rendered.midi,
+          trimStartSec: trim,
+        });
+
+        if (this.sustainActive && this.sustainSeq === mySeq) {
+          this.sustainPlayedRendered = true;
+          const bus = this.getBusInput();
+          if (this.sustainSynthRig) {
+            this.releaseSynthRig(this.sustainSynthRig, 0.035);
+            this.sustainSynthRig = null;
+          }
+          if (this.sustainLoopRig) {
+            this.releaseLoopRig(this.sustainLoopRig, 0.035);
+            this.sustainLoopRig = null;
+          }
+          this.sustainLoopRig = this.startSustainedBufferLoop(
+            ctx,
+            bus,
+            decoded,
+            trim,
+            vel,
+            0.035,
+            1.0
+          );
+          return;
         }
-        if (this.sustainLoopRig) {
-          this.releaseLoopRig(this.sustainLoopRig, 0.035);
-          this.sustainLoopRig = null;
+
+        // Quick click on an uncached note finished rendering right after mouseup:
+        // play one clean real-singer audition instead of silence or synth buzz.
+        if (!this.sustainActive && this.sustainReleaseOneShotSeq === mySeq) {
+          this.sustainReleaseOneShotSeq = null;
+          this.playDecodedPreview(decoded, trim, vel, 1.0, maxOneShotSec);
         }
-        this.sustainLoopRig = this.startSustainedBufferLoop(ctx, bus, decoded, trim, vel, 0.035);
       } catch {
-        // Keep the soft transition formant bed singing smoothly as graceful fallback
-        if (
-          this.sustainActive &&
-          this.sustainSeq === mySeq &&
-          this.sustainSynthRig &&
-          this.sustainSynthRig.kind === "bed" &&
-          this.ctx
-        ) {
-          this.sustainSynthRig.masterGain.gain.setTargetAtTime(1.8, this.ctx.currentTime, 0.04);
+        if (this.sustainReleaseOneShotSeq === mySeq) {
+          this.sustainReleaseOneShotSeq = null;
         }
       }
     };
@@ -1367,15 +2168,22 @@ export class StudioAudioEngine {
 
   /**
    * Begin sustained real-time audition while holding a note, drawing a note, or pressing a piano key.
-   * Plays indefinitely without click or stuck notes until stopSustainedPreview() is invoked.
+   * For real voicebanks (DiffSinger / VOICEVOX / UTAU), NEVER emits synthetic formant buzz:
+   * plays exact cache or nearest pitch-shifted voicebank anchor immediately (<5ms), then upgrades
+   * smoothly to native exact-pitch vocal.
    */
   public startSustainedPreview(params: SustainedPreviewParams): void {
+    this.cancelPreviewPrewarm(false);
     this.previewSeq++;
     this.stopActivePreview();
+    this.clearSustainTailRig(0.015);
     this.clearSustainFetchTimer();
+    this.sustainReleaseOneShotSeq = null;
 
     const mySeq = ++this.sustainSeq;
     this.sustainActive = true;
+    this.sustainStartedAtMs = performance.now();
+    this.sustainPlayedRendered = false;
     this.sustainMidi = params.midi;
     this.sustainMode = params.mode;
     this.sustainLyric = params.lyric;
@@ -1395,21 +2203,81 @@ export class StudioAudioEngine {
     const vel = params.velocityNorm ?? 0.82;
 
     if ((params.mode === "ai" || params.mode === "utau") && params.rendered) {
-      const cached = this.previewCache.get(params.rendered.cacheKey);
-      if (cached) {
-        this.putCachedPreview(params.rendered.cacheKey, cached);
+      const rendered = params.rendered;
+      const exact = this.getExactCachedPreview(rendered.cacheKey);
+      if (exact) {
+        this.sustainPlayedRendered = true;
         this.sustainLoopRig = this.startSustainedBufferLoop(
           ctx,
           bus,
-          cached,
-          params.rendered.trimStartSec ?? 0,
+          exact.buffer,
+          rendered.trimStartSec ?? exact.trimStartSec,
           vel,
-          0.008
+          0.008,
+          1.0
         );
         return;
       }
-      // Cold-start: instant (<2ms) soft same-vowel formant bed while real vocal renders
-      this.sustainSynthRig = this.createSustainedSynthRig(ctx, bus, params.midi, vel, "bed", params.lyric);
+
+      const nearest = this.findNearestCachedPreview(rendered.groupKey, rendered.midi);
+      if (nearest && typeof nearest.midi === "number") {
+        const ratio = this.computePitchRatio(nearest.midi, rendered.midi);
+        const semitoneDist = Math.abs(rendered.midi - nearest.midi);
+        this.sustainPlayedRendered = true;
+        this.sustainLoopRig = this.startSustainedBufferLoop(
+          ctx,
+          bus,
+          nearest.buffer,
+          nearest.trimStartSec,
+          vel,
+          0.01,
+          ratio
+        );
+        // Debounce exact-pitch native upgrade so rapid pen drawing hits zero backend load,
+        // while sustained holds seamlessly crossfade into native exact-pitch formants.
+        this.fetchAndCrossfadeRenderedSustain(params, mySeq, semitoneDist <= 6 ? 180 : 80);
+        return;
+      }
+
+      // Cold-start (no sample in this group yet): never play synthetic sawtooth buzz!
+      // If an anchor prewarm for this exact group is already in-flight, ride it as soon as it lands.
+      const inFlightAnchor = this.previewInFlightByGroup.get(rendered.groupKey);
+      if (inFlightAnchor) {
+        void inFlightAnchor.then((anchor) => {
+          if (!anchor || typeof anchor.midi !== "number") return;
+          if (this.sustainPlayedRendered) return;
+          const ratio = this.computePitchRatio(anchor.midi, rendered.midi);
+          if (this.sustainActive && this.sustainSeq === mySeq) {
+            this.sustainPlayedRendered = true;
+            const liveCtx = this.ensureContext();
+            const liveBus = this.getBusInput();
+            if (this.sustainLoopRig) {
+              this.releaseLoopRig(this.sustainLoopRig, 0.025);
+              this.sustainLoopRig = null;
+            }
+            this.sustainLoopRig = this.startSustainedBufferLoop(
+              liveCtx,
+              liveBus,
+              anchor.buffer,
+              anchor.trimStartSec,
+              vel,
+              0.016,
+              ratio
+            );
+          } else if (!this.sustainActive && this.sustainReleaseOneShotSeq === mySeq) {
+            this.sustainReleaseOneShotSeq = null;
+            this.sustainPlayedRendered = true;
+            this.playDecodedPreview(
+              anchor.buffer,
+              anchor.trimStartSec,
+              vel,
+              ratio,
+              rendered.maxOneShotSec ?? 0.38
+            );
+          }
+        });
+      }
+
       this.fetchAndCrossfadeRenderedSustain(params, mySeq, 0);
       return;
     }
@@ -1423,7 +2291,7 @@ export class StudioAudioEngine {
     this.sustainSynthRig = this.createSustainedSynthRig(ctx, bus, params.midi, vel, synthKind, params.lyric);
   }
 
-  /** Smoothly bend or transition the active sustained preview to a new pitch while dragging. */
+  /** Smoothly transition the active sustained preview to a new pitch while dragging (zero synth buzz). */
   public updateSustainedPreviewPitch(params: SustainedPreviewParams): void {
     if (!this.sustainActive) {
       this.startSustainedPreview(params);
@@ -1439,11 +2307,14 @@ export class StudioAudioEngine {
       return;
     }
 
+    this.cancelPreviewPrewarm(false);
+    this.sustainReleaseOneShotSeq = null;
     const ctx = this.ensureContext();
     const bus = this.getBusInput();
     const vel = params.velocityNorm ?? 0.82;
 
     if ((params.mode === "ai" || params.mode === "utau") && params.rendered) {
+      const rendered = params.rendered;
       const mySeq = ++this.sustainSeq;
       this.sustainMidi = params.midi;
       this.sustainMode = params.mode;
@@ -1451,49 +2322,65 @@ export class StudioAudioEngine {
       this.sustainCacheKey = nextCacheKey;
       this.clearSustainFetchTimer();
 
-      const cached = this.previewCache.get(params.rendered.cacheKey);
-      if (cached) {
-        this.putCachedPreview(params.rendered.cacheKey, cached);
+      const exact = this.getExactCachedPreview(rendered.cacheKey);
+      if (exact) {
+        this.sustainPlayedRendered = true;
         if (this.sustainSynthRig) {
-          this.releaseSynthRig(this.sustainSynthRig, 0.028);
+          this.releaseSynthRig(this.sustainSynthRig, 0.025);
           this.sustainSynthRig = null;
         }
         if (this.sustainLoopRig) {
-          this.releaseLoopRig(this.sustainLoopRig, 0.028);
+          this.releaseLoopRig(this.sustainLoopRig, 0.025);
           this.sustainLoopRig = null;
         }
         this.sustainLoopRig = this.startSustainedBufferLoop(
           ctx,
           bus,
-          cached,
-          params.rendered.trimStartSec ?? 0,
+          exact.buffer,
+          rendered.trimStartSec ?? exact.trimStartSec,
           vel,
-          0.016
+          0.014,
+          1.0
         );
         return;
       }
 
-      // Cache miss while dragging: fade out previous buffer loop, smoothly glide/spawn formant bed,
-      // and request the new pitch vocal once drag settles briefly (65ms debounce prevents backend flooding).
-      if (this.sustainLoopRig) {
-        this.releaseLoopRig(this.sustainLoopRig, 0.032);
-        this.sustainLoopRig = null;
-      }
-      const nextVowel = detectVowelFromLyric(params.lyric, "a");
-      if (
-        this.sustainSynthRig &&
-        !this.sustainSynthRig.released &&
-        this.sustainSynthRig.kind === "bed" &&
-        this.sustainSynthRig.vowel === nextVowel
-      ) {
-        this.bendSustainedSynthRig(this.sustainSynthRig, params.midi);
-      } else {
+      const nearest = this.findNearestCachedPreview(rendered.groupKey, rendered.midi);
+      if (nearest && typeof nearest.midi === "number") {
+        const ratio = this.computePitchRatio(nearest.midi, rendered.midi);
+        this.sustainPlayedRendered = true;
         if (this.sustainSynthRig) {
           this.releaseSynthRig(this.sustainSynthRig, 0.025);
           this.sustainSynthRig = null;
         }
-        this.sustainSynthRig = this.createSustainedSynthRig(ctx, bus, params.midi, vel, "bed", params.lyric);
+        if (this.sustainLoopRig) {
+          this.releaseLoopRig(this.sustainLoopRig, 0.024);
+          this.sustainLoopRig = null;
+        }
+        this.sustainLoopRig = this.startSustainedBufferLoop(
+          ctx,
+          bus,
+          nearest.buffer,
+          nearest.trimStartSec,
+          vel,
+          0.016,
+          ratio
+        );
+        // Upgrade smoothly to native formant once drag pauses briefly (65ms debounce)
+        this.fetchAndCrossfadeRenderedSustain(params, mySeq, 65);
+        return;
       }
+
+      // Cold start while dragging: never spawn sawtooth synth; wait cleanly for debounced real vocal
+      if (this.sustainSynthRig) {
+        this.releaseSynthRig(this.sustainSynthRig, 0.025);
+        this.sustainSynthRig = null;
+      }
+      if (this.sustainLoopRig) {
+        this.releaseLoopRig(this.sustainLoopRig, 0.03);
+        this.sustainLoopRig = null;
+      }
+      this.sustainPlayedRendered = false;
       this.fetchAndCrossfadeRenderedSustain(params, mySeq, 65);
       return;
     }
@@ -1535,22 +2422,63 @@ export class StudioAudioEngine {
     }
   }
 
-  /** Immediately release all sustained preview nodes (40ms click-free fadeout) and cancel pending fetches. */
-  public stopSustainedPreview(): void {
-    this.sustainSeq++;
+  /**
+   * Release active sustained preview cleanly.
+   * - On a quick click (<190ms) of a cached real voicebank note, keeps a brief natural syllable tail (~230ms total)
+   *   so consonants/vowels are not abruptly chopped; immediately cancelled if another note or playback starts.
+   * - On a quick click of an uncached real voicebank note, preserves the in-flight render as a single one-shot
+   *   preview so clicking any filled or new note still sings cleanly with the real voicebank.
+   */
+  public stopSustainedPreview(forceImmediate = false): void {
+    const wasActive = this.sustainActive;
+    const elapsedMs = performance.now() - this.sustainStartedAtMs;
+    const hasPendingRenderedClick =
+      !forceImmediate &&
+      wasActive &&
+      !this.sustainPlayedRendered &&
+      this.sustainCacheKey !== null &&
+      elapsedMs < 900;
+
     this.sustainActive = false;
     this.sustainMidi = null;
     this.sustainMode = null;
     this.sustainLyric = "";
     this.sustainCacheKey = null;
-    this.clearSustainFetchTimer();
+
+    if (hasPendingRenderedClick) {
+      this.sustainReleaseOneShotSeq = this.sustainSeq;
+    } else {
+      this.sustainSeq++;
+      this.sustainReleaseOneShotSeq = null;
+      this.clearSustainFetchTimer();
+    }
+
     if (this.sustainSynthRig) {
       this.releaseSynthRig(this.sustainSynthRig, 0.04);
       this.sustainSynthRig = null;
     }
+
     if (this.sustainLoopRig) {
-      this.releaseLoopRig(this.sustainLoopRig, 0.04);
+      const rig = this.sustainLoopRig;
       this.sustainLoopRig = null;
+      const playedSec = this.ctx ? Math.max(0, this.ctx.currentTime - rig.startedAt) : 1.0;
+      const minAudibleSec = 0.23;
+      if (!forceImmediate && playedSec < minAudibleSec - 0.03) {
+        this.clearSustainTailRig(0.015);
+        this.sustainTailRig = rig;
+        const holdMs = Math.max(25, Math.min(220, Math.ceil((minAudibleSec - playedSec) * 1000)));
+        this.sustainTailTimer = window.setTimeout(() => {
+          this.sustainTailTimer = null;
+          if (this.sustainTailRig === rig) {
+            this.sustainTailRig = null;
+            this.releaseLoopRig(rig, 0.045);
+          }
+        }, holdMs);
+      } else {
+        this.releaseLoopRig(rig, 0.04);
+      }
+    } else if (forceImmediate) {
+      this.clearSustainTailRig(0.015);
     }
   }
 
@@ -1568,40 +2496,107 @@ export class StudioAudioEngine {
     this.previewNodes = [];
   }
 
-  private playDecodedPreview(buf: AudioBuffer, trimStartSec: number, velocityNorm: number): void {
+  private findAudibleStartOffset(buf: AudioBuffer, baseOffsetSec: number): number {
+    const safeBase = Math.max(0, Math.min(Math.max(0, buf.duration - 0.06), baseOffsetSec));
+    if (buf.numberOfChannels === 0 || buf.length === 0) return safeBase;
+    const ch0 = buf.getChannelData(0);
+    const sr = buf.sampleRate;
+    const startSample = Math.min(ch0.length, Math.floor(safeBase * sr));
+    const maxScanSample = Math.min(ch0.length, startSample + Math.floor(0.05 * sr));
+    for (let i = startSample; i < maxScanSample; i++) {
+      if (Math.abs(ch0[i]) >= 0.003) {
+        return Math.max(safeBase, (i / sr) - 0.002);
+      }
+    }
+    return safeBase;
+  }
+
+  private playDecodedPreview(
+    buf: AudioBuffer,
+    trimStartSec: number,
+    velocityNorm: number,
+    playbackRate = 1.0,
+    maxDurationSec = 0.42
+  ): void {
     const ctx = this.ensureContext();
     const bus = this.getBusInput();
     this.stopActivePreview();
+    this.clearSustainTailRig(0.015);
 
+    const rate = Math.max(0.25, Math.min(4.0, Number.isFinite(playbackRate) ? playbackRate : 1.0));
     const src = ctx.createBufferSource();
     src.buffer = buf;
+    src.playbackRate.setValueAtTime(rate, ctx.currentTime);
     const gain = ctx.createGain();
     const peak = Math.max(0.25, Math.min(1.5, (velocityNorm || 0.8) * 1.45));
     const now = ctx.currentTime;
-    const safeOffset = Math.max(0, Math.min(Math.max(0, buf.duration - 0.06), trimStartSec));
-    const playDur = Math.max(0.06, Math.min(1.1, buf.duration - safeOffset));
+    const safeOffset = this.findAudibleStartOffset(buf, trimStartSec);
+    const availRealDur = Math.max(0.05, (buf.duration - safeOffset) / rate);
+    const playDur = Math.max(0.07, Math.min(Math.max(0.12, maxDurationSec), availRealDur));
+    const fadeOutSec = Math.min(0.042, playDur * 0.28);
 
     gain.gain.setValueAtTime(0.001, now);
     gain.gain.linearRampToValueAtTime(peak, now + 0.006);
-    gain.gain.setValueAtTime(peak, now + Math.max(0.01, playDur - 0.025));
+    gain.gain.setValueAtTime(peak, now + Math.max(0.01, playDur - fadeOutSec));
     gain.gain.exponentialRampToValueAtTime(0.0001, now + playDur);
 
     src.connect(gain);
     gain.connect(bus);
-    src.start(now, safeOffset, playDur);
+    src.start(now, safeOffset);
+    src.stop(now + playDur + 0.008);
     this.previewNodes.push(src, gain);
+    src.onended = () => {
+      try {
+        src.disconnect();
+        gain.disconnect();
+      } catch {
+        // Already disconnected
+      }
+      const sIdx = this.previewNodes.indexOf(src);
+      if (sIdx >= 0) this.previewNodes.splice(sIdx, 1);
+      const gIdx = this.previewNodes.indexOf(gain);
+      if (gIdx >= 0) this.previewNodes.splice(gIdx, 1);
+    };
   }
 
   public async triggerRenderedNotePreview(params: RenderedPreviewParams): Promise<void> {
+    this.cancelPreviewPrewarm(false);
+    this.sustainReleaseOneShotSeq = null;
+    this.clearSustainTailRig(0.015);
     const mySeq = ++this.previewSeq;
     const trim = params.trimStartSec ?? 0;
     const vel = params.velocityNorm ?? 0.82;
+    const maxDur = params.maxDurationSec ?? 0.42;
 
-    const cached = this.previewCache.get(params.cacheKey);
-    if (cached) {
-      this.previewCache.delete(params.cacheKey);
-      this.previewCache.set(params.cacheKey, cached);
-      this.playDecodedPreview(cached, trim, vel);
+    const exact = this.getExactCachedPreview(params.cacheKey);
+    if (exact) {
+      this.playDecodedPreview(exact.buffer, trim, vel, 1.0, maxDur);
+      return;
+    }
+
+    const nearest = this.findNearestCachedPreview(params.groupKey, params.midi);
+    if (nearest && typeof nearest.midi === "number" && typeof params.midi === "number") {
+      const ratio = this.computePitchRatio(nearest.midi, params.midi);
+      const semitoneDist = Math.abs(params.midi - nearest.midi);
+      this.playDecodedPreview(nearest.buffer, nearest.trimStartSec, vel, ratio, maxDur);
+      // If far from the nearest anchor (>6 semitones), silently warm exact pitch in cache without double-playing
+      if (semitoneDist > 6) {
+        void (async () => {
+          try {
+            const ctx = this.ensureContext(false);
+            const raw = await params.fetchWav();
+            const decoded = await ctx.decodeAudioData(raw.slice(0));
+            this.putCachedPreview(params.cacheKey, {
+              buffer: decoded,
+              groupKey: params.groupKey,
+              midi: params.midi,
+              trimStartSec: trim,
+            });
+          } catch {
+            // Best-effort background exact-pitch cache fill
+          }
+        })();
+      }
       return;
     }
 
@@ -1609,15 +2604,18 @@ export class StudioAudioEngine {
     try {
       const ctx = this.ensureContext();
       const raw = await params.fetchWav();
-      if (this.previewSeq !== mySeq) return;
       const decoded = await ctx.decodeAudioData(raw.slice(0));
-      if (this.previewSeq !== mySeq) return;
 
-      this.putCachedPreview(params.cacheKey, decoded);
-      this.playDecodedPreview(decoded, trim, vel);
-    } catch {
+      this.putCachedPreview(params.cacheKey, {
+        buffer: decoded,
+        groupKey: params.groupKey,
+        midi: params.midi,
+        trimStartSec: trim,
+      });
       if (this.previewSeq !== mySeq) return;
-      this.triggerPreview(params.fallbackMidi, 0.24, vel, "vocal", params.fallbackLyric);
+      this.playDecodedPreview(decoded, trim, vel, 1.0, maxDur);
+    } catch {
+      // Never blast synthetic formant buzz when a real voicebank render fails or is aborted
     }
   }
 
@@ -1628,6 +2626,8 @@ export class StudioAudioEngine {
     mode: AuditionMode = "piano",
     lyric = "あ"
   ): void {
+    this.sustainReleaseOneShotSeq = null;
+    this.clearSustainTailRig(0.015);
     this.previewSeq++;
     this.stopActivePreview();
     const ctx = this.ensureContext();
@@ -1866,9 +2866,9 @@ export class StudioAudioEngine {
       try {
         let raw: ArrayBuffer;
         if (mode === "ai" && params.fetchAiChunk) {
-          raw = await params.fetchAiChunk(Number(chunk.voiceId), chunk.notes, signal);
+          raw = await params.fetchAiChunk(Number(chunk.voiceId), chunk.notes, signal, chunk.params);
         } else if (mode === "utau" && params.fetchUtauChunk) {
-          raw = await params.fetchUtauChunk(String(chunk.voiceId), chunk.notes, signal);
+          raw = await params.fetchUtauChunk(String(chunk.voiceId), chunk.notes, signal, chunk.params);
         } else {
           return null;
         }
@@ -1937,10 +2937,33 @@ export class StudioAudioEngine {
       }
     }
 
+    const schedKey = `${chunk.trackId}:${chunk.cacheKey}`;
+    const entry = {
+      trackId: chunk.trackId,
+      cacheKey: chunk.cacheKey,
+      src,
+      env,
+    };
+    this.activeScheduledChunks.set(schedKey, entry);
+    src.onended = () => {
+      if (this.activeScheduledChunks.get(schedKey) === entry) {
+        this.activeScheduledChunks.delete(schedKey);
+      }
+      this.removeScheduledNode(src);
+      this.removeScheduledNode(env);
+      try {
+        src.disconnect();
+        env.disconnect();
+      } catch {
+        // Already disconnected
+      }
+    };
+
     this.scheduledNodes.push(src, env);
   }
 
   public async startPlayback(params: MultiTrackPlaybackParams): Promise<void> {
+    this.cancelPreviewPrewarm(true);
     this.stop(false);
     const mySeq = ++this.playSeq;
     const abortCtrl = new AbortController();
@@ -2003,10 +3026,18 @@ export class StudioAudioEngine {
 
     let pendingChunks: PhraseChunk[] = [];
     const scheduledChunkKeys = new Set<string>();
+    this.activeScheduledChunks.clear();
+    this.activeTrackChunkKeys.clear();
 
     if (useStreamedVoice) {
       const renderMode = params.mode === "utau" ? "utau" : "ai";
       const leadInSec = renderMode === "ai" ? params.aiLeadInSec : 0;
+      this.activePlaybackParams = {
+        ...params,
+        tracks: params.tracks.map((t) => ({ ...t })),
+      };
+      this.activeRenderMode = renderMode;
+      this.activeLeadInSec = leadInSec;
 
       // Build deterministic phrase chunks for every audible track inside [startSec, endSec]
       for (const trk of audibleTracks) {
@@ -2015,11 +3046,14 @@ export class StudioAudioEngine {
             ? params.utauVoicebankId!
             : (trk.singer_id ?? params.defaultAiSingerId);
         const chunks = buildTrackPhraseChunks(trk, timeline, renderMode, voiceId, leadInSec);
+        const keySet = new Set<string>();
         for (const ch of chunks) {
           if (ch.endSec > startSec && ch.startSec < endSec) {
             pendingChunks.push(ch);
+            keySet.add(ch.cacheKey);
           }
         }
+        this.activeTrackChunkKeys.set(trk.id, keySet);
       }
       pendingChunks.sort((a, b) => a.startSec - b.startSec);
 
@@ -2113,6 +3147,8 @@ export class StudioAudioEngine {
             if (this.playSeq !== mySeq || abortCtrl.signal.aborted || !this.isPlaying) return;
             const buf = await this.fetchAndDecodeChunk(ch, renderMode, params, abortCtrl.signal);
             if (this.playSeq !== mySeq || abortCtrl.signal.aborted || !this.isPlaying) return;
+            const liveTrackKeys = this.activeTrackChunkKeys.get(ch.trackId);
+            if (liveTrackKeys && !liveTrackKeys.has(ch.cacheKey)) return;
             const dest = this.trackGains.get(ch.trackId) ?? bus;
             const schedId = `${ch.trackId}:${ch.cacheKey}`;
             if (buf && !scheduledChunkKeys.has(schedId)) {
@@ -2249,8 +3285,10 @@ export class StudioAudioEngine {
           const loopStart = activeRange ? activeRange.start : 0;
           const liveMix = this.liveBackingMix;
           const liveOffsetMs = this.activeBackingOffsetMs;
+          const liveTracks = this.activePlaybackParams ? this.activePlaybackParams.tracks : params.tracks;
           void this.startPlayback({
             ...params,
+            tracks: liveTracks,
             fromTick: loopStart,
             backingVolume: liveMix ? liveMix.volume : params.backingVolume,
             backingMuted: liveMix ? liveMix.muted : params.backingMuted,
@@ -2271,6 +3309,115 @@ export class StudioAudioEngine {
     this.rafId = requestAnimationFrame(tickLoop);
   }
 
+  /**
+   * Seamlessly hot-swap ONLY affected phrase chunks when a track's expression curves change during playback.
+   * Untouched phrase chunks keep playing with zero interruption and 100% cache hit.
+   */
+  public refreshTrackParams(trackId: string, nextParams: TrackParams | null): void {
+    if (
+      !this.isPlaying ||
+      !this.ctx ||
+      !this.activePlaybackParams ||
+      !this.activeTimeline ||
+      !this.activeRenderMode ||
+      !this.playbackAbort
+    ) {
+      return;
+    }
+
+    const playbackParams = this.activePlaybackParams;
+    const trkIdx = playbackParams.tracks.findIndex((t) => t.id === trackId);
+    if (trkIdx < 0) return;
+
+    const updatedTrack: TrackItem = {
+      ...playbackParams.tracks[trkIdx],
+      params: nextParams,
+    };
+    playbackParams.tracks[trkIdx] = updatedTrack;
+
+    const renderMode = this.activeRenderMode;
+    const voiceId =
+      renderMode === "utau"
+        ? playbackParams.utauVoicebankId!
+        : (updatedTrack.singer_id ?? playbackParams.defaultAiSingerId);
+
+    const newChunks = buildTrackPhraseChunks(
+      updatedTrack,
+      this.activeTimeline,
+      renderMode,
+      voiceId,
+      this.activeLeadInSec
+    ).filter((ch) => ch.endSec > this.activeStartSec && ch.startSec < this.activeEndSec);
+
+    const nextKeySet = new Set(newChunks.map((ch) => ch.cacheKey));
+    this.activeTrackChunkKeys.set(trackId, nextKeySet);
+
+    // Fade out only invalidated chunks for this track; untouched chunks continue glitch-free
+    const now = this.ctx.currentTime;
+    const fadeSec = 0.012;
+    for (const [schedKey, handle] of Array.from(this.activeScheduledChunks.entries())) {
+      if (handle.trackId !== trackId) continue;
+      if (nextKeySet.has(handle.cacheKey)) continue;
+      this.activeScheduledChunks.delete(schedKey);
+      this.removeScheduledNode(handle.src);
+      this.removeScheduledNode(handle.env);
+      handle.src.onended = null;
+      this.rampGainToZero(handle.env.gain, now, fadeSec);
+      try {
+        handle.src.stop(now + fadeSec + 0.005);
+      } catch {
+        try {
+          handle.src.stop();
+        } catch {
+          // Already stopped
+        }
+      }
+      window.setTimeout(() => {
+        try {
+          handle.src.disconnect();
+          handle.env.disconnect();
+        } catch {
+          // Already disconnected
+        }
+      }, 45);
+    }
+
+    const curSongSec = this.startSec + Math.max(0, now - this.startAudioTime);
+    const dest = this.trackGains.get(trackId) ?? this.getBusInput();
+    const mySeq = this.playSeq;
+    const signal = this.playbackAbort.signal;
+
+    for (const ch of newChunks) {
+      if (ch.endSec <= curSongSec + 0.02) continue;
+      const schedKey = `${ch.trackId}:${ch.cacheKey}`;
+      if (this.activeScheduledChunks.has(schedKey)) continue;
+
+      const cached = this.getCachedChunk(ch.cacheKey);
+      if (cached) {
+        this.scheduleChunkBuffer(this.ctx, dest, cached, ch, this.activeStartSec, this.activeEndSec);
+        continue;
+      }
+
+      void this.fetchAndDecodeChunk(ch, renderMode, playbackParams, signal).then((buf) => {
+        if (!buf || !this.ctx || !this.isPlaying || this.playSeq !== mySeq || signal.aborted) {
+          return;
+        }
+        const liveKeys = this.activeTrackChunkKeys.get(trackId);
+        if (!liveKeys || !liveKeys.has(ch.cacheKey)) return;
+        if (this.activeScheduledChunks.has(schedKey)) return;
+        const liveDest = this.trackGains.get(trackId) ?? this.getBusInput();
+        this.scheduleChunkBuffer(
+          this.ctx,
+          liveDest,
+          buf,
+          ch,
+          this.activeStartSec,
+          this.activeEndSec
+        );
+      });
+    }
+  }
+
   /** Silently pre-render the single opening phrase chunk so even the very first Space press is instant. */
   public prewarmOpeningChunk(params: {
     track: TrackItem;
@@ -2279,7 +3426,12 @@ export class StudioAudioEngine {
     fromTick: number;
     singerId: number;
     aiLeadInSec: number;
-    fetchAiChunk: (singerId: number, notes: NoteItem[], signal: AbortSignal) => Promise<ArrayBuffer>;
+    fetchAiChunk: (
+      singerId: number,
+      notes: NoteItem[],
+      signal: AbortSignal,
+      params?: TrackParams | null
+    ) => Promise<ArrayBuffer>;
   }): void {
     // Never abort or start prewarm while playback is active or buffering immediate opening chunks
     if (this.isPlaying || this.playbackAbort !== null || params.track.notes.length === 0) return;
@@ -2300,7 +3452,7 @@ export class StudioAudioEngine {
     let entry!: { promise: Promise<AudioBuffer | null>; signal: AbortSignal };
     const promise = (async () => {
       try {
-        const raw = await params.fetchAiChunk(Number(voiceId), first.notes, ctrl.signal);
+        const raw = await params.fetchAiChunk(Number(voiceId), first.notes, ctrl.signal, first.params);
         if (ctrl.signal.aborted) return null;
         const ctx = this.ensureContext();
         const decoded = await ctx.decodeAudioData(raw.slice(0));
@@ -2322,6 +3474,11 @@ export class StudioAudioEngine {
   public stop(notifyPlayhead = true): number {
     this.playSeq++;
     this.isPlaying = false;
+    this.activePlaybackParams = null;
+    this.activeRenderMode = null;
+    this.activeLeadInSec = 0;
+    this.activeScheduledChunks.clear();
+    this.activeTrackChunkKeys.clear();
     this.flushBackingCleanupTimers();
     this.detachBackingSource(0);
     this.backingSyncedOffsetMs = null;
@@ -2329,7 +3486,8 @@ export class StudioAudioEngine {
     this.activePlayRange = null;
     this.activeEndSec = 0;
     this.activeStartSec = 0;
-    this.stopSustainedPreview();
+    this.stopSustainedPreview(true);
+    this.stopActivePreview();
     if (this.playbackAbort) {
       this.playbackAbort.abort();
       this.playbackAbort = null;

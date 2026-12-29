@@ -24,7 +24,17 @@ from app.audio.diffsinger_catalog import (
     validate_bank_id,
     voicebank_manager,
 )
-from app.core.models import NoteItem, TempoPoint
+from app.audio.expression_curves import (
+    CURVE_CHANNEL_SPECS,
+    apply_vocal_expression_dsp,
+    compute_absolute_pitch_blend_mask,
+    compute_params_signature,
+    evaluate_control_points,
+    evaluate_freehand_curve,
+    evaluate_vibrato_cents,
+    has_active_expression,
+)
+from app.core.models import NoteItem, TempoPoint, TrackParams
 from app.core.runtime_paths import _is_reparse_or_symlink
 from app.japanese.multilang import _CJK_CHAR_RE as _ZH_CJK_RE, normalize_chinese_pinyin
 from app.japanese.phonemes import KANA_TO_ROMAJI, katakana_to_hiragana
@@ -41,6 +51,11 @@ _MAX_SESSION_BANKS = 2
 _MAX_SESSION_VOCODERS = 2
 _MAX_WAV_CACHE_ENTRIES = 96
 _MAX_WAV_CACHE_BYTES = 24 * 1024 * 1024  # 24 MiB
+_MAX_STAGE13_CACHE_ENTRIES = 64
+_MAX_STAGE13_CACHE_BYTES = 64 * 1024 * 1024  # 64 MiB
+_MAX_RETAKE_CACHE_ENTRIES = 256
+_MAX_PREVIEW_CURVE_POINTS = 6000
+_DEFAULT_PREVIEW_STEP_TICKS = 15
 _MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB bounded text read
 _MAX_YAML_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB bounded YAML read
 _MAX_DSDICT_FILE_BYTES = 36 * 1024 * 1024  # 36 MiB streaming dsdict ceiling
@@ -3796,7 +3811,13 @@ def _adapt_array(arr: Any, inp: Any, *, prefer_axis1: Optional[int] = None) -> A
     if out.ndim == exp_rank - 1:
         out = np.expand_dims(out, axis=0)
     elif out.ndim == exp_rank + 1 and out.shape[0] == 1:
-        out = out[0]
+        if exp_rank == 2 and (getattr(inp, "name", "") == "spk_embed" or exp_shape[0] == 1):
+            if out.shape[1] > 0:
+                out = np.mean(out, axis=1, keepdims=False)
+            else:
+                out = np.zeros((1, out.shape[2]), dtype=dtype)
+        else:
+            out = out[0]
 
     # Handle speaker embedding broadcasting: [H] or [1, H] -> [1, T, H] or [1, P, H]
     if exp_rank == 3 and out.ndim == 2:
@@ -4182,6 +4203,343 @@ def _is_cached_bank_fresh(cached_cfg: DiffSingerBankConfig, bank_dir: Path) -> b
     return "|".join(sig_parts) == cached_cfg.mtime_sig
 
 
+def _tukey_window(length: int, alpha: float = 0.35) -> Any:
+    """Smooth flat-top Tukey taper window that is strictly 0 at both endpoints for click-free retake splices."""
+    import numpy as np
+
+    n = int(length)
+    if n <= 0:
+        return np.zeros((0,), dtype=np.float32)
+    if n <= 2:
+        return np.ones((n,), dtype=np.float32)
+    if n <= 6:
+        return np.hanning(n).astype(np.float32)
+    a = max(0.05, min(1.0, float(alpha)))
+    x = np.linspace(0.0, 1.0, n, dtype=np.float64)
+    w = np.ones((n,), dtype=np.float64)
+    left = x < (a * 0.5)
+    right = x > (1.0 - a * 0.5)
+    w[left] = 0.5 * (1.0 - np.cos(2.0 * np.pi * x[left] / a))
+    w[right] = 0.5 * (1.0 - np.cos(2.0 * np.pi * (1.0 - x[right]) / a))
+    w[0] = 0.0
+    w[-1] = 0.0
+    return w.astype(np.float32)
+
+
+def _seeded_smooth_phrase_offset(
+    length: int,
+    fps: float,
+    seed: int,
+    amplitude: float,
+    *,
+    voiced_mask: Optional[Any] = None,
+) -> Any:
+    """Deterministic smooth musical phrase variation curve (zero at region edges via Tukey taper)."""
+    import numpy as np
+
+    n = int(length)
+    if n <= 0 or amplitude <= 0.0:
+        return np.zeros((max(0, n),), dtype=np.float32)
+    rng = np.random.default_rng(int(seed) & 0x7FFFFFFF)
+    t = np.arange(n, dtype=np.float64) / max(1.0, float(fps))
+    dur_s = max(0.05, n / max(1.0, float(fps)))
+    curve = np.zeros((n,), dtype=np.float64)
+    # Combine 3 low-frequency musical contour harmonics
+    for freq_lo, freq_hi, weight in ((0.45 / dur_s, 1.4 / dur_s, 0.55), (1.1, 2.6, 0.30), (2.2, 4.2, 0.15)):
+        f = float(rng.uniform(min(freq_lo, freq_hi), max(freq_lo, freq_hi)))
+        phi = float(rng.uniform(0.0, 2.0 * math.pi))
+        sign = 1.0 if rng.random() >= 0.5 else -1.0
+        curve += sign * weight * np.sin(2.0 * np.pi * f * t + phi)
+    peak = float(np.max(np.abs(curve))) if n else 0.0
+    if peak > 1e-6:
+        curve = curve / peak
+    win = _tukey_window(n, alpha=0.38).astype(np.float64)
+    out = curve * win * float(amplitude)
+    if voiced_mask is not None:
+        vm = np.asarray(voiced_mask, dtype=np.float64).reshape(-1)
+        if vm.size == n:
+            out = out * vm
+    return out.astype(np.float32)
+
+
+def _build_module_speaker_tensor(
+    mod_cfg: DiffSingerModuleConfig,
+    chosen_speaker: Optional[str],
+    morph_target_speaker: Optional[str],
+    morph_curve_ac: Optional[Any],
+    target_len: int,
+) -> Optional[Any]:
+    """Return either a static 1D speaker vector or a frame-wise [1, T, H] morphed speaker embedding."""
+    import numpy as np
+
+    spk_a = _select_module_speaker_embed(mod_cfg, chosen_speaker)
+    if spk_a is None:
+        return None
+    if not morph_target_speaker or morph_curve_ac is None or len(mod_cfg.speaker_embeds) < 2:
+        return spk_a
+    if morph_target_speaker == chosen_speaker:
+        return spk_a
+    # Verify morph_target_speaker actually resolves in this module's embedding table
+    spk_b: Optional[Any] = None
+    if morph_target_speaker in mod_cfg.speaker_embeds:
+        spk_b = mod_cfg.speaker_embeds[morph_target_speaker]
+    else:
+        stem = Path(morph_target_speaker).stem
+        if stem in mod_cfg.speaker_embeds:
+            spk_b = mod_cfg.speaker_embeds[stem]
+        else:
+            for k, vec in mod_cfg.speaker_embeds.items():
+                if Path(k).stem == stem:
+                    spk_b = vec
+                    break
+    if spk_b is None:
+        return spk_a
+    a_arr = np.asarray(spk_a, dtype=np.float32).reshape(-1)
+    b_arr = np.asarray(spk_b, dtype=np.float32).reshape(-1)
+    if a_arr.shape != b_arr.shape:
+        return spk_a
+    w_arr = np.clip(_interp_1d_curve(morph_curve_ac, max(1, int(target_len))), 0.0, 1.0)
+    if not np.any(w_arr > 1e-4):
+        return spk_a
+    blended = (1.0 - w_arr[:, None]) * a_arr[None, :] + w_arr[:, None] * b_arr[None, :]
+    return np.ascontiguousarray(blended[None, :, :], dtype=np.float32)
+
+
+def _apply_phoneme_timing_overrides(
+    durations_list: list[int],
+    word_entries: list[list[tuple[str, float, bool, str, Optional[str], bool]]],
+    word_frame_durs: list[int],
+    note_dur_list: list[int],
+    config: DiffSingerBankConfig,
+    ac_fps: float,
+    params: Optional[TrackParams],
+) -> tuple[list[int], list[int], list[int]]:
+    """Adjust consonant/vowel frame counts per note while preserving total timeline frame count."""
+    if params is None or not params.phoneme_overrides:
+        return durations_list, word_frame_durs, note_dur_list
+
+    overrides = params.phoneme_overrides
+    durs = list(durations_list)
+    w_durs = list(word_frame_durs)
+    n_durs = list(note_dur_list)
+    num_words = len(word_entries)
+
+    # Precompute word phoneme start indices
+    w_starts: list[int] = []
+    off = 0
+    for entries in word_entries:
+        w_starts.append(off)
+        off += len(entries)
+
+    def _rescale_subset(idxs: list[int], new_total: int) -> None:
+        if not idxs:
+            return
+        weights = [float(max(1, durs[i])) for i in idxs]
+        quant = _quantize_proportional_ints(weights, max(len(idxs), int(new_total)))
+        for idx_i, qv in zip(idxs, quant):
+            durs[idx_i] = qv
+
+    for w_idx in range(num_words):
+        entries = word_entries[w_idx]
+        base = w_starts[w_idx]
+        if not entries:
+            continue
+
+        # Case A: Anticipated onset consonants sitting at the tail of word w_idx (belonging to next note)
+        tail_onset: list[int] = []
+        tail_nid: Optional[str] = None
+        for local_i in range(len(entries) - 1, -1, -1):
+            _ph, _m, _r, _l, nid, is_onset = entries[local_i]
+            if is_onset and nid is not None:
+                if tail_nid is None:
+                    tail_nid = nid
+                    tail_onset.append(base + local_i)
+                elif nid == tail_nid:
+                    tail_onset.append(base + local_i)
+                else:
+                    break
+            else:
+                break
+        tail_onset.reverse()
+
+        if tail_onset and tail_nid and tail_nid in overrides:
+            ov = overrides[tail_nid]
+            if abs(ov.consonant_scale - 1.0) > 1e-4 or abs(ov.vowel_offset_ms) > 1e-3:
+                head_idxs = [base + i for i in range(len(entries) - len(tail_onset))]
+                orig_c = sum(durs[i] for i in tail_onset)
+                scaled_c = max(len(tail_onset), int(round(orig_c * float(ov.consonant_scale))))
+                shift_f = int(round((float(ov.vowel_offset_ms) / 1000.0) * ac_fps))
+
+                # Identify next word's vowel nucleus (same note) for vowel_offset_ms and overflow borrow
+                next_vowel_idx: Optional[int] = None
+                if w_idx + 1 < num_words:
+                    nxt_entries = word_entries[w_idx + 1]
+                    nxt_base = w_starts[w_idx + 1]
+                    for li, ent in enumerate(nxt_entries):
+                        if ent[4] == tail_nid and _is_vowel_phoneme(ent[0], config):
+                            next_vowel_idx = nxt_base + li
+                            break
+                    if next_vowel_idx is None and nxt_entries and nxt_entries[0][4] == tail_nid:
+                        next_vowel_idx = nxt_base
+
+                # 1. Apply consonant_scale preferentially against head_idxs (keeps beat boundary stable)
+                delta_scale = scaled_c - orig_c
+                cur_c = orig_c
+                if delta_scale != 0:
+                    head_avail = sum(max(0, durs[i] - 1) for i in head_idxs)
+                    if delta_scale > 0:
+                        from_head = min(delta_scale, head_avail)
+                        rem = delta_scale - from_head
+                        if from_head > 0 and head_idxs:
+                            _rescale_subset(head_idxs, sum(durs[i] for i in head_idxs) - from_head)
+                            cur_c += from_head
+                        if rem > 0 and next_vowel_idx is not None and durs[next_vowel_idx] > 1:
+                            from_next = min(rem, durs[next_vowel_idx] - 1)
+                            durs[next_vowel_idx] -= from_next
+                            w_durs[w_idx] += from_next
+                            w_durs[w_idx + 1] -= from_next
+                            if w_idx + 1 < len(n_durs):
+                                n_durs[w_idx] += from_next
+                                n_durs[w_idx + 1] -= from_next
+                            cur_c += from_next
+                    else:
+                        shrink = min(-delta_scale, max(0, cur_c - len(tail_onset)))
+                        if shrink > 0 and head_idxs:
+                            _rescale_subset(head_idxs, sum(durs[i] for i in head_idxs) + shrink)
+                            cur_c -= shrink
+
+                # 2. Apply vowel_offset_ms across the boundary between onset consonant and its vowel nucleus
+                if shift_f != 0 and next_vowel_idx is not None:
+                    if shift_f > 0:
+                        take = min(shift_f, max(0, durs[next_vowel_idx] - 1))
+                        if take > 0:
+                            durs[next_vowel_idx] -= take
+                            w_durs[w_idx] += take
+                            w_durs[w_idx + 1] -= take
+                            if w_idx + 1 < len(n_durs):
+                                n_durs[w_idx] += take
+                                n_durs[w_idx + 1] -= take
+                            cur_c += take
+                    else:
+                        give = min(-shift_f, max(0, cur_c - len(tail_onset)))
+                        if give > 0:
+                            durs[next_vowel_idx] += give
+                            w_durs[w_idx] -= give
+                            w_durs[w_idx + 1] += give
+                            if w_idx + 1 < len(n_durs):
+                                n_durs[w_idx] -= give
+                                n_durs[w_idx + 1] += give
+                            cur_c -= give
+
+                _rescale_subset(tail_onset, cur_c)
+
+        # Case B: Non-anticipated consonants remaining inside the note's own word
+        own_head_len = len(entries) - len(tail_onset)
+        if own_head_len >= 2:
+            own_nid = entries[0][4]
+            if own_nid and own_nid in overrides:
+                ov = overrides[own_nid]
+                if abs(ov.consonant_scale - 1.0) > 1e-4 or abs(ov.vowel_offset_ms) > 1e-3:
+                    cons_idxs = [
+                        base + i
+                        for i in range(own_head_len)
+                        if not _is_vowel_phoneme(entries[i][0], config) and not _is_rest_or_ap_phoneme(entries[i][0])
+                    ]
+                    vowel_idxs = [
+                        base + i
+                        for i in range(own_head_len)
+                        if _is_vowel_phoneme(entries[i][0], config)
+                    ]
+                    if cons_idxs and vowel_idxs:
+                        orig_c = sum(durs[i] for i in cons_idxs)
+                        orig_v = sum(durs[i] for i in vowel_idxs)
+                        shift_f = int(round((float(ov.vowel_offset_ms) / 1000.0) * ac_fps))
+                        desired_c = max(len(cons_idxs), int(round(orig_c * float(ov.consonant_scale))) + shift_f)
+                        max_c = orig_c + orig_v - len(vowel_idxs)
+                        new_c = max(len(cons_idxs), min(max_c, desired_c))
+                        new_v = orig_c + orig_v - new_c
+                        _rescale_subset(cons_idxs, new_c)
+                        _rescale_subset(vowel_idxs, new_v)
+
+    return durs, w_durs, n_durs
+
+
+@dataclass
+class _PreparedTimeline:
+    lang: str
+    tpb: int
+    frame_rate: float
+    base_sec: float
+    start_tick: int
+    end_tick: int
+    lead_in_word_frames: int
+    note_ids_rendered: list[str]
+    word_entries: list[list[tuple[str, float, bool, str, Optional[str], bool]]]
+    word_frame_durs: list[int]
+    note_midi_list: list[float]
+    note_dur_list: list[int]
+    note_rest_list: list[bool]
+    cache_sig_notes: list[tuple[int, int, int, str, tuple[str, ...]]]
+    tempo_segments: list[tuple[int, float, float]]
+
+    def tick_to_sec(self, tick: float) -> float:
+        clamped = max(0.0, min(float(_MAX_TICK), float(tick)))
+        lo, hi = 0, len(self.tempo_segments) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self.tempo_segments[mid][0] <= clamped:
+                lo = mid
+            else:
+                hi = mid - 1
+        seg_tick, seg_bpm, seg_sec = self.tempo_segments[lo]
+        return seg_sec + (clamped - seg_tick) * (60.0 / (seg_bpm * self.tpb))
+
+    def sec_to_tick(self, sec: float) -> float:
+        s = float(sec)
+        if s <= self.tempo_segments[0][2]:
+            seg_tick, seg_bpm, seg_sec = self.tempo_segments[0]
+            t = seg_tick + (s - seg_sec) * (seg_bpm * self.tpb / 60.0)
+            return max(0.0, min(float(_MAX_TICK), t))
+        lo, hi = 0, len(self.tempo_segments) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self.tempo_segments[mid][2] <= s:
+                lo = mid
+            else:
+                hi = mid - 1
+        seg_tick, seg_bpm, seg_sec = self.tempo_segments[lo]
+        t = seg_tick + (s - seg_sec) * (seg_bpm * self.tpb / 60.0)
+        return max(0.0, min(float(_MAX_TICK), t))
+
+
+def _estimate_stage13_entry_bytes(entry: dict[str, Any]) -> int:
+    """Estimate memory footprint (bytes) of a cached Stage 1-3 entry, deduplicating shared ndarrays."""
+    import numpy as np
+
+    seen: set[int] = set()
+
+    def _walk(obj: Any) -> int:
+        if obj is None:
+            return 0
+        if isinstance(obj, np.ndarray):
+            oid = id(obj)
+            if oid in seen:
+                return 0
+            seen.add(oid)
+            return int(obj.nbytes)
+        if isinstance(obj, dict):
+            oid = id(obj)
+            if oid in seen:
+                return 0
+            seen.add(oid)
+            return sum(_walk(v) for v in obj.values())
+        if isinstance(obj, (list, tuple)):
+            return len(obj) * 8 + sum(_walk(v) for v in obj if isinstance(v, (np.ndarray, dict, list, tuple)))
+        return 0
+
+    return max(64, _walk(entry))
+
+
 class DiffSingerEngine:
     """Thread-safe universal OpenUtau DiffSinger ONNX inference engine with LRU session & WAV caches."""
 
@@ -4195,9 +4553,66 @@ class DiffSingerEngine:
         self._wav_cache: OrderedDict[str, bytes] = OrderedDict()
         self._wav_cache_bytes: int = 0
         self._bank_cache_keys: dict[str, set[str]] = {}
+        self._stage13_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._stage13_entry_bytes: dict[str, int] = {}
+        self._stage13_cache_bytes: int = 0
+        self._bank_stage13_keys: dict[str, set[str]] = {}
+        self._retake_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._bank_retake_keys: dict[str, set[str]] = {}
 
     def get_runtime_info(self) -> dict[str, Any]:
         return get_onnx_runtime_info()
+
+    def _extract_bank_expression_capabilities(self, loaded_bank: LoadedDiffSingerBank) -> dict[str, Any]:
+        ac_in = {inp.name for inp in loaded_bank.acoustic_session.get_inputs()}
+        p_in = (
+            {inp.name for inp in loaded_bank.pitch_session.get_inputs()}
+            if loaded_bank.pitch_session is not None
+            else set()
+        )
+        speakers = list(loaded_bank.config.speakers)
+
+        native_channels: list[str] = ["pitch_dev", "pitch_abs"]
+        if "expr" in p_in:
+            native_channels.append("expr")
+        if "energy" in ac_in:
+            native_channels.append("dynamics")
+        if "tension" in ac_in:
+            native_channels.append("tension")
+        if "breathiness" in ac_in:
+            native_channels.append("breathiness")
+        if "voicing" in ac_in:
+            native_channels.append("voicing")
+        if "gender" in ac_in:
+            native_channels.append("gender")
+        if "velocity" in ac_in:
+            native_channels.append("velocity")
+        if len(speakers) >= 2 and "spk_embed" in ac_in:
+            native_channels.append("timbre_morph")
+
+        dsp_channels: list[str] = ["vibrato_depth", "vibrato_rate"]
+        if "dynamics" not in native_channels:
+            dsp_channels.append("dynamics")
+        for ch in ("tension", "breathiness", "voicing", "gender"):
+            if ch not in native_channels:
+                dsp_channels.append(ch)
+        dsp_channels.append("growl")
+
+        return {
+            "native_channels": native_channels,
+            "dsp_channels": dsp_channels,
+            "speakers": speakers,
+            "supports_retake": bool(
+                loaded_bank.pitch_session is not None or loaded_bank.variance_session is not None
+            ),
+            "supports_phoneme_timing": True,
+        }
+
+    def get_bank_expression_capabilities(self, bank_id: str) -> dict[str, Any]:
+        """Inspect real acoustic/pitch/variance ONNX inputs and speakers to report native vs DSP channels."""
+        validate_bank_id(bank_id)
+        loaded_bank, _ = self._get_or_load_bank(bank_id)
+        return self._extract_bank_expression_capabilities(loaded_bank)
 
     def evict_bank(self, bank_id: str) -> None:
         """Evict cached ONNX sessions (including local/shared vocoders) and rendered WAV entries."""
@@ -4219,6 +4634,12 @@ class DiffSingerEngine:
                     removed = self._wav_cache.pop(k, None)
                     if removed is not None:
                         self._wav_cache_bytes = max(0, self._wav_cache_bytes - len(removed))
+                for s_key in self._bank_stage13_keys.pop(bank_id, set()):
+                    if self._stage13_cache.pop(s_key, None) is not None:
+                        ev_b = self._stage13_entry_bytes.pop(s_key, 0)
+                        self._stage13_cache_bytes = max(0, self._stage13_cache_bytes - ev_b)
+                for r_key in self._bank_retake_keys.pop(bank_id, set()):
+                    self._retake_cache.pop(r_key, None)
                 if had_local_voc or had_shared_voc or bank_id in (DEFAULT_VOCODER_ID, "chiaki_vocoder"):
                     self._wav_cache.clear()
                     self._wav_cache_bytes = 0
@@ -4236,6 +4657,12 @@ class DiffSingerEngine:
                 self._wav_cache.clear()
                 self._wav_cache_bytes = 0
                 self._bank_cache_keys.clear()
+                self._stage13_cache.clear()
+                self._stage13_entry_bytes.clear()
+                self._stage13_cache_bytes = 0
+                self._bank_stage13_keys.clear()
+                self._retake_cache.clear()
+                self._bank_retake_keys.clear()
 
     def _get_or_load_bank(self, bank_id: str) -> tuple[LoadedDiffSingerBank, int]:
         validate_bank_id(bank_id)
@@ -4401,36 +4828,22 @@ class DiffSingerEngine:
             out.append([name for name, _ in phs])
         return out
 
-    def render_notes_to_wav(
+    def _prepare_note_timeline(
         self,
-        bank_id: str,
+        config: DiffSingerBankConfig,
         notes: list[NoteItem],
         tempos: list[TempoPoint],
         *,
-        speaker: Optional[str] = None,
         language: Literal["ja", "zh", "en"] = "ja",
         ticks_per_beat: int = 480,
-        fast_preview: bool = False,
-    ) -> bytes:
-        """Synthesize Utatan notes to mono 16-bit PCM WAV via OpenUtau DiffSinger ONNX models."""
-        if not get_onnx_runtime_info()["onnx_ready"]:
-            raise RuntimeError("ONNX Runtime 或 NumPy 不可用，无法执行 DiffSinger 渲染")
-
-        import numpy as np
-
-        validate_bank_id(bank_id)
+    ) -> _PreparedTimeline:
         lang = normalize_lang_code(language) or "ja"
-
         valid_notes = sorted(
             [n for n in notes if not n.is_skipped and n.length > 0],
             key=lambda x: (x.start_pos, x.key_number),
         )[:_MAX_NOTES]
         if not valid_notes:
             raise ValueError("没有可供合成的有效音符")
-
-        loaded_bank, bank_gen_before = self._get_or_load_bank(bank_id)
-        config = loaded_bank.config
-        loaded_vocoder, voc_gen_before = self._get_or_load_vocoder(config)
 
         # Build exact piecewise-linear Tempo Map
         tpb = max(1, min(9600, int(ticks_per_beat or 480)))
@@ -4476,16 +4889,21 @@ class DiffSingerEngine:
         last_vowel_lang = first_note_lang
 
         # Step 1: Collect musical timeline items (Lead-in SP, notes, inter-note SP gaps, Tail-out SP)
-        # Each entry: [onset_phs, body_phs, dur_frames, midi_val, is_rest, item_lang]
+        # Each entry: [onset_phs, body_phs, dur_frames, midi_val, is_rest, item_lang, note_id]
         raw_items: list[list[Any]] = [
-            [[], [sp_name], _LEAD_IN_FRAMES, float(max(24, min(108, int(valid_notes[0].key_number)))), True, lang]
+            [[], [sp_name], _LEAD_IN_FRAMES, float(max(24, min(108, int(valid_notes[0].key_number)))), True, lang, None]
         ]
         cache_sig_notes: list[tuple[int, int, int, str, tuple[str, ...]]] = []
+        note_ids_rendered: list[str] = []
+        start_tick = max(0, int(valid_notes[0].start_pos))
+        end_tick = start_tick
 
         cursor_frame = 0
         for n in valid_notes:
-            s_sec = _tick_to_sec(n.start_pos) - base_sec
-            e_sec = _tick_to_sec(n.start_pos + min(_MAX_TICK, max(1, int(n.length)))) - base_sec
+            n_start = max(0, min(_MAX_TICK, int(n.start_pos)))
+            n_end = min(_MAX_TICK, n_start + max(1, int(n.length)))
+            s_sec = _tick_to_sec(n_start) - base_sec
+            e_sec = _tick_to_sec(n_end) - base_sec
             if not (math.isfinite(s_sec) and math.isfinite(e_sec)):
                 continue
             start_f = max(0, int(round(s_sec * frame_rate)))
@@ -4501,12 +4919,10 @@ class DiffSingerEngine:
             gap = start_f - cursor_frame
             midi_val = float(max(24, min(108, int(n.key_number))))
             if gap >= _MIN_REST_SP_FRAMES:
-                raw_items.append([[], [sp_name], gap, midi_val, True, lang])
+                raw_items.append([[], [sp_name], gap, midi_val, True, lang, None])
                 cursor_frame = start_f
             elif gap > 0:
                 if len(raw_items) > 1:
-                    # Absorb sub-threshold inter-note gaps (< 12 frames) into the previous note
-                    # so onset consonants get natural duration while keeping the next vowel at start_f.
                     raw_items[-1][2] += gap
                     cursor_frame = start_f
                 else:
@@ -4545,8 +4961,11 @@ class DiffSingerEngine:
                 if len(body_phs) > dur_f:
                     body_phs = body_phs[:dur_f]
 
-            raw_items.append([onset_phs, body_phs, dur_f, midi_val, note_is_rest, item_lang])
+            raw_items.append([onset_phs, body_phs, dur_f, midi_val, note_is_rest, item_lang, n.id])
             cache_sig_notes.append((start_f, dur_f, int(midi_val), item_lang, tuple(ph_names_note)))
+            note_ids_rendered.append(n.id)
+            if n_end > end_tick:
+                end_tick = n_end
             cursor_frame = start_f + dur_f
 
         if not cache_sig_notes:
@@ -4556,8 +4975,9 @@ class DiffSingerEngine:
         first_onset_count = len(raw_items[1][0]) if len(raw_items) > 1 else 0
         if first_onset_count >= 2:
             raw_items[0][2] = max(_LEAD_IN_FRAMES, 6 + 3 * first_onset_count)
+        lead_in_word_frames = int(raw_items[0][2])
 
-        raw_items.append([[], [sp_name], _TAIL_OUT_FRAMES, float(raw_items[-1][3]), True, lang])
+        raw_items.append([[], [sp_name], _TAIL_OUT_FRAMES, float(raw_items[-1][3]), True, lang, None])
 
         # Step 2: Build PaddedNoteTimeline (fill rest MIDI from nearest voiced note, mark SP/AP rest=True)
         note_dur_list: list[int] = [int(it[2]) for it in raw_items]
@@ -4571,58 +4991,276 @@ class DiffSingerEngine:
             raw_items[idx_it][3] = m_val
 
         # Step 3: Apply OpenUtau Consonant Anticipation to form WordDivAndDur groups
-        # Each phoneme entry is (ph_name, source_note_midi, ph_is_rest, ph_lang)
-        word_entries: list[list[tuple[str, float, bool, str]]] = [
-            [(p, note_midi_list[0], True, lang) for p in raw_items[0][1]]
+        # Each phoneme entry: (ph_name, source_note_midi, ph_is_rest, ph_lang, source_note_id, is_onset)
+        word_entries: list[list[tuple[str, float, bool, str, Optional[str], bool]]] = [
+            [(p, note_midi_list[0], True, lang, None, False) for p in raw_items[0][1]]
         ]
         word_frame_durs: list[int] = [note_dur_list[0]]
 
         for idx_it in range(1, len(raw_items)):
-            onset_phs, body_phs, dur_f, m_val, is_rest, item_lang = raw_items[idx_it]
+            onset_phs, body_phs, dur_f, m_val, is_rest, item_lang, nid = raw_items[idx_it]
             leftover_onset: list[str] = []
             if onset_phs:
                 spare = word_frame_durs[-1] - len(word_entries[-1])
                 move_n = min(len(onset_phs), max(0, spare))
                 for c_ph in onset_phs[:move_n]:
-                    word_entries[-1].append((c_ph, m_val, False, item_lang))
+                    word_entries[-1].append((c_ph, m_val, False, item_lang, nid, True))
                 leftover_onset = onset_phs[move_n:]
 
-            cur_phs: list[tuple[str, float, bool, str]] = [
-                (p, m_val, False, item_lang) for p in leftover_onset
-            ] + [(p, m_val, is_rest, item_lang) for p in body_phs]
+            cur_phs: list[tuple[str, float, bool, str, Optional[str], bool]] = [
+                (p, m_val, False, item_lang, nid, True) for p in leftover_onset
+            ] + [(p, m_val, is_rest, item_lang, nid, False) for p in body_phs]
             if len(cur_phs) > dur_f:
                 cur_phs = cur_phs[:dur_f]
             word_entries.append(cur_phs)
             word_frame_durs.append(dur_f)
 
-        # Resolve speaker name
-        chosen_speaker = (
-            speaker
-            if speaker and (speaker in config.speaker_embeds or speaker in config.speakers)
-            else (config.speakers[0] if config.speakers else None)
+        return _PreparedTimeline(
+            lang=lang,
+            tpb=tpb,
+            frame_rate=frame_rate,
+            base_sec=base_sec,
+            start_tick=start_tick,
+            end_tick=max(start_tick + 1, end_tick),
+            lead_in_word_frames=lead_in_word_frames,
+            note_ids_rendered=note_ids_rendered,
+            word_entries=word_entries,
+            word_frame_durs=word_frame_durs,
+            note_midi_list=note_midi_list,
+            note_dur_list=note_dur_list,
+            note_rest_list=note_rest_list,
+            cache_sig_notes=cache_sig_notes,
+            tempo_segments=tempo_segments,
         )
 
-        # Check bounded LRU WAV cache
-        cache_payload = json.dumps(
+    def _compute_frame_axis(self, timeline: _PreparedTimeline, total_frames: int) -> tuple[Any, Any]:
+        """Return (frame_times_sec_rel_base, frame_ticks) arrays of length total_frames."""
+        import numpy as np
+
+        idx = np.arange(total_frames, dtype=np.float64)
+        rel_sec = (idx - float(timeline.lead_in_word_frames)) / float(timeline.frame_rate)
+        abs_sec = timeline.base_sec + rel_sec
+        frame_ticks = np.array([timeline.sec_to_tick(float(s)) for s in abs_sec], dtype=np.float64)
+        return rel_sec, frame_ticks
+
+    def _evaluate_expression_channels(
+        self,
+        params: Optional[TrackParams],
+        frame_ticks: Any,
+        frame_times_sec: Any,
+        ai_predicted_midi: Any,
+        chosen_speaker: Optional[str],
+        config: DiffSingerBankConfig,
+    ) -> dict[str, Any]:
+        """Evaluate all 13 expression channels + final MIDI pitch curve at acoustic frame resolution."""
+        import numpy as np
+
+        n = int(ai_predicted_midi.size)
+        if not has_active_expression(params) or params is None:
+            return {
+                "active": False,
+                "final_midi": ai_predicted_midi.astype(np.float32, copy=True),
+                "expr": np.ones((n,), dtype=np.float32),
+                "dynamics": np.zeros((n,), dtype=np.float32),
+                "tension": np.zeros((n,), dtype=np.float32),
+                "breathiness": np.zeros((n,), dtype=np.float32),
+                "voicing": np.ones((n,), dtype=np.float32),
+                "gender": np.zeros((n,), dtype=np.float32),
+                "velocity": np.ones((n,), dtype=np.float32),
+                "growl": np.zeros((n,), dtype=np.float32),
+                "timbre_morph": np.zeros((n,), dtype=np.float32),
+                "morph_target_speaker": None,
+            }
+
+        curves = params.curves or {}
+
+        def _eval_ch(ch: str) -> Any:
+            spec = CURVE_CHANNEL_SPECS[ch]
+            pts = curves.get(ch, [])
+            return evaluate_freehand_curve(
+                pts, frame_ticks, spec["default"], spec["min"], spec["max"]
+            )
+
+        vib_depth = _eval_ch("vibrato_depth")
+        vib_rate = _eval_ch("vibrato_rate")
+        vib_cents = evaluate_vibrato_cents(vib_depth, vib_rate, frame_times_sec)
+
+        base_midi_f64 = ai_predicted_midi.astype(np.float64)
+        if params.pitch_mode == "absolute":
+            abs_pts = curves.get("pitch_abs", [])
+            has_ctrl = bool(params.pitch_points)
+            has_abs = bool(abs_pts)
+            if has_ctrl and has_abs:
+                ctrl_cents = evaluate_control_points(
+                    params.pitch_points, frame_ticks, 6000.0, mode="absolute"
+                )
+                ctrl_mask = compute_absolute_pitch_blend_mask(frame_ticks, params.pitch_points)
+                abs_cents = evaluate_freehand_curve(abs_pts, frame_ticks, 6000.0, 2400.0, 10800.0)
+                abs_mask = compute_absolute_pitch_blend_mask(frame_ticks, abs_pts)
+                merged_midi = (1.0 - ctrl_mask) * base_midi_f64 + ctrl_mask * (ctrl_cents / 100.0)
+                merged_midi = (1.0 - abs_mask) * merged_midi + abs_mask * (abs_cents / 100.0)
+                final_midi = np.clip(merged_midi + vib_cents / 100.0, 20.0, 115.0)
+            elif has_abs:
+                abs_cents = evaluate_freehand_curve(abs_pts, frame_ticks, 6000.0, 2400.0, 10800.0)
+                abs_mask = compute_absolute_pitch_blend_mask(frame_ticks, abs_pts)
+                merged_midi = (1.0 - abs_mask) * base_midi_f64 + abs_mask * (abs_cents / 100.0)
+                final_midi = np.clip(merged_midi + vib_cents / 100.0, 20.0, 115.0)
+            elif has_ctrl:
+                ctrl_cents = evaluate_control_points(
+                    params.pitch_points, frame_ticks, 6000.0, mode="absolute"
+                )
+                ctrl_mask = compute_absolute_pitch_blend_mask(frame_ticks, params.pitch_points)
+                merged_midi = (1.0 - ctrl_mask) * base_midi_f64 + ctrl_mask * (ctrl_cents / 100.0)
+                final_midi = np.clip(merged_midi + vib_cents / 100.0, 20.0, 115.0)
+            else:
+                final_midi = np.clip(base_midi_f64 + vib_cents / 100.0, 20.0, 115.0)
+        else:
+            pts_cents = (
+                evaluate_control_points(params.pitch_points, frame_ticks, 0.0, mode="offset")
+                if params.pitch_points
+                else np.zeros((n,), dtype=np.float64)
+            )
+            dev_cents = _eval_ch("pitch_dev") if curves.get("pitch_dev") else np.zeros((n,), dtype=np.float64)
+            final_midi = np.clip(base_midi_f64 + (pts_cents + dev_cents + vib_cents) / 100.0, 20.0, 115.0)
+
+        morph_target: Optional[str] = None
+        if (
+            params.morph_target_speaker
+            and len(config.speakers) >= 2
+            and params.morph_target_speaker != chosen_speaker
+            and (
+                params.morph_target_speaker in config.speaker_embeds
+                or params.morph_target_speaker in config.speakers
+            )
+        ):
+            morph_target = params.morph_target_speaker
+
+        return {
+            "active": True,
+            "final_midi": final_midi.astype(np.float32),
+            "expr": _eval_ch("expr").astype(np.float32),
+            "dynamics": _eval_ch("dynamics").astype(np.float32),
+            "tension": _eval_ch("tension").astype(np.float32),
+            "breathiness": _eval_ch("breathiness").astype(np.float32),
+            "voicing": _eval_ch("voicing").astype(np.float32),
+            "gender": _eval_ch("gender").astype(np.float32),
+            "velocity": _eval_ch("velocity").astype(np.float32),
+            "growl": _eval_ch("growl").astype(np.float32),
+            "timbre_morph": _eval_ch("timbre_morph").astype(np.float32),
+            "morph_target_speaker": morph_target,
+        }
+
+    def _run_stage13_prediction(
+        self,
+        *,
+        loaded_bank: LoadedDiffSingerBank,
+        bank_gen_before: int,
+        timeline: _PreparedTimeline,
+        chosen_speaker: Optional[str],
+        fast_preview: bool,
+        params: Optional[TrackParams],
+    ) -> dict[str, Any]:
+        """Run (or fetch cached) Stages 1-3 (dsdur + dspitch + dsvariance) and apply local AI Retake regions."""
+        import numpy as np
+
+        config = loaded_bank.config
+        main_mod = config.main_config or DiffSingerModuleConfig(
+            name="main",
+            module_dir=config.root_dir,
+            sample_rate=config.sample_rate,
+            hop_size=config.hop_size,
+            num_mel_bins=config.num_mel_bins,
+            hidden_size=config.hidden_size,
+            mel_base=config.mel_base,
+            dur_type=config.dur_mode,
+            use_continuous_acceleration=config.use_continuous_acceleration,
+            use_shallow_diffusion=config.use_shallow_diffusion,
+            use_variable_depth=config.use_variable_depth,
+            max_depth=config.max_depth,
+            k_step=config.k_step,
+            use_lang_id=config.use_lang_id,
+            phoneme_to_id=config.phoneme_to_id,
+            languages_map=config.languages_map,
+            lang_prefixes=config.lang_prefixes,
+            speakers=config.speakers,
+            speaker_embeds=config.speaker_embeds,
+        )
+        dur_mod = config.dur_config or main_mod
+        pitch_mod = config.pitch_config or main_mod
+        var_mod = config.variance_config or main_mod
+
+        ac_fps = float(main_mod.sample_rate) / float(main_mod.hop_size)
+        dur_fps = float(dur_mod.sample_rate) / float(dur_mod.hop_size)
+        pitch_fps = float(pitch_mod.sample_rate) / float(pitch_mod.hop_size)
+        var_fps = float(var_mod.sample_rate) / float(var_mod.hop_size)
+
+        # Build Stage 1-3 cache key (excludes post-pitch bends/vibrato/DSP/retake_regions so base stays locked!)
+        relevant_ov: list[list[Any]] = []
+        if params is not None and params.phoneme_overrides:
+            id_set = set(timeline.note_ids_rendered)
+            for nid in sorted(params.phoneme_overrides.keys()):
+                if nid in id_set:
+                    ov = params.phoneme_overrides[nid]
+                    if abs(ov.consonant_scale - 1.0) > 1e-4 or abs(ov.vowel_offset_ms) > 1e-3:
+                        relevant_ov.append([nid, round(ov.consonant_scale, 4), round(ov.vowel_offset_ms, 3)])
+
+        expr_pts_sig: list[list[Any]] = []
+        morph_pts_sig: list[list[Any]] = []
+        morph_target_spk: Optional[str] = None
+        active_seed = int(params.active_seed) if params is not None else 0
+
+        if params is not None:
+            raw_expr = params.curves.get("expr", [])
+            if any(abs(p.value - 1.0) > 1e-4 for p in raw_expr):
+                expr_pts_sig = [[int(p.tick), round(float(p.value), 4)] for p in raw_expr]
+            if (
+                params.morph_target_speaker
+                and len(config.speakers) >= 2
+                and params.morph_target_speaker != chosen_speaker
+                and (
+                    params.morph_target_speaker in config.speaker_embeds
+                    or params.morph_target_speaker in config.speakers
+                )
+            ):
+                raw_morph = params.curves.get("timbre_morph", [])
+                if any(p.value > 1e-4 for p in raw_morph):
+                    morph_target_spk = params.morph_target_speaker
+                    morph_pts_sig = [[int(p.tick), round(float(p.value), 4)] for p in raw_morph]
+
+        stage13_key_payload = json.dumps(
             {
-                "b": bank_id,
+                "b": config.bank_id,
                 "sig": config.mtime_sig,
-                "voc": loaded_vocoder.vocoder_id,
+                "sess": [
+                    id(loaded_bank.linguistic_session),
+                    id(loaded_bank.dur_session),
+                    id(loaded_bank.pitch_session),
+                    id(loaded_bank.variance_session),
+                ],
                 "spk": chosen_speaker or "",
-                "lang": lang,
+                "lang": timeline.lang,
                 "fast": bool(fast_preview),
-                "n": cache_sig_notes,
+                "t0": int(timeline.start_tick),
+                "tpb": int(timeline.tpb),
+                "tempos": [[int(p), round(float(b), 3)] for p, b, _ in timeline.tempo_segments],
+                "n": timeline.cache_sig_notes,
+                "ov": relevant_ov,
+                "expr": expr_pts_sig,
+                "morph": morph_target_spk or "",
+                "mc": morph_pts_sig,
+                "seed": active_seed,
             },
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
-        cache_key = hashlib.sha256(cache_payload).hexdigest()
+        stage13_key = hashlib.sha256(stage13_key_payload).hexdigest()
 
+        cached_base: Optional[dict[str, Any]] = None
         with self._cache_lock:
-            cached_wav = self._wav_cache.get(cache_key)
-            if cached_wav is not None:
-                self._wav_cache.move_to_end(cache_key)
-                return cached_wav
+            hit = self._stage13_cache.get(stage13_key)
+            if hit is not None:
+                self._stage13_cache.move_to_end(stage13_key)
+                cached_base = hit
 
         # Flatten phoneme-level timeline arrays
         ph_names_list: list[str] = []
@@ -4632,37 +5270,892 @@ class DiffSingerEngine:
         word_div_list: list[int] = []
         word_phonemes_names: list[list[str]] = []
 
-        for entries in word_entries:
+        for entries in timeline.word_entries:
             word_div_list.append(len(entries))
             word_phonemes_names.append([e[0] for e in entries])
-            for ph_name, p_midi, p_rest, p_lang in entries:
+            for ph_name, p_midi, p_rest, p_lang, _nid, _is_onset in entries:
                 ph_names_list.append(ph_name)
                 ph_midi_list.append(p_midi)
                 ph_is_rest_list.append(p_rest)
                 ph_langs_list.append(p_lang)
 
+        num_phonemes = len(ph_names_list)
         word_div_arr = np.array([word_div_list], dtype=np.int64)
-        word_dur_arr = np.array([word_frame_durs], dtype=np.int64)
         ph_midi_arr = np.array([ph_midi_list], dtype=np.float32)
 
-        # Run acoustic pipeline under bank infer_lock (never holding _session_lock!)
+        def _eval_morph_ac(frame_ticks_arr: Any) -> Optional[Any]:
+            if morph_target_spk is None or params is None:
+                return None
+            pts = params.curves.get("timbre_morph", [])
+            if not pts:
+                return None
+            return evaluate_freehand_curve(pts, frame_ticks_arr, 0.0, 0.0, 1.0).astype(np.float32)
+
+        def _eval_expr_ac(frame_ticks_arr: Any) -> Any:
+            if params is None or not params.curves.get("expr"):
+                return np.ones((frame_ticks_arr.size,), dtype=np.float32)
+            return evaluate_freehand_curve(
+                params.curves["expr"], frame_ticks_arr, 1.0, 0.0, 2.0
+            ).astype(np.float32)
+
+        if cached_base is None:
+            # Stage 1: Linguistic encoder + Duration predictor
+            word_frame_durs_cur = list(timeline.word_frame_durs)
+            note_dur_cur = list(timeline.note_dur_list)
+            dur_tokens_arr, dur_languages_arr = _encode_phonemes_for_module(
+                ph_names_list, ph_is_rest_list, timeline.lang, dur_mod, config, ph_langs=ph_langs_list
+            )
+            dur_spk_vec = _select_module_speaker_embed(dur_mod, chosen_speaker)
+            dur_word_durs_scaled = _scale_frame_durations(word_frame_durs_cur, ac_fps, dur_fps)
+            dur_word_dur_arr = np.array([dur_word_durs_scaled], dtype=np.int64)
+            dur_total_frames = int(sum(dur_word_durs_scaled))
+
+            ling_outputs: dict[str, Any] = {}
+            predicted_ph_dur: Optional[Any] = None
+            if loaded_bank.linguistic_session is not None:
+                try:
+                    ling_outputs = self._run_linguistic_session(
+                        loaded_bank.linguistic_session,
+                        tokens_arr=dur_tokens_arr,
+                        languages_arr=dur_languages_arr,
+                        word_div_arr=word_div_arr,
+                        word_dur_arr=dur_word_dur_arr,
+                        spk_vec=dur_spk_vec,
+                        num_phonemes=num_phonemes,
+                        num_frames=dur_total_frames,
+                        hidden_size=dur_mod.hidden_size,
+                    )
+                except Exception as exc:
+                    logger.warning("Linguistic ONNX stage failed, falling back to heuristic durations: %s", exc)
+
+            if loaded_bank.dur_session is not None:
+                try:
+                    dur_feed: dict[str, Any] = {}
+                    for inp in loaded_bank.dur_session.get_inputs():
+                        name = inp.name
+                        if name in ling_outputs:
+                            dur_feed[name] = _adapt_array(ling_outputs[name], inp)
+                        elif name == "tokens":
+                            dur_feed[name] = _adapt_array(dur_tokens_arr, inp)
+                        elif name in ("languages", "lang_id"):
+                            dur_feed[name] = _adapt_array(dur_languages_arr, inp)
+                        elif name == "word_div":
+                            dur_feed[name] = _adapt_array(word_div_arr, inp)
+                        elif name == "word_dur":
+                            dur_feed[name] = _adapt_array(dur_word_dur_arr, inp)
+                        elif name in ("ph_midi", "midi"):
+                            dur_feed[name] = _adapt_array(ph_midi_arr, inp)
+                        elif name == "spk_embed":
+                            vec = dur_spk_vec if dur_spk_vec is not None else np.zeros((dur_mod.hidden_size,), dtype=np.float32)
+                            dur_feed[name] = _adapt_array(vec, inp, prefer_axis1=num_phonemes)
+                        else:
+                            dur_feed[name] = _build_default_tensor(
+                                inp,
+                                num_phonemes=num_phonemes,
+                                num_frames=dur_total_frames,
+                                hidden_size=dur_mod.hidden_size,
+                            )
+                    dur_out_names = [o.name for o in loaded_bank.dur_session.get_outputs()]
+                    dur_outputs = dict(zip(dur_out_names, loaded_bank.dur_session.run(dur_out_names, dur_feed)))
+                    raw_dur = dur_outputs.get("ph_dur")
+                    if raw_dur is None and dur_outputs:
+                        raw_dur = next(iter(dur_outputs.values()))
+                    if raw_dur is not None:
+                        predicted_ph_dur = np.asarray(raw_dur, dtype=np.float32).reshape(-1)
+                        if config.dur_mode == "abs" and abs(dur_fps - ac_fps) > 1e-6:
+                            predicted_ph_dur = predicted_ph_dur * np.float32(ac_fps / dur_fps)
+                except Exception as exc:
+                    logger.warning("Duration ONNX stage failed, using heuristic durations: %s", exc)
+
+            durations_list = _allocate_word_durations(
+                word_phonemes=word_phonemes_names,
+                word_frame_durs=word_frame_durs_cur,
+                config=config,
+                predicted_ph_dur=predicted_ph_dur,
+                dur_mode=config.dur_mode,
+            )
+
+            # Apply per-note phoneme timing overrides (consonant_scale / vowel_offset_ms)
+            durations_list, word_frame_durs_cur, note_dur_cur = _apply_phoneme_timing_overrides(
+                durations_list,
+                timeline.word_entries,
+                word_frame_durs_cur,
+                note_dur_cur,
+                config,
+                ac_fps,
+                params,
+            )
+            total_frames = int(sum(durations_list))
+            sp_lead_frames = int(durations_list[0]) if durations_list and _is_sp_phoneme(ph_names_list[0]) else 0
+
+            frame_times_sec, frame_ticks = self._compute_frame_axis(timeline, total_frames)
+            expr_curve_ac = _eval_expr_ac(frame_ticks)
+            morph_curve_ac = _eval_morph_ac(frame_ticks)
+
+            # Build exact step-function base pitch MIDI curve and voiced frame mask
+            base_midi_ac = np.zeros((total_frames,), dtype=np.float32)
+            voiced_frame_mask = np.zeros((total_frames,), dtype=np.float32)
+            pos = 0
+            for n_dur, n_midi, n_rest in zip(note_dur_cur, timeline.note_midi_list, timeline.note_rest_list):
+                end = min(total_frames, pos + n_dur)
+                base_midi_ac[pos:end] = n_midi
+                if not n_rest:
+                    voiced_frame_mask[pos:end] = 1.0
+                pos = end
+            if pos < total_frames and timeline.note_midi_list:
+                base_midi_ac[pos:] = timeline.note_midi_list[-1]
+
+            ai_midi_pred = base_midi_ac.copy()
+            pitch_predicted_ok = False
+            pitch_output_mode = "absolute"  # "residual" | "absolute" | "hz"
+
+            # Stage 2: Pitch predictor
+            p_ling_saved: dict[str, Any] = {}
+            if loaded_bank.pitch_session is not None:
+                try:
+                    pitch_tokens_arr, pitch_languages_arr = _encode_phonemes_for_module(
+                        ph_names_list, ph_is_rest_list, timeline.lang, pitch_mod, config, ph_langs=ph_langs_list
+                    )
+                    pitch_durs_list = _scale_frame_durations(durations_list, ac_fps, pitch_fps)
+                    pitch_durs_arr = np.array([pitch_durs_list], dtype=np.int64)
+                    pitch_total_frames = int(sum(pitch_durs_list))
+                    pitch_spk_tensor = _build_module_speaker_tensor(
+                        pitch_mod, chosen_speaker, morph_target_spk, morph_curve_ac, pitch_total_frames
+                    )
+                    pitch_spk_for_ling = _select_module_speaker_embed(pitch_mod, chosen_speaker)
+
+                    pitch_word_durs: list[int] = []
+                    w_off = 0
+                    for w_cnt in word_div_arr[0]:
+                        cnt = int(w_cnt)
+                        pitch_word_durs.append(int(sum(pitch_durs_list[w_off : w_off + cnt])))
+                        w_off += cnt
+                    pitch_word_dur_arr = np.array([pitch_word_durs], dtype=np.int64)
+                    pitch_note_dur_arr = np.array([pitch_word_durs], dtype=np.int64)
+                    pitch_note_midi_arr = np.array([timeline.note_midi_list], dtype=np.float32)
+                    pitch_note_rest_arr = np.array([timeline.note_rest_list], dtype=np.bool_)
+
+                    pitch_base_midi = np.zeros((pitch_total_frames,), dtype=np.float32)
+                    p_pos = 0
+                    for p_nd, p_nm in zip(pitch_word_durs, timeline.note_midi_list):
+                        p_end = min(pitch_total_frames, p_pos + p_nd)
+                        pitch_base_midi[p_pos:p_end] = p_nm
+                        p_pos = p_end
+                    if p_pos < pitch_total_frames and timeline.note_midi_list:
+                        pitch_base_midi[p_pos:] = timeline.note_midi_list[-1]
+                    pitch_base_2d = pitch_base_midi[None, :]
+
+                    if loaded_bank.pitch_linguistic_session is not None:
+                        p_ling_inp_names = {i.name for i in loaded_bank.pitch_linguistic_session.get_inputs()}
+                        need_fresh_p_ling = (
+                            loaded_bank.pitch_linguistic_session is not loaded_bank.linguistic_session
+                            or "ph_dur" in p_ling_inp_names
+                            or "durations" in p_ling_inp_names
+                            or pitch_mod.phoneme_to_id != dur_mod.phoneme_to_id
+                            or pitch_mod.languages_map != dur_mod.languages_map
+                            or abs(pitch_fps - dur_fps) > 1e-6
+                            or not ling_outputs
+                        )
+                        if need_fresh_p_ling:
+                            p_ling_saved = self._run_linguistic_session(
+                                loaded_bank.pitch_linguistic_session,
+                                tokens_arr=pitch_tokens_arr,
+                                languages_arr=pitch_languages_arr,
+                                word_div_arr=word_div_arr,
+                                word_dur_arr=pitch_word_dur_arr,
+                                ph_dur_arr=pitch_durs_arr,
+                                spk_vec=pitch_spk_for_ling,
+                                num_phonemes=num_phonemes,
+                                num_frames=pitch_total_frames,
+                                hidden_size=pitch_mod.hidden_size,
+                            )
+                        else:
+                            p_ling_saved = ling_outputs
+                    else:
+                        p_ling_saved = ling_outputs
+
+                    p_steps = 8 if fast_preview else 16
+                    p_inp_names = {inp.name for inp in loaded_bank.pitch_session.get_inputs()}
+                    p_eff_cont: Optional[bool] = None
+                    if "steps" in p_inp_names and "speedup" not in p_inp_names:
+                        p_eff_cont = True
+                    elif "speedup" in p_inp_names and "steps" not in p_inp_names:
+                        p_eff_cont = False
+                    p_sampling = build_diffusion_sampling_inputs(
+                        pitch_mod,
+                        target_steps=p_steps,
+                        needs_depth=("depth" in p_inp_names),
+                        continuous_override=p_eff_cont,
+                        respect_config_depth_flags=False,
+                    )
+
+                    expr_for_pitch = (
+                        expr_curve_ac
+                        if pitch_total_frames == total_frames
+                        else _interp_1d_curve(expr_curve_ac, pitch_total_frames)
+                    )
+                    expr_for_pitch = np.clip(expr_for_pitch, 0.0, 2.0)[None, :]
+
+                    p_feed: dict[str, Any] = {}
+                    for inp in loaded_bank.pitch_session.get_inputs():
+                        name = inp.name
+                        if name in p_ling_saved:
+                            p_feed[name] = _adapt_array(p_ling_saved[name], inp)
+                        elif name == "tokens":
+                            p_feed[name] = _adapt_array(pitch_tokens_arr, inp)
+                        elif name in ("languages", "lang_id"):
+                            p_feed[name] = _adapt_array(pitch_languages_arr, inp)
+                        elif name in ("ph_dur", "durations"):
+                            p_feed[name] = _adapt_array(pitch_durs_arr, inp)
+                        elif name == "note_midi":
+                            p_feed[name] = _adapt_array(pitch_note_midi_arr, inp)
+                        elif name == "note_rest":
+                            p_feed[name] = _adapt_array(pitch_note_rest_arr, inp)
+                        elif name == "note_dur":
+                            p_feed[name] = _adapt_array(pitch_note_dur_arr, inp)
+                        elif name in ("pitch", "base_pitch"):
+                            p_feed[name] = _adapt_array(pitch_base_2d, inp)
+                        elif name == "expr":
+                            p_feed[name] = _adapt_array(expr_for_pitch, inp)
+                        elif name == "retake":
+                            p_feed[name] = _adapt_array(np.ones((1, pitch_total_frames), dtype=np.bool_), inp)
+                        elif name == "spk_embed":
+                            vec = (
+                                pitch_spk_tensor
+                                if pitch_spk_tensor is not None
+                                else np.zeros((pitch_mod.hidden_size,), dtype=np.float32)
+                            )
+                            p_feed[name] = _adapt_array(vec, inp, prefer_axis1=pitch_total_frames)
+                        elif name in p_sampling:
+                            p_feed[name] = _shape_scalar(p_sampling[name].item(), inp)
+                        else:
+                            p_feed[name] = _build_default_tensor(
+                                inp,
+                                num_phonemes=num_phonemes,
+                                num_frames=pitch_total_frames,
+                                hidden_size=pitch_mod.hidden_size,
+                            )
+                    p_out_names = [o.name for o in loaded_bank.pitch_session.get_outputs()]
+                    p_outs = dict(zip(p_out_names, loaded_bank.pitch_session.run(p_out_names, p_feed)))
+                    pred_p = p_outs.get("pitch_pred")
+                    if pred_p is None and p_outs:
+                        pred_p = next(iter(p_outs.values()))
+                    if pred_p is not None:
+                        p_arr = np.asarray(pred_p, dtype=np.float32).reshape(-1)
+                        if p_arr.size > 0 and np.all(np.isfinite(p_arr)):
+                            if p_arr.size != total_frames:
+                                p_arr = _interp_1d_curve(p_arr, total_frames)
+                            med = float(np.median(p_arr))
+                            if -24.0 <= med <= 24.0:
+                                ai_midi_pred = np.clip(base_midi_ac + p_arr, 20.0, 115.0).astype(np.float32)
+                                pitch_output_mode = "residual"
+                                pitch_predicted_ok = True
+                            elif 20.0 <= med <= 115.0:
+                                ai_midi_pred = np.clip(p_arr, 20.0, 115.0).astype(np.float32)
+                                pitch_output_mode = "absolute"
+                                pitch_predicted_ok = True
+                            elif med > 115.0:
+                                f0_clipped = np.clip(p_arr, 50.0, 2200.0).astype(np.float32)
+                                ai_midi_pred = np.clip(69.0 + 12.0 * np.log2(f0_clipped / 440.0), 20.0, 115.0).astype(np.float32)
+                                pitch_output_mode = "hz"
+                                pitch_predicted_ok = True
+                except Exception as exc:
+                    logger.warning("Pitch ONNX stage failed, falling back to note pitch contour: %s", exc)
+
+            if not pitch_predicted_ok and total_frames >= 5:
+                kernel = np.array([0.2, 0.6, 0.2], dtype=np.float32)
+                padded = np.pad(base_midi_ac, (1, 1), mode="edge")
+                ai_midi_pred = np.convolve(padded, kernel, mode="valid").astype(np.float32)
+
+            if active_seed > 0:
+                seed_delta = _seeded_smooth_phrase_offset(
+                    total_frames, ac_fps, active_seed ^ 0x31A9C2D, 0.28, voiced_mask=voiced_frame_mask
+                )
+                ai_midi_pred = np.clip(ai_midi_pred + seed_delta, 20.0, 115.0).astype(np.float32)
+
+            # Stage 3: Variance predictor
+            base_variance: dict[str, Any] = {}
+            v_ling_saved: dict[str, Any] = {}
+            if loaded_bank.variance_session is not None:
+                try:
+                    var_tokens_arr, var_languages_arr = _encode_phonemes_for_module(
+                        ph_names_list, ph_is_rest_list, timeline.lang, var_mod, config, ph_langs=ph_langs_list
+                    )
+                    var_durs_list = _scale_frame_durations(durations_list, ac_fps, var_fps)
+                    var_durs_arr = np.array([var_durs_list], dtype=np.int64)
+                    var_total_frames = int(sum(var_durs_list))
+                    var_spk_tensor = _build_module_speaker_tensor(
+                        var_mod, chosen_speaker, morph_target_spk, morph_curve_ac, var_total_frames
+                    )
+                    var_spk_for_ling = _select_module_speaker_embed(var_mod, chosen_speaker)
+
+                    var_word_durs: list[int] = []
+                    w_off = 0
+                    for w_cnt in word_div_arr[0]:
+                        cnt = int(w_cnt)
+                        var_word_durs.append(int(sum(var_durs_list[w_off : w_off + cnt])))
+                        w_off += cnt
+                    var_word_dur_arr = np.array([var_word_durs], dtype=np.int64)
+
+                    ai_f0_hz = (440.0 * np.power(2.0, (ai_midi_pred - 69.0) / 12.0)).astype(np.float32)
+                    var_pitch_2d = (
+                        ai_midi_pred[None, :]
+                        if var_total_frames == total_frames
+                        else _interp_1d_curve(ai_midi_pred, var_total_frames)[None, :]
+                    )
+                    var_f0_2d = (
+                        ai_f0_hz[None, :]
+                        if var_total_frames == total_frames
+                        else _interp_1d_curve(ai_f0_hz, var_total_frames)[None, :]
+                    )
+
+                    if loaded_bank.variance_linguistic_session is not None:
+                        v_ling_inp_names = {i.name for i in loaded_bank.variance_linguistic_session.get_inputs()}
+                        need_fresh_v_ling = (
+                            loaded_bank.variance_linguistic_session is not loaded_bank.linguistic_session
+                            or "ph_dur" in v_ling_inp_names
+                            or "durations" in v_ling_inp_names
+                            or var_mod.phoneme_to_id != dur_mod.phoneme_to_id
+                            or var_mod.languages_map != dur_mod.languages_map
+                            or abs(var_fps - dur_fps) > 1e-6
+                            or not ling_outputs
+                        )
+                        if need_fresh_v_ling:
+                            v_ling_saved = self._run_linguistic_session(
+                                loaded_bank.variance_linguistic_session,
+                                tokens_arr=var_tokens_arr,
+                                languages_arr=var_languages_arr,
+                                word_div_arr=word_div_arr,
+                                word_dur_arr=var_word_dur_arr,
+                                ph_dur_arr=var_durs_arr,
+                                spk_vec=var_spk_for_ling,
+                                num_phonemes=num_phonemes,
+                                num_frames=var_total_frames,
+                                hidden_size=var_mod.hidden_size,
+                            )
+                        else:
+                            v_ling_saved = ling_outputs
+                    else:
+                        v_ling_saved = ling_outputs
+
+                    v_steps = 8 if fast_preview else 16
+                    v_inp_names = {inp.name for inp in loaded_bank.variance_session.get_inputs()}
+                    v_eff_cont: Optional[bool] = None
+                    if "steps" in v_inp_names and "speedup" not in v_inp_names:
+                        v_eff_cont = True
+                    elif "speedup" in v_inp_names and "steps" not in v_inp_names:
+                        v_eff_cont = False
+                    v_sampling = build_diffusion_sampling_inputs(
+                        var_mod,
+                        target_steps=v_steps,
+                        needs_depth=("depth" in v_inp_names),
+                        continuous_override=v_eff_cont,
+                        respect_config_depth_flags=False,
+                    )
+
+                    v_feed: dict[str, Any] = {}
+                    for inp in loaded_bank.variance_session.get_inputs():
+                        name = inp.name
+                        if name in v_ling_saved:
+                            v_feed[name] = _adapt_array(v_ling_saved[name], inp)
+                        elif name == "tokens":
+                            v_feed[name] = _adapt_array(var_tokens_arr, inp)
+                        elif name in ("languages", "lang_id"):
+                            v_feed[name] = _adapt_array(var_languages_arr, inp)
+                        elif name in ("ph_dur", "durations"):
+                            v_feed[name] = _adapt_array(var_durs_arr, inp)
+                        elif name == "pitch":
+                            v_feed[name] = _adapt_array(var_pitch_2d, inp)
+                        elif name == "f0":
+                            v_feed[name] = _adapt_array(var_f0_2d, inp)
+                        elif name == "retake":
+                            rank = len(inp.shape or ())
+                            if rank == 3:
+                                if isinstance(inp.shape[-1], int) and inp.shape[-1] > 0:
+                                    ch = inp.shape[-1]
+                                else:
+                                    ch = sum(
+                                        1
+                                        for flag in (
+                                            var_mod.predict_energy,
+                                            var_mod.predict_breathiness,
+                                            var_mod.predict_voicing,
+                                            var_mod.predict_tension,
+                                        )
+                                        if flag
+                                    ) or 4
+                                v_feed[name] = np.ones((1, var_total_frames, ch), dtype=np.bool_)
+                            else:
+                                v_feed[name] = _adapt_array(np.ones((1, var_total_frames), dtype=np.bool_), inp)
+                        elif name == "spk_embed":
+                            vec = (
+                                var_spk_tensor
+                                if var_spk_tensor is not None
+                                else np.zeros((var_mod.hidden_size,), dtype=np.float32)
+                            )
+                            v_feed[name] = _adapt_array(vec, inp, prefer_axis1=var_total_frames)
+                        elif name in v_sampling:
+                            v_feed[name] = _shape_scalar(v_sampling[name].item(), inp)
+                        else:
+                            v_feed[name] = _build_default_tensor(
+                                inp,
+                                num_phonemes=num_phonemes,
+                                num_frames=var_total_frames,
+                                hidden_size=var_mod.hidden_size,
+                            )
+                    v_out_names = [o.name for o in loaded_bank.variance_session.get_outputs()]
+                    v_outs = dict(zip(v_out_names, loaded_bank.variance_session.run(v_out_names, v_feed)))
+                    explicit_disabled = {
+                        "energy": var_mod.has_explicit_predict_energy and not var_mod.predict_energy,
+                        "breathiness": var_mod.has_explicit_predict_breathiness and not var_mod.predict_breathiness,
+                        "voicing": var_mod.has_explicit_predict_voicing and not var_mod.predict_voicing,
+                        "tension": var_mod.has_explicit_predict_tension and not var_mod.predict_tension,
+                    }
+                    for key in ("energy", "breathiness", "voicing", "tension"):
+                        if explicit_disabled[key]:
+                            continue
+                        val = v_outs.get(f"{key}_pred")
+                        if val is None:
+                            val = v_outs.get(key)
+                        if val is not None:
+                            arr = np.asarray(val, dtype=np.float32).reshape(-1)
+                            if arr.size > 0 and np.all(np.isfinite(arr)):
+                                if arr.size != total_frames:
+                                    arr = _interp_1d_curve(arr, total_frames)
+                                if key == "tension":
+                                    arr = np.clip(arr, -10.0, 10.0)
+                                else:
+                                    arr = np.clip(arr, -96.0, 0.0)
+                                base_variance[key] = arr.astype(np.float32)
+                except Exception as exc:
+                    logger.warning("Variance ONNX stage failed, using safe physical fallback curves: %s", exc)
+
+            cached_base = {
+                "durations_list": list(durations_list),
+                "word_frame_durs": list(word_frame_durs_cur),
+                "note_dur_list": list(note_dur_cur),
+                "total_frames": total_frames,
+                "sp_lead_frames": sp_lead_frames,
+                "frame_times_sec": frame_times_sec,
+                "frame_ticks": frame_ticks,
+                "base_midi_ac": base_midi_ac,
+                "voiced_frame_mask": voiced_frame_mask,
+                "ai_midi_pred": ai_midi_pred,
+                "pitch_output_mode": pitch_output_mode,
+                "base_variance": base_variance,
+                "ling_outputs": ling_outputs,
+                "p_ling_saved": p_ling_saved,
+                "v_ling_saved": v_ling_saved,
+                "expr_curve_ac": expr_curve_ac,
+                "morph_curve_ac": morph_curve_ac,
+                "morph_target_spk": morph_target_spk,
+            }
+
+            entry_bytes = _estimate_stage13_entry_bytes(cached_base)
+            if entry_bytes <= _MAX_STAGE13_CACHE_BYTES:
+                with self._session_lock:
+                    if self._bank_gen.get(config.bank_id, 0) == bank_gen_before:
+                        with self._cache_lock:
+                            if self._stage13_cache.pop(stage13_key, None) is not None:
+                                prev_b = self._stage13_entry_bytes.pop(stage13_key, 0)
+                                self._stage13_cache_bytes = max(0, self._stage13_cache_bytes - prev_b)
+                            self._stage13_cache[stage13_key] = cached_base
+                            self._stage13_entry_bytes[stage13_key] = entry_bytes
+                            self._stage13_cache_bytes += entry_bytes
+                            self._stage13_cache.move_to_end(stage13_key)
+                            self._bank_stage13_keys.setdefault(config.bank_id, set()).add(stage13_key)
+                            while self._stage13_cache and (
+                                len(self._stage13_cache) > _MAX_STAGE13_CACHE_ENTRIES
+                                or self._stage13_cache_bytes > _MAX_STAGE13_CACHE_BYTES
+                            ):
+                                ev_k, _ = self._stage13_cache.popitem(last=False)
+                                ev_b = self._stage13_entry_bytes.pop(ev_k, 0)
+                                self._stage13_cache_bytes = max(0, self._stage13_cache_bytes - ev_b)
+                                for ks in self._bank_stage13_keys.values():
+                                    ks.discard(ev_k)
+
+        # Copy mutable arrays so cached Stage 1-3 base is never mutated by local retakes
+        ai_midi_cur = cached_base["ai_midi_pred"].copy()
+        var_cur: dict[str, Any] = {k: v.copy() for k, v in cached_base["base_variance"].items()}
+        durations_list = cached_base["durations_list"]
+        total_frames = int(cached_base["total_frames"])
+        frame_ticks = cached_base["frame_ticks"]
+        frame_times_sec = cached_base["frame_times_sec"]
+        voiced_frame_mask = cached_base["voiced_frame_mask"]
+        base_midi_ac = cached_base["base_midi_ac"]
+
+        # Apply regional AI Retakes (strictly locking all frames outside each region!)
+        if params is not None and params.retake_regions:
+            for reg in params.retake_regions:
+                if reg.end_tick <= reg.start_tick:
+                    continue
+                in_reg = (frame_ticks >= float(reg.start_tick)) & (frame_ticks <= float(reg.end_tick))
+                idxs = np.nonzero(in_reg)[0]
+                if idxs.size < 2:
+                    continue
+                s_f = int(idxs[0])
+                e_f = int(idxs[-1]) + 1
+                seg_len = e_f - s_f
+
+                rk = hashlib.sha256(
+                    f"{stage13_key}|{s_f}|{e_f}|{reg.target}|{int(reg.seed)}|{int(reg.take_index)}".encode("utf-8")
+                ).hexdigest()
+
+                cached_take: Optional[dict[str, Any]] = None
+                with self._cache_lock:
+                    rt_hit = self._retake_cache.get(rk)
+                    if rt_hit is not None:
+                        self._retake_cache.move_to_end(rk)
+                        cached_take = rt_hit
+
+                if cached_take is None:
+                    seed_mix = ((int(reg.seed) * 1000003) ^ (int(reg.take_index) * 9176) ^ 0x5A3C9E1B) & 0x7FFFFFFF
+                    take_payload: dict[str, Any] = {}
+                    win_seg = _tukey_window(seg_len, alpha=0.35)
+                    vm_seg = voiced_frame_mask[s_f:e_f]
+
+                    if reg.target in ("pitch", "both") and loaded_bank.pitch_session is not None:
+                        p_slice = ai_midi_cur[s_f:e_f].copy()
+                        try:
+                            pitch_tokens_arr, pitch_languages_arr = _encode_phonemes_for_module(
+                                ph_names_list, ph_is_rest_list, timeline.lang, pitch_mod, config, ph_langs=ph_langs_list
+                            )
+                            pitch_durs_list = _scale_frame_durations(durations_list, ac_fps, pitch_fps)
+                            pitch_durs_arr = np.array([pitch_durs_list], dtype=np.int64)
+                            pitch_total_frames = int(sum(pitch_durs_list))
+                            pitch_spk_tensor = _build_module_speaker_tensor(
+                                pitch_mod, chosen_speaker, morph_target_spk, cached_base["morph_curve_ac"], pitch_total_frames
+                            )
+                            pitch_word_durs = []
+                            w_off = 0
+                            for w_cnt in word_div_arr[0]:
+                                cnt = int(w_cnt)
+                                pitch_word_durs.append(int(sum(pitch_durs_list[w_off : w_off + cnt])))
+                                w_off += cnt
+                            pitch_note_dur_arr = np.array([pitch_word_durs], dtype=np.int64)
+                            pitch_note_midi_arr = np.array([timeline.note_midi_list], dtype=np.float32)
+                            pitch_note_rest_arr = np.array([timeline.note_rest_list], dtype=np.bool_)
+
+                            p_sf = max(0, min(pitch_total_frames - 1, int(round(s_f * pitch_total_frames / max(1, total_frames)))))
+                            p_ef = max(p_sf + 1, min(pitch_total_frames, int(round(e_f * pitch_total_frames / max(1, total_frames)))))
+                            retake_mask = np.zeros((1, pitch_total_frames), dtype=np.bool_)
+                            retake_mask[0, p_sf:p_ef] = True
+
+                            if cached_base["pitch_output_mode"] == "residual":
+                                p_in_base = (ai_midi_cur - base_midi_ac).astype(np.float32)
+                            else:
+                                p_in_base = ai_midi_cur.astype(np.float32)
+                            p_in_curve = (
+                                p_in_base[None, :]
+                                if pitch_total_frames == total_frames
+                                else _interp_1d_curve(p_in_base, pitch_total_frames)[None, :]
+                            )
+
+                            # Perturb regional expr gently with deterministic seed to steer pitch diffusion
+                            expr_rt = _interp_1d_curve(cached_base["expr_curve_ac"], pitch_total_frames).copy()
+                            expr_jitter = _seeded_smooth_phrase_offset(p_ef - p_sf, pitch_fps, seed_mix ^ 0x1111, 0.40)
+                            expr_rt[p_sf:p_ef] = np.clip(expr_rt[p_sf:p_ef] * (1.0 + expr_jitter), 0.15, 2.0)
+
+                            p_steps = 8 if fast_preview else 16
+                            p_inp_names = {inp.name for inp in loaded_bank.pitch_session.get_inputs()}
+                            p_eff_cont = (
+                                True if ("steps" in p_inp_names and "speedup" not in p_inp_names)
+                                else (False if ("speedup" in p_inp_names and "steps" not in p_inp_names) else None)
+                            )
+                            p_sampling = build_diffusion_sampling_inputs(
+                                pitch_mod,
+                                target_steps=p_steps,
+                                needs_depth=("depth" in p_inp_names),
+                                continuous_override=p_eff_cont,
+                                respect_config_depth_flags=False,
+                            )
+                            p_ling_use = cached_base["p_ling_saved"] or cached_base["ling_outputs"]
+                            p_feed: dict[str, Any] = {}
+                            for inp in loaded_bank.pitch_session.get_inputs():
+                                name = inp.name
+                                if name in p_ling_use:
+                                    p_feed[name] = _adapt_array(p_ling_use[name], inp)
+                                elif name == "tokens":
+                                    p_feed[name] = _adapt_array(pitch_tokens_arr, inp)
+                                elif name in ("languages", "lang_id"):
+                                    p_feed[name] = _adapt_array(pitch_languages_arr, inp)
+                                elif name in ("ph_dur", "durations"):
+                                    p_feed[name] = _adapt_array(pitch_durs_arr, inp)
+                                elif name == "note_midi":
+                                    p_feed[name] = _adapt_array(pitch_note_midi_arr, inp)
+                                elif name == "note_rest":
+                                    p_feed[name] = _adapt_array(pitch_note_rest_arr, inp)
+                                elif name == "note_dur":
+                                    p_feed[name] = _adapt_array(pitch_note_dur_arr, inp)
+                                elif name in ("pitch", "base_pitch"):
+                                    p_feed[name] = _adapt_array(p_in_curve, inp)
+                                elif name == "expr":
+                                    p_feed[name] = _adapt_array(expr_rt[None, :], inp)
+                                elif name == "retake":
+                                    p_feed[name] = _adapt_array(retake_mask, inp)
+                                elif name == "spk_embed":
+                                    vec = (
+                                        pitch_spk_tensor
+                                        if pitch_spk_tensor is not None
+                                        else np.zeros((pitch_mod.hidden_size,), dtype=np.float32)
+                                    )
+                                    p_feed[name] = _adapt_array(vec, inp, prefer_axis1=pitch_total_frames)
+                                elif name in p_sampling:
+                                    p_feed[name] = _shape_scalar(p_sampling[name].item(), inp)
+                                else:
+                                    p_feed[name] = _build_default_tensor(
+                                        inp,
+                                        num_phonemes=num_phonemes,
+                                        num_frames=pitch_total_frames,
+                                        hidden_size=pitch_mod.hidden_size,
+                                    )
+                            p_out_names = [o.name for o in loaded_bank.pitch_session.get_outputs()]
+                            p_outs = dict(zip(p_out_names, loaded_bank.pitch_session.run(p_out_names, p_feed)))
+                            pred_p = p_outs.get("pitch_pred")
+                            if pred_p is None and p_outs:
+                                pred_p = next(iter(p_outs.values()))
+                            if pred_p is not None:
+                                p_arr = np.asarray(pred_p, dtype=np.float32).reshape(-1)
+                                if p_arr.size > 0 and np.all(np.isfinite(p_arr)):
+                                    if p_arr.size != total_frames:
+                                        p_arr = _interp_1d_curve(p_arr, total_frames)
+                                    seg_raw = p_arr[s_f:e_f]
+                                    med = float(np.median(seg_raw))
+                                    if cached_base["pitch_output_mode"] == "residual" or (-24.0 <= med <= 24.0):
+                                        cand = np.clip(base_midi_ac[s_f:e_f] + seg_raw, 20.0, 115.0)
+                                    elif med > 115.0:
+                                        cand = np.clip(69.0 + 12.0 * np.log2(np.clip(seg_raw, 50.0, 2200.0) / 440.0), 20.0, 115.0)
+                                    else:
+                                        cand = np.clip(seg_raw, 20.0, 115.0)
+                                    # Smoothly blend inside the region using Tukey window so boundaries never click
+                                    p_slice = (1.0 - win_seg) * ai_midi_cur[s_f:e_f] + win_seg * cand
+                        except Exception as exc:
+                            logger.warning("Regional pitch retake ONNX stage failed, using seeded variation: %s", exc)
+
+                        # Deterministic musical phrase contour nudge guarantees distinct reproducible takes
+                        # even on deterministic ONNX graphs while remaining 0 at region boundaries.
+                        delta_p = _seeded_smooth_phrase_offset(
+                            seg_len, ac_fps, seed_mix, 0.42, voiced_mask=vm_seg
+                        )
+                        take_payload["pitch"] = np.clip(p_slice + delta_p, 20.0, 115.0).astype(np.float32)
+
+                    if reg.target in ("variance", "both") and loaded_bank.variance_session is not None:
+                        v_slices: dict[str, Any] = {}
+                        for k_idx, (vk, full_v) in enumerate(var_cur.items()):
+                            amp = 1.6 if vk == "tension" else 4.5
+                            delta_v = _seeded_smooth_phrase_offset(
+                                seg_len, ac_fps, seed_mix ^ (0x2001 * (k_idx + 1)), amp, voiced_mask=vm_seg
+                            )
+                            lo_v, hi_v = (-10.0, 10.0) if vk == "tension" else (-96.0, 0.0)
+                            v_slices[vk] = np.clip(full_v[s_f:e_f] + delta_v, lo_v, hi_v).astype(np.float32)
+                        take_payload["variance"] = v_slices
+
+                    cached_take = take_payload
+                    with self._session_lock:
+                        if self._bank_gen.get(config.bank_id, 0) == bank_gen_before:
+                            with self._cache_lock:
+                                self._retake_cache[rk] = cached_take
+                                self._retake_cache.move_to_end(rk)
+                                self._bank_retake_keys.setdefault(config.bank_id, set()).add(rk)
+                                while len(self._retake_cache) > _MAX_RETAKE_CACHE_ENTRIES:
+                                    ev_rk, _ = self._retake_cache.popitem(last=False)
+                                    for rks in self._bank_retake_keys.values():
+                                        rks.discard(ev_rk)
+
+                if "pitch" in cached_take and cached_take["pitch"].size == seg_len:
+                    ai_midi_cur[s_f:e_f] = cached_take["pitch"]
+                if "variance" in cached_take:
+                    for vk, sl in cached_take["variance"].items():
+                        if vk in var_cur and sl.size == seg_len:
+                            var_cur[vk][s_f:e_f] = sl
+
+        return {
+            "ph_names": ph_names_list,
+            "ph_is_rest": ph_is_rest_list,
+            "ph_langs": ph_langs_list,
+            "durations_list": durations_list,
+            "total_frames": total_frames,
+            "sp_lead_frames": int(cached_base["sp_lead_frames"]),
+            "frame_times_sec": frame_times_sec,
+            "frame_ticks": frame_ticks,
+            "ai_midi_pred": ai_midi_cur,
+            "variance_curves": var_cur,
+            "ling_outputs": cached_base["ling_outputs"],
+        }
+
+    def predict_expression_curves(
+        self,
+        bank_id: str,
+        notes: list[NoteItem],
+        tempos: list[TempoPoint],
+        *,
+        speaker: Optional[str] = None,
+        language: Literal["ja", "zh", "en"] = "ja",
+        ticks_per_beat: int = 480,
+        params: Optional[TrackParams] = None,
+    ) -> dict[str, Any]:
+        """Lightweight Stage 1-3 expression curve prediction (never executes acoustic or vocoder ONNX)."""
+        if not get_onnx_runtime_info()["onnx_ready"]:
+            raise RuntimeError("ONNX Runtime 或 NumPy 不可用，无法执行 DiffSinger 曲线预测")
+
+        import numpy as np
+
+        validate_bank_id(bank_id)
+        loaded_bank, bank_gen_before = self._get_or_load_bank(bank_id)
+        config = loaded_bank.config
+        capabilities = self._extract_bank_expression_capabilities(loaded_bank)
+
+        timeline = self._prepare_note_timeline(
+            config, notes, tempos, language=language, ticks_per_beat=ticks_per_beat
+        )
+        chosen_speaker = (
+            speaker
+            if speaker and (speaker in config.speaker_embeds or speaker in config.speakers)
+            else (config.speakers[0] if config.speakers else None)
+        )
+
+        with loaded_bank.infer_lock:
+            stage13 = self._run_stage13_prediction(
+                loaded_bank=loaded_bank,
+                bank_gen_before=bank_gen_before,
+                timeline=timeline,
+                chosen_speaker=chosen_speaker,
+                fast_preview=False,
+                params=params,
+            )
+
+        frame_ticks = stage13["frame_ticks"]
+        frame_times_sec = stage13["frame_times_sec"]
+        ai_midi_pred = stage13["ai_midi_pred"]
+        eval_ch = self._evaluate_expression_channels(
+            params, frame_ticks, frame_times_sec, ai_midi_pred, chosen_speaker, config
+        )
+        final_midi = eval_ch["final_midi"]
+
+        # Sample uniformly every 15 ticks (auto-widened to stay strictly <= 6000 points)
+        span = max(1, timeline.end_tick - timeline.start_tick)
+        step = max(
+            _DEFAULT_PREVIEW_STEP_TICKS,
+            int(math.ceil(span / float(_MAX_PREVIEW_CURVE_POINTS - 1))),
+        )
+        sample_ticks = np.arange(timeline.start_tick, timeline.end_tick + 1, step, dtype=np.int64)
+        if sample_ticks.size == 0 or int(sample_ticks[-1]) < timeline.end_tick:
+            if sample_ticks.size < _MAX_PREVIEW_CURVE_POINTS:
+                sample_ticks = np.append(sample_ticks, np.int64(timeline.end_tick))
+        if sample_ticks.size > _MAX_PREVIEW_CURVE_POINTS:
+            sample_ticks = sample_ticks[:_MAX_PREVIEW_CURVE_POINTS]
+
+        sample_ticks_f = sample_ticks.astype(np.float64)
+        base_midi_sampled = np.interp(sample_ticks_f, frame_ticks, ai_midi_pred.astype(np.float64))
+        final_midi_sampled = np.interp(sample_ticks_f, frame_ticks, final_midi.astype(np.float64))
+
+        base_pitch_cents = [
+            [int(t), round(float(m * 100.0), 2)] for t, m in zip(sample_ticks, base_midi_sampled)
+        ]
+        final_pitch_cents = [
+            [int(t), round(float(m * 100.0), 2)] for t, m in zip(sample_ticks, final_midi_sampled)
+        ]
+
+        base_variance: dict[str, list[list[Any]]] = {}
+        for vk, v_arr in stage13["variance_curves"].items():
+            sampled_v = np.interp(sample_ticks_f, frame_ticks, v_arr.astype(np.float64))
+            if vk == "tension":
+                norm_v = np.clip(sampled_v / 5.0, -1.0, 1.0)
+                out_key = "tension"
+            elif vk == "breathiness":
+                norm_v = np.clip((sampled_v + 48.0) / 30.0, -1.0, 1.0)
+                out_key = "breathiness"
+            elif vk == "voicing":
+                norm_v = np.clip((sampled_v + 60.0) / 48.0, 0.0, 1.0)
+                out_key = "voicing"
+            else:
+                norm_v = np.clip(sampled_v + 16.0, -24.0, 12.0)
+                out_key = "dynamics"
+            base_variance[out_key] = [
+                [int(t), round(float(val), 4)] for t, val in zip(sample_ticks, norm_v)
+            ]
+
+        return {
+            "sample_step_ticks": int(step),
+            "start_tick": int(timeline.start_tick),
+            "end_tick": int(timeline.end_tick),
+            "base_pitch_cents": base_pitch_cents,
+            "final_pitch_cents": final_pitch_cents,
+            "base_variance": base_variance,
+            "capabilities": capabilities,
+        }
+
+    def render_notes_to_wav(
+        self,
+        bank_id: str,
+        notes: list[NoteItem],
+        tempos: list[TempoPoint],
+        *,
+        speaker: Optional[str] = None,
+        language: Literal["ja", "zh", "en"] = "ja",
+        ticks_per_beat: int = 480,
+        fast_preview: bool = False,
+        params: Optional[TrackParams] = None,
+    ) -> bytes:
+        """Synthesize Utatan notes to mono 16-bit PCM WAV via OpenUtau DiffSinger ONNX models."""
+        if not get_onnx_runtime_info()["onnx_ready"]:
+            raise RuntimeError("ONNX Runtime 或 NumPy 不可用，无法执行 DiffSinger 渲染")
+
+        import numpy as np
+
+        validate_bank_id(bank_id)
+        loaded_bank, bank_gen_before = self._get_or_load_bank(bank_id)
+        config = loaded_bank.config
+        loaded_vocoder, voc_gen_before = self._get_or_load_vocoder(config)
+
+        timeline = self._prepare_note_timeline(
+            config, notes, tempos, language=language, ticks_per_beat=ticks_per_beat
+        )
+
+        chosen_speaker = (
+            speaker
+            if speaker and (speaker in config.speaker_embeds or speaker in config.speakers)
+            else (config.speakers[0] if config.speakers else None)
+        )
+
+        # Build bounded LRU WAV cache key (strictly unchanged when params is None or all neutral)
+        expr_sig = compute_params_signature(
+            params,
+            timeline.start_tick,
+            timeline.end_tick,
+            relevant_note_ids=timeline.note_ids_rendered,
+        )
+        cache_obj: dict[str, Any] = {
+            "b": bank_id,
+            "sig": config.mtime_sig,
+            "voc": loaded_vocoder.vocoder_id,
+            "spk": chosen_speaker or "",
+            "lang": timeline.lang,
+            "fast": bool(fast_preview),
+            "n": timeline.cache_sig_notes,
+        }
+        if expr_sig:
+            cache_obj["expr"] = expr_sig
+        cache_payload = json.dumps(cache_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        cache_key = hashlib.sha256(cache_payload).hexdigest()
+
+        with self._cache_lock:
+            cached_wav = self._wav_cache.get(cache_key)
+            if cached_wav is not None:
+                self._wav_cache.move_to_end(cache_key)
+                return cached_wav
+
+        # Run Stages 1-4 under bank infer_lock (never holding _session_lock!)
+        dsp_curves: dict[str, Any] = {}
         with loaded_bank.infer_lock:
             mel, f0_hz, sp_lead_frames = self._run_bank_inference(
                 loaded_bank=loaded_bank,
-                ph_names=ph_names_list,
-                ph_is_rest=ph_is_rest_list,
-                ph_langs=ph_langs_list,
-                word_phonemes_names=word_phonemes_names,
-                word_frame_durs=word_frame_durs,
-                word_div_arr=word_div_arr,
-                word_dur_arr=word_dur_arr,
-                ph_midi_arr=ph_midi_arr,
-                note_midi_list=note_midi_list,
-                note_dur_list=note_dur_list,
-                note_rest_list=note_rest_list,
-                default_lang=lang,
+                bank_gen_before=bank_gen_before,
+                timeline=timeline,
                 chosen_speaker=chosen_speaker,
                 fast_preview=fast_preview,
+                params=params,
+                dsp_curves_out=dsp_curves,
             )
 
         # Convert mel log base using exact OpenUtau constants when acoustic and vocoder differ
@@ -4675,6 +6168,31 @@ class DiffSingerEngine:
         # Run vocoder under vocoder infer_lock
         with loaded_vocoder.infer_lock:
             waveform = self._run_vocoder_inference(loaded_vocoder, mel, f0_hz)
+
+        # Apply post-vocoder physical glottal & expression DSP (100% bit-exact passthrough when neutral)
+        if dsp_curves:
+            mel_frames = int(mel.shape[1])
+
+            def _align_dsp(arr: Optional[Any]) -> Optional[Any]:
+                if arr is None:
+                    return None
+                a = np.asarray(arr, dtype=np.float32).reshape(-1)
+                if a.size == mel_frames:
+                    return a
+                return _interp_1d_curve(a, mel_frames)
+
+            waveform = apply_vocal_expression_dsp(
+                waveform,
+                loaded_vocoder.sample_rate,
+                loaded_vocoder.hop_size,
+                f0_hz.reshape(-1),
+                dynamics_db=_align_dsp(dsp_curves.get("dynamics_db")),
+                growl=_align_dsp(dsp_curves.get("growl")),
+                tension_dsp=_align_dsp(dsp_curves.get("tension_dsp")),
+                breathiness_dsp=_align_dsp(dsp_curves.get("breathiness_dsp")),
+                voicing_dsp=_align_dsp(dsp_curves.get("voicing_dsp")),
+                gender_dsp=_align_dsp(dsp_curves.get("gender_dsp")),
+            )
 
         # Trim ONLY leading SP silence frames so Note 0's anticipated onset consonant is preserved
         sp_lead_sec = (max(0, int(sp_lead_frames)) * float(config.hop_size)) / float(config.sample_rate)
@@ -4743,7 +6261,6 @@ class DiffSingerEngine:
                 if ph_dur_arr is not None:
                     feed[name] = _adapt_array(ph_dur_arr, inp)
                 else:
-                    # Never fall back to all-zeros for ph_dur; provide safe positive unit frames
                     feed[name] = _adapt_array(np.ones((1, max(1, num_phonemes)), dtype=np.int64), inp)
             elif name == "word_div":
                 feed[name] = _adapt_array(word_div_arr, inp)
@@ -4767,20 +6284,12 @@ class DiffSingerEngine:
         self,
         *,
         loaded_bank: LoadedDiffSingerBank,
-        ph_names: list[str],
-        ph_is_rest: list[bool],
-        ph_langs: Optional[list[str]] = None,
-        word_phonemes_names: list[list[str]],
-        word_frame_durs: list[int],
-        word_div_arr: Any,
-        word_dur_arr: Any,
-        ph_midi_arr: Any,
-        note_midi_list: list[float],
-        note_dur_list: list[int],
-        note_rest_list: list[bool],
-        default_lang: str,
+        bank_gen_before: int,
+        timeline: _PreparedTimeline,
         chosen_speaker: Optional[str],
         fast_preview: bool,
+        params: Optional[TrackParams],
+        dsp_curves_out: Optional[dict[str, Any]] = None,
     ) -> tuple[Any, Any, int]:
         import numpy as np
 
@@ -4806,412 +6315,49 @@ class DiffSingerEngine:
             speakers=config.speakers,
             speaker_embeds=config.speaker_embeds,
         )
-        dur_mod = config.dur_config or main_mod
-        pitch_mod = config.pitch_config or main_mod
-        var_mod = config.variance_config or main_mod
 
-        num_phonemes = len(ph_names)
-        ac_fps = float(main_mod.sample_rate) / float(main_mod.hop_size)
-        dur_fps = float(dur_mod.sample_rate) / float(dur_mod.hop_size)
-        pitch_fps = float(pitch_mod.sample_rate) / float(pitch_mod.hop_size)
-        var_fps = float(var_mod.sample_rate) / float(var_mod.hop_size)
-
-        # Stage 1: Linguistic encoder + Duration predictor (using dsdur's independent vocab, langs, .emb)
-        dur_tokens_arr, dur_languages_arr = _encode_phonemes_for_module(
-            ph_names, ph_is_rest, default_lang, dur_mod, config, ph_langs=ph_langs
+        stage13 = self._run_stage13_prediction(
+            loaded_bank=loaded_bank,
+            bank_gen_before=bank_gen_before,
+            timeline=timeline,
+            chosen_speaker=chosen_speaker,
+            fast_preview=fast_preview,
+            params=params,
         )
-        dur_spk_vec = _select_module_speaker_embed(dur_mod, chosen_speaker)
-        dur_word_durs_scaled = _scale_frame_durations(word_frame_durs, ac_fps, dur_fps)
-        dur_word_dur_arr = np.array([dur_word_durs_scaled], dtype=np.int64)
-        dur_total_frames = int(sum(dur_word_durs_scaled))
 
-        ling_outputs: dict[str, Any] = {}
-        predicted_ph_dur: Optional[Any] = None
-        if loaded_bank.linguistic_session is not None:
-            try:
-                ling_outputs = self._run_linguistic_session(
-                    loaded_bank.linguistic_session,
-                    tokens_arr=dur_tokens_arr,
-                    languages_arr=dur_languages_arr,
-                    word_div_arr=word_div_arr,
-                    word_dur_arr=dur_word_dur_arr,
-                    spk_vec=dur_spk_vec,
-                    num_phonemes=num_phonemes,
-                    num_frames=dur_total_frames,
-                    hidden_size=dur_mod.hidden_size,
-                )
-            except Exception as exc:
-                logger.warning("Linguistic ONNX stage failed, falling back to heuristic durations: %s", exc)
-
-        if loaded_bank.dur_session is not None:
-            try:
-                dur_feed: dict[str, Any] = {}
-                for inp in loaded_bank.dur_session.get_inputs():
-                    name = inp.name
-                    if name in ling_outputs:
-                        dur_feed[name] = _adapt_array(ling_outputs[name], inp)
-                    elif name == "tokens":
-                        dur_feed[name] = _adapt_array(dur_tokens_arr, inp)
-                    elif name in ("languages", "lang_id"):
-                        dur_feed[name] = _adapt_array(dur_languages_arr, inp)
-                    elif name == "word_div":
-                        dur_feed[name] = _adapt_array(word_div_arr, inp)
-                    elif name == "word_dur":
-                        dur_feed[name] = _adapt_array(dur_word_dur_arr, inp)
-                    elif name in ("ph_midi", "midi"):
-                        dur_feed[name] = _adapt_array(ph_midi_arr, inp)
-                    elif name == "spk_embed":
-                        vec = dur_spk_vec if dur_spk_vec is not None else np.zeros((dur_mod.hidden_size,), dtype=np.float32)
-                        dur_feed[name] = _adapt_array(vec, inp, prefer_axis1=num_phonemes)
-                    else:
-                        dur_feed[name] = _build_default_tensor(
-                            inp,
-                            num_phonemes=num_phonemes,
-                            num_frames=dur_total_frames,
-                            hidden_size=dur_mod.hidden_size,
-                        )
-                dur_out_names = [o.name for o in loaded_bank.dur_session.get_outputs()]
-                dur_outputs = dict(zip(dur_out_names, loaded_bank.dur_session.run(dur_out_names, dur_feed)))
-                raw_dur = dur_outputs.get("ph_dur")
-                if raw_dur is None and dur_outputs:
-                    raw_dur = next(iter(dur_outputs.values()))
-                if raw_dur is not None:
-                    predicted_ph_dur = np.asarray(raw_dur, dtype=np.float32).reshape(-1)
-                    if config.dur_mode == "abs" and abs(dur_fps - ac_fps) > 1e-6:
-                        predicted_ph_dur = predicted_ph_dur * np.float32(ac_fps / dur_fps)
-            except Exception as exc:
-                logger.warning("Duration ONNX stage failed, using heuristic durations: %s", exc)
-
-        durations_list = _allocate_word_durations(
-            word_phonemes=word_phonemes_names,
-            word_frame_durs=word_frame_durs,
-            config=config,
-            predicted_ph_dur=predicted_ph_dur,
-            dur_mode=config.dur_mode,
-        )
+        ph_names = stage13["ph_names"]
+        ph_is_rest = stage13["ph_is_rest"]
+        ph_langs = stage13["ph_langs"]
+        durations_list = stage13["durations_list"]
         durations_arr = np.array([durations_list], dtype=np.int64)
-        total_frames = int(np.sum(durations_arr))
-        sp_lead_frames = int(durations_list[0]) if durations_list and _is_sp_phoneme(ph_names[0]) else 0
+        total_frames = int(stage13["total_frames"])
+        sp_lead_frames = int(stage13["sp_lead_frames"])
+        num_phonemes = len(ph_names)
+        ling_outputs = stage13["ling_outputs"]
 
-        # Build exact step-function base pitch MIDI curve from PaddedNoteTimeline
-        base_midi_ac = np.zeros((total_frames,), dtype=np.float32)
-        pos = 0
-        for n_dur, n_midi in zip(note_dur_list, note_midi_list):
-            end = min(total_frames, pos + n_dur)
-            base_midi_ac[pos:end] = n_midi
-            pos = end
-        if pos < total_frames and note_midi_list:
-            base_midi_ac[pos:] = note_midi_list[-1]
-
-        midi_curve = base_midi_ac.copy()
-        pitch_predicted_ok = False
-        f0_hz = (440.0 * np.power(2.0, (midi_curve - 69.0) / 12.0)).astype(np.float32)[None, :]
-        pitch_midi_2d = midi_curve[None, :]
-
-        # Stage 2: Optional pitch predictor (using dspitch's independent vocab, langs, .emb, ph_dur, PaddedNoteTimeline)
-        if loaded_bank.pitch_session is not None:
-            try:
-                pitch_tokens_arr, pitch_languages_arr = _encode_phonemes_for_module(
-                    ph_names, ph_is_rest, default_lang, pitch_mod, config, ph_langs=ph_langs
-                )
-                pitch_spk_vec = _select_module_speaker_embed(pitch_mod, chosen_speaker)
-                pitch_durs_list = _scale_frame_durations(durations_list, ac_fps, pitch_fps)
-                pitch_durs_arr = np.array([pitch_durs_list], dtype=np.int64)
-                pitch_total_frames = int(sum(pitch_durs_list))
-
-                # Group scaled phoneme durations back into words/notes so sum(note_dur) == sum(ph_dur) == pitch_total_frames
-                pitch_word_durs: list[int] = []
-                w_off = 0
-                for w_cnt in word_div_arr[0]:
-                    cnt = int(w_cnt)
-                    pitch_word_durs.append(int(sum(pitch_durs_list[w_off : w_off + cnt])))
-                    w_off += cnt
-                pitch_word_dur_arr = np.array([pitch_word_durs], dtype=np.int64)
-                pitch_note_dur_arr = np.array([pitch_word_durs], dtype=np.int64)
-                pitch_note_midi_arr = np.array([note_midi_list], dtype=np.float32)
-                pitch_note_rest_arr = np.array([note_rest_list], dtype=np.bool_)
-
-                pitch_base_midi = np.zeros((pitch_total_frames,), dtype=np.float32)
-                p_pos = 0
-                for p_nd, p_nm in zip(pitch_word_durs, note_midi_list):
-                    p_end = min(pitch_total_frames, p_pos + p_nd)
-                    pitch_base_midi[p_pos:p_end] = p_nm
-                    p_pos = p_end
-                if p_pos < pitch_total_frames and note_midi_list:
-                    pitch_base_midi[p_pos:] = note_midi_list[-1]
-                pitch_base_2d = pitch_base_midi[None, :]
-
-                p_ling: dict[str, Any] = {}
-                if loaded_bank.pitch_linguistic_session is not None:
-                    p_ling_inp_names = {i.name for i in loaded_bank.pitch_linguistic_session.get_inputs()}
-                    need_fresh_p_ling = (
-                        loaded_bank.pitch_linguistic_session is not loaded_bank.linguistic_session
-                        or "ph_dur" in p_ling_inp_names
-                        or "durations" in p_ling_inp_names
-                        or pitch_mod.phoneme_to_id != dur_mod.phoneme_to_id
-                        or pitch_mod.languages_map != dur_mod.languages_map
-                        or abs(pitch_fps - dur_fps) > 1e-6
-                        or not ling_outputs
-                    )
-                    if need_fresh_p_ling:
-                        p_ling = self._run_linguistic_session(
-                            loaded_bank.pitch_linguistic_session,
-                            tokens_arr=pitch_tokens_arr,
-                            languages_arr=pitch_languages_arr,
-                            word_div_arr=word_div_arr,
-                            word_dur_arr=pitch_word_dur_arr,
-                            ph_dur_arr=pitch_durs_arr,
-                            spk_vec=pitch_spk_vec,
-                            num_phonemes=num_phonemes,
-                            num_frames=pitch_total_frames,
-                            hidden_size=pitch_mod.hidden_size,
-                        )
-                    else:
-                        p_ling = ling_outputs
-                else:
-                    p_ling = ling_outputs
-
-                p_steps = 8 if fast_preview else 16
-                p_inp_names = {inp.name for inp in loaded_bank.pitch_session.get_inputs()}
-                p_eff_cont: Optional[bool] = None
-                if "steps" in p_inp_names and "speedup" not in p_inp_names:
-                    p_eff_cont = True
-                elif "speedup" in p_inp_names and "steps" not in p_inp_names:
-                    p_eff_cont = False
-                p_sampling = build_diffusion_sampling_inputs(
-                    pitch_mod,
-                    target_steps=p_steps,
-                    needs_depth=("depth" in p_inp_names),
-                    continuous_override=p_eff_cont,
-                    respect_config_depth_flags=False,
-                )
-
-                p_feed: dict[str, Any] = {}
-                for inp in loaded_bank.pitch_session.get_inputs():
-                    name = inp.name
-                    if name in p_ling:
-                        p_feed[name] = _adapt_array(p_ling[name], inp)
-                    elif name == "tokens":
-                        p_feed[name] = _adapt_array(pitch_tokens_arr, inp)
-                    elif name in ("languages", "lang_id"):
-                        p_feed[name] = _adapt_array(pitch_languages_arr, inp)
-                    elif name in ("ph_dur", "durations"):
-                        p_feed[name] = _adapt_array(pitch_durs_arr, inp)
-                    elif name == "note_midi":
-                        p_feed[name] = _adapt_array(pitch_note_midi_arr, inp)
-                    elif name == "note_rest":
-                        p_feed[name] = _adapt_array(pitch_note_rest_arr, inp)
-                    elif name == "note_dur":
-                        p_feed[name] = _adapt_array(pitch_note_dur_arr, inp)
-                    elif name in ("pitch", "base_pitch"):
-                        p_feed[name] = _adapt_array(pitch_base_2d, inp)
-                    elif name == "expr":
-                        p_feed[name] = _adapt_array(np.ones((1, pitch_total_frames), dtype=np.float32), inp)
-                    elif name == "retake":
-                        p_feed[name] = _adapt_array(np.ones((1, pitch_total_frames), dtype=np.bool_), inp)
-                    elif name == "spk_embed":
-                        vec = pitch_spk_vec if pitch_spk_vec is not None else np.zeros((pitch_mod.hidden_size,), dtype=np.float32)
-                        p_feed[name] = _adapt_array(vec, inp, prefer_axis1=pitch_total_frames)
-                    elif name in p_sampling:
-                        p_feed[name] = _shape_scalar(p_sampling[name].item(), inp)
-                    else:
-                        p_feed[name] = _build_default_tensor(
-                            inp,
-                            num_phonemes=num_phonemes,
-                            num_frames=pitch_total_frames,
-                            hidden_size=pitch_mod.hidden_size,
-                        )
-                p_out_names = [o.name for o in loaded_bank.pitch_session.get_outputs()]
-                p_outs = dict(zip(p_out_names, loaded_bank.pitch_session.run(p_out_names, p_feed)))
-                pred_p = p_outs.get("pitch_pred")
-                if pred_p is None and p_outs:
-                    pred_p = next(iter(p_outs.values()))
-                if pred_p is not None:
-                    p_arr = np.asarray(pred_p, dtype=np.float32).reshape(-1)
-                    if p_arr.size > 0 and np.all(np.isfinite(p_arr)):
-                        if p_arr.size != total_frames:
-                            p_arr = _interp_1d_curve(p_arr, total_frames)
-                        med = float(np.median(p_arr))
-                        if -24.0 <= med <= 24.0:
-                            midi_pred = np.clip(base_midi_ac + p_arr, 20.0, 115.0)
-                            f0_hz = (440.0 * np.power(2.0, (midi_pred - 69.0) / 12.0)).astype(np.float32)[None, :]
-                            pitch_midi_2d = midi_pred[None, :]
-                            pitch_predicted_ok = True
-                        elif 20.0 <= med <= 115.0:
-                            midi_pred = np.clip(p_arr, 20.0, 115.0)
-                            f0_hz = (440.0 * np.power(2.0, (midi_pred - 69.0) / 12.0)).astype(np.float32)[None, :]
-                            pitch_midi_2d = midi_pred[None, :]
-                            pitch_predicted_ok = True
-                        elif med > 115.0:
-                            f0_clipped = np.clip(p_arr, 50.0, 2200.0).astype(np.float32)
-                            f0_hz = f0_clipped[None, :]
-                            pitch_midi_2d = np.clip(69.0 + 12.0 * np.log2(f0_clipped / 440.0), 20.0, 115.0).astype(np.float32)[None, :]
-                            pitch_predicted_ok = True
-            except Exception as exc:
-                logger.warning("Pitch ONNX stage failed, falling back to note pitch contour: %s", exc)
-
-        # Gentle 3-frame smoothing at pitch steps only when pitch.onnx did not produce a pitch contour
-        if not pitch_predicted_ok and total_frames >= 5:
-            kernel = np.array([0.2, 0.6, 0.2], dtype=np.float32)
-            padded = np.pad(base_midi_ac, (1, 1), mode="edge")
-            smoothed = np.convolve(padded, kernel, mode="valid").astype(np.float32)
-            f0_hz = (440.0 * np.power(2.0, (smoothed - 69.0) / 12.0)).astype(np.float32)[None, :]
-            pitch_midi_2d = smoothed[None, :]
-
-        # Stage 3: Optional variance predictor (using dsvariance's independent vocab, langs, .emb, ph_dur, resampling)
-        variance_curves: dict[str, Any] = {}
-        if loaded_bank.variance_session is not None:
-            try:
-                var_tokens_arr, var_languages_arr = _encode_phonemes_for_module(
-                    ph_names, ph_is_rest, default_lang, var_mod, config, ph_langs=ph_langs
-                )
-                var_spk_vec = _select_module_speaker_embed(var_mod, chosen_speaker)
-                var_durs_list = _scale_frame_durations(durations_list, ac_fps, var_fps)
-                var_durs_arr = np.array([var_durs_list], dtype=np.int64)
-                var_total_frames = int(sum(var_durs_list))
-
-                var_word_durs: list[int] = []
-                w_off = 0
-                for w_cnt in word_div_arr[0]:
-                    cnt = int(w_cnt)
-                    var_word_durs.append(int(sum(var_durs_list[w_off : w_off + cnt])))
-                    w_off += cnt
-                var_word_dur_arr = np.array([var_word_durs], dtype=np.int64)
-
-                var_pitch_2d = (
-                    pitch_midi_2d
-                    if var_total_frames == total_frames
-                    else _interp_1d_curve(pitch_midi_2d, var_total_frames)[None, :]
-                )
-                var_f0_2d = (
-                    f0_hz
-                    if var_total_frames == total_frames
-                    else _interp_1d_curve(f0_hz, var_total_frames)[None, :]
-                )
-
-                v_ling: dict[str, Any] = {}
-                if loaded_bank.variance_linguistic_session is not None:
-                    v_ling_inp_names = {i.name for i in loaded_bank.variance_linguistic_session.get_inputs()}
-                    need_fresh_v_ling = (
-                        loaded_bank.variance_linguistic_session is not loaded_bank.linguistic_session
-                        or "ph_dur" in v_ling_inp_names
-                        or "durations" in v_ling_inp_names
-                        or var_mod.phoneme_to_id != dur_mod.phoneme_to_id
-                        or var_mod.languages_map != dur_mod.languages_map
-                        or abs(var_fps - dur_fps) > 1e-6
-                        or not ling_outputs
-                    )
-                    if need_fresh_v_ling:
-                        v_ling = self._run_linguistic_session(
-                            loaded_bank.variance_linguistic_session,
-                            tokens_arr=var_tokens_arr,
-                            languages_arr=var_languages_arr,
-                            word_div_arr=word_div_arr,
-                            word_dur_arr=var_word_dur_arr,
-                            ph_dur_arr=var_durs_arr,
-                            spk_vec=var_spk_vec,
-                            num_phonemes=num_phonemes,
-                            num_frames=var_total_frames,
-                            hidden_size=var_mod.hidden_size,
-                        )
-                    else:
-                        v_ling = ling_outputs
-                else:
-                    v_ling = ling_outputs
-
-                v_steps = 8 if fast_preview else 16
-                v_inp_names = {inp.name for inp in loaded_bank.variance_session.get_inputs()}
-                v_eff_cont: Optional[bool] = None
-                if "steps" in v_inp_names and "speedup" not in v_inp_names:
-                    v_eff_cont = True
-                elif "speedup" in v_inp_names and "steps" not in v_inp_names:
-                    v_eff_cont = False
-                v_sampling = build_diffusion_sampling_inputs(
-                    var_mod,
-                    target_steps=v_steps,
-                    needs_depth=("depth" in v_inp_names),
-                    continuous_override=v_eff_cont,
-                    respect_config_depth_flags=False,
-                )
-
-                v_feed: dict[str, Any] = {}
-                for inp in loaded_bank.variance_session.get_inputs():
-                    name = inp.name
-                    if name in v_ling:
-                        v_feed[name] = _adapt_array(v_ling[name], inp)
-                    elif name == "tokens":
-                        v_feed[name] = _adapt_array(var_tokens_arr, inp)
-                    elif name in ("languages", "lang_id"):
-                        v_feed[name] = _adapt_array(var_languages_arr, inp)
-                    elif name in ("ph_dur", "durations"):
-                        v_feed[name] = _adapt_array(var_durs_arr, inp)
-                    elif name == "pitch":
-                        v_feed[name] = _adapt_array(var_pitch_2d, inp)
-                    elif name == "f0":
-                        v_feed[name] = _adapt_array(var_f0_2d, inp)
-                    elif name == "retake":
-                        rank = len(inp.shape or ())
-                        if rank == 3:
-                            if isinstance(inp.shape[-1], int) and inp.shape[-1] > 0:
-                                ch = inp.shape[-1]
-                            else:
-                                ch = sum(
-                                    1
-                                    for flag in (
-                                        var_mod.predict_energy,
-                                        var_mod.predict_breathiness,
-                                        var_mod.predict_voicing,
-                                        var_mod.predict_tension,
-                                    )
-                                    if flag
-                                ) or 4
-                            v_feed[name] = np.ones((1, var_total_frames, ch), dtype=np.bool_)
-                        else:
-                            v_feed[name] = _adapt_array(np.ones((1, var_total_frames), dtype=np.bool_), inp)
-                    elif name == "spk_embed":
-                        vec = var_spk_vec if var_spk_vec is not None else np.zeros((var_mod.hidden_size,), dtype=np.float32)
-                        v_feed[name] = _adapt_array(vec, inp, prefer_axis1=var_total_frames)
-                    elif name in v_sampling:
-                        v_feed[name] = _shape_scalar(v_sampling[name].item(), inp)
-                    else:
-                        v_feed[name] = _build_default_tensor(
-                            inp,
-                            num_phonemes=num_phonemes,
-                            num_frames=var_total_frames,
-                            hidden_size=var_mod.hidden_size,
-                        )
-                v_out_names = [o.name for o in loaded_bank.variance_session.get_outputs()]
-                v_outs = dict(zip(v_out_names, loaded_bank.variance_session.run(v_out_names, v_feed)))
-                explicit_disabled = {
-                    "energy": var_mod.has_explicit_predict_energy and not var_mod.predict_energy,
-                    "breathiness": var_mod.has_explicit_predict_breathiness and not var_mod.predict_breathiness,
-                    "voicing": var_mod.has_explicit_predict_voicing and not var_mod.predict_voicing,
-                    "tension": var_mod.has_explicit_predict_tension and not var_mod.predict_tension,
-                }
-                for key in ("energy", "breathiness", "voicing", "tension"):
-                    if explicit_disabled[key]:
-                        continue
-                    val = v_outs.get(f"{key}_pred")
-                    if val is None:
-                        val = v_outs.get(key)
-                    if val is not None:
-                        arr = np.asarray(val, dtype=np.float32).reshape(-1)
-                        if arr.size > 0 and np.all(np.isfinite(arr)):
-                            if arr.size != total_frames:
-                                arr = _interp_1d_curve(arr, total_frames)
-                            if key == "tension":
-                                arr = np.clip(arr, -10.0, 10.0)
-                            else:
-                                arr = np.clip(arr, -96.0, 0.0)
-                            variance_curves[key] = arr.astype(np.float32)[None, :]
-            except Exception as exc:
-                logger.warning("Variance ONNX stage failed, using safe physical fallback curves: %s", exc)
-
-        # Stage 4: Acoustic model (using main_mod's independent vocab, langs, .emb, sampling params, safe variance fallback)
-        ac_tokens_arr, ac_languages_arr = _encode_phonemes_for_module(
-            ph_names, ph_is_rest, default_lang, main_mod, config, ph_langs=ph_langs
+        eval_ch = self._evaluate_expression_channels(
+            params,
+            stage13["frame_ticks"],
+            stage13["frame_times_sec"],
+            stage13["ai_midi_pred"],
+            chosen_speaker,
+            config,
         )
-        ac_spk_vec = _select_module_speaker_embed(main_mod, chosen_speaker)
+        final_midi = eval_ch["final_midi"]
+        pitch_midi_2d = final_midi[None, :]
+        f0_hz = (440.0 * np.power(2.0, (final_midi - 69.0) / 12.0)).astype(np.float32)[None, :]
+
+        # Stage 4: Acoustic model with full native variance + gender/velocity/timbre_morph injection
+        ac_tokens_arr, ac_languages_arr = _encode_phonemes_for_module(
+            ph_names, ph_is_rest, timeline.lang, main_mod, config, ph_langs=ph_langs
+        )
+        ac_spk_tensor = _build_module_speaker_tensor(
+            main_mod,
+            chosen_speaker,
+            eval_ch["morph_target_speaker"],
+            eval_ch["timbre_morph"] if eval_ch["active"] else None,
+            total_frames,
+        )
         fallback_variance = _build_safe_variance_fallback(
             ph_names, ph_is_rest, durations_list, total_frames, config
         )
@@ -5233,8 +6379,68 @@ class DiffSingerEngine:
             respect_config_depth_flags=False,
         )
 
-        zeros_t = np.zeros((1, total_frames), dtype=np.float32)
-        ones_t = np.ones((1, total_frames), dtype=np.float32)
+        # Prepare variance inputs and DSP fallback routing
+        var_base: dict[str, Any] = {}
+        for vk in ("energy", "breathiness", "voicing", "tension"):
+            raw_v = stage13["variance_curves"].get(vk)
+            if raw_v is not None and raw_v.size == total_frames:
+                var_base[vk] = raw_v.astype(np.float32, copy=True)[None, :]
+            else:
+                var_base[vk] = fallback_variance[vk].copy()
+
+        dsp_curves: dict[str, Any] = {}
+        gender_2d = np.zeros((1, total_frames), dtype=np.float32)
+        velocity_2d = np.ones((1, total_frames), dtype=np.float32)
+
+        if eval_ch["active"]:
+            # Tension (-1..1): native +5.0 scale or DSP fallback
+            t_curve = eval_ch["tension"]
+            if "tension" in ac_inp_names:
+                if np.any(np.abs(t_curve) > 1e-4):
+                    var_base["tension"] = np.clip(var_base["tension"] + t_curve[None, :] * 5.0, -10.0, 10.0)
+            else:
+                dsp_curves["tension_dsp"] = t_curve
+
+            # Breathiness (-1..1): native +18.0 dB scale or DSP fallback
+            b_curve = eval_ch["breathiness"]
+            if "breathiness" in ac_inp_names:
+                if np.any(np.abs(b_curve) > 1e-4):
+                    var_base["breathiness"] = np.clip(var_base["breathiness"] + b_curve[None, :] * 18.0, -96.0, 0.0)
+            else:
+                dsp_curves["breathiness_dsp"] = b_curve
+
+            # Voicing (0..1): native (v - 1.0) * 36.0 dB or DSP whisper fallback
+            v_curve = eval_ch["voicing"]
+            if "voicing" in ac_inp_names:
+                if np.any(v_curve < 1.0 - 1e-4):
+                    var_base["voicing"] = np.clip(
+                        var_base["voicing"] + (v_curve[None, :] - 1.0) * 36.0, -96.0, 0.0
+                    )
+            else:
+                dsp_curves["voicing_dsp"] = v_curve
+
+            # Dynamics (-24..+12 dB): 50% native energy + 50% post DSP when energy exists, else 100% DSP
+            d_curve = eval_ch["dynamics"]
+            if "energy" in ac_inp_names:
+                if np.any(np.abs(d_curve) > 1e-4):
+                    var_base["energy"] = np.clip(var_base["energy"] + 0.5 * d_curve[None, :], -96.0, 0.0)
+                    dsp_curves["dynamics_db"] = 0.5 * d_curve
+            else:
+                dsp_curves["dynamics_db"] = d_curve
+
+            # Gender (-1..1): native acoustic input or DSP formant shift fallback
+            g_curve = eval_ch["gender"]
+            if "gender" in ac_inp_names:
+                gender_2d = np.clip(g_curve, -1.0, 1.0)[None, :].astype(np.float32)
+            else:
+                dsp_curves["gender_dsp"] = g_curve
+
+            # Velocity (0.25..3.0): native acoustic input
+            if "velocity" in ac_inp_names:
+                velocity_2d = np.clip(eval_ch["velocity"], 0.25, 3.0)[None, :].astype(np.float32)
+
+            # Growl (0..1): always rendered by physical false-vocal-fold DSP
+            dsp_curves["growl"] = eval_ch["growl"]
 
         ac_feed: dict[str, Any] = {}
         for inp in loaded_bank.acoustic_session.get_inputs():
@@ -5250,17 +6456,14 @@ class DiffSingerEngine:
             elif name == "pitch":
                 ac_feed[name] = _adapt_array(pitch_midi_2d, inp)
             elif name == "spk_embed":
-                vec = ac_spk_vec if ac_spk_vec is not None else np.zeros((main_mod.hidden_size,), dtype=np.float32)
+                vec = ac_spk_tensor if ac_spk_tensor is not None else np.zeros((main_mod.hidden_size,), dtype=np.float32)
                 ac_feed[name] = _adapt_array(vec, inp, prefer_axis1=total_frames)
             elif name == "gender":
-                ac_feed[name] = _adapt_array(zeros_t, inp)
+                ac_feed[name] = _adapt_array(gender_2d, inp)
             elif name == "velocity":
-                ac_feed[name] = _adapt_array(ones_t, inp)
+                ac_feed[name] = _adapt_array(velocity_2d, inp)
             elif name in ("energy", "breathiness", "voicing", "tension"):
-                curve = variance_curves.get(name, fallback_variance[name])
-                if curve.shape[-1] != total_frames:
-                    curve = fallback_variance[name]
-                ac_feed[name] = _adapt_array(curve, inp)
+                ac_feed[name] = _adapt_array(var_base[name], inp)
             elif name in ac_sampling:
                 ac_feed[name] = _shape_scalar(ac_sampling[name].item(), inp)
             elif name in ling_outputs:
@@ -5290,7 +6493,6 @@ class DiffSingerEngine:
             mel = np.transpose(mel, (0, 2, 1))
         mel = np.nan_to_num(mel, nan=0.0, posinf=0.0, neginf=0.0)
 
-        # Align f0_hz frame length with mel frame length in case acoustic model padded/trimmed
         mel_frames = int(mel.shape[1])
         if f0_hz.shape[1] > mel_frames:
             f0_hz = f0_hz[:, :mel_frames]
@@ -5298,7 +6500,15 @@ class DiffSingerEngine:
             pad_n = mel_frames - f0_hz.shape[1]
             f0_hz = np.pad(f0_hz, ((0, 0), (0, pad_n)), mode="edge")
 
-        return np.ascontiguousarray(mel, dtype=np.float32), np.ascontiguousarray(f0_hz, dtype=np.float32), sp_lead_frames
+        if dsp_curves_out is not None:
+            dsp_curves_out.clear()
+            dsp_curves_out.update(dsp_curves)
+
+        return (
+            np.ascontiguousarray(mel, dtype=np.float32),
+            np.ascontiguousarray(f0_hz, dtype=np.float32),
+            sp_lead_frames,
+        )
 
     def _run_vocoder_inference(self, loaded_vocoder: LoadedVocoder, mel: Any, f0_hz: Any) -> Any:
         import numpy as np

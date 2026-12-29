@@ -66,6 +66,7 @@ def create_app() -> FastAPI:
             allow_credentials=False,
             allow_methods=["GET", "POST", "DELETE"],
             allow_headers=["Content-Type", "X-Utatan-Token"],
+            expose_headers=["X-Utatan-Lead-In-Sec", "X-Utatan-Filename"],
         )
 
     @app.middleware("http")

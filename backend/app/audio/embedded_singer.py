@@ -622,7 +622,9 @@ class EmbeddedVoicevoxEngine:
                     ctrl_m = compute_absolute_pitch_blend_mask(frame_ticks, params.pitch_points)
                     merged_midi = (1.0 - ctrl_m) * merged_midi + ctrl_m * (ctrl_c / 100.0)
                 if has_abs:
-                    abs_c = evaluate_freehand_curve(abs_pts, frame_ticks, 6000.0, 2400.0, 10800.0)
+                    abs_c = evaluate_freehand_curve(
+                        abs_pts, frame_ticks, 6000.0, 2400.0, 10800.0, outside_mode="hold"
+                    )
                     abs_m = compute_absolute_pitch_blend_mask(frame_ticks, abs_pts)
                     merged_midi = (1.0 - abs_m) * merged_midi + abs_m * (abs_c / 100.0)
                 final_midi = np.clip(merged_midi + vib_cents / 100.0, 20.0, 115.0)

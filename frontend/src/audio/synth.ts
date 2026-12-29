@@ -155,14 +155,22 @@ export class TempoTimeline {
   }
 }
 
-interface PhraseChunk {
+export type ChunkFetchResult = ArrayBuffer | { wav: ArrayBuffer; leadInSec?: number };
+
+export interface PhraseChunk {
   trackId: string;
   voiceId: string | number;
+  /** Notes sent to synthesis engine (may include 1-2 context overlap notes on >14s continuous runs). */
   notes: NoteItem[];
+  /** Core owned note boundaries in ticks & seconds (for playback scheduling & trimming). */
   startTick: number;
   endTick: number;
   startSec: number;
   endSec: number;
+  /** Song-time start of notes[0] (<= startSec when overlapLeft is true). */
+  renderStartSec: number;
+  overlapLeft: boolean;
+  overlapRight: boolean;
   leadInSec: number;
   params: TrackParams | null;
   cacheKey: string;
@@ -712,9 +720,12 @@ export function extractNotePreviewParams(
 }
 
 /**
- * Split a track's notes into deterministic fixed-boundary short phrase chunks (~2-6s each).
- * Because boundaries depend ONLY on note positions (never on playhead), pausing/resuming/seeking
- * hits cached decoded AudioBuffers instantly (<5ms) with zero re-synthesis.
+ * Split a track's notes into deterministic musical phrase chunks aligned to real rests.
+ * - Never hard-chops connected legato syllables (gap < 80ms) into separate SP-wrapped chunks,
+ *   preserving natural OpenUtau DiffSinger vowel-to-vowel coarticulation (e.g. na -> i).
+ * - If an uninterrupted legato passage exceeds 14s (or 48 notes), splits with 2-note
+ *   context-overlap on both sides and trims/crossfades cleanly over 15ms so boundary
+ *   coarticulation remains seamless.
  */
 function buildTrackPhraseChunks(
   track: TrackItem,
@@ -728,10 +739,24 @@ function buildTrackPhraseChunks(
     .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number);
   if (active.length === 0) return [];
 
-  const groups: NoteItem[][] = [];
-  let cur: NoteItem[] = [active[0]];
+  const MIN_REST_GAP_SEC = 0.08;
+  const DEFINITE_REST_SEC = 0.34;
+  const MAX_CONT_SPAN_SEC = 14.0;
+  const MAX_CONT_NOTES = 48;
+  const CONTEXT_OVERLAP_NOTES = 2;
+
+  interface RawGroup {
+    startIdx: number;
+    endIdx: number; // exclusive
+    overlapLeft: boolean;
+    overlapRight: boolean;
+  }
+
+  const groups: RawGroup[] = [];
+  let curStartIdx = 0;
   let curStartSec = timeline.tickToSec(active[0].start_pos);
   let prevEndSec = timeline.tickToSec(active[0].start_pos + active[0].length);
+  let curOverlapLeft = false;
 
   for (let i = 1; i < active.length; i++) {
     const n = active[i];
@@ -739,41 +764,72 @@ function buildTrackPhraseChunks(
     const nEndSec = timeline.tickToSec(n.start_pos + n.length);
     const gapSec = nStartSec - prevEndSec;
     const spanSec = nEndSec - curStartSec;
+    const curCount = i - curStartIdx;
 
-    const shouldSplit =
-      (gapSec >= 0.34 && (spanSec >= 1.8 || cur.length >= 10)) ||
-      spanSec >= 5.8 ||
-      cur.length >= 24;
+    const splitAtRest =
+      gapSec >= DEFINITE_REST_SEC ||
+      (gapSec >= MIN_REST_GAP_SEC && (spanSec >= 2.2 || curCount >= 8));
+    const forcedOverlapSplit =
+      !splitAtRest && (spanSec >= MAX_CONT_SPAN_SEC || curCount >= MAX_CONT_NOTES);
 
-    if (shouldSplit) {
-      groups.push(cur);
-      cur = [n];
+    if (splitAtRest || forcedOverlapSplit) {
+      groups.push({
+        startIdx: curStartIdx,
+        endIdx: i,
+        overlapLeft: curOverlapLeft,
+        overlapRight: forcedOverlapSplit,
+      });
+      curStartIdx = i;
       curStartSec = nStartSec;
-    } else {
-      cur.push(n);
+      curOverlapLeft = forcedOverlapSplit;
     }
     prevEndSec = Math.max(prevEndSec, nEndSec);
   }
-  if (cur.length > 0) groups.push(cur);
+  groups.push({
+    startIdx: curStartIdx,
+    endIdx: active.length,
+    overlapLeft: curOverlapLeft,
+    overlapRight: false,
+  });
 
   const slotLangById = new Map<string, string>();
   for (const sl of track.slots || []) {
     if (sl.lyric_language) slotLangById.set(sl.id, sl.lyric_language);
   }
 
-  return groups.map((g) => {
-    const first = g[0];
-    const lastEndTick = g.reduce((m, x) => Math.max(m, x.start_pos + x.length), first.start_pos + first.length);
-    const startSec = timeline.tickToSec(first.start_pos);
-    const endSec = timeline.tickToSec(lastEndTick);
-    const chunkNoteIds = new Set(g.map((x) => x.id));
+  return groups.map((grp) => {
+    const coreNotes = active.slice(grp.startIdx, grp.endIdx);
+    const renderStartIdx = grp.overlapLeft
+      ? Math.max(0, grp.startIdx - CONTEXT_OVERLAP_NOTES)
+      : grp.startIdx;
+    const renderEndIdx = grp.overlapRight
+      ? Math.min(active.length, grp.endIdx + CONTEXT_OVERLAP_NOTES)
+      : grp.endIdx;
+    const renderNotes = active.slice(renderStartIdx, renderEndIdx);
+
+    const coreFirst = coreNotes[0];
+    const coreEndTick = coreNotes.reduce(
+      (m, x) => Math.max(m, x.start_pos + x.length),
+      coreFirst.start_pos + coreFirst.length
+    );
+    const renderFirst = renderNotes[0];
+    const renderEndTick = renderNotes.reduce(
+      (m, x) => Math.max(m, x.start_pos + x.length),
+      renderFirst.start_pos + renderFirst.length
+    );
+
+    const startSec = timeline.tickToSec(coreFirst.start_pos);
+    const endSec = timeline.tickToSec(coreEndTick);
+    const renderStartSec = timeline.tickToSec(renderFirst.start_pos);
+
+    const chunkNoteIds = new Set(renderNotes.map((x) => x.id));
     const { params: chunkParams, sig: paramsSig } = sliceTrackParamsForWindow(
       track.params,
-      first.start_pos,
-      lastEndTick,
+      renderFirst.start_pos,
+      renderEndTick,
       chunkNoteIds
     );
-    const bodySig = g
+    const bodySig = renderNotes
       .map((x) => {
         const effLyric = (x.custom_lyric || x.lyric || "").trim();
         const effPhoneme = (x.custom_phoneme || x.phoneme || "").trim();
@@ -785,16 +841,22 @@ function buildTrackPhraseChunks(
         return `${x.start_pos},${x.length},${x.key_number}|${effLyric}|${effPhoneme}|${effLang}|${x.is_slur ? 1 : 0}`;
       })
       .join(";");
+    const ovTag = grp.overlapLeft || grp.overlapRight
+      ? `:ov:${coreFirst.start_pos}-${coreEndTick}:${grp.overlapLeft ? 1 : 0}${grp.overlapRight ? 1 : 0}`
+      : "";
     const paramsSuffix = paramsSig ? `:p:${paramsSig}` : "";
-    const cacheKey = `${mode}:${voiceId}:${fnv1aHash(timeline.sig)}:${fnv1aHash(bodySig)}:${g.length}${paramsSuffix}`;
+    const cacheKey = `${mode}:${voiceId}:${fnv1aHash(timeline.sig)}:${fnv1aHash(bodySig)}:${renderNotes.length}${ovTag}${paramsSuffix}`;
     return {
       trackId: track.id,
       voiceId,
-      notes: g,
-      startTick: first.start_pos,
-      endTick: lastEndTick,
+      notes: renderNotes,
+      startTick: coreFirst.start_pos,
+      endTick: coreEndTick,
       startSec,
       endSec,
+      renderStartSec,
+      overlapLeft: grp.overlapLeft,
+      overlapRight: grp.overlapRight,
       leadInSec,
       params: chunkParams,
       cacheKey,
@@ -852,13 +914,13 @@ export interface MultiTrackPlaybackParams {
     notes: NoteItem[],
     signal: AbortSignal,
     params?: TrackParams | null
-  ) => Promise<ArrayBuffer>;
+  ) => Promise<ChunkFetchResult>;
   fetchUtauChunk?: (
     voicebankId: string,
     notes: NoteItem[],
     signal: AbortSignal,
     params?: TrackParams | null
-  ) => Promise<ArrayBuffer>;
+  ) => Promise<ChunkFetchResult>;
   onBufferingChange?: (buffering: boolean) => void;
   onStop?: (finalTick: number) => void;
   onEnded: (resetTick: number) => void;
@@ -892,6 +954,11 @@ interface PreviewCacheEntry {
   isAnchor?: boolean;
 }
 
+interface ChunkCacheEntry {
+  buffer: AudioBuffer;
+  leadInSec: number;
+}
+
 const FADE_CURVE_SAMPLES = 32;
 const FADE_IN_CURVE = new Float32Array(FADE_CURVE_SAMPLES);
 const FADE_OUT_CURVE = new Float32Array(FADE_CURVE_SAMPLES);
@@ -904,6 +971,20 @@ FADE_IN_CURVE[0] = 0;
 FADE_IN_CURVE[FADE_CURVE_SAMPLES - 1] = 1;
 FADE_OUT_CURVE[0] = 1;
 FADE_OUT_CURVE[FADE_CURVE_SAMPLES - 1] = 0;
+
+const OVERLAP_XFADE_SEC = 0.015;
+const CHUNK_PEAK_GAIN = 1.45;
+const CHUNK_FADE_IN_CURVE = new Float32Array(FADE_CURVE_SAMPLES);
+const CHUNK_FADE_OUT_CURVE = new Float32Array(FADE_CURVE_SAMPLES);
+for (let i = 0; i < FADE_CURVE_SAMPLES; i++) {
+  const t = i / (FADE_CURVE_SAMPLES - 1);
+  CHUNK_FADE_IN_CURVE[i] = Math.sin(t * Math.PI * 0.5) * CHUNK_PEAK_GAIN;
+  CHUNK_FADE_OUT_CURVE[i] = Math.cos(t * Math.PI * 0.5) * CHUNK_PEAK_GAIN;
+}
+CHUNK_FADE_IN_CURVE[0] = 0;
+CHUNK_FADE_IN_CURVE[FADE_CURVE_SAMPLES - 1] = CHUNK_PEAK_GAIN;
+CHUNK_FADE_OUT_CURVE[0] = CHUNK_PEAK_GAIN;
+CHUNK_FADE_OUT_CURVE[FADE_CURVE_SAMPLES - 1] = 0;
 
 interface SustainedSynthRig {
   masterGain: GainNode;
@@ -952,8 +1033,8 @@ export class StudioAudioEngine {
   private trackGains: Map<string, GainNode> = new Map();
   private previewNodes: AudioNode[] = [];
   private previewCache: Map<string, PreviewCacheEntry> = new Map();
-  private chunkCache: Map<string, AudioBuffer> = new Map();
-  private inFlightChunks: Map<string, { promise: Promise<AudioBuffer | null>; signal: AbortSignal }> = new Map();
+  private chunkCache: Map<string, ChunkCacheEntry> = new Map();
+  private inFlightChunks: Map<string, { promise: Promise<ChunkCacheEntry | null>; signal: AbortSignal }> = new Map();
 
   private playheadListeners: Set<PlayheadListener> = new Set();
   private playbackAbort: AbortController | null = null;
@@ -993,6 +1074,8 @@ export class StudioAudioEngine {
     {
       trackId: string;
       cacheKey: string;
+      startSec: number;
+      endSec: number;
       src: AudioBufferSourceNode;
       env: GainNode;
     }
@@ -2833,7 +2916,7 @@ export class StudioAudioEngine {
     this.scheduledNodes.push(osc, env);
   }
 
-  private getCachedChunk(key: string): AudioBuffer | null {
+  private getCachedChunk(key: string): ChunkCacheEntry | null {
     const hit = this.chunkCache.get(key);
     if (!hit) return null;
     this.chunkCache.delete(key);
@@ -2841,12 +2924,26 @@ export class StudioAudioEngine {
     return hit;
   }
 
-  private putCachedChunk(key: string, buf: AudioBuffer): void {
-    this.chunkCache.set(key, buf);
+  private putCachedChunk(key: string, entry: ChunkCacheEntry): void {
+    this.chunkCache.set(key, entry);
     if (this.chunkCache.size > MAX_CHUNK_CACHE) {
       const oldest = this.chunkCache.keys().next().value;
       if (oldest !== undefined) this.chunkCache.delete(oldest);
     }
+  }
+
+  private unpackChunkFetchResult(
+    res: ChunkFetchResult,
+    defaultLeadInSec: number
+  ): { wav: ArrayBuffer; leadInSec: number } {
+    if (res instanceof ArrayBuffer) {
+      return { wav: res, leadInSec: defaultLeadInSec };
+    }
+    const lead =
+      typeof res.leadInSec === "number" && Number.isFinite(res.leadInSec) && res.leadInSec >= 0
+        ? res.leadInSec
+        : defaultLeadInSec;
+    return { wav: res.wav, leadInSec: lead };
   }
 
   private async fetchAndDecodeChunk(
@@ -2854,29 +2951,31 @@ export class StudioAudioEngine {
     mode: "ai" | "utau",
     params: MultiTrackPlaybackParams,
     signal: AbortSignal
-  ): Promise<AudioBuffer | null> {
+  ): Promise<ChunkCacheEntry | null> {
     const cached = this.getCachedChunk(chunk.cacheKey);
     if (cached) return cached;
 
     const existing = this.inFlightChunks.get(chunk.cacheKey);
     if (existing && !existing.signal.aborted) return existing.promise;
 
-    let entry!: { promise: Promise<AudioBuffer | null>; signal: AbortSignal };
+    let entry!: { promise: Promise<ChunkCacheEntry | null>; signal: AbortSignal };
     const promise = (async () => {
       try {
-        let raw: ArrayBuffer;
+        let fetched: ChunkFetchResult;
         if (mode === "ai" && params.fetchAiChunk) {
-          raw = await params.fetchAiChunk(Number(chunk.voiceId), chunk.notes, signal, chunk.params);
+          fetched = await params.fetchAiChunk(Number(chunk.voiceId), chunk.notes, signal, chunk.params);
         } else if (mode === "utau" && params.fetchUtauChunk) {
-          raw = await params.fetchUtauChunk(String(chunk.voiceId), chunk.notes, signal, chunk.params);
+          fetched = await params.fetchUtauChunk(String(chunk.voiceId), chunk.notes, signal, chunk.params);
         } else {
           return null;
         }
         if (signal.aborted) return null;
+        const { wav, leadInSec } = this.unpackChunkFetchResult(fetched, chunk.leadInSec);
         const ctx = this.ensureContext();
-        const decoded = await ctx.decodeAudioData(raw.slice(0));
-        this.putCachedChunk(chunk.cacheKey, decoded);
-        return decoded;
+        const decoded = await ctx.decodeAudioData(wav.slice(0));
+        const cacheEntry: ChunkCacheEntry = { buffer: decoded, leadInSec };
+        this.putCachedChunk(chunk.cacheKey, cacheEntry);
+        return cacheEntry;
       } catch {
         return null;
       } finally {
@@ -2894,53 +2993,90 @@ export class StudioAudioEngine {
   private scheduleChunkBuffer(
     ctx: AudioContext,
     trackDest: AudioNode,
-    buf: AudioBuffer,
+    cached: ChunkCacheEntry,
     chunk: PhraseChunk,
     startSec: number,
     endSec: number
   ): void {
-    const chunkOriginSec = chunk.startSec - chunk.leadInSec;
+    const buf = cached.buffer;
+    const effLeadInSec = cached.leadInSec;
+    const chunkOriginSec = chunk.renderStartSec - effLeadInSec;
     const nowCtx = ctx.currentTime;
-    const currentSongSec = this.startSec + Math.max(0, nowCtx - this.startAudioTime);
 
     // Exact AudioContext timestamp where sample 0 of this chunk belongs
-    const idealWhen = this.startAudioTime + (chunkOriginSec - startSec);
-    const clipEndCtx = this.startAudioTime + (endSec - startSec);
-    const bufferEndCtx = idealWhen + buf.duration;
-    const effectiveEndCtx = Math.min(clipEndCtx, bufferEndCtx);
+    const idealOriginCtx = this.startAudioTime + (chunkOriginSec - startSec);
+    const bufferEndCtx = idealOriginCtx + buf.duration;
+
+    // For normal rest-bounded chunks, preserve Note 0's anticipated onset consonant before startSec.
+    // For extreme >14s context-overlapped splits, trim to core boundaries with 15ms equal-power crossfade.
+    const halfXfade = OVERLAP_XFADE_SEC * 0.5;
+    const desiredStartSongSec = chunk.overlapLeft
+      ? Math.max(chunkOriginSec, chunk.startSec - halfXfade)
+      : chunkOriginSec;
+    const desiredEndSongSec = chunk.overlapRight
+      ? Math.min(endSec, chunk.endSec + halfXfade)
+      : endSec;
+
+    const windowStartCtx = this.startAudioTime + (desiredStartSongSec - startSec);
+    const effectiveEndCtx = Math.min(
+      this.startAudioTime + (desiredEndSongSec - startSec),
+      bufferEndCtx
+    );
 
     if (effectiveEndCtx <= nowCtx + 0.008) return;
 
     const src = ctx.createBufferSource();
     src.buffer = buf;
     const env = ctx.createGain();
-    const peakGain = 1.45;
     src.connect(env);
     env.connect(trackDest);
 
-    if (idealWhen >= nowCtx) {
-      const dur = Math.max(0.01, effectiveEndCtx - idealWhen);
-      env.gain.setValueAtTime(peakGain, idealWhen);
-      src.start(idealWhen, 0, Math.min(buf.duration, dur));
+    const lateOrMidChunk = windowStartCtx < nowCtx;
+    const playWhen = lateOrMidChunk ? nowCtx + 0.006 : windowStartCtx;
+    const bufOffset = Math.max(0, playWhen - idealOriginCtx);
+    const playDur = Math.min(buf.duration - bufOffset, effectiveEndCtx - playWhen);
+    if (playDur <= 0.008 || bufOffset >= buf.duration - 0.008) {
+      try {
+        src.disconnect();
+        env.disconnect();
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+
+    let fadeInEnd = playWhen;
+    if (lateOrMidChunk) {
+      const rampDur = Math.min(0.008, playDur * 0.4);
+      env.gain.setValueAtTime(0.001, playWhen);
+      env.gain.linearRampToValueAtTime(CHUNK_PEAK_GAIN, playWhen + rampDur);
+      fadeInEnd = playWhen + rampDur;
+    } else if (chunk.overlapLeft && playDur > OVERLAP_XFADE_SEC + 0.002) {
+      env.gain.setValueCurveAtTime(CHUNK_FADE_IN_CURVE, playWhen, OVERLAP_XFADE_SEC);
+      fadeInEnd = playWhen + OVERLAP_XFADE_SEC;
     } else {
-      // Mid-chunk resume or slightly late background decode: jump cleanly to exact offset with 8ms anti-click ramp
-      const startAt = nowCtx + 0.006;
-      const offsetSec = Math.max(0, startAt - idealWhen);
-      const dur = Math.max(0.01, effectiveEndCtx - startAt);
-      if (offsetSec < buf.duration - 0.01) {
-        env.gain.setValueAtTime(0.001, startAt);
-        env.gain.linearRampToValueAtTime(peakGain, startAt + 0.008);
-        src.start(startAt, offsetSec, Math.min(buf.duration - offsetSec, dur));
-      } else {
-        void currentSongSec;
-        return;
+      env.gain.setValueAtTime(CHUNK_PEAK_GAIN, playWhen);
+    }
+
+    if (chunk.overlapRight) {
+      const fadeOutDur = Math.min(OVERLAP_XFADE_SEC, playWhen + playDur - fadeInEnd - 0.001);
+      if (fadeOutDur > 0.002) {
+        env.gain.setValueCurveAtTime(
+          CHUNK_FADE_OUT_CURVE,
+          playWhen + playDur - fadeOutDur,
+          fadeOutDur
+        );
       }
     }
+
+    src.start(playWhen, bufOffset, playDur);
 
     const schedKey = `${chunk.trackId}:${chunk.cacheKey}`;
     const entry = {
       trackId: chunk.trackId,
       cacheKey: chunk.cacheKey,
+      startSec: chunk.startSec,
+      endSec: chunk.endSec,
       src,
       env,
     };
@@ -2960,6 +3096,49 @@ export class StudioAudioEngine {
     };
 
     this.scheduledNodes.push(src, env);
+  }
+
+  private retireScheduledChunk(
+    schedKey: string,
+    handle: {
+      src: AudioBufferSourceNode;
+      env: GainNode;
+    },
+    fadeSec = 0.015
+  ): void {
+    this.activeScheduledChunks.delete(schedKey);
+    this.removeScheduledNode(handle.src);
+    this.removeScheduledNode(handle.env);
+    handle.src.onended = null;
+    const now = this.ctx ? this.ctx.currentTime : 0;
+    if (this.ctx && fadeSec > 0) {
+      this.rampGainToZero(handle.env.gain, now, fadeSec);
+      try {
+        handle.src.stop(now + fadeSec + 0.005);
+      } catch {
+        try {
+          handle.src.stop();
+        } catch {
+          // Already stopped
+        }
+      }
+      window.setTimeout(() => {
+        try {
+          handle.src.disconnect();
+          handle.env.disconnect();
+        } catch {
+          // Already disconnected
+        }
+      }, Math.max(35, Math.ceil((fadeSec + 0.02) * 1000)));
+    } else {
+      try {
+        handle.src.stop();
+        handle.src.disconnect();
+        handle.env.disconnect();
+      } catch {
+        // Already stopped
+      }
+    }
   }
 
   public async startPlayback(params: MultiTrackPlaybackParams): Promise<void> {
@@ -3057,10 +3236,18 @@ export class StudioAudioEngine {
       }
       pendingChunks.sort((a, b) => a.startSec - b.startSec);
 
-      // Only await the immediate opening chunk(s) covering startSec (or next 1.2s) if NOT already cached!
-      const immediateChunks = pendingChunks.filter(
-        (ch) => ch.startSec <= startSec + 1.2 && !this.getCachedChunk(ch.cacheKey)
-      );
+      // Await immediate opening chunk(s) within 4.5s (capped at 2 uncached chunks per track)
+      // so starting right before a freshly-edited phrase never misses its window and drops silent.
+      const immediateByTrack = new Map<string, number>();
+      const immediateChunks: PhraseChunk[] = [];
+      for (const ch of pendingChunks) {
+        if (ch.startSec > startSec + 4.5) break;
+        if (this.getCachedChunk(ch.cacheKey)) continue;
+        const cnt = immediateByTrack.get(ch.trackId) ?? 0;
+        if (cnt >= 2) continue;
+        immediateByTrack.set(ch.trackId, cnt + 1);
+        immediateChunks.push(ch);
+      }
       if (immediateChunks.length > 0) {
         params.onBufferingChange?.(true);
         await Promise.all(
@@ -3073,8 +3260,22 @@ export class StudioAudioEngine {
       }
     }
 
+    // Compute subtle consonant pre-roll when starting right on a consonant-initial chunk
+    // so Note 0's anticipated onset consonant plays in full while its vowel lands on the exact beat.
+    let openingPreRollSec = 0;
+    if (useStreamedVoice) {
+      for (const ch of pendingChunks) {
+        const cached = this.getCachedChunk(ch.cacheKey);
+        if (!cached || ch.overlapLeft) continue;
+        const originDelta = ch.renderStartSec - cached.leadInSec - startSec;
+        if (originDelta < 0 && ch.startSec >= startSec - 0.02) {
+          openingPreRollSec = Math.max(openingPreRollSec, Math.min(0.14, -originDelta));
+        }
+      }
+    }
+
     // Start master sample-accurate audio clock right now!
-    const now = ctx.currentTime + 0.025;
+    const now = ctx.currentTime + 0.025 + openingPreRollSec;
     this.startAudioTime = now;
     this.startSec = startSec;
     this.activeStartSec = startSec;
@@ -3151,7 +3352,7 @@ export class StudioAudioEngine {
             if (liveTrackKeys && !liveTrackKeys.has(ch.cacheKey)) return;
             const dest = this.trackGains.get(ch.trackId) ?? bus;
             const schedId = `${ch.trackId}:${ch.cacheKey}`;
-            if (buf && !scheduledChunkKeys.has(schedId)) {
+            if (buf && !scheduledChunkKeys.has(schedId) && !this.activeScheduledChunks.has(schedId)) {
               scheduledChunkKeys.add(schedId);
               this.scheduleChunkBuffer(ctx, dest, buf, ch, startSec, endSec);
             } else if (!buf) {
@@ -3352,40 +3553,34 @@ export class StudioAudioEngine {
     const nextKeySet = new Set(newChunks.map((ch) => ch.cacheKey));
     this.activeTrackChunkKeys.set(trackId, nextKeySet);
 
-    // Fade out only invalidated chunks for this track; untouched chunks continue glitch-free
-    const now = this.ctx.currentTime;
-    const fadeSec = 0.012;
-    for (const [schedKey, handle] of Array.from(this.activeScheduledChunks.entries())) {
-      if (handle.trackId !== trackId) continue;
-      if (nextKeySet.has(handle.cacheKey)) continue;
-      this.activeScheduledChunks.delete(schedKey);
-      this.removeScheduledNode(handle.src);
-      this.removeScheduledNode(handle.env);
-      handle.src.onended = null;
-      this.rampGainToZero(handle.env.gain, now, fadeSec);
-      try {
-        handle.src.stop(now + fadeSec + 0.005);
-      } catch {
-        try {
-          handle.src.stop();
-        } catch {
-          // Already stopped
-        }
-      }
-      window.setTimeout(() => {
-        try {
-          handle.src.disconnect();
-          handle.env.disconnect();
-        } catch {
-          // Already disconnected
-        }
-      }, 45);
-    }
-
-    const curSongSec = this.startSec + Math.max(0, now - this.startAudioTime);
+    const curSongSec = this.startSec + Math.max(0, this.ctx.currentTime - this.startAudioTime);
     const dest = this.trackGains.get(trackId) ?? this.getBusInput();
     const mySeq = this.playSeq;
     const signal = this.playbackAbort.signal;
+
+    // Retire orphaned chunks immediately; keep playing chunks that have an incoming replacement
+    // until the new buffer finishes decoding, preventing silence gaps while editing live!
+    for (const [schedKey, handle] of Array.from(this.activeScheduledChunks.entries())) {
+      if (handle.trackId !== trackId) continue;
+      if (nextKeySet.has(handle.cacheKey)) continue;
+      const hasReplacement = newChunks.some(
+        (ch) => ch.endSec > curSongSec + 0.02 && ch.startSec < handle.endSec && ch.endSec > handle.startSec
+      );
+      if (!hasReplacement) {
+        this.retireScheduledChunk(schedKey, handle, 0.014);
+      }
+    }
+
+    const retireOverlappingOld = (ch: PhraseChunk) => {
+      const liveKeys = this.activeTrackChunkKeys.get(trackId);
+      for (const [schedKey, handle] of Array.from(this.activeScheduledChunks.entries())) {
+        if (handle.trackId !== trackId) continue;
+        if (liveKeys && liveKeys.has(handle.cacheKey)) continue;
+        if (handle.startSec < ch.endSec && handle.endSec > ch.startSec) {
+          this.retireScheduledChunk(schedKey, handle, 0.015);
+        }
+      }
+    };
 
     for (const ch of newChunks) {
       if (ch.endSec <= curSongSec + 0.02) continue;
@@ -3394,22 +3589,24 @@ export class StudioAudioEngine {
 
       const cached = this.getCachedChunk(ch.cacheKey);
       if (cached) {
+        retireOverlappingOld(ch);
         this.scheduleChunkBuffer(this.ctx, dest, cached, ch, this.activeStartSec, this.activeEndSec);
         continue;
       }
 
-      void this.fetchAndDecodeChunk(ch, renderMode, playbackParams, signal).then((buf) => {
-        if (!buf || !this.ctx || !this.isPlaying || this.playSeq !== mySeq || signal.aborted) {
+      void this.fetchAndDecodeChunk(ch, renderMode, playbackParams, signal).then((bufEntry) => {
+        if (!bufEntry || !this.ctx || !this.isPlaying || this.playSeq !== mySeq || signal.aborted) {
           return;
         }
         const liveKeys = this.activeTrackChunkKeys.get(trackId);
         if (!liveKeys || !liveKeys.has(ch.cacheKey)) return;
         if (this.activeScheduledChunks.has(schedKey)) return;
+        retireOverlappingOld(ch);
         const liveDest = this.trackGains.get(trackId) ?? this.getBusInput();
         this.scheduleChunkBuffer(
           this.ctx,
           liveDest,
-          buf,
+          bufEntry,
           ch,
           this.activeStartSec,
           this.activeEndSec
@@ -3431,7 +3628,7 @@ export class StudioAudioEngine {
       notes: NoteItem[],
       signal: AbortSignal,
       params?: TrackParams | null
-    ) => Promise<ArrayBuffer>;
+    ) => Promise<ChunkFetchResult>;
   }): void {
     // Never abort or start prewarm while playback is active or buffering immediate opening chunks
     if (this.isPlaying || this.playbackAbort !== null || params.track.notes.length === 0) return;
@@ -3449,15 +3646,17 @@ export class StudioAudioEngine {
     const existing = this.inFlightChunks.get(first.cacheKey);
     if (existing && !existing.signal.aborted) return;
 
-    let entry!: { promise: Promise<AudioBuffer | null>; signal: AbortSignal };
+    let entry!: { promise: Promise<ChunkCacheEntry | null>; signal: AbortSignal };
     const promise = (async () => {
       try {
-        const raw = await params.fetchAiChunk(Number(voiceId), first.notes, ctrl.signal, first.params);
+        const fetched = await params.fetchAiChunk(Number(voiceId), first.notes, ctrl.signal, first.params);
         if (ctrl.signal.aborted) return null;
+        const { wav, leadInSec } = this.unpackChunkFetchResult(fetched, first.leadInSec);
         const ctx = this.ensureContext();
-        const decoded = await ctx.decodeAudioData(raw.slice(0));
-        this.putCachedChunk(first.cacheKey, decoded);
-        return decoded;
+        const decoded = await ctx.decodeAudioData(wav.slice(0));
+        const cacheEntry: ChunkCacheEntry = { buffer: decoded, leadInSec };
+        this.putCachedChunk(first.cacheKey, cacheEntry);
+        return cacheEntry;
       } catch {
         return null;
       } finally {

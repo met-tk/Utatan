@@ -32,6 +32,7 @@ import {
   resolveMonophonicOverlap,
 } from "../utils/noteOverlap";
 import {
+  buildActivePitchMask,
   buildFallbackBasePitch,
   CURVE_CHANNEL_META,
   DRAWER_LANE_ORDER,
@@ -2885,7 +2886,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
       if (visEndTick > visStartTick) {
         const pxSpan = Math.max(1, (visEndTick - visStartTick) * pxPerTick);
-        const sampleCount = Math.max(2, Math.min(640, Math.ceil(pxSpan / 2)));
+        const sampleCount = Math.max(2, Math.min(960, Math.ceil(pxSpan / 1.5)));
         const sampleTicks = new Float64Array(sampleCount);
         const tickStep = (visEndTick - visStartTick) / (sampleCount - 1);
         for (let i = 0; i < sampleCount; i++) {
@@ -2900,36 +2901,44 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           tempoTimeline,
           ticksPerBeat
         );
+        const activeMask = buildActivePitchMask(sampleTicks, activeNotes, params);
 
-        // 2. AI Baseline Pitch fine dashed curve
+        const traceMaskedCurve = (values: Float64Array) => {
+          ctx.beginPath();
+          let penDown = false;
+          for (let i = 0; i < sampleCount; i++) {
+            if (activeMask[i] === 0 || !Number.isFinite(values[i])) {
+              penDown = false;
+              continue;
+            }
+            const sx = tickToX(sampleTicks[i]);
+            const sy = centsToY(values[i]);
+            if (!penDown) {
+              ctx.moveTo(sx, sy);
+              penDown = true;
+            } else {
+              ctx.lineTo(sx, sy);
+            }
+          }
+        };
+
+        // 2. AI Baseline Pitch fine dashed curve (cleanly broken across silent rests)
         ctx.save();
         ctx.strokeStyle = isLight ? "rgba(15, 23, 42, 0.36)" : "rgba(226, 232, 240, 0.38)";
         ctx.lineWidth = 1.15;
         ctx.setLineDash([4, 3.5]);
-        ctx.beginPath();
-        for (let i = 0; i < sampleCount; i++) {
-          const sx = tickToX(sampleTicks[i]);
-          const sy = centsToY(base[i]);
-          if (i === 0) ctx.moveTo(sx, sy);
-          else ctx.lineTo(sx, sy);
-        }
+        traceMaskedCurve(base);
         ctx.stroke();
         ctx.restore();
 
-        // 3. Final Effective Pitch high-contrast glowing curve
+        // 3. Final Effective Pitch high-contrast glowing curve (cleanly broken across silent rests)
         ctx.save();
         ctx.lineCap = "round";
         ctx.lineJoin = "round";
         // Outer luminous halo
         ctx.strokeStyle = `${pitchColor}44`;
         ctx.lineWidth = 5.5;
-        ctx.beginPath();
-        for (let i = 0; i < sampleCount; i++) {
-          const sx = tickToX(sampleTicks[i]);
-          const sy = centsToY(final[i]);
-          if (i === 0) ctx.moveTo(sx, sy);
-          else ctx.lineTo(sx, sy);
-        }
+        traceMaskedCurve(final);
         ctx.stroke();
 
         // Crisp core line

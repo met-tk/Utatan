@@ -627,7 +627,12 @@ export async function importLocalDiffSingerApi(
   return handleJson<ImportLocalDiffSingerResponse & Partial<VoicebankCatalogState>>(res);
 }
 
-export async function renderDiffSingerWavApi(
+export interface RenderedWavWithMeta {
+  wav: ArrayBuffer;
+  leadInSec: number;
+}
+
+export async function renderDiffSingerWavWithMetaApi(
   params: {
     bank_id: string;
     speaker?: string | null;
@@ -639,7 +644,7 @@ export async function renderDiffSingerWavApi(
     params?: TrackParams | null;
   },
   signal?: AbortSignal
-): Promise<ArrayBuffer> {
+): Promise<RenderedWavWithMeta> {
   const body: Record<string, unknown> = {
     bank_id: params.bank_id,
     speaker: params.speaker ?? null,
@@ -659,7 +664,26 @@ export async function renderDiffSingerWavApi(
     signal,
   });
   if (!res.ok) throw new Error(await extractErrorMessage(res));
-  return res.arrayBuffer();
+  const rawLead = Number(res.headers.get("X-Utatan-Lead-In-Sec"));
+  const leadInSec = Number.isFinite(rawLead) && rawLead >= 0 && rawLead < 2.0 ? rawLead : 0;
+  return { wav: await res.arrayBuffer(), leadInSec };
+}
+
+export async function renderDiffSingerWavApi(
+  params: {
+    bank_id: string;
+    speaker?: string | null;
+    language: LyricLanguage;
+    notes: NoteItem[];
+    tempos: TempoPoint[];
+    ticks_per_beat: number;
+    fast_preview?: boolean;
+    params?: TrackParams | null;
+  },
+  signal?: AbortSignal
+): Promise<ArrayBuffer> {
+  const res = await renderDiffSingerWavWithMetaApi(params, signal);
+  return res.wav;
 }
 
 export interface ExpressionCurvesRequestParams {

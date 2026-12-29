@@ -29,6 +29,7 @@ import {
   refreshVoicebankCatalogApi,
   renderBuiltinSingerWavApi,
   renderDiffSingerWavApi,
+  renderDiffSingerWavWithMetaApi,
   renderUtauWavApi,
   saveAutosaveApi,
   saveInPlaceApi,
@@ -111,6 +112,8 @@ import {
   type AiRetakeRegion,
   type AuditionMode,
   type BuiltinSingerStatus,
+  type CurveChannelKey,
+  type CurvePoint,
   type EditTool,
   type EditorState,
   type EngineType,
@@ -124,9 +127,11 @@ import {
   type MoraUnit,
   type NoteItem,
   type NotepadPage,
+  type PhonemeTimingOverride,
   type PhraseSlot,
   type SectionItem,
   type StickyNotePrefs,
+  type TempoPoint,
   type StructuredAlignmentReport,
   type StudioSettings,
   type ThemePresetId,
@@ -144,7 +149,9 @@ const SETTINGS_STORAGE_KEY = "utatan_settings_v1";
 const STICKY_STORAGE_KEY = "utatan_sticky_note_v1";
 const CURVE_LANES_STORAGE_KEY = "utatan_curve_lanes_v1";
 const EXPR_DRAWER_HEIGHT_STORAGE_KEY = "utatan_expr_drawer_h_v1";
-const MAX_EXPR_CURVE_NOTES = 600;
+const MAX_EXPR_CURVE_NOTES = 180;
+const EXPR_PREVIEW_WINDOW_NOTES = 32;
+const EXPR_PREVIEW_MAX_EXPANDED_NOTES = 44;
 const CURVE_TOOLS = new Set<EditTool>([
   "pitch_pen",
   "pitch_anchor",
@@ -250,6 +257,197 @@ function ensureTrackParams(raw?: TrackParams | null): TrackParams {
         ? Math.max(0, Math.round(raw.active_seed))
         : 0,
   };
+}
+
+/**
+ * Select a fast local viewport window (<= 32 notes and <= 14s span, < 1.5s inference)
+ * around focusTick, snapping cleanly to natural rest boundaries (>= 80ms) and stopping
+ * before huge instrumental breaks (> 4s) so AI pitch curves stay responsive across
+ * multi-minute songs without starving infer_lock.
+ */
+function selectPhraseBoundedNotesAroundTick(
+  notes: NoteItem[],
+  focusTick: number,
+  tempos: TempoPoint[],
+  ticksPerBeat: number,
+  targetCount = EXPR_PREVIEW_WINDOW_NOTES,
+  maxExpanded = EXPR_PREVIEW_MAX_EXPANDED_NOTES
+): NoteItem[] {
+  const active = notes
+    .filter((n) => !n.is_skipped && n.length > 0)
+    .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number);
+  if (active.length === 0) return [];
+
+  const timeline = new TempoTimeline(tempos, ticksPerBeat);
+  const totalStartSec = timeline.tickToSec(active[0].start_pos);
+  const totalEndSec = timeline.tickToSec(
+    active[active.length - 1].start_pos + active[active.length - 1].length
+  );
+  if (active.length <= targetCount && totalEndSec - totalStartSec <= 16.0) {
+    return active;
+  }
+
+  let pivot = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < active.length; i++) {
+    const mid = active[i].start_pos + active[i].length * 0.5;
+    const dist = Math.abs(mid - focusTick);
+    if (dist < bestDist) {
+      bestDist = dist;
+      pivot = i;
+    }
+  }
+
+  const MIN_REST_SEC = 0.08;
+  const MAX_BRIDGE_REST_SEC = 4.0;
+  const MAX_SPAN_SEC = 14.0;
+  const MAX_SNAP_SPAN_SEC = 16.0;
+
+  let start = pivot;
+  let end = pivot + 1;
+
+  // Expand symmetrically from pivot while respecting note budget, 14s span, and huge silent breaks
+  while (end - start < targetCount) {
+    const curStartSec = timeline.tickToSec(active[start].start_pos);
+    const curEndSec = timeline.tickToSec(
+      active[end - 1].start_pos + active[end - 1].length
+    );
+
+    let canLeft = start > 0;
+    let leftDist = Infinity;
+    if (canLeft) {
+      const prev = active[start - 1];
+      const prevStartSec = timeline.tickToSec(prev.start_pos);
+      const prevEndSec = timeline.tickToSec(prev.start_pos + prev.length);
+      const gap = Math.max(0, curStartSec - prevEndSec);
+      if (
+        curEndSec - prevStartSec > MAX_SPAN_SEC ||
+        (gap > MAX_BRIDGE_REST_SEC && end - start >= 4)
+      ) {
+        canLeft = false;
+      } else {
+        leftDist = Math.abs(prev.start_pos + prev.length * 0.5 - focusTick);
+      }
+    }
+
+    let canRight = end < active.length;
+    let rightDist = Infinity;
+    if (canRight) {
+      const next = active[end];
+      const nextStartSec = timeline.tickToSec(next.start_pos);
+      const nextEndSec = timeline.tickToSec(next.start_pos + next.length);
+      const gap = Math.max(0, nextStartSec - curEndSec);
+      if (
+        nextEndSec - curStartSec > MAX_SPAN_SEC ||
+        (gap > MAX_BRIDGE_REST_SEC && end - start >= 4)
+      ) {
+        canRight = false;
+      } else {
+        rightDist = Math.abs(next.start_pos + next.length * 0.5 - focusTick);
+      }
+    }
+
+    if (!canLeft && !canRight) break;
+    if (canLeft && (!canRight || leftDist <= rightDist)) {
+      start--;
+    } else {
+      end++;
+    }
+  }
+
+  // Snap boundaries outward to nearest natural rest (>= 80ms) without exceeding hard caps
+  while (start > 0 && end - start < maxExpanded) {
+    const prevEnd = timeline.tickToSec(active[start - 1].start_pos + active[start - 1].length);
+    const curStart = timeline.tickToSec(active[start].start_pos);
+    if (curStart - prevEnd >= MIN_REST_SEC) break;
+    const candSpan =
+      timeline.tickToSec(active[end - 1].start_pos + active[end - 1].length) -
+      timeline.tickToSec(active[start - 1].start_pos);
+    if (candSpan > MAX_SNAP_SPAN_SEC) break;
+    start--;
+  }
+  while (end < active.length && end - start < maxExpanded) {
+    const curEnd = timeline.tickToSec(active[end - 1].start_pos + active[end - 1].length);
+    const nextStart = timeline.tickToSec(active[end].start_pos);
+    if (nextStart - curEnd >= MIN_REST_SEC) break;
+    const candSpan =
+      timeline.tickToSec(active[end].start_pos + active[end].length) -
+      timeline.tickToSec(active[start].start_pos);
+    if (candSpan > MAX_SNAP_SPAN_SEC) break;
+    end++;
+  }
+
+  return active.slice(start, end);
+}
+
+/**
+ * Extract ONLY the Stage 1-2 AI baseline-affecting subset of TrackParams (phoneme timing,
+ * expr, timbre_morph, retake_regions, active_seed) and return a stable signature.
+ * Pure post-stage edits (pitch_dev, pitch_abs, pitch_points, vibrato, dynamics, growl,
+ * tension, breathiness, voicing, gender, velocity) are rendered live at 60fps in the
+ * frontend and must NOT re-trigger backend /api/audio/expression-curves inference.
+ */
+function extractBaselineStageParams(raw: TrackParams | null | undefined): {
+  params: TrackParams | null;
+  sig: string;
+} {
+  if (!raw) return { params: null, sig: "" };
+  const curves: Partial<Record<CurveChannelKey, CurvePoint[]>> = {};
+  const exprPts = raw.curves?.expr;
+  if (Array.isArray(exprPts) && exprPts.some((p) => Math.abs(p.value - 1.0) > 1e-4)) {
+    curves.expr = exprPts;
+  }
+  const morphPts = raw.curves?.timbre_morph;
+  const hasMorph =
+    Boolean(raw.morph_target_speaker) &&
+    Array.isArray(morphPts) &&
+    morphPts.some((p) => p.value > 1e-4);
+  if (hasMorph && morphPts) {
+    curves.timbre_morph = morphPts;
+  }
+
+  const ovKeys = Object.keys(raw.phoneme_overrides || {}).sort();
+  const phoneme_overrides: Record<string, PhonemeTimingOverride> = {};
+  for (const k of ovKeys) {
+    const ov = raw.phoneme_overrides[k];
+    if (ov && (Math.abs(ov.consonant_scale - 1.0) > 1e-4 || Math.abs(ov.vowel_offset_ms) > 1e-3)) {
+      phoneme_overrides[k] = ov;
+    }
+  }
+  const retake_regions = Array.isArray(raw.retake_regions) ? raw.retake_regions : [];
+  const active_seed = typeof raw.active_seed === "number" && raw.active_seed > 0 ? Math.round(raw.active_seed) : 0;
+
+  if (
+    !curves.expr &&
+    !curves.timbre_morph &&
+    Object.keys(phoneme_overrides).length === 0 &&
+    retake_regions.length === 0 &&
+    active_seed === 0
+  ) {
+    return { params: null, sig: "" };
+  }
+
+  const baselineParams: TrackParams = {
+    pitch_mode: "offset",
+    pitch_points: [],
+    curves,
+    morph_target_speaker: hasMorph ? (raw.morph_target_speaker ?? null) : null,
+    phoneme_overrides,
+    retake_regions,
+    active_seed,
+  };
+  const sig = JSON.stringify({
+    s: active_seed,
+    m: baselineParams.morph_target_speaker || "",
+    e: curves.expr?.map((p) => [p.tick, Math.round(p.value * 1000)]) ?? [],
+    tm: curves.timbre_morph?.map((p) => [p.tick, Math.round(p.value * 1000)]) ?? [],
+    ov: Object.keys(phoneme_overrides).map((k) => {
+      const o = phoneme_overrides[k];
+      return [k, Math.round(o.consonant_scale * 1000), Math.round(o.vowel_offset_ms * 10)];
+    }),
+    rt: retake_regions.map((r) => [r.start_tick, r.end_tick, r.target, r.seed, r.take_index]),
+  });
+  return { params: baselineParams, sig };
 }
 
 function selectNotesWithinBudget(
@@ -386,69 +584,6 @@ function diffsingerVirtualId(bankId: string, speaker: string | null, lang: Lyric
     h = Math.imul(h, 16777619);
   }
   return -100000 - ((h >>> 0) % 800000000);
-}
-
-/** Prepend exact silence to a standard PCM RIFF/WAV buffer so DiffSinger tracks align cleanly with VOICEVOX lead-in. */
-function padWavLeadIn(wavBuf: ArrayBuffer, leadInSec: number): ArrayBuffer {
-  if (!Number.isFinite(leadInSec) || leadInSec <= 0.0005 || wavBuf.byteLength < 44) {
-    return wavBuf;
-  }
-  const view = new DataView(wavBuf);
-  // Check "RIFF" and "WAVE"
-  if (view.getUint32(0, false) !== 0x52494646 || view.getUint32(8, false) !== 0x57415645) {
-    return wavBuf;
-  }
-  let offset = 12;
-  let audioFormat = 0;
-  let numChannels = 1;
-  let sampleRate = 44100;
-  let blockAlign = 2;
-  let dataHeaderOffset = -1;
-  let dataSize = 0;
-  while (offset + 8 <= wavBuf.byteLength) {
-    const chunkId = view.getUint32(offset, false);
-    const chunkSize = view.getUint32(offset + 4, true);
-    if (chunkId === 0x666d7420 && offset + 24 <= wavBuf.byteLength) {
-      // "fmt "
-      audioFormat = view.getUint16(offset + 8, true);
-      numChannels = view.getUint16(offset + 10, true);
-      sampleRate = view.getUint32(offset + 12, true);
-      blockAlign = view.getUint16(offset + 20, true);
-    } else if (chunkId === 0x64617461) {
-      // "data"
-      dataHeaderOffset = offset;
-      dataSize = chunkSize;
-      break;
-    }
-    offset += 8 + chunkSize + (chunkSize & 1);
-  }
-  if (
-    audioFormat !== 1 ||
-    dataHeaderOffset < 0 ||
-    sampleRate <= 0 ||
-    blockAlign <= 0 ||
-    numChannels <= 0
-  ) {
-    return wavBuf;
-  }
-  const padFrames = Math.round(leadInSec * sampleRate);
-  const padBytes = padFrames * blockAlign;
-  if (padBytes <= 0) return wavBuf;
-
-  const dataStart = dataHeaderOffset + 8;
-  const tailOffset = Math.min(wavBuf.byteLength, dataStart + dataSize);
-  const srcBytes = new Uint8Array(wavBuf);
-  const out = new Uint8Array(wavBuf.byteLength + padBytes);
-  out.set(srcBytes.subarray(0, dataStart), 0);
-  // Zero-filled region [dataStart, dataStart + padBytes) is PCM silence
-  out.set(srcBytes.subarray(dataStart, tailOffset), dataStart + padBytes);
-  if (tailOffset < wavBuf.byteLength) {
-    out.set(srcBytes.subarray(tailOffset), tailOffset + padBytes);
-  }
-  const outView = new DataView(out.buffer);
-  outView.setUint32(4, out.byteLength - 8, true);
-  outView.setUint32(dataHeaderOffset + 4, dataSize + padBytes, true);
-  return out.buffer;
 }
 
 function extractCatalogState(
@@ -694,6 +829,9 @@ export const App: React.FC = () => {
     loadPersistedExprDrawerHeight()
   );
   const [expressionPreview, setExpressionPreview] = useState<ExpressionCurvesResponse | null>(null);
+  const [exprFocusTick, setExprFocusTick] = useState<number>(0);
+  const expressionPreviewRef = useRef<ExpressionCurvesResponse | null>(null);
+  expressionPreviewRef.current = expressionPreview;
   const [isRetaking, setIsRetaking] = useState<boolean>(false);
   const [livePreviewParams, setLivePreviewParams] = useState<{
     trackId: string;
@@ -2562,7 +2700,7 @@ export const App: React.FC = () => {
           singerId: virtId,
           aiLeadInSec: 0,
           fetchAiChunk: (_sid, notes, signal, chunkParams) =>
-            renderDiffSingerWavApi(
+            renderDiffSingerWavWithMetaApi(
               {
                 bank_id: resolved.bankId,
                 speaker: resolved.speaker,
@@ -2702,7 +2840,26 @@ export const App: React.FC = () => {
     builtinStatus?.frame_rate,
   ]);
 
-  // Race-free debounced AI baseline expression curve preview (220ms, fenced by projectLoadEpochRef + exprCurveSeqRef)
+  const activeExprBaseline = useMemo(
+    () => extractBaselineStageParams(activeTrack?.params),
+    [activeTrack?.params]
+  );
+
+  // Sync local viewport focus tick only when viewport moves outside the already-fetched curve window
+  const maybeAdvanceExprFocusTick = useCallback((candidateTick: number) => {
+    const safeTick = Math.max(0, Math.round(candidateTick));
+    const cur = expressionPreviewRef.current;
+    if (!cur || cur.end_tick <= cur.start_tick) {
+      setExprFocusTick((prev) => (Math.abs(prev - safeTick) >= 480 ? safeTick : prev));
+      return;
+    }
+    const margin = Math.min(1440, Math.max(240, Math.round((cur.end_tick - cur.start_tick) * 0.18)));
+    if (safeTick < cur.start_tick + margin || safeTick > cur.end_tick - margin) {
+      setExprFocusTick((prev) => (Math.abs(prev - safeTick) >= 480 ? safeTick : prev));
+    }
+  }, []);
+
+  // Race-free debounced local-viewport AI baseline expression curve preview (<0.5s, zero infer_lock starvation)
   useEffect(() => {
     const voice = activePreviewVoiceRef.current;
     if (
@@ -2724,10 +2881,14 @@ export const App: React.FC = () => {
     const targetTrackId = activeTrack.id;
     const projectLang = normalizeLyricLanguage(project.rules.lyric_language);
     const materializedNotes = materializeTrackNotesWithEffectiveLang(activeTrack, projectLang);
-    const boundedNotes = selectNotesWithinBudget(
+    const focusTick = Math.max(0, exprFocusTick || audioEngine.getCurrentTick());
+    const boundedNotes = selectPhraseBoundedNotesAroundTick(
       materializedNotes,
-      MAX_EXPR_CURVE_NOTES,
-      audioEngine.getCurrentTick()
+      focusTick,
+      project.tempos,
+      project.ticks_per_beat,
+      EXPR_PREVIEW_WINDOW_NOTES,
+      EXPR_PREVIEW_MAX_EXPANDED_NOTES
     );
     if (boundedNotes.length === 0) {
       exprCurveSeqRef.current += 1;
@@ -2739,6 +2900,7 @@ export const App: React.FC = () => {
       return;
     }
 
+    const baselineParams = activeExprBaseline.params;
     const timer = window.setTimeout(() => {
       if (loadEpoch !== projectLoadEpochRef.current) return;
       if (exprCurveAbortRef.current) {
@@ -2759,7 +2921,7 @@ export const App: React.FC = () => {
               notes: boundedNotes,
               tempos: project.tempos,
               ticks_per_beat: project.ticks_per_beat,
-              params: activeTrack.params ?? null,
+              params: baselineParams,
             }
           : {
               engine: "voicevox" as const,
@@ -2770,7 +2932,7 @@ export const App: React.FC = () => {
               notes: boundedNotes,
               tempos: project.tempos,
               ticks_per_beat: project.ticks_per_beat,
-              params: activeTrack.params ?? null,
+              params: baselineParams,
             };
 
       void fetchExpressionCurvesApi(req, ctrl.signal)
@@ -2801,8 +2963,9 @@ export const App: React.FC = () => {
     project?.rules.lyric_language,
     activeTrack?.id,
     activeTrack?.notes,
-    activeTrack?.params,
     activeTrack?.lyric_language,
+    activeExprBaseline.sig,
+    exprFocusTick,
     effectiveActiveVoice.effectiveLanguage,
     activePreviewVoiceSig,
   ]);
@@ -4264,7 +4427,7 @@ export const App: React.FC = () => {
           ? async (singerId, notes, signal, chunkParams) => {
               const dsTarget = virtualDsMap.get(singerId);
               if (dsTarget) {
-                const wav = await renderDiffSingerWavApi(
+                return renderDiffSingerWavWithMetaApi(
                   {
                     bank_id: dsTarget.bankId,
                     speaker: dsTarget.speaker,
@@ -4277,9 +4440,8 @@ export const App: React.FC = () => {
                   },
                   signal
                 );
-                return effectiveLeadInSec > 0 ? padWavLeadIn(wav, effectiveLeadInSec) : wav;
               }
-              return renderBuiltinSingerWavApi(
+              const vvWav = await renderBuiltinSingerWavApi(
                 {
                   singer_id: singerId,
                   notes,
@@ -4289,6 +4451,7 @@ export const App: React.FC = () => {
                 },
                 signal
               );
+              return { wav: vvWav, leadInSec: voicevoxLeadInSec };
             }
           : undefined,
         fetchUtauChunk:
@@ -6279,6 +6442,8 @@ export const App: React.FC = () => {
             onSelectRetakeTake={handleSelectRetakeTake}
             onViewportChange={(vp) => {
               viewportRef.current = vp;
+              const centerTick = Math.max(0, Math.round((vp.scrollX + 420) / (0.16 * zoomX)));
+              maybeAdvanceExprFocusTick(centerTick);
             }}
             onSelectSlot={(id) => handleSelectSlot(id, false)}
             onSelectGhostTrack={handleSelectGhostTrack}
@@ -6288,6 +6453,7 @@ export const App: React.FC = () => {
             onSeekPlayhead={(tick) => {
               setPlayheadTick(tick);
               audioEngine.setCurrentTick(tick);
+              maybeAdvanceExprFocusTick(tick);
               if (isPlaying) {
                 playSeqRef.current++;
                 setIsSynthesizing(false);

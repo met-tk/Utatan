@@ -225,8 +225,16 @@ def evaluate_freehand_curve(
     default_value: float,
     lo: float,
     hi: float,
+    *,
+    outside_mode: Literal["default", "hold"] = "default",
 ) -> np.ndarray:
-    """Evaluate a freehand piecewise-linear curve with safe sorting, deduplication, and clamping."""
+    """Evaluate a freehand piecewise-linear curve with safe sorting, deduplication, and clamping.
+
+    When `outside_mode == "default"` (matching frontend canvas evaluation), ticks strictly
+    outside `[xs[0], xs[-1]]` return `default_value` so a local stroke never detunes or
+    colors untouched neighboring notes. Use `outside_mode="hold"` for `pitch_abs` where
+    an explicit cosine blend mask smoothly transitions across the outer margin.
+    """
     ticks = np.asarray(sample_ticks, dtype=np.float64).reshape(-1)
     if ticks.size == 0:
         return np.zeros((0,), dtype=np.float64)
@@ -263,9 +271,18 @@ def evaluate_freehand_curve(
     xs_arr = np.asarray(xs, dtype=np.float64)
     ys_arr = np.asarray(ys, dtype=np.float64)
     if xs_arr.size == 1:
-        return np.full((ticks.size,), float(ys_arr[0]), dtype=np.float64)
+        if outside_mode == "hold":
+            return np.full((ticks.size,), float(ys_arr[0]), dtype=np.float64)
+        out = np.full((ticks.size,), def_clamped, dtype=np.float64)
+        hit = np.abs(ticks - xs_arr[0]) <= 1e-6
+        if np.any(hit):
+            out[hit] = float(ys_arr[0])
+        return out
 
-    vals = np.interp(ticks, xs_arr, ys_arr, left=float(ys_arr[0]), right=float(ys_arr[-1]))
+    if outside_mode == "hold":
+        vals = np.interp(ticks, xs_arr, ys_arr, left=float(ys_arr[0]), right=float(ys_arr[-1]))
+    else:
+        vals = np.interp(ticks, xs_arr, ys_arr, left=def_clamped, right=def_clamped)
     return np.clip(vals, lo_f, hi_f)
 
 

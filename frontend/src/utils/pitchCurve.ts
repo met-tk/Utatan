@@ -858,6 +858,113 @@ export function evaluateVibratoAtTicks(
  * 4. Fallback Note Pitch Contour (Instant 60fps Baseline Before AI Preview)
  * ============================================================================ */
 
+export const PITCH_REST_BREAK_TICKS = 180;
+
+/**
+ * Compute per-sample visibility mask (1 = active phrase/edited curve, 0 = silent rest gap).
+ * Consecutive notes with gap <= PITCH_REST_BREAK_TICKS stay seamlessly connected, while
+ * genuine silent rests > 180 ticks break cleanly so pitch lines never bridge across empty space.
+ */
+export function buildActivePitchMask(
+  ticks: ArrayLike<number>,
+  notes: NoteItem[],
+  params?: TrackParams | null
+): Uint8Array {
+  const len = ticks.length;
+  const mask = new Uint8Array(len);
+  if (len === 0) return mask;
+
+  const rawNoteSpans: Array<[number, number]> = [];
+  for (let i = 0; i < notes.length; i++) {
+    const n = notes[i];
+    if (n.is_skipped || n.length <= 0) continue;
+    rawNoteSpans.push([n.start_pos, n.start_pos + n.length]);
+  }
+  rawNoteSpans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+
+  const phraseSpans: Array<[number, number]> = [];
+  for (let i = 0; i < rawNoteSpans.length; i++) {
+    const [s, e] = rawNoteSpans[i];
+    if (phraseSpans.length > 0 && s - phraseSpans[phraseSpans.length - 1][1] <= PITCH_REST_BREAK_TICKS) {
+      if (e > phraseSpans[phraseSpans.length - 1][1]) {
+        phraseSpans[phraseSpans.length - 1][1] = e;
+      }
+    } else {
+      phraseSpans.push([s, e]);
+    }
+  }
+
+  const intervals: Array<[number, number]> = [];
+  const edgePad = 36;
+  for (let i = 0; i < phraseSpans.length; i++) {
+    const [s, e] = phraseSpans[i];
+    const leftPad =
+      i > 0 ? Math.min(edgePad, Math.max(0, Math.floor((s - phraseSpans[i - 1][1]) * 0.4))) : edgePad;
+    const rightPad =
+      i + 1 < phraseSpans.length
+        ? Math.min(edgePad, Math.max(0, Math.floor((phraseSpans[i + 1][0] - e) * 0.4)))
+        : edgePad;
+    intervals.push([Math.max(0, s - leftPad), e + rightPad]);
+  }
+
+  // Also keep regions where user explicitly painted pitch curves or placed anchors visible
+  if (params) {
+    const addSpan = (s: number, e: number) => {
+      if (e >= s) intervals.push([Math.max(0, s), e]);
+    };
+    const devPts = params.curves?.pitch_dev;
+    if (devPts && devPts.length > 0) {
+      let runStart = -1;
+      for (let i = 0; i < devPts.length; i++) {
+        const active = Math.abs(devPts[i].value) > 0.5;
+        if (active && runStart < 0) {
+          runStart = i > 0 ? devPts[i - 1].tick : devPts[i].tick;
+        } else if (!active && runStart >= 0) {
+          addSpan(runStart, devPts[i].tick);
+          runStart = -1;
+        }
+      }
+      if (runStart >= 0) addSpan(runStart, devPts[devPts.length - 1].tick);
+    }
+    const absPts = params.curves?.pitch_abs;
+    if (params.pitch_mode === "absolute" && absPts && absPts.length > 0) {
+      addSpan(absPts[0].tick, absPts[absPts.length - 1].tick);
+    }
+    if (params.pitch_points && params.pitch_points.length > 0) {
+      for (let i = 0; i < params.pitch_points.length; i++) {
+        const pt = params.pitch_points[i];
+        if (params.pitch_mode === "absolute" || Math.abs(pt.value) > 0.5) {
+          addSpan(pt.tick - 60, pt.tick + 60);
+        }
+      }
+    }
+  }
+
+  if (intervals.length === 0) return mask;
+  intervals.sort((a, b) => a[0] - b[0]);
+  const merged: Array<[number, number]> = [intervals[0]];
+  for (let i = 1; i < intervals.length; i++) {
+    const prev = merged[merged.length - 1];
+    if (intervals[i][0] <= prev[1]) {
+      if (intervals[i][1] > prev[1]) prev[1] = intervals[i][1];
+    } else {
+      merged.push(intervals[i]);
+    }
+  }
+
+  let segIdx = 0;
+  for (let i = 0; i < len; i++) {
+    const tk = ticks[i];
+    while (segIdx < merged.length && merged[segIdx][1] < tk) {
+      segIdx++;
+    }
+    if (segIdx < merged.length && tk >= merged[segIdx][0] && tk <= merged[segIdx][1]) {
+      mask[i] = 1;
+    }
+  }
+  return mask;
+}
+
 export function buildFallbackBasePitch(notes: NoteItem[], tick: number): number {
   if (!notes || notes.length === 0) return 6000;
 
@@ -912,7 +1019,10 @@ export function buildFallbackBasePitch(notes: NoteItem[], tick: number): number 
         return curCents + (nxt.key_number * 100 - curCents) * w;
       }
     } else if (tick > curEnd) {
-      // Longer rest: gently interpolate across rest midpoint so pitch lines never jump vertically
+      // Genuine silent rest (> 180 ticks): hold current note pitch instead of sweeping across silence
+      if (gap > PITCH_REST_BREAK_TICKS) {
+        return tick < curEnd + gap * 0.5 ? curCents : nxt.key_number * 100;
+      }
       const span = Math.max(1, nxt.start_pos - curEnd);
       const u = clamp((tick - curEnd) / span, 0, 1);
       const w = 0.5 - 0.5 * Math.cos(Math.PI * u);
@@ -1240,7 +1350,7 @@ export function paintCurveStroke(
       ? [cleanSamples[0], cleanSamples[cleanSamples.length - 1]]
       : cleanSamples;
 
-  const step = Math.max(4, Math.round(opts.sampleStepTicks ?? 12));
+  const step = Math.max(4, Math.round(opts.sampleStepTicks ?? 8));
 
   // Chronological rasterization onto fine tick buckets:
   // Handles fast drags (no gaps) AND back-and-forth scrubbing (latest pass wins cleanly)
@@ -1280,15 +1390,15 @@ export function paintCurveStroke(
     .sort((a, b) => a[0] - b[0])
     .map(([tick, value]) => ({ tick, value }));
 
-  // Subtle hand-jitter smoothing (preserves exact endpoints; skipped for Shift straight lines)
-  const smoothPasses = opts.straightLine ? 0 : (opts.smoothPasses ?? 1);
+  // Gentle hand-jitter smoothing (preserves exact endpoints; skipped for Shift straight lines)
+  const smoothPasses = opts.straightLine ? 0 : (opts.smoothPasses ?? 2);
   for (let pass = 0; pass < smoothPasses && painted.length >= 3; pass++) {
     const next: CurvePoint[] = new Array(painted.length);
     next[0] = painted[0];
     next[painted.length - 1] = painted[painted.length - 1];
     for (let i = 1; i < painted.length - 1; i++) {
       const v =
-        0.22 * painted[i - 1].value + 0.56 * painted[i].value + 0.22 * painted[i + 1].value;
+        0.2 * painted[i - 1].value + 0.6 * painted[i].value + 0.2 * painted[i + 1].value;
       next[i] = { tick: painted[i].tick, value: clamp(v, meta.min, meta.max) };
     }
     painted = next;
@@ -1341,7 +1451,7 @@ export function paintCurveStroke(
   if (opts.simplify) {
     const valueSpan = Math.max(1e-3, meta.max - meta.min);
     const tickWeight = valueSpan / 9600;
-    let eps = valueSpan * 0.0022;
+    let eps = valueSpan * 0.0008;
     result = rdpSimplify(result, eps, tickWeight);
     // Adaptively tighten tolerance if curve exceeds hard cap
     while (result.length > maxPoints && eps < valueSpan * 0.15) {

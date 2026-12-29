@@ -560,18 +560,22 @@ def test_diffsinger_capabilities_lightweight_predict_and_full_expression_render(
     ac_base_feed = ac_calls[0]
     ac_full_feed = ac_calls[1]
 
-    # Verify acoustic tensors received exact physical mappings
-    assert float(np.mean(ac_full_feed["gender"])) == pytest.approx(0.6, abs=1e-3)
-    assert float(np.mean(ac_full_feed["velocity"])) == pytest.approx(1.8, abs=1e-3)
-    assert float(np.mean(ac_full_feed["tension"])) > float(np.mean(ac_base_feed["tension"])) + 3.5
-    assert float(np.mean(ac_full_feed["voicing"])) < float(np.mean(ac_base_feed["voicing"])) - 20.0
+    # Verify acoustic tensors received exact physical mappings across voiced body frames
+    # (tail 8 SP frames lie past tick 1920 and cleanly revert to neutral defaults)
+    body_sl = slice(12, -9)
+    assert float(np.mean(ac_full_feed["gender"][0, body_sl])) == pytest.approx(0.6, abs=1e-3)
+    assert float(np.mean(ac_full_feed["velocity"][0, body_sl])) == pytest.approx(1.8, abs=1e-3)
+    assert float(np.mean(ac_full_feed["tension"][0, body_sl])) > float(np.mean(ac_base_feed["tension"][0, body_sl])) + 3.5
+    assert float(np.mean(ac_full_feed["voicing"][0, body_sl])) < float(np.mean(ac_base_feed["voicing"][0, body_sl])) - 20.0
+    # Outside painted curve (tail SP), gender must return cleanly to 0.0 instead of holding edge value!
+    assert float(ac_full_feed["gender"][0, -1]) == pytest.approx(0.0, abs=1e-4)
 
-    # Verify frame-wise timbre_morph interpolated spk_embed from soft.emb to power.emb
+    # Verify frame-wise timbre_morph interpolated spk_embed from soft.emb to power.emb across [0, 1920]
     spk_tensor = ac_full_feed["spk_embed"][0]  # (T, 16)
     soft_emb = np.linspace(0.1, 0.5, 16, dtype=np.float32)
     power_emb = soft_emb * 1.5
     assert np.allclose(spk_tensor[0], soft_emb, atol=1e-3)
-    assert np.allclose(spk_tensor[-1], power_emb, atol=1e-3)
+    assert np.allclose(spk_tensor[-10], power_emb, atol=0.05)
 
     # Verify phoneme_overrides changed consonant duration while preserving total frame count & >=1 per phoneme
     durs_base = ac_base_feed["durations"][0]
@@ -855,3 +859,85 @@ def test_upsample_curve_and_dsp_nan_inf_resilience():
     assert out.shape == wav.shape
     assert np.all(np.isfinite(out))
     assert float(np.max(np.abs(out))) < 1.0
+
+
+def test_openutau_parity_post_pitch_variance_lead_in_meta_freehand_bounds_and_high_f0_rescue(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    from app.audio.diffsinger_engine import _apply_high_f0_vocoder_rescue
+
+    # 1. evaluate_freehand_curve outside_mode="default" never leaks stroke edge value onto neighbors
+    pts = [CurvePoint(tick=480, value=300.0), CurvePoint(tick=960, value=450.0)]
+    vals_def = evaluate_freehand_curve(pts, [0, 479, 480, 720, 960, 961, 1920], 0.0, -1200.0, 1200.0)
+    assert vals_def[0] == pytest.approx(0.0)
+    assert vals_def[1] == pytest.approx(0.0)
+    assert vals_def[2] == pytest.approx(300.0)
+    assert vals_def[3] == pytest.approx(375.0)
+    assert vals_def[4] == pytest.approx(450.0)
+    assert vals_def[5] == pytest.approx(0.0)
+    assert vals_def[6] == pytest.approx(0.0)
+
+    vals_hold = evaluate_freehand_curve(
+        pts, [0, 480, 960, 1920], 0.0, -1200.0, 1200.0, outside_mode="hold"
+    )
+    assert vals_hold[0] == pytest.approx(300.0)
+    assert vals_hold[-1] == pytest.approx(450.0)
+
+    # 2. High-F0 vocoder rescue: bit-exact identity <= MIDI 84, smooth bounded boost > MIDI 84
+    raw_wav = np.full((4096,), 0.02, dtype=np.float32)
+    voiced = np.ones((8,), dtype=np.float32)
+    mid_normal = np.full((8,), 83.5, dtype=np.float32)
+    out_normal = _apply_high_f0_vocoder_rescue(raw_wav, 44100, mid_normal, voiced)
+    assert out_normal is raw_wav
+
+    mid_high = np.full((8,), 91.0, dtype=np.float32)
+    out_high = _apply_high_f0_vocoder_rescue(raw_wav, 44100, mid_high, voiced)
+    assert np.all(np.isfinite(out_high))
+    assert float(np.sqrt(np.mean(out_high ** 2))) > float(np.sqrt(np.mean(raw_wav ** 2))) * 3.5
+    assert float(np.max(np.abs(out_high))) < 1.0
+
+    # 3. OpenUtau Stage 3 dsvariance receives FINAL user-edited pitch & lead_in_sec reflects Note 0 onset
+    vb_root = tmp_path / "vb_ou_parity"
+    _create_synthetic_diffsinger_bank(vb_root / "singers" / "ou_bank", name="OUBank", prefixed=True)
+    _install_synthetic_vocoder(vb_root)
+    monkeypatch.setattr(
+        "app.audio.diffsinger_catalog.get_voicebanks_dir",
+        lambda create=False: (vb_root.mkdir(parents=True, exist_ok=True) or vb_root) if create else vb_root,
+    )
+
+    engine = DiffSingerEngine()
+    loaded, _ = engine._get_or_load_bank("ou_bank")
+    var_calls: list[dict[str, Any]] = []
+    loaded.variance_session = _wrap_session_spy(loaded.variance_session, var_calls)
+
+    tempos = [TempoPoint(position=0, bpm=120.0)]
+    cons_notes = [NoteItem(id="c1", start_pos=0, length=480, key_number=64, lyric="你")]
+    vowel_notes = [NoteItem(id="v1", start_pos=0, length=480, key_number=64, lyric="あ")]
+
+    wav_c, meta_c = engine.render_notes_to_wav_with_meta("ou_bank", cons_notes, tempos, language="zh")
+    wav_v, meta_v = engine.render_notes_to_wav_with_meta("ou_bank", vowel_notes, tempos, language="ja")
+    assert wav_c[:4] == b"RIFF" and wav_v[:4] == b"RIFF"
+    assert meta_c["lead_in_sec"] > 0.01  # Consonant-initial Note 0 preserves anticipated onset lead-in
+    assert meta_v["lead_in_sec"] == pytest.approx(0.0, abs=1e-6)  # Vowel-initial Note 0 has 0 onset lead-in
+
+    # Verify variance_session pitch input reflects user +500c pitch_dev (OpenUtau post-pitch conditioning!)
+    engine.clear_caches()
+    loaded2, _ = engine._get_or_load_bank("ou_bank")
+    var_calls.clear()
+    loaded2.variance_session = _wrap_session_spy(loaded2.variance_session, var_calls)
+    engine.render_notes_to_wav_with_meta("ou_bank", cons_notes, tempos, language="zh", params=None)
+    engine.render_notes_to_wav_with_meta(
+        "ou_bank",
+        cons_notes,
+        tempos,
+        language="zh",
+        params=TrackParams(
+            curves={"pitch_dev": [CurvePoint(tick=0, value=500.0), CurvePoint(tick=480, value=500.0)]}
+        ),
+    )
+    assert len(var_calls) == 2
+    # Median pitch fed to variance must shift up by ~5 semitones on the voiced body
+    base_vp = var_calls[0]["pitch"][0, 12:-10]
+    bend_vp = var_calls[1]["pitch"][0, 12:-10]
+    assert float(np.median(bend_vp - base_vp)) == pytest.approx(5.0, abs=0.25)

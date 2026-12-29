@@ -1968,34 +1968,38 @@ def test_consonant_anticipation_word_div_dur_and_padded_note_timeline(
     wav = engine.render_notes_to_wav("align_bank", notes, [TempoPoint(position=0, bpm=120.0)], language="zh")
     assert wav[:4] == b"RIFF"
 
-    # Verify WordDivAndDur Consonant Anticipation layout:
-    # Word 0: [SP, zh/n] (div=2, dur=14), Word 1: [zh/i, zh/h] (div=2, dur=43),
-    # Word 2: [zh/ao] (div=1, dur=43), Word 3: [AP] (div=1, dur=22), Word 4: [SP] (div=1, dur=14)
+    # Verify OpenUtau DiffSingerBasePhonemizer WordDivAndDur Consonant Anticipation layout:
+    # dsdur omits tail SP and pads Word 0 with 500ms (~43 frames at 44100/512):
+    # Word 0: [SP, zh/n] (div=2, dur=43), Word 1: [zh/i, zh/h] (div=2, dur=43),
+    # Word 2: [zh/ao] (div=1, dur=43), Word 3: [AP] (div=1, dur=22)
     w_div = dur_feeds[0]["word_div"][0].tolist()
     w_dur = dur_feeds[0]["word_dur"][0].tolist()
-    assert w_div == [2, 2, 1, 1, 1]
-    assert w_dur[0] == 14 and w_dur[1] == 43 and w_dur[2] == 43 and w_dur[4] == 14
+    assert w_div == [2, 2, 1, 1]
+    assert w_dur[0] == 43 and w_dur[1] == 43 and w_dur[2] == 43
 
     ac_durs = ac_feeds[0]["durations"][0].tolist()
-    # SP + zh/n == 14, with zh/n preserved (not trimmed away!) and zh/i + zh/h == 43 (exact beat alignment)
-    assert ac_durs[0] + ac_durs[1] == 14
-    assert 1 <= ac_durs[1] <= 8
+    # OpenUtau headFrames=8, tailFrames=8, unstretched Note 0 onset zh/n preserved, zh/i + zh/h == 43
+    assert ac_durs[0] == 8
+    assert ac_durs[-1] == 8
+    assert 1 <= ac_durs[1] <= 12
     assert ac_durs[2] + ac_durs[3] == 43
-    # Verify trimmed WAV length kept zh/n (total_frames - ac_durs[0], NOT total_frames - 14)
+    # Verify trimmed WAV length kept zh/n (total_frames - ac_durs[0], NOT total_frames - (8 + zh/n))
     with wave.open(io.BytesIO(wav), "rb") as wf:
         expected_samples = (sum(ac_durs) - ac_durs[0]) * 512
         assert wf.getnframes() == expected_samples
 
-    # Verify PaddedNoteTimeline fed to dspitch
+    # Verify PaddedNoteTimeline & OpenUtau constant 60.0 pitch input fed to dspitch
     p_feed = pitch_feeds[0]
     assert int(np.sum(p_feed["note_dur"])) == int(np.sum(ac_durs))
     assert p_feed["note_rest"][0].tolist() == [True, False, False, True, True]  # AP is marked rest=True!
     assert p_feed["note_midi"][0].tolist() == [60.0, 60.0, 64.0, 64.0, 64.0]   # AP inherits nearest real note (64), NOT 72!
     assert bool(np.all(p_feed["retake"])) is True
+    assert np.allclose(p_feed["pitch"], 60.0, atol=1e-5)
 
     # Residual pitch (+0.25 semitones on MIDI 60 -> 60.25)
+    note0_body_idx = ac_durs[0] + ac_durs[1] + 2
     expected_f0_note0 = 440.0 * (2.0 ** ((60.25 - 69.0) / 12.0))
-    assert float(ac_feeds[0]["f0"][0, 15]) == pytest.approx(expected_f0_note0, rel=1e-4)
+    assert float(ac_feeds[0]["f0"][0, note0_body_idx]) == pytest.approx(expected_f0_note0, rel=1e-4)
 
     # Also verify absolute MIDI pitch output (65.0)
     (bank_dir / "dspitch" / "pitch.onnx").write_bytes(
@@ -2007,7 +2011,7 @@ def test_consonant_anticipation_word_div_dur_and_padded_note_timeline(
     loaded_abs.acoustic_session = _wrap_session_capture(loaded_abs.acoustic_session, ac_feeds_abs)
     engine.render_notes_to_wav("align_bank", notes, [TempoPoint(position=0, bpm=120.0)], language="zh")
     expected_f0_abs = 440.0 * (2.0 ** ((65.0 - 69.0) / 12.0))
-    assert float(ac_feeds_abs[0]["f0"][0, 15]) == pytest.approx(expected_f0_abs, rel=1e-4)
+    assert float(ac_feeds_abs[0]["f0"][0, note0_body_idx]) == pytest.approx(expected_f0_abs, rel=1e-4)
 
 
 def test_chinese_g2p_polyphone_override_openutau_syntax_and_vocab_adaptive_pinyin(tmp_path: Path):
@@ -2548,9 +2552,11 @@ def test_short_gap_merges_without_sp_and_preserves_onset_consonants_zero_drift(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ):
-    from app.audio.diffsinger_engine import _LEAD_IN_FRAMES, _MIN_REST_SP_FRAMES
+    from app.audio.diffsinger_engine import _HEAD_FRAMES, _LEAD_IN_FRAMES, _MIN_REST_SP_FRAMES, _TAIL_OUT_FRAMES
 
-    assert _LEAD_IN_FRAMES == 14
+    assert _HEAD_FRAMES == 8
+    assert _LEAD_IN_FRAMES == 8
+    assert _TAIL_OUT_FRAMES == 8
     assert _MIN_REST_SP_FRAMES == 12
 
     vb_root = tmp_path / "vb_shortgap"
@@ -2607,16 +2613,15 @@ def test_short_gap_merges_without_sp_and_preserves_onset_consonants_zero_drift(
     id_to_ph = {tid: ph for ph, tid in loaded.config.phoneme_to_id.items()}
     ph_seq = [id_to_ph[t] for t in ac_tokens]
 
-    # Expected words (NO short SP between g0..g3, real SP before g4):
-    # W0: [SP, zh/y] (14)
-    # W1: [zh/ve, zh/g] (43)   <-- 41 + 2 merged gap!
-    # W2: [zh/uang, zh/s] (43) <-- 41 + 2 merged gap!
-    # W3: [zh/a, zh/z] (43)    <-- 41 + 2 merged gap!
+    # Expected dsdur words (OpenUtau: 500ms lead SP, NO tail SP, NO short SP between g0..g3, real SP before g4):
+    # W0: [SP, zh/y] (500ms=43f in dsdur; 8 + unstretched onset in acoustic)
+    # W1: [zh/ve, zh/g] (43)   <-- merged gap!
+    # W2: [zh/uang, zh/s] (43) <-- merged gap!
+    # W3: [zh/a, zh/z] (43)    <-- merged gap!
     # W4: [zh/ai] (41)
     # W5: [SP, zh/h] (45)      <-- real rest >= 12 frames!
     # W6: [zh/ai] (41)
-    # W7: [SP] (14)
-    assert w_div == [2, 2, 2, 2, 1, 2, 1, 1]
+    assert w_div == [2, 2, 2, 2, 1, 2, 1]
     assert ph_seq == [
         "SP", "zh/y",
         "zh/ve", "zh/g",
@@ -2638,9 +2643,9 @@ def test_short_gap_merges_without_sp_and_preserves_onset_consonants_zero_drift(
     h_dur = next(d for p, d in ph_dur_pairs if p == "zh/h")
     assert 4 <= h_dur <= 8
 
-    # Verify exact zero-drift vowel onset positions relative to start_f = round(s_sec * 44100/512)
-    fps = 44100.0 / 512.0
-    lead = w_dur[0]  # 14 frames before Note 0's vowel
+    # Verify exact zero-drift vowel onset positions using OpenUtau DurationsMsToFrames cumulative rounding
+    frame_ms = (512.0 * 1000.0) / 44100.0
+    lead = ac_durs[0] + ac_durs[1]  # SP (8) + zh/y onset frames before Note 0's vowel
     cum = 0
     vowel_starts: list[int] = []
     for p, d in ph_dur_pairs:
@@ -2648,7 +2653,10 @@ def test_short_gap_merges_without_sp_and_preserves_onset_consonants_zero_drift(
             vowel_starts.append(cum - lead)
         cum += d
 
-    expected_starts = [int(round((tick / 480.0 * 0.5) * fps)) for tick in (0, 480, 960, 1440, 2400)]
+    expected_starts = [
+        int(round((tick / 480.0 * 500.0) / frame_ms))
+        for tick in (0, 480, 960, 1440, 2400)
+    ]
     assert vowel_starts == expected_starts
 
 
@@ -3237,7 +3245,11 @@ def test_diffsinger_per_note_mixed_language_g2p_lang_id_and_cache_isolation(
         "SP", "zh/n", "zh/i", "ja/s", "ja/a", "en/s", "en/t", "en/aa", "en/r", "SP",
     ]
     assert ac_langs == [0, 1, 1, 2, 2, 3, 3, 3, 3, 0]
-    assert ling_langs == [0, 1, 1, 2, 2, 3, 3, 3, 3, 0]
+    # Stage 1 dsdur linguistic call omits tail SP per OpenUtau DiffSingerBasePhonemizer;
+    # Stage 2/3 linguistic calls (if present) include tail SP.
+    assert ling_langs == [0, 1, 1, 2, 2, 3, 3, 3, 3]
+    if len(ling_feeds) > 1:
+        assert ling_feeds[-1]["languages"][0].tolist() == [0, 1, 1, 2, 2, 3, 3, 3, 3, 0]
 
     # 4. Same note switching lyric_language produces distinct cache entries and distinct acoustic WAV output
     engine.clear_caches()

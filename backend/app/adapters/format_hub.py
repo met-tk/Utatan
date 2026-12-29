@@ -359,7 +359,9 @@ def _build_svip_edited_params(
                 if params.pitch_mode == "absolute":
                     effective = base_cents.copy()
                     if pitch_abs_pts:
-                        abs_vals = evaluate_freehand_curve(pitch_abs_pts, sample_ticks, 6000.0, 1200.0, 11500.0)
+                        abs_vals = evaluate_freehand_curve(
+                            pitch_abs_pts, sample_ticks, 6000.0, 1200.0, 11500.0, outside_mode="hold"
+                        )
                         abs_mask = compute_absolute_pitch_blend_mask(sample_ticks, pitch_abs_pts)
                         effective = effective * (1.0 - abs_mask) + abs_vals * abs_mask
                     if pitch_points:

@@ -1147,7 +1147,6 @@ body,
 /* Studio Dark Hover Tooltip */
 .studio-tooltip {
   position: fixed;
-  transform: translateX(-50%);
   z-index: 200;
   pointer-events: none;
   display: inline-flex;
@@ -1163,10 +1162,6 @@ body,
   font-weight: 500;
   white-space: nowrap;
   animation: tip-fade 110ms ease-out;
-}
-
-.studio-tooltip.above {
-  transform: translate(-50%, -100%);
 }
 
 .studio-tooltip-kbd {

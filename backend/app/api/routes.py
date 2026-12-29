@@ -1330,10 +1330,13 @@ async def render_diffsinger_preview(req: DiffSingerRenderRequest) -> Response:
     if req.params is not None:
         render_kwargs["params"] = req.params
 
+    def _render_with_lead() -> tuple[bytes, float]:
+        diffsinger_engine.reset_thread_render_meta()
+        data = diffsinger_engine.render_notes_to_wav(**render_kwargs)
+        return data, diffsinger_engine.get_thread_lead_in_sec()
+
     try:
-        wav_bytes = await anyio.to_thread.run_sync(
-            functools.partial(diffsinger_engine.render_notes_to_wav, **render_kwargs)
-        )
+        wav_bytes, lead_in_sec = await anyio.to_thread.run_sync(_render_with_lead)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -1344,7 +1347,12 @@ async def render_diffsinger_preview(req: DiffSingerRenderRequest) -> Response:
         logger.exception("DiffSinger render failed")
         raise HTTPException(status_code=500, detail="DiffSinger 音频合成失败") from exc
 
-    return Response(content=wav_bytes, media_type="audio/wav")
+    lead_in_sec = max(0.0, float(lead_in_sec))
+    return Response(
+        content=wav_bytes,
+        media_type="audio/wav",
+        headers={"X-Utatan-Lead-In-Sec": f"{lead_in_sec:.6f}"},
+    )
 
 
 @router.post("/audio/expression-curves")

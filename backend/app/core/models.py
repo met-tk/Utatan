@@ -154,6 +154,7 @@ class EditorState(BaseModel):
     saved_at: Optional[str] = None
     backing_offset_ms: float = Field(default=0.0, ge=-600000.0, le=600000.0)
     backing_muted: bool = False
+    active_notepad_page_id: Optional[str] = None
 
 
 class NotepadPage(BaseModel):

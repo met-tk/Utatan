@@ -161,6 +161,7 @@ const INITIAL_SYNC_STATE: NotepadSyncState = {
   is_light: false,
   show_tooltips: true,
   sticky_prefs: null,
+  load_epoch: 0,
   revision: 0,
 };
 
@@ -171,6 +172,7 @@ export const StandaloneNotepadApp: React.FC = () => {
   const channelRef = useRef<BroadcastChannel | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const lastPrefsJsonRef = useRef<string>("");
+  const lastChannelActivityRef = useRef<number>(0);
 
   const [syncState, setSyncState] = useState<NotepadSyncState>(INITIAL_SYNC_STATE);
   const syncStateRef = useRef<NotepadSyncState>(syncState);
@@ -320,7 +322,17 @@ export const StandaloneNotepadApp: React.FC = () => {
       : normalizedPages[0].id;
 
     const prevState = syncStateRef.current;
-    const projectChanged = Boolean(incoming.project_id) && prevState.project_id !== incoming.project_id;
+    const prevEpoch = Number(prevState.load_epoch) || 0;
+    const incomingEpoch = Number(incoming.load_epoch) || 0;
+    // Ignore stale pushes (including unversioned epoch=0) once hydrated on a live project epoch
+    if (prevEpoch > 0 && incomingEpoch < prevEpoch) {
+      return;
+    }
+
+    const epochAdvanced = incomingEpoch > prevEpoch;
+    const projectChanged =
+      epochAdvanced ||
+      (Boolean(incoming.project_id) && prevState.project_id !== incoming.project_id);
     if (projectChanged) {
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
@@ -330,7 +342,14 @@ export const StandaloneNotepadApp: React.FC = () => {
     }
 
     setSyncState((prev) => {
+      const curEpoch = Number(prev.load_epoch) || 0;
+      if (curEpoch > 0 && incomingEpoch < curEpoch) {
+        return prev;
+      }
+      const curEpochAdvanced = incomingEpoch > curEpoch;
       if (
+        !curEpochAdvanced &&
+        incomingEpoch === curEpoch &&
         prev.project_id &&
         incoming.project_id &&
         prev.project_id === incoming.project_id &&
@@ -338,12 +357,29 @@ export const StandaloneNotepadApp: React.FC = () => {
       ) {
         return prev;
       }
-      return {
+      if (
+        !curEpochAdvanced &&
+        incomingEpoch === curEpoch &&
+        prev.project_id === incoming.project_id &&
+        prev.revision === incoming.revision &&
+        prev.active_page_id === activeId &&
+        prev.theme === incoming.theme &&
+        prev.accent === incoming.accent &&
+        prev.is_light === incoming.is_light &&
+        prev.show_tooltips === incoming.show_tooltips &&
+        JSON.stringify(prev.pages) === JSON.stringify(normalizedPages)
+      ) {
+        return prev;
+      }
+      const merged: NotepadSyncState = {
         ...prev,
         ...incoming,
+        load_epoch: incomingEpoch || curEpoch,
         pages: normalizedPages,
         active_page_id: activeId,
       };
+      syncStateRef.current = merged;
+      return merged;
     });
 
     if (incoming.project_id) {
@@ -369,7 +405,18 @@ export const StandaloneNotepadApp: React.FC = () => {
     }
   }, []);
 
+  const refreshFromMirror = useCallback(() => {
+    void getNotepadSyncStateApi()
+      .then((res) => {
+        if (res.has_state && res.state) {
+          applyIncomingState(res.state);
+        }
+      })
+      .catch(() => {});
+  }, [applyIncomingState]);
+
   const pushLocalState = useCallback((next: NotepadSyncState) => {
+    syncStateRef.current = next;
     setSyncState(next);
     // Never publish unhydrated empty project_id state to main window or backend mirror
     if (!next.project_id) return;
@@ -385,7 +432,12 @@ export const StandaloneNotepadApp: React.FC = () => {
     }
     const snapshot = next;
     saveTimerRef.current = window.setTimeout(() => {
-      if (syncStateRef.current.project_id !== snapshot.project_id) return;
+      if (
+        syncStateRef.current.project_id !== snapshot.project_id ||
+        (Number(syncStateRef.current.load_epoch) || 0) !== (Number(snapshot.load_epoch) || 0)
+      ) {
+        return;
+      }
       void saveNotepadSyncStateApi(syncStateRef.current).catch(() => {});
     }, 180);
   }, []);
@@ -427,6 +479,7 @@ export const StandaloneNotepadApp: React.FC = () => {
       ch.onmessage = (ev: MessageEvent<NotepadSyncMessage>) => {
         const msg = ev.data;
         if (!msg || msg.senderId === senderIdRef.current) return;
+        lastChannelActivityRef.current = Date.now();
         if (msg.type === "state_push" && msg.state) {
           applyIncomingState(msg.state);
         }
@@ -480,6 +533,16 @@ export const StandaloneNotepadApp: React.FC = () => {
         type: "request_state",
         senderId: senderIdRef.current,
       } satisfies NotepadSyncMessage);
+      refreshFromMirror();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        channelRef.current?.postMessage({
+          type: "request_state",
+          senderId: senderIdRef.current,
+        } satisfies NotepadSyncMessage);
+        refreshFromMirror();
+      }
     };
     const onBlur = () => {
       setIsFocused(false);
@@ -518,6 +581,7 @@ export const StandaloneNotepadApp: React.FC = () => {
     };
 
     window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("blur", onBlur);
     window.addEventListener("resize", onResize);
     window.addEventListener("mouseup", onPointerUp);
@@ -525,16 +589,21 @@ export const StandaloneNotepadApp: React.FC = () => {
     window.addEventListener("pagehide", onPageHide);
     window.addEventListener("keydown", onKeyDown);
 
-    // Gentle periodic sync of OS window coordinates after native OS drag moves
+    // Gentle periodic sync of OS window coordinates + mirror fallback when BroadcastChannel is quiet/isolated
     const boundsTimer = window.setInterval(() => {
-      if (document.visibilityState === "visible" && isStandaloneNotepadShell()) {
-        dragSyncPendingRef.current = false;
-        void emitPrefsToMain();
+      if (document.visibilityState === "visible") {
+        if (isStandaloneNotepadShell()) {
+          void emitPrefsToMain();
+        }
+        if (Date.now() - lastChannelActivityRef.current > 1800) {
+          refreshFromMirror();
+        }
       }
     }, 1000);
 
     return () => {
       window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("resize", onResize);
       window.removeEventListener("mouseup", onPointerUp);
@@ -543,7 +612,7 @@ export const StandaloneNotepadApp: React.FC = () => {
       window.removeEventListener("keydown", onKeyDown);
       window.clearInterval(boundsTimer);
     };
-  }, [emitPrefsToMain]);
+  }, [emitPrefsToMain, refreshFromMirror]);
 
   const handleSelectPage = useCallback(
     (id: string) => {

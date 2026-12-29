@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
 import stat
 import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
 
+import anyio
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, ValidationError
@@ -37,6 +40,7 @@ from app.audio.utau_voicebank import UtauVoicebank, load_utau_voicebank, render_
 from app.audio.voicevox_client import list_voicevox_singers, render_voicevox_singing_wav
 from app.core.models import (
     AlignmentReport,
+    EditorState,
     EngineType,
     KanaProject,
     LyricAnalysisResult,
@@ -75,10 +79,13 @@ ALLOWED_EXPORT_EXTS = get_allowed_export_exts()
 NATIVE_PROJECT_EXTS = {".utatan", ".kroll"}
 MAX_PREFERENCES_BYTES = 256 * 1024
 MAX_NOTEPAD_SYNC_BYTES = 512 * 1024
+MAX_PROJECT_NOTEPADS_BYTES = 4 * 1024 * 1024
+MAX_PROJECT_NOTEPAD_ENTRIES = 200
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _RGBA_COLOR_RE = re.compile(r"^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$")
 _AUTOSAVE_LOCK = threading.Lock()
 _PREFERENCES_LOCK = threading.Lock()
+_PROJECT_NOTEPADS_LOCK = threading.Lock()
 _NOTEPAD_STATE_LOCK = threading.Lock()
 _NOTEPAD_LIVE_STATE: Optional[dict[str, Any]] = None
 
@@ -162,6 +169,206 @@ def _get_preferences_path(*, create_dir: bool = False) -> Optional[Path]:
     if not _is_safe_regular_or_absent(target):
         return None
     return target
+
+
+def _get_project_notepads_path(*, create_dir: bool = False) -> Optional[Path]:
+    session_dir = get_session_data_dir()
+    if session_dir is None:
+        return None
+    if not _has_safe_existing_ancestors(session_dir):
+        return None
+    if os.path.lexists(session_dir):
+        if not _is_safe_dir(session_dir):
+            return None
+    else:
+        if not create_dir:
+            return None
+        try:
+            session_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+        if not _is_safe_dir(session_dir):
+            return None
+    target = session_dir / "project_notepads.json"
+    if not _is_safe_regular_or_absent(target):
+        return None
+    return target
+
+
+def _project_source_key(source_file: Path) -> str:
+    """Compute a stable opaque SHA-256 key for a local project file path without leaking raw paths."""
+    norm = os.path.normcase(str(source_file.resolve()))
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def _is_default_empty_notepad(pages: list[NotepadPage]) -> bool:
+    if not pages:
+        return True
+    if len(pages) == 1:
+        p = pages[0]
+        return (p.content or "") == "" and (p.title or "01") in ("", "01")
+    return False
+
+
+def _read_project_notepads_store_unlocked() -> Optional[dict[str, dict[str, Any]]]:
+    """Read companion notepad store. Returns {} if legitimately absent, or None if unsafe/unreadable."""
+    session_dir = get_session_data_dir()
+    if session_dir is None:
+        return None
+    if not _has_safe_existing_ancestors(session_dir):
+        return None
+    if not os.path.lexists(session_dir):
+        return {}
+    if not _is_safe_dir(session_dir):
+        return None
+    target = session_dir / "project_notepads.json"
+    if not os.path.lexists(target):
+        return {}
+    try:
+        info = target.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or stat.S_ISLNK(info.st_mode)
+            or _is_reparse_point(info)
+            or info.st_nlink != 1
+            or info.st_size > MAX_PROJECT_NOTEPADS_BYTES
+        ):
+            return None
+        with target.open("rb") as fp:
+            raw_bytes = fp.read(MAX_PROJECT_NOTEPADS_BYTES + 1)
+        if len(raw_bytes) > MAX_PROJECT_NOTEPADS_BYTES:
+            return None
+        parsed = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+        if not isinstance(parsed, dict):
+            return None
+        entries = parsed.get("entries")
+        if not isinstance(entries, dict):
+            return None
+        clean: dict[str, dict[str, Any]] = {}
+        for k, v in entries.items():
+            if isinstance(k, str) and len(k) == 64 and isinstance(v, dict):
+                clean[k] = v
+        return clean
+    except Exception:
+        logger.warning("Refusing to treat unreadable project_notepads store as empty")
+        return None
+
+
+def _write_project_notepads_store_unlocked(
+    entries: dict[str, dict[str, Any]],
+    *,
+    allow_empty: bool = False,
+) -> bool:
+    target = _get_project_notepads_path(create_dir=True)
+    if target is None:
+        return False
+    if not entries and not allow_empty:
+        return False
+
+    def _entry_ts(item: tuple[str, dict[str, Any]]) -> float:
+        raw_ts = item[1].get("updated_at", 0)
+        return float(raw_ts) if isinstance(raw_ts, (int, float)) else 0.0
+
+    # Keep newest entries within both entry-count and total byte limits in O(N log N)
+    ordered = sorted(entries.items(), key=_entry_ts, reverse=True)[:MAX_PROJECT_NOTEPAD_ENTRIES]
+    kept: dict[str, dict[str, Any]] = {}
+    approx_bytes = 64
+    for k, v in ordered:
+        try:
+            item_size = len(json.dumps(v, ensure_ascii=False, allow_nan=False).encode("utf-8")) + len(k) + 12
+        except (TypeError, ValueError):
+            continue
+        if item_size > MAX_NOTEPAD_SYNC_BYTES + 1024:
+            continue
+        if kept and approx_bytes + item_size > MAX_PROJECT_NOTEPADS_BYTES:
+            break
+        if approx_bytes + item_size <= MAX_PROJECT_NOTEPADS_BYTES:
+            kept[k] = v
+            approx_bytes += item_size
+
+    if not kept and not allow_empty:
+        return False
+
+    while True:
+        payload = {"schema_version": "1", "entries": kept}
+        raw = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if len(raw) <= MAX_PROJECT_NOTEPADS_BYTES:
+            break
+        if len(kept) <= (0 if allow_empty else 1):
+            return False
+        oldest_key = min(kept.items(), key=_entry_ts)[0]
+        kept.pop(oldest_key, None)
+
+    try:
+        atomic_write_bytes(target, raw)
+        return True
+    except OSError as exc:
+        logger.warning("Could not write project_notepads store: %s", exc)
+        return False
+
+
+def _load_companion_notepad(source_file: Path) -> Optional[tuple[list[NotepadPage], Optional[str]]]:
+    key = _project_source_key(source_file)
+    with _PROJECT_NOTEPADS_LOCK:
+        entries = _read_project_notepads_store_unlocked()
+        entry = entries.get(key) if entries is not None else None
+    if not isinstance(entry, dict):
+        return None
+    raw_pages = entry.get("pages")
+    if not isinstance(raw_pages, list) or not raw_pages:
+        return None
+    pages: list[NotepadPage] = []
+    for item in raw_pages[:64]:
+        try:
+            pages.append(NotepadPage.model_validate(item))
+        except ValidationError:
+            continue
+    if not pages:
+        return None
+    raw_active = entry.get("active_page_id")
+    active_id = str(raw_active) if isinstance(raw_active, str) and any(p.id == raw_active for p in pages) else pages[0].id
+    return pages, active_id
+
+
+def _save_companion_notepad(
+    source_file: Path,
+    pages: list[NotepadPage],
+    active_page_id: Optional[str] = None,
+) -> bool:
+    key = _project_source_key(source_file)
+    clean_pages = pages[:64]
+    is_empty = _is_default_empty_notepad(clean_pages)
+    entry_obj: Optional[dict[str, Any]] = None
+    if not is_empty:
+        valid_active = (
+            active_page_id
+            if isinstance(active_page_id, str) and any(p.id == active_page_id for p in clean_pages)
+            else clean_pages[0].id
+        )
+        entry_obj = {
+            "pages": [p.model_dump() for p in clean_pages],
+            "active_page_id": valid_active,
+            "updated_at": time.time(),
+        }
+        try:
+            entry_bytes = json.dumps(entry_obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError):
+            return False
+        if len(entry_bytes) > MAX_NOTEPAD_SYNC_BYTES:
+            return False
+
+    with _PROJECT_NOTEPADS_LOCK:
+        entries = _read_project_notepads_store_unlocked()
+        if entries is None:
+            return False
+        if is_empty:
+            if key not in entries:
+                return True
+            entries.pop(key, None)
+            return _write_project_notepads_store_unlocked(entries, allow_empty=True)
+        assert entry_obj is not None
+        entries[key] = entry_obj
+        return _write_project_notepads_store_unlocked(entries, allow_empty=False)
 
 # In-memory cache of the currently mounted UTAU / OpenUtau voicebank
 _VOICEBANK_LOCK = threading.Lock()
@@ -339,7 +546,7 @@ def open_local_project(req: OpenPathRequest) -> KanaProject:
         raise HTTPException(status_code=413, detail="工程文件超过 50MB 安全体积上限")
 
     try:
-        return import_project_from_bytes(target.name, target.read_bytes(), source_path=str(target))
+        proj = import_project_from_bytes(target.name, target.read_bytes(), source_path=str(target))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
@@ -348,6 +555,19 @@ def open_local_project(req: OpenPathRequest) -> KanaProject:
     except Exception as exc:
         logger.exception("Local open failed")
         raise HTTPException(status_code=500, detail="本地工程解析失败，请确认文件未损坏") from exc
+
+    # Hydrate project-bound notepad pages for external formats (.vsqx/.vpr/.ccs/.svp/.mid/etc.)
+    if target.suffix.lower() not in NATIVE_PROJECT_EXTS:
+        saved_np = _load_companion_notepad(target)
+        if saved_np is not None:
+            saved_pages, saved_active_id = saved_np
+            proj.notepad_pages = saved_pages
+            if saved_active_id:
+                cur_state = proj.editor_state or EditorState()
+                proj.editor_state = cur_state.model_copy(
+                    update={"active_notepad_page_id": saved_active_id}
+                )
+    return proj
 
 
 @router.post("/lyrics/analyze", response_model=LyricAnalysisResult)
@@ -447,6 +667,9 @@ def export_project(req: ExportRequest) -> Response:
         except Exception as exc:
             logger.exception("Atomic export write failed")
             raise HTTPException(status_code=500, detail="保存导出文件失败，请检查目标目录写入权限") from exc
+        if dest.suffix.lower() not in NATIVE_PROJECT_EXTS:
+            active_np = req.project.editor_state.active_notepad_page_id if req.project.editor_state else None
+            _save_companion_notepad(dest, req.project.notepad_pages, active_np)
         return JSONResponse(
             content={"saved": True, "path": str(dest), "bytes": len(data)},
         )
@@ -511,6 +734,9 @@ def save_in_place(req: InPlaceSaveRequest) -> dict[str, object]:
     except Exception as exc:
         logger.exception("In-place patch failed")
         raise HTTPException(status_code=500, detail="原位无损回写失败") from exc
+
+    active_np = req.project.editor_state.active_notepad_page_id if req.project.editor_state else None
+    _save_companion_notepad(source_file, req.project.notepad_pages, active_np)
 
     return {
         "patched": True,
@@ -715,6 +941,58 @@ async def save_preferences(request: Request) -> dict[str, Any]:
     return {"saved": True, "bytes": len(raw)}
 
 
+class ProjectNotepadSaveRequest(BaseModel):
+    source_path: str = Field(min_length=1, max_length=2048)
+    pages: list[NotepadPage] = Field(default_factory=list, max_length=64)
+    active_page_id: Optional[str] = Field(default=None, max_length=128)
+
+
+@router.post("/notepad/project-save")
+async def save_project_companion_notepad(request: Request) -> dict[str, Any]:
+    """Persist project-bound notepad pages for an authorized locally-opened external project file."""
+    preparse_limit = MAX_NOTEPAD_SYNC_BYTES + 4096
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > preparse_limit:
+            raise HTTPException(status_code=400, detail="工程歌词本数据超过 512 KiB 上限")
+    try:
+        parsed_body = json.loads(buf.decode("utf-8"), parse_constant=_reject_json_constant)
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=422, detail="工程歌词本请求编码无效") from exc
+    except ValueError as exc:
+        msg = str(exc)
+        if "Unsupported JSON constant" in msg or "Invalid JSON constant" in msg:
+            raise HTTPException(status_code=400, detail="工程歌词本数据包含不支持的数值常量") from exc
+        raise HTTPException(status_code=422, detail="工程歌词本请求 JSON 格式无效") from exc
+    try:
+        req = ProjectNotepadSaveRequest.model_validate(parsed_body)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="工程歌词本数据结构无效") from exc
+
+    try:
+        target = require_authorized_path(req.source_path, mode="open")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    if target.suffix.lower() in NATIVE_PROJECT_EXTS:
+        # Native .utatan/.kroll projects store notepad_pages directly inside the project file itself
+        return {"saved": False, "reason": "native_project"}
+    if target.suffix.lower() not in get_allowed_open_exts():
+        raise HTTPException(status_code=400, detail="不支持关联保存该工程类型的歌词本")
+
+    ok = await anyio.to_thread.run_sync(
+        _save_companion_notepad, target, req.pages, req.active_page_id
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail="工程歌词本存储不可用或单工程体积超出上限")
+    return {"saved": True}
+
+
 class NotepadSyncStateRequest(BaseModel):
     project_id: str = Field(default="", max_length=128)
     project_name: str = Field(default="", max_length=256)
@@ -727,6 +1005,7 @@ class NotepadSyncStateRequest(BaseModel):
     is_light: bool = False
     show_tooltips: bool = True
     sticky_prefs: Optional[dict[str, Any]] = None
+    load_epoch: int = Field(default=0, ge=0)
     revision: int = Field(default=0, ge=0)
 
 
@@ -794,6 +1073,7 @@ async def save_notepad_live_state(request: Request) -> dict[str, Any]:
         "is_light": bool(req.is_light),
         "show_tooltips": bool(req.show_tooltips),
         "sticky_prefs": req.sticky_prefs if isinstance(req.sticky_prefs, dict) else None,
+        "load_epoch": int(req.load_epoch),
         "revision": int(req.revision),
     }
     try:
@@ -806,17 +1086,30 @@ async def save_notepad_live_state(request: Request) -> dict[str, Any]:
     with _NOTEPAD_STATE_LOCK:
         cur = _NOTEPAD_LIVE_STATE
         cur_pid = str(cur.get("project_id", "")) if cur is not None else ""
+        cur_epoch = int(cur.get("load_epoch", 0)) if cur is not None else 0
+        cur_rev = int(cur.get("revision", 0)) if cur is not None else 0
         # Never allow an unhydrated empty project_id to overwrite a live project's mirror
         if cur is not None and cur_pid and not req.project_id:
-            return {"saved": False, "revision": int(cur.get("revision", 0)), "stale": True}
+            return {"saved": False, "revision": cur_rev, "load_epoch": cur_epoch, "stale": True}
         if (
             cur is None
-            or (req.project_id and req.project_id != cur_pid)
-            or req.revision >= int(cur.get("revision", 0))
+            or req.load_epoch > cur_epoch
+            or (
+                req.load_epoch == cur_epoch
+                and (
+                    (req.project_id and req.project_id != cur_pid)
+                    or req.revision >= cur_rev
+                )
+            )
         ):
             _NOTEPAD_LIVE_STATE = next_state
-            return {"saved": True, "revision": next_state["revision"], "stale": False}
-        return {"saved": False, "revision": int(cur.get("revision", 0)), "stale": True}
+            return {
+                "saved": True,
+                "revision": next_state["revision"],
+                "load_epoch": next_state["load_epoch"],
+                "stale": False,
+            }
+        return {"saved": False, "revision": cur_rev, "load_epoch": cur_epoch, "stale": True}
 
 
 @router.get("/voicebank/builtin/status")

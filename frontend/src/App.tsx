@@ -27,6 +27,7 @@ import {
   saveInPlaceApi,
   saveNotepadSyncStateApi,
   savePreferencesApi,
+  saveProjectCompanionNotepadApi,
   saveUtatanApi,
   triggerDownload,
   type NotepadSyncState,
@@ -321,6 +322,20 @@ function cloneTrack(t: TrackItem): TrackItem {
   return JSON.parse(JSON.stringify(t)) as TrackItem;
 }
 
+function isExternalLocalProject(proj: KanaProject | null): boolean {
+  if (!proj?.source_path) return false;
+  const lower = proj.source_path.toLowerCase();
+  return !lower.endsWith(".utatan") && !lower.endsWith(".kroll");
+}
+
+function makeCompanionNotepadKey(
+  sourcePath: string,
+  pages: NotepadPage[],
+  activePageId: string
+): string {
+  return JSON.stringify({ source_path: sourcePath, pages, active_page_id: activePageId });
+}
+
 export const App: React.FC = () => {
   const [project, setProject] = useState<KanaProject | null>(null);
   const [report, setReport] = useState<StructuredAlignmentReport | null>(null);
@@ -339,6 +354,7 @@ export const App: React.FC = () => {
   const [deckOpen, setDeckOpen] = useState<boolean>(true);
   const [notepadOpen, setNotepadOpen] = useState<boolean>(false);
   const [activeNotepadPageId, setActiveNotepadPageId] = useState<string>("np_1");
+  const [notepadLoadEpoch, setNotepadLoadEpoch] = useState<number>(0);
   const [trackDockOpen, setTrackDockOpen] = useState<boolean>(false);
   const [showGhostsGlobal, setShowGhostsGlobal] = useState<boolean>(true);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
@@ -406,12 +422,19 @@ export const App: React.FC = () => {
     `main_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
   );
   const notepadChannelRef = useRef<BroadcastChannel | null>(null);
+  const notepadLoadEpochRef = useRef<number>(0);
   const notepadRevisionRef = useRef<number>(1);
   const notepadLastSyncKeyRef = useRef<string>("");
   const notepadMirrorTimerRef = useRef<number | null>(null);
   const notepadStateRef = useRef<NotepadSyncState | null>(null);
   const notepadSaveActionRef = useRef<() => void>(() => {});
   const notepadToggleInFlightRef = useRef<boolean>(false);
+  const companionSaveTimerRef = useRef<number | null>(null);
+  const lastSavedCompanionKeyRef = useRef<string>("");
+  const projectRef = useRef<KanaProject | null>(project);
+  projectRef.current = project;
+  const activeNotepadPageIdRef = useRef<string>(activeNotepadPageId);
+  activeNotepadPageIdRef.current = activeNotepadPageId;
 
   const showToast = useCallback((text: string, kind: "error" | "ok" | "info" = "info") => {
     if (toastTimerRef.current !== null) {
@@ -652,8 +675,42 @@ export const App: React.FC = () => {
     }));
   }, []);
 
+  const flushCompanionNotepad = useCallback(
+    (proj: KanaProject | null, activePageId: string, keepalive = false) => {
+      if (companionSaveTimerRef.current !== null) {
+        window.clearTimeout(companionSaveTimerRef.current);
+        companionSaveTimerRef.current = null;
+      }
+      if (!proj || !isExternalLocalProject(proj) || !proj.source_path) return;
+      const pages =
+        Array.isArray(proj.notepad_pages) && proj.notepad_pages.length > 0
+          ? proj.notepad_pages
+          : [{ id: "np_1", title: "01", content: "" }];
+      const activeId = pages.some((p) => p.id === activePageId) ? activePageId : pages[0].id;
+      const key = makeCompanionNotepadKey(proj.source_path, pages, activeId);
+      if (key === lastSavedCompanionKeyRef.current) return;
+      lastSavedCompanionKeyRef.current = key;
+      void saveProjectCompanionNotepadApi(
+        {
+          source_path: proj.source_path,
+          pages,
+          active_page_id: activeId,
+        },
+        { keepalive }
+      ).catch(() => {});
+    },
+    []
+  );
+
   const applyLoadedProject = useCallback(
     async (proj: KanaProject, showImportFlash = false, restoreEditorState = false) => {
+      // Flush any pending notepad edits belonging to the outgoing external project before switching
+      flushCompanionNotepad(projectRef.current, activeNotepadPageIdRef.current);
+      if (notepadMirrorTimerRef.current !== null) {
+        window.clearTimeout(notepadMirrorTimerRef.current);
+        notepadMirrorTimerRef.current = null;
+      }
+
       audioEngine.stop();
       setIsPlaying(false);
       setIsSynthesizing(false);
@@ -672,14 +729,80 @@ export const App: React.FC = () => {
         Array.isArray(proj.notepad_pages) && proj.notepad_pages.length > 0
           ? proj.notepad_pages
           : [{ id: "np_1", title: "01", content: "" }];
+      const savedActiveNotepadId = proj.editor_state?.active_notepad_page_id;
+      const initialActiveNotepadId =
+        savedActiveNotepadId && normalizedPages.some((p) => p.id === savedActiveNotepadId)
+          ? savedActiveNotepadId
+          : normalizedPages[0].id;
       const normalizedProj: KanaProject = {
         ...proj,
         tracks: normalizedTracks,
         active_track_index: safeIdx,
         notepad_pages: normalizedPages,
       };
+
+      // Record baseline key for newly loaded external file so loading does not echo a redundant write
+      if (isExternalLocalProject(normalizedProj) && normalizedProj.source_path) {
+        lastSavedCompanionKeyRef.current = makeCompanionNotepadKey(
+          normalizedProj.source_path,
+          normalizedPages,
+          initialActiveNotepadId
+        );
+      } else {
+        lastSavedCompanionKeyRef.current = "";
+      }
+
+      // Advance monotonic millisecond-backed load_epoch (survives main-window reloads without resetting below server epoch)
+      const nextEpoch = Math.max(notepadLoadEpochRef.current + 1, Date.now());
+      notepadLoadEpochRef.current = nextEpoch;
+      notepadRevisionRef.current = 1;
+
+      const curSettings = settingsRef.current;
+      const nextPalette = THEME_PALETTES[curSettings.theme] ?? THEME_PALETTES.obsidian;
+      const nextBaseMeta = ENGINE_META[normalizedProj.rules.target_engine ?? "v4"];
+      const rawNextAccent =
+        curSettings.accentMode === "custom" ? curSettings.customAccent : nextBaseMeta.accent;
+      const effNextAccent = nextPalette.isLight
+        ? adaptAccentForLight(rawNextAccent)
+        : rawNextAccent;
+      const immediatePayload: NotepadSyncState = {
+        project_id: normalizedProj.project_id,
+        project_name: normalizedProj.name,
+        pages: normalizedPages,
+        active_page_id: initialActiveNotepadId,
+        theme: curSettings.theme,
+        accent: effNextAccent,
+        accent_soft: hexToRgba(effNextAccent, nextPalette.isLight ? 0.13 : 0.14),
+        accent_glow: hexToRgba(effNextAccent, nextPalette.isLight ? 0.28 : 0.42),
+        is_light: nextPalette.isLight,
+        show_tooltips: curSettings.showTooltips,
+        sticky_prefs: curSettings.stickyNote ?? null,
+        load_epoch: nextEpoch,
+        revision: 1,
+      };
+      notepadStateRef.current = immediatePayload;
+      notepadLastSyncKeyRef.current = JSON.stringify({
+        load_epoch: nextEpoch,
+        project_id: normalizedProj.project_id,
+        pages: normalizedPages,
+        active_page_id: initialActiveNotepadId,
+        theme: curSettings.theme,
+        accent: effNextAccent,
+        is_light: nextPalette.isLight,
+        show_tooltips: curSettings.showTooltips,
+      });
+      notepadChannelRef.current?.postMessage({
+        type: "state_push",
+        senderId: notepadSenderIdRef.current,
+        state: immediatePayload,
+      } satisfies NotepadSyncMessage);
+      void saveNotepadSyncStateApi(immediatePayload).catch(() => {});
+
+      projectRef.current = normalizedProj;
+      activeNotepadPageIdRef.current = initialActiveNotepadId;
+      setNotepadLoadEpoch(nextEpoch);
       setProject(normalizedProj);
-      setActiveNotepadPageId(normalizedPages[0].id);
+      setActiveNotepadPageId(initialActiveNotepadId);
       if (normalizedTracks.length > 1) {
         setTrackDockOpen(true);
       }
@@ -739,7 +862,7 @@ export const App: React.FC = () => {
       }
       autosaveReadyRef.current = true;
     },
-    [focusTrackNotes, runSlotAlignment, triggerFlash]
+    [flushCompanionNotepad, focusTrackNotes, runSlotAlignment, triggerFlash]
   );
 
   const loadNewBlankProject = useCallback(async (clearSaved = false) => {
@@ -1055,6 +1178,7 @@ export const App: React.FC = () => {
         ai_singer_id: settings.aiSingerId,
         backing_offset_ms: Math.round(backingOffsetMs),
         backing_muted: backingMuted,
+        active_notepad_page_id: activeNotepadPageId,
       },
     }),
     [
@@ -1065,6 +1189,7 @@ export const App: React.FC = () => {
       settings.aiSingerId,
       backingOffsetMs,
       backingMuted,
+      activeNotepadPageId,
     ]
   );
 
@@ -2041,6 +2166,7 @@ export const App: React.FC = () => {
       is_light: themePalette.isLight,
       show_tooltips: settings.showTooltips,
       sticky_prefs: settings.stickyNote ?? null,
+      load_epoch: notepadLoadEpochRef.current,
       revision,
     }),
     [
@@ -2081,10 +2207,12 @@ export const App: React.FC = () => {
         } else if (msg.type === "state_push" && msg.state) {
           const incoming = msg.state;
           const curState = notepadStateRef.current;
-          // Reject unhydrated or cross-project state pushes and immediately resync the active project
+          const incomingEpoch = Number(incoming.load_epoch) || 0;
+          // Reject unhydrated, stale-epoch, or cross-project state pushes and immediately resync active project
           if (
             !curState?.project_id ||
             !incoming.project_id ||
+            incomingEpoch !== notepadLoadEpochRef.current ||
             incoming.project_id !== curState.project_id
           ) {
             if (curState?.project_id) {
@@ -2109,6 +2237,7 @@ export const App: React.FC = () => {
             : incomingPages[0].id;
           notepadRevisionRef.current = Math.max(notepadRevisionRef.current, incomingRev);
           notepadLastSyncKeyRef.current = JSON.stringify({
+            load_epoch: notepadLoadEpochRef.current,
             project_id: curState.project_id,
             pages: incomingPages,
             active_page_id: incomingActive,
@@ -2117,6 +2246,10 @@ export const App: React.FC = () => {
             is_light: curState.is_light,
             show_tooltips: curState.show_tooltips,
           });
+          if (projectRef.current && projectRef.current.project_id === curState.project_id) {
+            projectRef.current = { ...projectRef.current, notepad_pages: incomingPages };
+          }
+          activeNotepadPageIdRef.current = incomingActive;
           setProject((prev) =>
             prev && prev.project_id === curState.project_id
               ? { ...prev, notepad_pages: incomingPages }
@@ -2142,22 +2275,68 @@ export const App: React.FC = () => {
         setNotepadOpen(detail);
       }
     };
+    const onPageHideFlush = () => {
+      flushCompanionNotepad(projectRef.current, activeNotepadPageIdRef.current, true);
+    };
     window.addEventListener("utatan:notepad-visibility", onNativeNotepadVis);
+    window.addEventListener("pagehide", onPageHideFlush);
 
     return () => {
       window.removeEventListener("utatan:notepad-visibility", onNativeNotepadVis);
+      window.removeEventListener("pagehide", onPageHideFlush);
       if (notepadMirrorTimerRef.current !== null) {
         window.clearTimeout(notepadMirrorTimerRef.current);
+      }
+      if (companionSaveTimerRef.current !== null) {
+        window.clearTimeout(companionSaveTimerRef.current);
       }
       if (ch) ch.close();
       notepadChannelRef.current = null;
     };
-  }, [handleStickyPrefsChange]);
+  }, [flushCompanionNotepad, handleStickyPrefsChange]);
+
+  // Debounced companion notepad persistence for locally opened external formats (.vsqx/.vpr/.ccs/.svp/.mid/etc.)
+  useEffect(() => {
+    if (!project || !isExternalLocalProject(project) || !project.source_path) return;
+    const sourcePath = project.source_path;
+    const key = makeCompanionNotepadKey(sourcePath, notepadPages, activeNotepadPageId);
+    if (key === lastSavedCompanionKeyRef.current) return;
+    if (companionSaveTimerRef.current !== null) {
+      window.clearTimeout(companionSaveTimerRef.current);
+    }
+    const pagesSnap = notepadPages;
+    const activeSnap = activeNotepadPageId;
+    companionSaveTimerRef.current = window.setTimeout(() => {
+      companionSaveTimerRef.current = null;
+      lastSavedCompanionKeyRef.current = key;
+      void saveProjectCompanionNotepadApi({
+        source_path: sourcePath,
+        pages: pagesSnap,
+        active_page_id: activeSnap,
+      }).catch(() => {});
+    }, 450);
+    return () => {
+      if (companionSaveTimerRef.current !== null) {
+        window.clearTimeout(companionSaveTimerRef.current);
+        companionSaveTimerRef.current = null;
+      }
+    };
+  }, [project, notepadPages, activeNotepadPageId]);
 
   // Publish main-window notepad & theme updates to standalone Notepad window + backend memory mirror
   useEffect(() => {
     if (!project) return;
+    // Drop stale passive-effect closures superseded by a newer project load or incoming standalone edit
+    if (
+      notepadLoadEpoch !== notepadLoadEpochRef.current ||
+      projectRef.current?.project_id !== project.project_id ||
+      projectRef.current?.notepad_pages !== project.notepad_pages ||
+      activeNotepadPageIdRef.current !== activeNotepadPageId
+    ) {
+      return;
+    }
     const syncKey = JSON.stringify({
+      load_epoch: notepadLoadEpoch,
       project_id: project.project_id,
       pages: notepadPages,
       active_page_id: activeNotepadPageId,
@@ -2188,6 +2367,7 @@ export const App: React.FC = () => {
     }, 140);
   }, [
     project,
+    notepadLoadEpoch,
     notepadPages,
     activeNotepadPageId,
     settings.theme,
@@ -2637,7 +2817,7 @@ export const App: React.FC = () => {
           if (!chosen) return;
           outputPath = chosen;
         }
-        const res = await exportProjectApi(project, engine, outputPath);
+        const res = await exportProjectApi(buildProjectSnapshot(project), engine, outputPath);
         if (res.blob) triggerDownload(res.blob, res.filename);
         triggerFlash("export", true);
         showToast(`已导出 ${meta.badge} 工程（${meta.ext}）`, "ok");
@@ -2646,7 +2826,7 @@ export const App: React.FC = () => {
         showToast(`导出失败：${err instanceof Error ? err.message : "无法生成目标格式"}`, "error");
       }
     },
-    [project, showToast, triggerFlash]
+    [buildProjectSnapshot, project, showToast, triggerFlash]
   );
 
   const handleExportPlugin = useCallback(
@@ -2659,7 +2839,12 @@ export const App: React.FC = () => {
           if (!chosen) return;
           outputPath = chosen;
         }
-        const res = await exportProjectApi(project, project.rules.target_engine, outputPath, fmt.plugin);
+        const res = await exportProjectApi(
+          buildProjectSnapshot(project),
+          project.rules.target_engine,
+          outputPath,
+          fmt.plugin
+        );
         if (res.blob) triggerDownload(res.blob, res.filename);
         triggerFlash("export", true);
         showToast(`已导出 ${fmt.label}（${fmt.ext}）`, "ok");
@@ -2668,13 +2853,21 @@ export const App: React.FC = () => {
         showToast(`导出 ${fmt.label} 失败：${err instanceof Error ? err.message : "格式转换错误"}`, "error");
       }
     },
-    [project, showToast, triggerFlash]
+    [buildProjectSnapshot, project, showToast, triggerFlash]
   );
 
   const handleSaveInPlace = useCallback(async () => {
     if (!project || !project.can_in_place_patch) return;
     try {
-      const res = await saveInPlaceApi(project, project.active_track_index, true, true);
+      const snap = buildProjectSnapshot(project);
+      const res = await saveInPlaceApi(snap, project.active_track_index, true, true);
+      if (snap.source_path) {
+        lastSavedCompanionKeyRef.current = makeCompanionNotepadKey(
+          snap.source_path,
+          notepadPages,
+          activeNotepadPageId
+        );
+      }
       triggerFlash("patch", true);
       const countText = res.patched_tracks && res.patched_tracks > 1 ? `（已同步 ${res.patched_tracks} 轨）` : "";
       showToast(`已原位无损回写原工程${countText}`, "ok");
@@ -2682,7 +2875,7 @@ export const App: React.FC = () => {
       triggerFlash("patch", false);
       showToast(`原位回写失败：${err instanceof Error ? err.message : "写入受阻"}`, "error");
     }
-  }, [project, showToast, triggerFlash]);
+  }, [activeNotepadPageId, buildProjectSnapshot, notepadPages, project, showToast, triggerFlash]);
 
   const handleSaveKroll = useCallback(async () => {
     if (!project) return;

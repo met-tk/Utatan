@@ -134,6 +134,7 @@ export interface EditorState {
   ai_singer_id: number | null;
   backing_offset_ms?: number;
   backing_muted?: boolean;
+  active_notepad_page_id?: string | null;
 }
 
 export interface ExtendedFormatInfo {

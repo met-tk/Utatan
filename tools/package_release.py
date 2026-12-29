@@ -329,8 +329,8 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     notes = (
         f"Utatan {version} 正式发行版\n\n"
-        "- 修复无边框主窗口最小化后在任务栏点击无法还原的问题：将工作区拦截从 `WinForms.NativeWindow` 替换为 Win32 原生 `comctl32.SetWindowSubclass` / `DefSubclassProc`，彻底解决 `pythonnet` 吞掉 `WM_QUERYOPEN` 返回值导致常规态或最大化态最小化后卡死在后台的缺陷；同步补齐 `WS_MINIMIZEBOX | WS_SYSMENU` 任务栏样式位并保持最大化严格贴合工作区及 8 方向边缘缩放\n"
-        "- 修复独立歌词本悬浮窗无法拖动的问题：后端为 `NotepadWindowBridge` 新增 Win32 原生 `start_drag()`（`ReleaseCapture` + `WM_NCLBUTTONDOWN(HTCAPTION)` 跨屏平滑拖拽并即时同步坐标），前端移除易卡顿的 JS 模拟拖动并扩大顶栏与页签栏空白处可拖拽热区，同时收敛顶部缩放热区至 4px 且保留双击顶栏卷起/展开与位置持久化"
+        "- 记事本 / 歌词本全面绑定工程生命周期：除 `.utatan` 原生工程内嵌保存多页记事本与当前停留在的页签（`active_notepad_page_id`）外，新增位于用户独立数据目录的工程关联记事本存储（`project_notepads.json`，不污染原工程目录），使 `.vsqx` / `.vpr` / `.ccs` / `.svp` / `.mid` / `.ustx` 等外部歌姬工程在编辑、原位回写（`Ctrl+S`）或本地导出后均可自动绑定专属歌词本，切换至其他工程时立即清空或切换为目标工程的内容，再次载入原工程时自动完整恢复\n"
+        "- 工程切换/重载零延迟强同步（`load_epoch`）：主窗口每次新建、导入、切换或重载工程时递增单调纪元并立即刷新独立歌词本悬浮窗与本地同步镜像，彻底杜绝同 `project_id` 副本重载拒收更新、旧工程防抖串写以及隐藏后再打开显示旧工程内容的问题"
     )
     manifest = {
         "tag_name": tag,

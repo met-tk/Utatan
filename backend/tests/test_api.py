@@ -593,7 +593,7 @@ def test_notepad_live_sync_state_roundtrip_and_guards():
     }
     r1 = client.post("/api/notepad/state", headers=AUTH_HEADERS, json=payload_v1)
     assert r1.status_code == 200
-    assert r1.json() == {"saved": True, "revision": 5, "stale": False}
+    assert r1.json() == {"saved": True, "revision": 5, "load_epoch": 0, "stale": False}
 
     r_get = client.get("/api/notepad/state", headers=AUTH_HEADERS)
     assert r_get.status_code == 200
@@ -642,6 +642,33 @@ def test_notepad_live_sync_state_roundtrip_and_guards():
     assert r_empty_pid.json()["stale"] is True
     assert client.get("/api/notepad/state", headers=AUTH_HEADERS).json()["state"]["pages"][0]["content"] == "新曲"
 
+    # 5c. Advancing load_epoch forces overwrite even for identical project_id with lower revision
+    reload_same_pid = dict(proj_b)
+    reload_same_pid["load_epoch"] = 2
+    reload_same_pid["revision"] = 1
+    reload_same_pid["pages"] = [{"id": "np_b1", "title": "01", "content": "重载自磁盘的原内容"}]
+    r_reload = client.post("/api/notepad/state", headers=AUTH_HEADERS, json=reload_same_pid)
+    assert r_reload.status_code == 200
+    assert r_reload.json() == {"saved": True, "revision": 1, "load_epoch": 2, "stale": False}
+    assert (
+        client.get("/api/notepad/state", headers=AUTH_HEADERS).json()["state"]["pages"][0]["content"]
+        == "重载自磁盘的原内容"
+    )
+
+    # 5d. Stale lower load_epoch is rejected even with huge revision
+    stale_epoch = dict(proj_b)
+    stale_epoch["load_epoch"] = 1
+    stale_epoch["revision"] = 999
+    stale_epoch["pages"] = [{"id": "np_b1", "title": "01", "content": "旧纪元残留"}]
+    r_stale_ep = client.post("/api/notepad/state", headers=AUTH_HEADERS, json=stale_epoch)
+    assert r_stale_ep.status_code == 200
+    assert r_stale_ep.json()["saved"] is False
+    assert r_stale_ep.json()["stale"] is True
+    assert (
+        client.get("/api/notepad/state", headers=AUTH_HEADERS).json()["state"]["pages"][0]["content"]
+        == "重载自磁盘的原内容"
+    )
+
     # 6. NaN constant and oversized > 512 KiB payloads rejected with 400
     r_nan = client.post(
         "/api/notepad/state",
@@ -652,4 +679,227 @@ def test_notepad_live_sync_state_roundtrip_and_guards():
 
     huge = {"project_id": "proj_b", "revision": 99, "pages": [{"id": "np_1", "title": "01", "content": "a" * (520 * 1024)}]}
     assert client.post("/api/notepad/state", headers=AUTH_HEADERS, json=huge).status_code == 400
+
+
+def test_project_scoped_notepad_follows_switching_and_reloading_projects(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    from app.api import routes as api_routes
+    from app.core.security import authorize_save_path
+
+    clear_authorized_paths()
+    session_dir = tmp_path / "session_np"
+    songs_dir = tmp_path / "songs"
+    songs_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(api_routes, "get_session_data_dir", lambda: session_dir)
+
+    # Prepare two external .vsqx projects and one native .utatan project
+    sample_a = _make_sample_project()
+    sample_a.name = "SongA"
+    vsqx_a_bytes, _ = export_project_to_bytes(sample_a, EngineType.V4)
+    vsqx_a = songs_dir / "song_a.vsqx"
+    vsqx_a.write_bytes(vsqx_a_bytes)
+
+    sample_b = _make_sample_project()
+    sample_b.name = "SongB"
+    vsqx_b_bytes, _ = export_project_to_bytes(sample_b, EngineType.V4)
+    vsqx_b = songs_dir / "song_b.vsqx"
+    vsqx_b.write_bytes(vsqx_b_bytes)
+
+    # 1. Auth & path authorization guards on /api/notepad/project-save
+    assert client.post("/api/notepad/project-save", json={"source_path": str(vsqx_a), "pages": []}).status_code == 403
+    assert (
+        client.post(
+            "/api/notepad/project-save",
+            headers=AUTH_HEADERS,
+            json={"source_path": str(vsqx_a), "pages": [{"id": "np_1", "title": "01", "content": "unauth"}]},
+        ).status_code
+        == 403
+    )
+
+    # 2. Open SongA (.vsqx), write multi-page notepad with active page np_2
+    authorize_open_path(str(vsqx_a), allow_in_place_save=True)
+    authorize_open_path(str(vsqx_b), allow_in_place_save=True)
+
+    r_open_a1 = client.post("/api/project/open-path", headers=AUTH_HEADERS, json={"file_path": str(vsqx_a)})
+    assert r_open_a1.status_code == 200
+    assert r_open_a1.json()["notepad_pages"] == []
+
+    pages_a = [
+        {"id": "np_1", "title": "A段", "content": "星屑の海を渡る"},
+        {"id": "np_2", "title": "副歌", "content": "君の声が響く"},
+    ]
+    r_bind_a = client.post(
+        "/api/notepad/project-save",
+        headers=AUTH_HEADERS,
+        json={"source_path": str(vsqx_a), "pages": pages_a, "active_page_id": "np_2"},
+    )
+    assert r_bind_a.status_code == 200
+    assert r_bind_a.json() == {"saved": True}
+
+    # Verify zero sidecar clutter inside user's songs_dir (stored only in session_dir/project_notepads.json)
+    assert sorted(p.name for p in songs_dir.iterdir()) == ["song_a.vsqx", "song_b.vsqx"]
+    store_file = session_dir / "project_notepads.json"
+    assert store_file.is_file()
+    store_raw = store_file.read_text(encoding="utf-8")
+    assert "song_a.vsqx" not in store_raw  # hashed opaque keys only
+
+    # 3. Switch to SongB (.vsqx): must NOT inherit SongA's notepad
+    r_open_b1 = client.post("/api/project/open-path", headers=AUTH_HEADERS, json={"file_path": str(vsqx_b)})
+    assert r_open_b1.status_code == 200
+    assert r_open_b1.json()["notepad_pages"] == []
+
+    # Save SongB's own notepad via in-place patch (Ctrl+S)
+    proj_b = r_open_b1.json()
+    proj_b["notepad_pages"] = [{"id": "np_b1", "title": "B草稿", "content": "夜明け前のメロディ"}]
+    proj_b["editor_state"] = {"playhead_tick": 0, "active_notepad_page_id": "np_b1"}
+    r_patch_b = client.post(
+        "/api/project/save-in-place",
+        headers=AUTH_HEADERS,
+        json={"project": proj_b, "track_index": 0, "create_backup": False},
+    )
+    assert r_patch_b.status_code == 200
+
+    # 4. Reload SongA (.vsqx): restores SongA's exact 2 pages & active tab np_2
+    r_open_a2 = client.post("/api/project/open-path", headers=AUTH_HEADERS, json={"file_path": str(vsqx_a)})
+    assert r_open_a2.status_code == 200
+    loaded_a2 = r_open_a2.json()
+    assert len(loaded_a2["notepad_pages"]) == 2
+    assert loaded_a2["notepad_pages"][0]["content"] == "星屑の海を渡る"
+    assert loaded_a2["notepad_pages"][1]["content"] == "君の声が響く"
+    assert loaded_a2["editor_state"]["active_notepad_page_id"] == "np_2"
+
+    # 5. Reload SongB (.vsqx): restores SongB's exact notepad
+    r_open_b2 = client.post("/api/project/open-path", headers=AUTH_HEADERS, json={"file_path": str(vsqx_b)})
+    assert r_open_b2.status_code == 200
+    loaded_b2 = r_open_b2.json()
+    assert len(loaded_b2["notepad_pages"]) == 1
+    assert loaded_b2["notepad_pages"][0]["title"] == "B草稿"
+    assert loaded_b2["notepad_pages"][0]["content"] == "夜明け前のメロディ"
+    assert loaded_b2["editor_state"]["active_notepad_page_id"] == "np_b1"
+
+    # 6. Export project with notepad to a new local .vsqx binds notepad to the exported file
+    exported_c = songs_dir / "song_c_export.vsqx"
+    authorize_save_path(str(exported_c))
+    r_exp = client.post(
+        "/api/project/export",
+        headers=AUTH_HEADERS,
+        json={"project": loaded_a2, "target_engine": "v4", "output_path": str(exported_c)},
+    )
+    assert r_exp.status_code == 200
+    authorize_open_path(str(exported_c), allow_in_place_save=True)
+    r_open_c = client.post("/api/project/open-path", headers=AUTH_HEADERS, json={"file_path": str(exported_c)})
+    assert r_open_c.status_code == 200
+    assert len(r_open_c.json()["notepad_pages"]) == 2
+    assert r_open_c.json()["editor_state"]["active_notepad_page_id"] == "np_2"
+
+    # 7. Native .utatan stores notepad & active_notepad_page_id directly inside file; project-save ignores it
+    utatan_path = songs_dir / "native_song.utatan"
+    authorize_save_path(str(utatan_path))
+    native_proj = _make_sample_project().model_dump()
+    native_proj["notepad_pages"] = [
+        {"id": "np_u1", "title": "1番", "content": "一番歌词"},
+        {"id": "np_u2", "title": "2番", "content": "二番歌词"},
+    ]
+    native_proj["editor_state"] = {"playhead_tick": 0, "active_notepad_page_id": "np_u2"}
+    assert (
+        client.post(
+            "/api/project/save-utatan",
+            headers=AUTH_HEADERS,
+            json={"project": native_proj, "output_path": str(utatan_path)},
+        ).status_code
+        == 200
+    )
+    authorize_open_path(str(utatan_path), allow_in_place_save=True)
+    r_native_skip = client.post(
+        "/api/notepad/project-save",
+        headers=AUTH_HEADERS,
+        json={"source_path": str(utatan_path), "pages": [{"id": "np_1", "title": "01", "content": "override"}]},
+    )
+    assert r_native_skip.status_code == 200
+    assert r_native_skip.json() == {"saved": False, "reason": "native_project"}
+    r_open_u = client.post("/api/project/open-path", headers=AUTH_HEADERS, json={"file_path": str(utatan_path)})
+    assert r_open_u.status_code == 200
+    assert r_open_u.json()["notepad_pages"][1]["content"] == "二番歌词"
+    assert r_open_u.json()["editor_state"]["active_notepad_page_id"] == "np_u2"
+
+    # 8. Clearing SongA back to default empty removes its entry cleanly
+    r_clear_a = client.post(
+        "/api/notepad/project-save",
+        headers=AUTH_HEADERS,
+        json={"source_path": str(vsqx_a), "pages": [{"id": "np_1", "title": "01", "content": ""}], "active_page_id": "np_1"},
+    )
+    assert r_clear_a.status_code == 200
+    r_open_a3 = client.post("/api/project/open-path", headers=AUTH_HEADERS, json={"file_path": str(vsqx_a)})
+    assert r_open_a3.status_code == 200
+    assert r_open_a3.json()["notepad_pages"] == []
+
+    # 8b. Single oversized entry (> 512 KiB) via _save_companion_notepad / save-in-place must NOT wipe existing store
+    from app.core.models import NotepadPage
+
+    assert api_routes._save_companion_notepad(vsqx_a, [NotepadPage(id="np_1", title="keep", content="重要歌词A")], "np_1") is True
+    oversized_pages = [NotepadPage(id="np_big", title="huge", content="x" * (600 * 1024))]
+    assert api_routes._save_companion_notepad(vsqx_b, oversized_pages, "np_big") is False
+    # SongA and SongB previous entries must remain intact on disk
+    assert api_routes._load_companion_notepad(vsqx_a)[0][0].content == "重要歌词A"
+    assert api_routes._load_companion_notepad(vsqx_b)[0][0].content == "夜明け前のメロディ"
+
+    # 8c. Transient OSError reading existing project_notepads.json must fail write without wiping disk store
+    orig_open = Path.open
+
+    def _flaky_open(self: Path, *args, **kwargs):
+        if self == store_file and ("rb" in args or kwargs.get("mode") == "rb"):
+            raise PermissionError("Simulated AV transient lock")
+        return orig_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _flaky_open)
+    assert (
+        client.post(
+            "/api/notepad/project-save",
+            headers=AUTH_HEADERS,
+            json={"source_path": str(vsqx_b), "pages": [{"id": "np_1", "title": "01", "content": "new"}]},
+        ).status_code
+        == 400
+    )
+    monkeypatch.setattr(Path, "open", orig_open)
+    # Existing SongA & SongB records are completely untouched after transient lock clears
+    assert api_routes._load_companion_notepad(vsqx_a)[0][0].content == "重要歌词A"
+    assert api_routes._load_companion_notepad(vsqx_b)[0][0].content == "夜明け前のメロディ"
+
+    # 8d. Exporting an empty-notepad project over an existing bound .vsqx clears its stale notepad
+    empty_export_proj = _make_sample_project().model_dump()
+    empty_export_proj["notepad_pages"] = []
+    assert (
+        client.post(
+            "/api/project/export",
+            headers=AUTH_HEADERS,
+            json={"project": empty_export_proj, "target_engine": "v4", "output_path": str(exported_c)},
+        ).status_code
+        == 200
+    )
+    assert api_routes._load_companion_notepad(exported_c) is None
+
+    # 9. Reparse-point guard rejects unsafe project_notepads.json
+    orig_lstat = Path.lstat
+
+    def _fake_reparse(self: Path):
+        real = orig_lstat(self)
+        if self == store_file:
+            return SimpleNamespace(
+                st_mode=real.st_mode,
+                st_nlink=real.st_nlink,
+                st_size=real.st_size,
+                st_file_attributes=0x400,
+            )
+        return real
+
+    monkeypatch.setattr(Path, "lstat", _fake_reparse)
+    assert (
+        client.post(
+            "/api/notepad/project-save",
+            headers=AUTH_HEADERS,
+            json={"source_path": str(vsqx_a), "pages": pages_a, "active_page_id": "np_2"},
+        ).status_code
+        == 400
+    )
+    clear_authorized_paths()
 

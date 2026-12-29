@@ -50,6 +50,7 @@ export interface NotepadSyncState {
   is_light: boolean;
   show_tooltips: boolean;
   sticky_prefs?: StickyNotePrefs | null;
+  load_epoch: number;
   revision: number;
 }
 
@@ -403,11 +404,30 @@ export async function getNotepadSyncStateApi(): Promise<{
 
 export async function saveNotepadSyncStateApi(
   state: NotepadSyncState
-): Promise<{ saved: boolean; revision: number; stale?: boolean }> {
+): Promise<{ saved: boolean; revision: number; load_epoch?: number; stale?: boolean }> {
   const res = await fetch("/api/notepad/state", {
     method: "POST",
     headers: await authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(state),
+  });
+  return handleJson(res);
+}
+
+export async function saveProjectCompanionNotepadApi(
+  params: {
+    source_path: string;
+    pages: NotepadPage[];
+    active_page_id: string;
+  },
+  opts?: { keepalive?: boolean }
+): Promise<{ saved: boolean; reason?: string }> {
+  const body = JSON.stringify(params);
+  const useKeepalive = Boolean(opts?.keepalive && new TextEncoder().encode(body).byteLength <= 60 * 1024);
+  const res = await fetch("/api/notepad/project-save", {
+    method: "POST",
+    headers: await authHeaders({ "Content-Type": "application/json" }),
+    body,
+    keepalive: useKeepalive,
   });
   return handleJson(res);
 }

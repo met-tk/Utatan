@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getNotepadSyncStateApi,
+  hasNativeWindowDrag,
   isStandaloneNotepadShell,
   saveNotepadSyncStateApi,
   triggerDownload,
@@ -181,6 +182,7 @@ export const StandaloneNotepadApp: React.FC = () => {
   const [isHovered, setIsHovered] = useState<boolean>(false);
   const [isFocused, setIsFocused] = useState<boolean>(true);
   const [nativeShell, setNativeShell] = useState<boolean>(() => isStandaloneNotepadShell());
+  const [nativeDrag, setNativeDrag] = useState<boolean>(() => hasNativeWindowDrag());
 
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState<string>("");
@@ -188,6 +190,14 @@ export const StandaloneNotepadApp: React.FC = () => {
 
   const expandedHeightRef = useRef<number>(DEFAULT_EXPANDED_HEIGHT);
   const hydratedFlagsRef = useRef<boolean>(false);
+  const dragSyncPendingRef = useRef<boolean>(false);
+  const lastTopbarDownRef = useRef<{
+    time: number;
+    clientX: number;
+    clientY: number;
+    screenX: number;
+    screenY: number;
+  } | null>(null);
   const [isStateHydrated, setIsStateHydrated] = useState<boolean>(false);
   const isStateHydratedRef = useRef<boolean>(false);
   isStateHydratedRef.current = isStateHydrated;
@@ -226,7 +236,10 @@ export const StandaloneNotepadApp: React.FC = () => {
 
   // Detect pywebview ready event
   useEffect(() => {
-    const refreshShell = () => setNativeShell(isStandaloneNotepadShell());
+    const refreshShell = () => {
+      setNativeShell(isStandaloneNotepadShell());
+      setNativeDrag(hasNativeWindowDrag());
+    };
     refreshShell();
     window.addEventListener("pywebviewready", refreshShell);
     return () => window.removeEventListener("pywebviewready", refreshShell);
@@ -455,8 +468,14 @@ export const StandaloneNotepadApp: React.FC = () => {
 
   // Track window focus/blur and persist OS window position & size on move/resize
   useEffect(() => {
+    const flushPendingDragBounds = () => {
+      if (!dragSyncPendingRef.current) return;
+      dragSyncPendingRef.current = false;
+      void emitPrefsToMain();
+    };
     const onFocus = () => {
       setIsFocused(true);
+      flushPendingDragBounds();
       channelRef.current?.postMessage({
         type: "request_state",
         senderId: senderIdRef.current,
@@ -464,6 +483,7 @@ export const StandaloneNotepadApp: React.FC = () => {
     };
     const onBlur = () => {
       setIsFocused(false);
+      dragSyncPendingRef.current = false;
       void emitPrefsToMain();
     };
     const onResize = () => {
@@ -473,6 +493,18 @@ export const StandaloneNotepadApp: React.FC = () => {
       void emitPrefsToMain();
     };
     const onPointerUp = () => {
+      dragSyncPendingRef.current = false;
+      void emitPrefsToMain();
+    };
+    // Native Win32 WM_NCLBUTTONDOWN(HTCAPTION) releases WebView2 capture so mouseup may be swallowed;
+    // flush persisted coordinates on the first released pointer movement after the modal drag exits.
+    const onMouseMoveAfterDrag = (e: MouseEvent) => {
+      if (dragSyncPendingRef.current && (e.buttons & 1) === 0) {
+        flushPendingDragBounds();
+      }
+    };
+    const onPageHide = () => {
+      dragSyncPendingRef.current = false;
       void emitPrefsToMain();
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -489,20 +521,25 @@ export const StandaloneNotepadApp: React.FC = () => {
     window.addEventListener("blur", onBlur);
     window.addEventListener("resize", onResize);
     window.addEventListener("mouseup", onPointerUp);
+    window.addEventListener("mousemove", onMouseMoveAfterDrag);
+    window.addEventListener("pagehide", onPageHide);
     window.addEventListener("keydown", onKeyDown);
 
     // Gentle periodic sync of OS window coordinates after native OS drag moves
     const boundsTimer = window.setInterval(() => {
       if (document.visibilityState === "visible" && isStandaloneNotepadShell()) {
+        dragSyncPendingRef.current = false;
         void emitPrefsToMain();
       }
-    }, 1500);
+    }, 1000);
 
     return () => {
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("resize", onResize);
       window.removeEventListener("mouseup", onPointerUp);
+      window.removeEventListener("mousemove", onMouseMoveAfterDrag);
+      window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("keydown", onKeyDown);
       window.clearInterval(boundsTimer);
     };
@@ -681,7 +718,69 @@ export const StandaloneNotepadApp: React.FC = () => {
     [activePage, handleChangeContent]
   );
 
+  const handleNativeDragMouseDown = useCallback(
+    (e: React.MouseEvent<HTMLElement>, allowDoubleClickCollapse: boolean) => {
+      if (e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest("button, input, textarea, .sticky-note-tab, [data-no-drag='true']")
+      ) {
+        return;
+      }
+      const startDrag = window.pywebview?.api?.start_drag;
+      if (typeof startDrag !== "function") return;
+
+      const now = performance.now();
+      const prev = lastTopbarDownRef.current;
+      const isSecondClick =
+        e.detail >= 2 ||
+        (allowDoubleClickCollapse &&
+          prev !== null &&
+          now - prev.time <= 420 &&
+          Math.hypot(e.clientX - prev.clientX, e.clientY - prev.clientY) <= 6 &&
+          Math.hypot(e.screenX - prev.screenX, e.screenY - prev.screenY) <= 6);
+
+      if (isSecondClick) {
+        lastTopbarDownRef.current = null;
+        e.preventDefault();
+        if (allowDoubleClickCollapse) {
+          handleToggleCollapsed();
+        }
+        return;
+      }
+
+      if (allowDoubleClickCollapse) {
+        lastTopbarDownRef.current = {
+          time: now,
+          clientX: e.clientX,
+          clientY: e.clientY,
+          screenX: e.screenX,
+          screenY: e.screenY,
+        };
+      } else {
+        lastTopbarDownRef.current = null;
+      }
+
+      e.preventDefault();
+      if (document.activeElement instanceof HTMLInputElement) {
+        document.activeElement.blur();
+      }
+      dragSyncPendingRef.current = true;
+      void startDrag()
+        .then((started) => {
+          if (!started) {
+            dragSyncPendingRef.current = false;
+          }
+        })
+        .catch(() => {
+          dragSyncPendingRef.current = false;
+        });
+    },
+    [handleToggleCollapsed]
+  );
+
   const resizeEdges = collapsed ? COLLAPSED_RESIZE_EDGES : ALL_RESIZE_EDGES;
+  const legacyDragClass = nativeShell && !nativeDrag ? " pywebview-drag-region" : "";
 
   return (
     <div
@@ -696,17 +795,29 @@ export const StandaloneNotepadApp: React.FC = () => {
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
     >
-      <div className="sticky-note-ribbon pywebview-drag-region" aria-hidden="true" />
+      <div
+        className={`sticky-note-ribbon standalone-drag-surface${legacyDragClass}`}
+        aria-hidden="true"
+        onMouseDown={(e) => handleNativeDragMouseDown(e, true)}
+      />
 
       <div
-        className="sticky-note-topbar standalone-notepad-topbar pywebview-drag-region"
+        className={`sticky-note-topbar standalone-notepad-topbar standalone-drag-surface${legacyDragClass}`}
+        onMouseDown={(e) => handleNativeDragMouseDown(e, true)}
         onDoubleClick={(e) => {
-          if ((e.target as HTMLElement).closest("button")) return;
+          if (hasNativeWindowDrag()) return;
+          if (
+            (e.target as HTMLElement).closest(
+              "button, input, textarea, .sticky-note-tab, [data-no-drag='true']"
+            )
+          ) {
+            return;
+          }
           handleToggleCollapsed();
         }}
       >
         <div
-          className="sticky-note-drag-zone standalone-drag-zone pywebview-drag-region"
+          className={`sticky-note-drag-zone standalone-drag-zone${legacyDragClass}`}
           data-tip="拖动至桌面任意位置（双击卷起/展开）"
         >
           <span className="sticky-note-grip" aria-hidden="true">
@@ -812,7 +923,10 @@ export const StandaloneNotepadApp: React.FC = () => {
 
       {!collapsed && (
         <>
-          <div className="sticky-note-tabstrip">
+          <div
+            className="sticky-note-tabstrip standalone-notepad-tabstrip"
+            onMouseDown={(e) => handleNativeDragMouseDown(e, false)}
+          >
             <div ref={tabsRef} className="sticky-note-tabs" onWheel={handleTabsWheel}>
               {pages.map((page, idx) => {
                 const isActive = activePage?.id === page.id;

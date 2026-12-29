@@ -492,12 +492,141 @@
   border-bottom: none;
 }
 
+.standalone-drag-surface {
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.standalone-drag-surface:active {
+  cursor: grabbing;
+}
+
 .standalone-notepad-topbar {
-  cursor: move;
+  padding: 0 6px 0 8px;
+  gap: 5px;
+  cursor: grab;
+  transition: background-color 140ms ease;
+}
+
+.standalone-notepad-topbar:hover {
+  background: color-mix(in srgb, var(--accent) 7.5%, rgba(255, 255, 255, 0.032));
+}
+
+.standalone-notepad-topbar:active {
+  cursor: grabbing;
+}
+
+.standalone-notepad-topbar .sticky-note-actions {
+  gap: 1.5px;
+}
+
+.standalone-notepad-topbar .sticky-note-btn {
+  width: 21px;
+  height: 21px;
+}
+
+.standalone-drag-zone {
+  min-width: 36px;
+  padding-right: 4px;
+  cursor: grab;
+}
+
+.standalone-drag-zone:active {
+  cursor: grabbing;
 }
 
 .standalone-drag-zone > * {
   pointer-events: none;
+}
+
+.standalone-notepad-topbar .sticky-note-grip {
+  opacity: 0.72;
+}
+
+.standalone-notepad-topbar:hover .sticky-note-grip {
+  opacity: 1;
+  color: var(--accent);
+}
+
+.standalone-notepad-tabstrip {
+  cursor: grab;
+  user-select: none;
+}
+
+.standalone-notepad-tabstrip:active {
+  cursor: grabbing;
+}
+
+.standalone-notepad-tabstrip .sticky-note-tabs {
+  cursor: inherit;
+}
+
+.standalone-notepad-tabstrip .sticky-note-stat {
+  cursor: inherit;
+}
+
+.standalone-notepad-tabstrip .sticky-note-tab {
+  cursor: pointer;
+}
+
+.standalone-notepad-tabstrip .sticky-note-tab-input {
+  cursor: text;
+}
+
+/* Keep 8-way resize hotzones crisp along outer 4px rim so topbar & ribbon drag zone stays unobstructed */
+.standalone-notepad-shell .win-resize-top {
+  left: 7px;
+  right: 7px;
+  height: 4px;
+}
+
+.standalone-notepad-shell .win-resize-bottom {
+  left: 7px;
+  right: 12px;
+  height: 4px;
+}
+
+.standalone-notepad-shell .win-resize-left {
+  top: 7px;
+  bottom: 7px;
+  width: 4px;
+}
+
+.standalone-notepad-shell .win-resize-right {
+  top: 7px;
+  bottom: 12px;
+  width: 4px;
+}
+
+.standalone-notepad-shell .win-resize-top-left {
+  width: 7px;
+  height: 7px;
+}
+
+.standalone-notepad-shell .win-resize-top-right {
+  width: 6px;
+  height: 6px;
+}
+
+@media (max-width: 280px) {
+  .standalone-notepad-topbar {
+    padding: 0 5px 0 6px;
+    gap: 4px;
+  }
+
+  .standalone-notepad-topbar .sticky-note-actions {
+    gap: 1px;
+  }
+
+  .standalone-notepad-topbar .sticky-note-btn {
+    width: 20px;
+    height: 20px;
+  }
+
+  .standalone-notepad-topbar .sticky-note-sep {
+    margin: 0 1px;
+  }
 }
 
 .standalone-corner-grip {
@@ -509,4 +638,8 @@
     radial-gradient(65% 24% at 50% 0%, color-mix(in srgb, var(--accent) 5%, transparent), transparent 76%),
     var(--bg-deck);
   border-color: color-mix(in srgb, var(--border-strong) 78%, color-mix(in srgb, var(--accent) 22%, transparent));
+}
+
+[data-theme-mode="light"] .standalone-notepad-topbar:hover {
+  background: color-mix(in srgb, var(--accent) 8.5%, rgba(255, 255, 255, 0.58));
 }

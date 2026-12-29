@@ -630,21 +630,25 @@ def test_winforms_frameless_start_resize_and_min_track_size():
     user32.SetWindowPos.restype = ctypes.c_int
     user32.SetProcessDPIAware()
 
-    msg_ref_type = clr.GetClrType(WinForms.Message).MakeByRefType()
+    comctl32 = desktop_main._get_comctl32()
+    assert comctl32 is not None
     observed_msgs: list[tuple[int, int]] = []
+    probe_subclass_id = 0x7A001001
 
-    class _ResizeProbeNativeWindow(WinForms.NativeWindow):
-        __namespace__ = "Utatan.Desktop.Tests.ResizeProbe"
+    def _probe_wnd_proc(hwnd_ptr, msg_id, wparam, lparam, _sub_id, _ref_data):
+        try:
+            mid = int(msg_id)
+            wp = int(wparam)
+            if mid in (desktop_main.WM_NCLBUTTONDOWN, WM_SYSCOMMAND, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE):
+                observed_msgs.append((mid, wp))
+                if mid == WM_ENTERSIZEMOVE:
+                    user32.PostMessageW(int(hwnd_ptr), WM_CANCELMODE, 0, 0)
+        except BaseException:
+            pass
+        return int(comctl32.DefSubclassProc(hwnd_ptr, msg_id, wparam, lparam))
 
-        @clr.clrmethod(None, [msg_ref_type])
-        def WndProc(self, m):
-            msg_id = int(m.Msg)
-            wparam = int(m.WParam.ToInt64())
-            if msg_id in (desktop_main.WM_NCLBUTTONDOWN, WM_SYSCOMMAND, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE):
-                observed_msgs.append((msg_id, wparam))
-                if msg_id == WM_ENTERSIZEMOVE:
-                    user32.PostMessageW(int(m.HWnd.ToInt64()), WM_CANCELMODE, 0, 0)
-            return self.DefWndProc(m)
+    probe_cb = desktop_main._SUBCLASSPROC(_probe_wnd_proc)
+    probe_hwnd = 0
 
     form = WinForms.Form()
     form.StartPosition = WinForms.FormStartPosition.Manual
@@ -681,13 +685,13 @@ def test_winforms_frameless_start_resize_and_min_track_size():
     adapter = _WinFormsWindowAdapter(form)
     bridge = desktop_main.DesktopBridge()
     bridge.attach(adapter)
-    probe_nw = _ResizeProbeNativeWindow()
 
     try:
         adapter.events.before_show.fire()
         form.Show()
         WinForms.Application.DoEvents()
-        probe_nw.AssignHandle(form.Handle)
+        probe_hwnd = int(form.Handle.ToInt64())
+        assert bool(comctl32.SetWindowSubclass(probe_hwnd, probe_cb, probe_subclass_id, 0)) is True
 
         assert bridge.is_maximized() is False
         assert bridge.toggle_maximize() is True
@@ -731,13 +735,498 @@ def test_winforms_frameless_start_resize_and_min_track_size():
         WinForms.Application.DoEvents()
         assert (form.Width, form.Height) == expected_calc["min_track_size"]
     finally:
-        if probe_nw.Handle != IntPtr.Zero:
-            probe_nw.ReleaseHandle()
+        if probe_hwnd > 0:
+            comctl32.RemoveWindowSubclass(probe_hwnd, probe_cb, probe_subclass_id)
         hook_ref = bridge._native_hook
         form.Close()
         WinForms.Application.DoEvents()
         adapter.events.closed.fire()
         form.Dispose()
         if hook_ref is not None:
+            assert hook_ref.hwnd == 0
             assert hook_ref.Handle == IntPtr.Zero
+            assert hook_ref._callback is None
         assert bridge._native_hook is None
+        assert len(desktop_main._WORKAREA_SUBCLASS_REGISTRY) == 0
+
+
+class _FakeStyleUser32:
+    def __init__(self, initial_style: int, *, valid_window: bool = True, swp_ok: int = 1) -> None:
+        self.style = initial_style
+        self.valid_window = valid_window
+        self.swp_ok = swp_ok
+        self.calls: list[tuple] = []
+
+    def IsWindow(self, hwnd: int) -> int:
+        self.calls.append(("IsWindow", hwnd))
+        return 1 if self.valid_window else 0
+
+    def GetWindowLongW(self, hwnd: int, index: int) -> int:
+        self.calls.append(("GetWindowLongW", hwnd, index))
+        return self.style
+
+    def SetWindowLongW(self, hwnd: int, index: int, new_style: int) -> int:
+        self.calls.append(("SetWindowLongW", hwnd, index, new_style))
+        prev = self.style
+        self.style = new_style
+        return prev
+
+    def SetWindowPos(
+        self,
+        hwnd: int,
+        insert_after,
+        x: int,
+        y: int,
+        cx: int,
+        cy: int,
+        flags: int,
+    ) -> int:
+        self.calls.append(("SetWindowPos", hwnd, insert_after, x, y, cx, cy, flags))
+        return self.swp_ok
+
+
+def test_ensure_frameless_taskbar_styles_idempotent_high_bits_and_invalid_hwnd():
+    expected_swp_flags = (
+        desktop_main.SWP_NOMOVE
+        | desktop_main.SWP_NOSIZE
+        | desktop_main.SWP_NOZORDER
+        | desktop_main.SWP_NOACTIVATE
+        | desktop_main.SWP_FRAMECHANGED
+    )
+
+    # High-bit signed 32-bit style (WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN = 0x96000000)
+    high_bit_signed = ctypes.c_int32(0x96000000).value
+    assert high_bit_signed < 0
+    u32 = _FakeStyleUser32(high_bit_signed)
+
+    assert desktop_main.ensure_frameless_taskbar_styles(0x1234, user32=u32) is True
+    assert (u32.style & 0xFFFFFFFF) == 0x960A0000
+    # Preserves WS_POPUP (bit 31) and WS_VISIBLE (bit 28) while remaining signed 32-bit LONG safe
+    assert (u32.style & 0xFFFFFFFF) & 0x80000000 == 0x80000000
+    assert (u32.style & 0xFFFFFFFF) & 0x10000000 == 0x10000000
+    assert -(2**31) <= u32.style <= (2**31 - 1)
+    assert any(c[0] == "SetWindowLongW" and c[2] == desktop_main.GWL_STYLE for c in u32.calls)
+    assert any(c[0] == "SetWindowPos" and c[-1] == expected_swp_flags for c in u32.calls)
+
+    # Second call is strictly idempotent: no SetWindowLongW or SetWindowPos
+    u32.calls.clear()
+    assert desktop_main.ensure_frameless_taskbar_styles(0x1234, user32=u32) is True
+    assert not any(c[0] in ("SetWindowLongW", "SetWindowPos") for c in u32.calls)
+
+    # Partial style (only WS_SYSMENU set) adds missing WS_MINIMIZEBOX without losing other bits
+    u32_partial = _FakeStyleUser32(0x16090000)
+    assert desktop_main.ensure_frameless_taskbar_styles(0x5555, user32=u32_partial) is True
+    assert (u32_partial.style & 0xFFFFFFFF) == 0x160B0000
+
+    # Invalid hwnd values are rejected before touching Win32 APIs
+    for bad_hwnd in (0, -1, -42, None, "0x1234", True, False):
+        u32_bad = _FakeStyleUser32(0x16010000)
+        assert desktop_main.ensure_frameless_taskbar_styles(bad_hwnd, user32=u32_bad) is False
+        assert u32_bad.calls == []
+
+    # Non-existent window handle rejected via IsWindow
+    u32_dead = _FakeStyleUser32(0x16010000, valid_window=False)
+    assert desktop_main.ensure_frameless_taskbar_styles(0xDEAD, user32=u32_dead) is False
+    assert u32_dead.calls == [("IsWindow", 0xDEAD)]
+
+
+def test_desktop_bridge_minimize_window_ensures_hook_before_minimize(monkeypatch):
+    win = _FakeWindow(native=None)
+    bridge = desktop_main.DesktopBridge()
+    bridge.attach(win)
+
+    order: list[str] = []
+    monkeypatch.setattr(
+        bridge,
+        "_ensure_native_workarea_hook",
+        lambda: (order.append("ensure_hook") or True),
+    )
+    orig_min = win.minimize
+
+    def _tracked_min() -> None:
+        order.append("minimize")
+        orig_min()
+
+    win.minimize = _tracked_min  # type: ignore[method-assign]
+    bridge.minimize_window()
+    assert order == ["ensure_hook", "minimize"]
+    assert win.calls == ["minimize"]
+
+
+def test_win32_workarea_subclass_hook_forwards_queryopen_and_cleans_up_on_ncdestroy(monkeypatch):
+    class _FakeComctl32:
+        def __init__(self) -> None:
+            self.set_calls: list[tuple] = []
+            self.remove_calls: list[tuple] = []
+            self.def_returns: dict[int, int] = {desktop_main.WM_QUERYOPEN: 1}
+
+        def SetWindowSubclass(self, hwnd, cb, sub_id, ref_data) -> int:
+            self.set_calls.append((hwnd, cb, sub_id, ref_data))
+            return 1
+
+        def RemoveWindowSubclass(self, hwnd, cb, sub_id) -> int:
+            self.remove_calls.append((hwnd, cb, sub_id))
+            return 1
+
+        def DefSubclassProc(self, hwnd, msg, wparam, lparam) -> int:
+            return self.def_returns.get(int(msg), 0)
+
+    class _FakeForm:
+        def __init__(self, handle: int) -> None:
+            self.Handle = handle
+            self.IsDisposed = False
+            self.IsHandleCreated = True
+            self.is_fullscreen = False
+            self.HandleCreated = _SimpleEvent()
+            self.HandleDestroyed = _SimpleEvent()
+
+        def __isub_noop(self):
+            pass
+
+    fake_comctl = _FakeComctl32()
+    fake_u32 = _FakeStyleUser32(ctypes.c_int32(0x96000000).value)
+    form = _FakeForm(0xABCD)
+    hook = desktop_main._Win32WorkAreaSubclassHook(
+        form,
+        (1024, 660),
+        comctl32=fake_comctl,
+        user32=fake_u32,
+    )
+    if desktop_main._SUBCLASSPROC is None:
+        monkeypatch.setattr(desktop_main, "_SUBCLASSPROC", lambda fn: fn)
+
+    try:
+        hook.attach()
+        assert hook.hwnd == 0xABCD
+        assert (0xABCD, hook._subclass_id) in desktop_main._WORKAREA_SUBCLASS_REGISTRY
+        assert (fake_u32.style & 0xFFFFFFFF) == 0x960A0000
+
+        # WM_QUERYOPEN must return DefSubclassProc's exact LRESULT (1), never 0
+        assert hook._wnd_proc(0xABCD, desktop_main.WM_QUERYOPEN, 0, 0, hook._subclass_id, 0) == 1
+
+        # Exceptions inside apply_workarea_to_minmaxinfo must never cross the C ABI callback boundary
+        monkeypatch.setattr(
+            desktop_main,
+            "apply_workarea_to_minmaxinfo",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+        fake_comctl.def_returns[desktop_main.WM_GETMINMAXINFO] = 7
+        assert hook._wnd_proc(0xABCD, desktop_main.WM_GETMINMAXINFO, 0, 12345, hook._subclass_id, 0) == 7
+
+        # WM_NCDESTROY removes subclass and clears active registry entry safely
+        assert hook._wnd_proc(0xABCD, desktop_main.WM_NCDESTROY, 0, 0, hook._subclass_id, 0) == 0
+        assert hook.hwnd == 0
+        assert (0xABCD, hook._subclass_id) not in desktop_main._WORKAREA_SUBCLASS_REGISTRY
+        assert len(fake_comctl.remove_calls) == 1
+    finally:
+        hook.detach()
+        assert hook._callback is None
+        assert hook._retired_callbacks == []
+        assert (0xABCD, hook._subclass_id) not in desktop_main._WORKAREA_SUBCLASS_REGISTRY
+
+
+def test_win32_workarea_subclass_hook_off_thread_detach_defers_to_owner_thread(monkeypatch):
+    class _TrackedComctl32:
+        def __init__(self) -> None:
+            self.remove_calls: list[tuple[int, int, int]] = []
+
+        def SetWindowSubclass(self, hwnd, cb, sub_id, ref_data) -> int:
+            return 1
+
+        def RemoveWindowSubclass(self, hwnd, cb, sub_id) -> int:
+            self.remove_calls.append((hwnd, sub_id, threading.get_ident()))
+            return 1
+
+        def DefSubclassProc(self, hwnd, msg, wparam, lparam) -> int:
+            return 0
+
+    class _FakeForm:
+        def __init__(self, handle: int) -> None:
+            self.Handle = handle
+            self.IsDisposed = False
+            self.IsHandleCreated = True
+            self.is_fullscreen = False
+            self.HandleCreated = _SimpleEvent()
+            self.HandleDestroyed = _SimpleEvent()
+
+    if desktop_main._SUBCLASSPROC is None:
+        monkeypatch.setattr(desktop_main, "_SUBCLASSPROC", lambda fn: fn)
+
+    owner_tid = threading.get_ident()
+
+    # Case 1: Live window (IsWindow == 1) when background thread calls detach()
+    comctl_live = _TrackedComctl32()
+    u32_live = _FakeStyleUser32(0x16010000, valid_window=True)
+    hook_live = desktop_main._Win32WorkAreaSubclassHook(
+        _FakeForm(0xBEEF),
+        (1024, 660),
+        comctl32=comctl_live,
+        user32=u32_live,
+    )
+    try:
+        hook_live.attach()
+        sub_id = hook_live._subclass_id
+        assert hook_live._owner_thread_id == owner_tid
+        assert (0xBEEF, sub_id) in desktop_main._WORKAREA_SUBCLASS_REGISTRY
+
+        bg = threading.Thread(target=hook_live.detach)
+        bg.start()
+        bg.join(timeout=2.0)
+        assert not bg.is_alive()
+
+        # Off-thread detach must NOT call RemoveWindowSubclass, prune live registry, or release _callback
+        assert comctl_live.remove_calls == []
+        assert hook_live._callback is not None
+        assert hook_live._form is None
+        assert (0xBEEF, sub_id) in desktop_main._WORKAREA_SUBCLASS_REGISTRY
+
+        # Owner-thread WM_NCDESTROY safely removes subclass and clears registry on UI thread
+        assert hook_live._wnd_proc(0xBEEF, desktop_main.WM_NCDESTROY, 0, 0, sub_id, 0) == 0
+        assert comctl_live.remove_calls == [(0xBEEF, sub_id, owner_tid)]
+        assert hook_live.hwnd == 0
+        assert (0xBEEF, sub_id) not in desktop_main._WORKAREA_SUBCLASS_REGISTRY
+    finally:
+        hook_live.detach()
+        assert hook_live._callback is None
+        assert hook_live._retired_callbacks == []
+        assert hook_live._owner_thread_id is None
+        assert (0xBEEF, hook_live._subclass_id) not in desktop_main._WORKAREA_SUBCLASS_REGISTRY
+
+    # Case 2: Destroyed window (IsWindow == 0) when background thread calls detach()
+    comctl_dead = _TrackedComctl32()
+    u32_dead = _FakeStyleUser32(0x16010000, valid_window=True)
+    hook_dead = desktop_main._Win32WorkAreaSubclassHook(
+        _FakeForm(0xCAFE),
+        (1024, 660),
+        comctl32=comctl_dead,
+        user32=u32_dead,
+    )
+    try:
+        hook_dead.attach()
+        sub_id2 = hook_dead._subclass_id
+        assert (0xCAFE, sub_id2) in desktop_main._WORKAREA_SUBCLASS_REGISTRY
+        u32_dead.valid_window = False
+
+        bg2 = threading.Thread(target=hook_dead.detach)
+        bg2.start()
+        bg2.join(timeout=2.0)
+        assert not bg2.is_alive()
+
+        # Still never calls RemoveWindowSubclass off-thread, prunes dead key, keeps callback retained
+        assert comctl_dead.remove_calls == []
+        assert (0xCAFE, sub_id2) not in desktop_main._WORKAREA_SUBCLASS_REGISTRY
+        assert hook_dead.hwnd == 0
+        assert hook_dead._callback is not None
+        assert len(hook_dead._retired_callbacks) >= 1
+    finally:
+        hook_dead.detach()
+        assert hook_dead._callback is None
+        assert hook_dead._retired_callbacks == []
+        assert hook_dead._owner_thread_id is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only WinForms minimize/restore integration test")
+def test_winforms_frameless_minimize_and_taskbar_restore_all_paths():
+    import time
+    import clr
+
+    clr.AddReference("System.Windows.Forms")
+    clr.AddReference("System.Drawing")
+    import System.Windows.Forms as WinForms
+    from System import IntPtr
+    from System.Drawing import Point, Size
+    from System.Reflection import BindingFlags
+
+    SW_RESTORE = 9
+    WM_SYSCOMMAND = 0x0112
+    SC_RESTORE = 0xF120
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.IsIconic.argtypes = [ctypes.c_void_p]
+    user32.IsIconic.restype = ctypes.c_int
+    user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.ShowWindow.restype = ctypes.c_int
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_size_t, ctypes.c_ssize_t]
+    user32.SendMessageW.restype = ctypes.c_ssize_t
+    user32.SwitchToThisWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.SwitchToThisWindow.restype = None
+    user32.SetProcessDPIAware()
+
+    def _pump_until(predicate, timeout: float = 1.5) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            WinForms.Application.DoEvents()
+            if predicate():
+                return True
+            time.sleep(0.015)
+        WinForms.Application.DoEvents()
+        return bool(predicate())
+
+    form = WinForms.Form()
+    form.StartPosition = WinForms.FormStartPosition.Manual
+    hwnd_init = int(form.Handle.ToInt64())
+    scale = desktop_main._get_window_dpi_scale(hwnd_init)
+    form.Location = Point(140, 100)
+    form.Size = Size(int(1000 * scale), int(640 * scale))
+    form.MinimumSize = Size(int(640 * scale), int(480 * scale))
+    form.FormBorderStyle = getattr(WinForms.FormBorderStyle, "None")
+    form.ShowInTaskbar = False
+    form.Opacity = 0.0
+
+    class _WinFormsWindowAdapter:
+        def __init__(self, native_form) -> None:
+            self.native = native_form
+            self.min_size = (640, 480)
+            self.events = SimpleNamespace(
+                before_show=_SimpleEvent(),
+                shown=_SimpleEvent(),
+                maximized=_SimpleEvent(),
+                restored=_SimpleEvent(),
+                closed=_SimpleEvent(),
+            )
+
+        def minimize(self) -> None:
+            self.native.WindowState = WinForms.FormWindowState.Minimized
+            WinForms.Application.DoEvents()
+
+        def maximize(self) -> None:
+            self.native.WindowState = WinForms.FormWindowState.Maximized
+            WinForms.Application.DoEvents()
+
+        def restore(self) -> None:
+            self.native.WindowState = WinForms.FormWindowState.Normal
+            WinForms.Application.DoEvents()
+
+    form.Show()
+    WinForms.Application.DoEvents()
+    client_size_before = (form.ClientSize.Width, form.ClientSize.Height)
+    bounds_before = (form.Bounds.X, form.Bounds.Y, form.Bounds.Width, form.Bounds.Height)
+
+    adapter = _WinFormsWindowAdapter(form)
+    bridge = desktop_main.DesktopBridge()
+    bridge.attach(adapter)
+
+    try:
+        adapter.events.before_show.fire()
+        adapter.events.shown.fire()
+        WinForms.Application.DoEvents()
+
+        assert bridge._native_hook is not None
+        hwnd = int(form.Handle.ToInt64())
+        assert bridge._native_hook.hwnd == hwnd
+        assert bridge._native_hook.Handle == form.Handle
+        assert (hwnd, bridge._native_hook._subclass_id) in desktop_main._WORKAREA_SUBCLASS_REGISTRY
+
+        # 1. Taskbar styles attached without altering ClientSize or introducing any frame/border drift
+        style_u32 = int(user32.GetWindowLongW(hwnd, desktop_main.GWL_STYLE)) & 0xFFFFFFFF
+        assert (style_u32 & desktop_main.FRAMELESS_TASKBAR_STYLES) == desktop_main.FRAMELESS_TASKBAR_STYLES
+        assert (form.ClientSize.Width, form.ClientSize.Height) == client_size_before
+        assert (form.Bounds.Width, form.Bounds.Height) == client_size_before
+        assert (form.Bounds.X, form.Bounds.Y, form.Bounds.Width, form.Bounds.Height) == bounds_before
+
+        scr = WinForms.Screen.FromControl(form)
+        expected_work = (
+            scr.WorkingArea.X,
+            scr.WorkingArea.Y,
+            scr.WorkingArea.Width,
+            scr.WorkingArea.Height,
+        )
+        screen_bounds = (scr.Bounds.X, scr.Bounds.Y, scr.Bounds.Width, scr.Bounds.Height)
+        autohide_edges = (
+            desktop_main._detect_autohide_taskbar_edges(
+                (scr.Bounds.Left, scr.Bounds.Top, scr.Bounds.Right, scr.Bounds.Bottom),
+                bool(scr.Primary),
+            )
+            if expected_work == screen_bounds
+            else ()
+        )
+        expected_calc = desktop_main.compute_workarea_minmax(
+            (scr.Bounds.Left, scr.Bounds.Top, scr.Bounds.Right, scr.Bounds.Bottom),
+            (scr.WorkingArea.Left, scr.WorkingArea.Top, scr.WorkingArea.Right, scr.WorkingArea.Bottom),
+            autohide_edges=autohide_edges,
+            min_logical_size=adapter.min_size,
+        )
+        expected_max_rect = (
+            scr.Bounds.Left + expected_calc["max_position"][0],
+            scr.Bounds.Top + expected_calc["max_position"][1],
+            expected_calc["max_size"][0],
+            expected_calc["max_size"][1],
+        )
+
+        restore_paths = (
+            ("SW_RESTORE", lambda h: user32.ShowWindow(h, SW_RESTORE)),
+            ("SC_RESTORE", lambda h: user32.SendMessageW(h, WM_SYSCOMMAND, SC_RESTORE, 0)),
+            ("SwitchToThisWindow", lambda h: user32.SwitchToThisWindow(h, 1)),
+        )
+
+        # 2. Normal -> Minimize -> Restore via SW_RESTORE, SC_RESTORE, SwitchToThisWindow
+        for path_name, trigger_restore in restore_paths:
+            bridge.minimize_window()
+            assert _pump_until(lambda: bool(user32.IsIconic(hwnd))), f"{path_name}: failed to minimize"
+            assert str(form.WindowState).lower() == "minimized"
+            assert user32.SendMessageW(hwnd, desktop_main.WM_QUERYOPEN, 0, 0) == 1
+
+            trigger_restore(hwnd)
+            assert _pump_until(
+                lambda: not bool(user32.IsIconic(hwnd)) and str(form.WindowState).lower() == "normal"
+            ), f"{path_name}: failed to restore from Normal"
+            assert bool(user32.IsIconic(hwnd)) is False
+            assert str(form.WindowState).lower() == "normal"
+            assert form.Bounds.X > -10000 and form.Bounds.Y > -10000
+            assert (form.Bounds.X, form.Bounds.Y, form.Bounds.Width, form.Bounds.Height) == bounds_before
+
+        # 3. Maximized (fitting rcWork) -> Minimize -> Restore via SW_RESTORE, SC_RESTORE, SwitchToThisWindow
+        assert bridge.toggle_maximize() is True
+        assert _pump_until(
+            lambda: str(form.WindowState).lower() == "maximized"
+            and (form.Bounds.X, form.Bounds.Y, form.Bounds.Width, form.Bounds.Height) == expected_max_rect
+        )
+
+        for path_name, trigger_restore in restore_paths:
+            bridge.minimize_window()
+            assert _pump_until(lambda: bool(user32.IsIconic(hwnd))), f"{path_name}: failed to minimize maximized"
+            assert user32.SendMessageW(hwnd, desktop_main.WM_QUERYOPEN, 0, 0) == 1
+
+            trigger_restore(hwnd)
+            assert _pump_until(
+                lambda: not bool(user32.IsIconic(hwnd)) and str(form.WindowState).lower() == "maximized"
+            ), f"{path_name}: failed to restore Maximized"
+            assert bool(user32.IsIconic(hwnd)) is False
+            assert str(form.WindowState).lower() == "maximized"
+            assert form.Bounds.X > -10000 and form.Bounds.Y > -10000
+            assert (form.Bounds.X, form.Bounds.Y, form.Bounds.Width, form.Bounds.Height) == expected_max_rect
+
+        # 4. Handle recreation (HandleDestroyed -> HandleCreated) rebinds subclass & taskbar styles cleanly
+        old_hwnd = hwnd
+        sub_id = bridge._native_hook._subclass_id
+        recreate_method = form.GetType().GetMethod(
+            "RecreateHandle",
+            BindingFlags.Instance | BindingFlags.NonPublic,
+        )
+        assert recreate_method is not None
+        recreate_method.Invoke(form, None)
+        WinForms.Application.DoEvents()
+
+        new_hwnd = int(form.Handle.ToInt64())
+        assert new_hwnd > 0 and new_hwnd != old_hwnd
+        assert bridge._native_hook.hwnd == new_hwnd
+        assert (old_hwnd, sub_id) not in desktop_main._WORKAREA_SUBCLASS_REGISTRY
+        assert (new_hwnd, sub_id) in desktop_main._WORKAREA_SUBCLASS_REGISTRY
+        new_style_u32 = int(user32.GetWindowLongW(new_hwnd, desktop_main.GWL_STYLE)) & 0xFFFFFFFF
+        assert (new_style_u32 & desktop_main.FRAMELESS_TASKBAR_STYLES) == desktop_main.FRAMELESS_TASKBAR_STYLES
+        assert user32.SendMessageW(new_hwnd, desktop_main.WM_QUERYOPEN, 0, 0) == 1
+    finally:
+        hook_ref = bridge._native_hook
+        form.Close()
+        WinForms.Application.DoEvents()
+        adapter.events.closed.fire()
+        form.Dispose()
+        if hook_ref is not None:
+            assert hook_ref.hwnd == 0
+            assert hook_ref.Handle == IntPtr.Zero
+            assert hook_ref._callback is None
+            assert hook_ref._retired_callbacks == []
+        assert bridge._native_hook is None
+        assert len(desktop_main._WORKAREA_SUBCLASS_REGISTRY) == 0

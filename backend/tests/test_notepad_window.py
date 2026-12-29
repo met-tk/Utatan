@@ -378,3 +378,243 @@ def test_winforms_standalone_notepad_real_opacity_topmost_and_collapse():
     assert isinstance(bounds, dict)
     assert bounds["width"] == 340
     assert bounds["height"] == 360
+
+
+def test_start_native_window_drag_unit():
+    class _FakeDragUser32:
+        def __init__(self) -> None:
+            self.calls: list[tuple] = []
+
+        def ReleaseCapture(self) -> int:
+            self.calls.append(("ReleaseCapture",))
+            return 1
+
+        def SendMessageW(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+            self.calls.append(("SendMessageW", hwnd, msg, wparam, lparam))
+            return 0
+
+    assert desktop_main.HTCAPTION == 2
+
+    u32 = _FakeDragUser32()
+    assert desktop_main.start_native_window_drag(0x789A, user32=u32) is True
+    assert u32.calls == [
+        ("ReleaseCapture",),
+        ("SendMessageW", 0x789A, desktop_main.WM_NCLBUTTONDOWN, desktop_main.HTCAPTION, 0),
+    ]
+
+    for bad_hwnd in (0, -1, None, "0x1234", True, False):
+        u32_bad = _FakeDragUser32()
+        assert desktop_main.start_native_window_drag(bad_hwnd, user32=u32_bad) is False
+        assert u32_bad.calls == []
+
+
+def test_notepad_window_bridge_start_drag_validation_and_async_dispatch(monkeypatch):
+    # Detached bridge rejects start_drag
+    bridge_detached = desktop_main.NotepadWindowBridge()
+    assert bridge_detached.start_drag() is False
+
+    # Missing native rejects start_drag
+    bridge_no_native = desktop_main.NotepadWindowBridge()
+    bridge_no_native.attach(_FakeWindow(native=None))
+    assert bridge_no_native.start_drag() is False
+
+    # Deferred BeginInvoke mock mirrors real pywebview JS->WinForms UI thread dispatch
+    class _DeferredNativeForm(_FakeNativeForm):
+        def __init__(self) -> None:
+            super().__init__(left=200, top=150, width=340, height=420, scale=1.0)
+            self.InvokeRequired = True
+            self.queue: list = []
+
+        def BeginInvoke(self, action) -> None:
+            self.actions.append("BeginInvoke")
+            self.queue.append(action)
+
+        def pump_one(self) -> None:
+            fn = self.queue.pop(0)
+            fn()
+
+    drag_calls: list[int] = []
+
+    def _fake_drag(hwnd: int) -> bool:
+        drag_calls.append(hwnd)
+        # Simulate OS modal drag moving window to new coordinates
+        native.Left = 520
+        native.Top = 310
+        return True
+
+    monkeypatch.setattr(desktop_main, "start_native_window_drag", _fake_drag)
+    monkeypatch.setattr(desktop_main, "_make_winforms_action", lambda fn: fn)
+
+    native = _DeferredNativeForm()
+    win = _FakeWindow(native=native, min_size=(240, 180))
+    bridge = desktop_main.NotepadWindowBridge()
+    bridge.attach(
+        win,
+        initial_bounds={"x": 200, "y": 150, "width": 340, "height": 420, "visible_height": 420},
+    )
+
+    # Dispatch from background worker thread (non-blocking)
+    res_box: list[bool] = []
+    done = threading.Event()
+
+    def _worker() -> None:
+        res_box.append(bridge.start_drag())
+        done.set()
+
+    th = threading.Thread(target=_worker)
+    th.start()
+    assert done.wait(timeout=2.0) is True
+    th.join(timeout=2.0)
+
+    assert res_box == [True]
+    assert drag_calls == []
+    assert len(native.queue) == 1
+
+    # Pumping UI thread executes ReleaseCapture + WM_NCLBUTTONDOWN(HTCAPTION) and refreshes bounds
+    native.pump_one()
+    assert drag_calls == [0x123456]
+    assert bridge._bounds["x"] == 520
+    assert bridge._bounds["y"] == 310
+
+    # Collapsed notepad window must still allow dragging
+    assert bridge.set_collapsed(True) is True
+    native.pump_one()
+    assert bridge.start_drag() is True
+    native.pump_one()
+    assert len(drag_calls) == 2
+
+    # Unready / disposed / missing BeginInvoke forms are rejected cleanly
+    native.IsHandleCreated = False
+    assert bridge.start_drag() is False
+    native.IsHandleCreated = True
+    native.IsDisposed = True
+    assert bridge.start_drag() is False
+
+    no_begin_native = SimpleNamespace(
+        Handle=0x9999,
+        IsDisposed=False,
+        IsHandleCreated=True,
+    )
+    bridge_no_begin = desktop_main.NotepadWindowBridge()
+    bridge_no_begin.attach(_FakeWindow(native=no_begin_native))
+    assert bridge_no_begin.start_drag() is False
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only WinForms standalone notepad drag test")
+def test_winforms_standalone_notepad_start_drag_triggers_native_move():
+    """Verify NotepadWindowBridge.start_drag dispatches real WM_NCLBUTTONDOWN(HTCAPTION) -> SC_MOVE."""
+    import ctypes
+    import clr
+
+    clr.AddReference("System.Windows.Forms")
+    clr.AddReference("System.Drawing")
+    import System.Windows.Forms as WinForms
+    from System.Drawing import Point, Size
+    from System.Threading import ApartmentState, Thread, ThreadStart
+
+    WM_CANCELMODE = 0x001F
+    WM_SYSCOMMAND = 0x0112
+    WM_ENTERSIZEMOVE = 0x0231
+    SC_MOVE_CAPTION = 0xF012
+
+    outcome: dict[str, object] = {}
+    done = threading.Event()
+
+    def sta_worker() -> None:
+        form = None
+        probe_hwnd = 0
+        probe_sub_id = 0x7A002001
+        comctl32 = desktop_main._get_comctl32()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_size_t, ctypes.c_ssize_t]
+        user32.PostMessageW.restype = ctypes.c_int
+        observed: list[tuple[int, int]] = []
+
+        def _probe_proc(hwnd_ptr, msg_id, wparam, lparam, _sid, _ref):
+            try:
+                mid = int(msg_id)
+                wp = int(wparam)
+                if mid in (desktop_main.WM_NCLBUTTONDOWN, WM_SYSCOMMAND, WM_ENTERSIZEMOVE):
+                    observed.append((mid, wp))
+                    if mid == WM_ENTERSIZEMOVE:
+                        user32.PostMessageW(int(hwnd_ptr), WM_CANCELMODE, 0, 0)
+            except BaseException:
+                pass
+            return int(comctl32.DefSubclassProc(hwnd_ptr, msg_id, wparam, lparam))
+
+        probe_cb = desktop_main._SUBCLASSPROC(_probe_proc)
+        try:
+            form = WinForms.Form()
+            form.FormBorderStyle = getattr(WinForms.FormBorderStyle, "None")
+            form.StartPosition = WinForms.FormStartPosition.Manual
+            form.ShowInTaskbar = False
+            form.Opacity = 0.0
+            form.Location = Point(160, 140)
+            form.Size = Size(340, 400)
+            form.MinimumSize = Size(240, 180)
+            form.Show()
+            WinForms.Application.DoEvents()
+
+            probe_hwnd = int(form.Handle.ToInt64())
+            assert bool(comctl32.SetWindowSubclass(probe_hwnd, probe_cb, probe_sub_id, 0)) is True
+
+            win = _FakeWindow(native=form, min_size=(240, 180))
+            bridge = desktop_main.NotepadWindowBridge()
+            bridge.attach(
+                win,
+                initial_bounds={"x": 160, "y": 140, "width": 340, "height": 400, "visible_height": 400},
+            )
+
+            # Trigger start_drag from a background thread (mirroring pywebview JS bridge)
+            bg_res: list[bool] = []
+            bg_done = threading.Event()
+
+            def _call_bg() -> None:
+                bg_res.append(bridge.start_drag())
+                bg_done.set()
+
+            bg = threading.Thread(target=_call_bg)
+            bg.start()
+            assert bg_done.wait(timeout=2.0) is True
+            bg.join(timeout=2.0)
+
+            WinForms.Application.DoEvents()
+            outcome["bg_res"] = bg_res
+            outcome["observed_expanded"] = list(observed)
+
+            # Collapsed mode also triggers native HTCAPTION drag
+            observed.clear()
+            assert bridge.set_collapsed(True) is True
+            WinForms.Application.DoEvents()
+            assert bridge.start_drag() is True
+            WinForms.Application.DoEvents()
+            outcome["observed_collapsed"] = list(observed)
+        except BaseException as exc:
+            outcome["error"] = exc
+        finally:
+            if probe_hwnd > 0 and comctl32 is not None:
+                comctl32.RemoveWindowSubclass(probe_hwnd, probe_cb, probe_sub_id)
+            if form is not None:
+                try:
+                    form.Close()
+                    form.Dispose()
+                except Exception:
+                    pass
+            done.set()
+
+    t = Thread(ThreadStart(sta_worker))
+    t.SetApartmentState(ApartmentState.STA)
+    t.Start()
+    assert done.wait(timeout=15.0), "WinForms notepad drag STA test timed out"
+
+    if "error" in outcome:
+        raise outcome["error"]  # type: ignore[misc]
+
+    assert outcome["bg_res"] == [True]
+    obs_exp = outcome["observed_expanded"]
+    obs_col = outcome["observed_collapsed"]
+    assert isinstance(obs_exp, list) and isinstance(obs_col, list)
+    assert (desktop_main.WM_NCLBUTTONDOWN, desktop_main.HTCAPTION) in obs_exp
+    assert (WM_SYSCOMMAND, SC_MOVE_CAPTION) in obs_exp
+    assert (desktop_main.WM_NCLBUTTONDOWN, desktop_main.HTCAPTION) in obs_col
+    assert (WM_SYSCOMMAND, SC_MOVE_CAPTION) in obs_col

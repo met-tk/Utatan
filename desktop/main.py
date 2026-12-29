@@ -70,12 +70,28 @@ def _wait_for_verified_server(url: str, expected_instance_id: str, timeout: floa
     return False
 
 
+WM_QUERYOPEN = 0x0013
 WM_GETMINMAXINFO = 0x0024
 WM_NCDESTROY = 0x0082
 WM_NCLBUTTONDOWN = 0x00A1
+WM_SYSCOMMAND = 0x0112
+SC_SIZE = 0xF000
 MONITOR_DEFAULTTONEAREST = 0x00000002
 MONITORINFOF_PRIMARY = 0x00000001
 
+GWL_STYLE = -16
+WS_MINIMIZEBOX = 0x00020000
+WS_THICKFRAME = 0x00040000
+WS_SYSMENU = 0x00080000
+FRAMELESS_TASKBAR_STYLES = WS_MINIMIZEBOX | WS_SYSMENU
+
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+
+HTCAPTION = 2
 HTLEFT = 10
 HTRIGHT = 11
 HTTOP = 12
@@ -166,37 +182,93 @@ class _APPBARDATA(ctypes.Structure):
     ]
 
 
+_HWND = ctypes.c_void_p
+_UINT = ctypes.c_uint32
+_WPARAM = ctypes.c_size_t
+_LPARAM = ctypes.c_ssize_t
+_LRESULT = ctypes.c_ssize_t
+_UINT_PTR = ctypes.c_size_t
+_DWORD_PTR = ctypes.c_size_t
+
+if os.name == "nt":
+    _SUBCLASSPROC = ctypes.WINFUNCTYPE(
+        _LRESULT,
+        _HWND,
+        _UINT,
+        _WPARAM,
+        _LPARAM,
+        _UINT_PTR,
+        _DWORD_PTR,
+    )
+else:
+    _SUBCLASSPROC = None
+
+
 _USER32 = None
 _SHELL32 = None
-_WINFORMS_WORKAREA_HOOK_CLS = None
-_WINFORMS_WORKAREA_HOOK_LOCK = threading.Lock()
+_COMCTL32 = None
 _WINFORMS_ACTION_CLS = None
+_WORKAREA_SUBCLASS_REGISTRY_LOCK = threading.Lock()
+_WORKAREA_SUBCLASS_REGISTRY: dict[tuple[int, int], tuple[Any, Any]] = {}
+_WORKAREA_SUBCLASS_ID_SEQ = 0
 
 
 def _get_user32():
     global _USER32
     if _USER32 is None and os.name == "nt":
         dll = ctypes.WinDLL("user32", use_last_error=True)
-        dll.MonitorFromWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        dll.MonitorFromWindow.argtypes = [_HWND, ctypes.c_uint32]
         dll.MonitorFromWindow.restype = ctypes.c_void_p
         dll.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MONITORINFO)]
         dll.GetMonitorInfoW.restype = ctypes.c_int
-        dll.IsZoomed.argtypes = [ctypes.c_void_p]
+        dll.IsWindow.argtypes = [_HWND]
+        dll.IsWindow.restype = ctypes.c_int
+        dll.IsZoomed.argtypes = [_HWND]
         dll.IsZoomed.restype = ctypes.c_int
+        dll.IsIconic.argtypes = [_HWND]
+        dll.IsIconic.restype = ctypes.c_int
+        dll.GetWindowLongW.argtypes = [_HWND, ctypes.c_int]
+        dll.GetWindowLongW.restype = ctypes.c_long
+        dll.SetWindowLongW.argtypes = [_HWND, ctypes.c_int, ctypes.c_long]
+        dll.SetWindowLongW.restype = ctypes.c_long
+        dll.SetWindowPos.argtypes = [
+            _HWND,
+            _HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint32,
+        ]
+        dll.SetWindowPos.restype = ctypes.c_int
         dll.ReleaseCapture.argtypes = []
         dll.ReleaseCapture.restype = ctypes.c_int
         dll.SendMessageW.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_size_t,
-            ctypes.c_ssize_t,
+            _HWND,
+            _UINT,
+            _WPARAM,
+            _LPARAM,
         ]
-        dll.SendMessageW.restype = ctypes.c_ssize_t
+        dll.SendMessageW.restype = _LRESULT
         if hasattr(dll, "GetDpiForWindow"):
-            dll.GetDpiForWindow.argtypes = [ctypes.c_void_p]
+            dll.GetDpiForWindow.argtypes = [_HWND]
             dll.GetDpiForWindow.restype = ctypes.c_uint32
         _USER32 = dll
     return _USER32
+
+
+def _get_comctl32():
+    global _COMCTL32
+    if _COMCTL32 is None and os.name == "nt":
+        dll = ctypes.WinDLL("comctl32", use_last_error=True)
+        dll.SetWindowSubclass.argtypes = [_HWND, _SUBCLASSPROC, _UINT_PTR, _DWORD_PTR]
+        dll.SetWindowSubclass.restype = ctypes.c_int
+        dll.RemoveWindowSubclass.argtypes = [_HWND, _SUBCLASSPROC, _UINT_PTR]
+        dll.RemoveWindowSubclass.restype = ctypes.c_int
+        dll.DefSubclassProc.argtypes = [_HWND, _UINT, _WPARAM, _LPARAM]
+        dll.DefSubclassProc.restype = _LRESULT
+        _COMCTL32 = dll
+    return _COMCTL32
 
 
 def _get_winforms_action_cls():
@@ -254,12 +326,41 @@ def _extract_hwnd(native) -> int:
         return 0
 
 
+def start_native_window_drag(hwnd: int, *, user32=None) -> bool:
+    """Trigger native Win32 modal caption drag (WM_NCLBUTTONDOWN + HTCAPTION) on hwnd."""
+    if isinstance(hwnd, bool):
+        return False
+    try:
+        hwnd_int = int(hwnd)
+    except Exception:
+        return False
+    if hwnd_int <= 0:
+        return False
+
+    dll = user32
+    if dll is None:
+        if os.name != "nt":
+            return False
+        dll = _get_user32()
+    if dll is None:
+        return False
+
+    try:
+        dll.ReleaseCapture()
+        dll.SendMessageW(hwnd_int, WM_NCLBUTTONDOWN, HTCAPTION, 0)
+        return True
+    except Exception:
+        return False
+
+
 def start_native_window_resize(hwnd: int, edge: str, *, user32=None) -> bool:
     """Trigger native Win32 modal edge/corner resize on hwnd for a whitelisted 8-direction edge."""
     if not isinstance(edge, str):
         return False
     ht_code = RESIZE_EDGE_TO_HT.get(edge)
     if ht_code is None:
+        return False
+    if isinstance(hwnd, bool):
         return False
     try:
         hwnd_int = int(hwnd)
@@ -499,108 +600,467 @@ def apply_workarea_to_minmaxinfo(
     return True
 
 
-def _get_winforms_workarea_hook_cls():
-    """Lazily build and cache the CLR WinForms NativeWindow subclass that handles WM_GETMINMAXINFO."""
-    global _WINFORMS_WORKAREA_HOOK_CLS
-    if _WINFORMS_WORKAREA_HOOK_CLS is not None:
-        return _WINFORMS_WORKAREA_HOOK_CLS
-    if os.name != "nt":
-        return None
-    with _WINFORMS_WORKAREA_HOOK_LOCK:
-        if _WINFORMS_WORKAREA_HOOK_CLS is not None:
-            return _WINFORMS_WORKAREA_HOOK_CLS
-        import clr
+def ensure_frameless_taskbar_styles(hwnd: int, *, user32=None) -> bool:
+    """Ensure WS_MINIMIZEBOX | WS_SYSMENU exist on a frameless HWND for native taskbar restore."""
+    if isinstance(hwnd, bool):
+        return False
+    try:
+        hwnd_int = int(hwnd)
+    except Exception:
+        return False
+    if hwnd_int <= 0:
+        return False
 
-        clr.AddReference("System.Windows.Forms")
-        import System.Windows.Forms as WinForms
-        from System import IntPtr
+    use_native_last_error = user32 is None
+    dll = user32
+    if dll is None:
+        if os.name != "nt":
+            return False
+        dll = _get_user32()
+    if dll is None:
+        return False
 
-        msg_ref_type = clr.GetClrType(WinForms.Message).MakeByRefType()
+    try:
+        is_window = getattr(dll, "IsWindow", None)
+        if callable(is_window) and not is_window(hwnd_int):
+            return False
 
-        class _FramelessWorkAreaNativeWindow(WinForms.NativeWindow):
-            __namespace__ = "Utatan.Desktop.WinForms"
+        if use_native_last_error:
+            ctypes.set_last_error(0)
+        raw_style = dll.GetWindowLongW(hwnd_int, GWL_STYLE)
+        if raw_style == 0 and use_native_last_error and ctypes.get_last_error() != 0:
+            return False
 
-            def __init__(self, form, min_logical_size: tuple[int, int] = DEFAULT_MIN_SIZE) -> None:
-                super().__init__()
-                self._form = form
-                self._min_logical_size = min_logical_size
-                self._events_bound = False
+        current_style_u32 = int(raw_style) & 0xFFFFFFFF
+        required = FRAMELESS_TASKBAR_STYLES
+        if (current_style_u32 & required) == required:
+            return True
 
-            def _assign_if_needed(self, handle) -> None:
-                if handle is None or handle == IntPtr.Zero:
-                    return
-                if self.Handle == handle:
-                    return
-                if self.Handle != IntPtr.Zero:
-                    self.ReleaseHandle()
-                self.AssignHandle(handle)
+        updated_style_u32 = (current_style_u32 | required) & 0xFFFFFFFF
+        updated_style_i32 = ctypes.c_int32(updated_style_u32).value
 
-            def _on_handle_created(self, sender, _args) -> None:
+        if use_native_last_error:
+            ctypes.set_last_error(0)
+        prev_style = dll.SetWindowLongW(hwnd_int, GWL_STYLE, updated_style_i32)
+        if prev_style == 0 and use_native_last_error and ctypes.get_last_error() != 0:
+            return False
+
+        swp_flags = (
+            SWP_NOMOVE
+            | SWP_NOSIZE
+            | SWP_NOZORDER
+            | SWP_NOACTIVATE
+            | SWP_FRAMECHANGED
+        )
+        return bool(dll.SetWindowPos(hwnd_int, None, 0, 0, 0, 0, swp_flags))
+    except Exception:
+        return False
+
+
+def _next_workarea_subclass_id() -> int:
+    global _WORKAREA_SUBCLASS_ID_SEQ
+    with _WORKAREA_SUBCLASS_REGISTRY_LOCK:
+        _WORKAREA_SUBCLASS_ID_SEQ += 1
+        return _WORKAREA_SUBCLASS_ID_SEQ
+
+
+class _Win32WorkAreaSubclassHook:
+    """Win32 comctl32 window subclass hook for frameless work-area clamping and taskbar styles."""
+
+    def __init__(
+        self,
+        form: Any,
+        min_logical_size: tuple[int, int] = DEFAULT_MIN_SIZE,
+        *,
+        comctl32=None,
+        user32=None,
+    ) -> None:
+        self._form = form
+        self._min_logical_size = min_logical_size
+        self._comctl32 = comctl32
+        self._user32 = user32
+        self._hwnd: int = 0
+        self._owner_thread_id: Optional[int] = None
+        self._subclass_id: int = _next_workarea_subclass_id()
+        self._callback = None
+        self._retired_callbacks: list[Any] = []
+        self._in_callback_depth: int = 0
+        self._events_bound: bool = False
+        self._state_lock = threading.Lock()
+
+    @property
+    def hwnd(self) -> int:
+        with self._state_lock:
+            return self._hwnd
+
+    @property
+    def Handle(self):
+        """Return a WinForms-compatible IntPtr handle (IntPtr.Zero when detached)."""
+        cur_hwnd = self.hwnd
+        if os.name == "nt":
+            try:
+                from System import Int64, IntPtr
+
+                return IntPtr(Int64(cur_hwnd)) if cur_hwnd else IntPtr.Zero
+            except Exception:
+                pass
+        return cur_hwnd
+
+    def _get_comctl32_dll(self):
+        return self._comctl32 if self._comctl32 is not None else _get_comctl32()
+
+    def _get_form_hwnd(self, form: Any) -> int:
+        if form is None or getattr(form, "IsDisposed", False):
+            return 0
+        try:
+            handle = getattr(form, "Handle", None)
+            if handle is None:
+                return 0
+            if hasattr(handle, "ToInt64"):
+                return int(handle.ToInt64())
+            return int(handle)
+        except Exception:
+            return 0
+
+    def _wnd_proc(
+        self,
+        hwnd: Any,
+        msg: int,
+        wparam: int,
+        lparam: int,
+        _subclass_id: int,
+        _ref_data: int,
+    ) -> int:
+        comctl32 = None
+        entered = False
+        try:
+            comctl32 = self._get_comctl32_dll()
+            if comctl32 is None:
+                return 0
+            hwnd_int = int(hwnd or 0)
+            msg_int = int(msg)
+            with self._state_lock:
+                self._in_callback_depth += 1
+            entered = True
+
+            if msg_int == WM_NCDESTROY:
                 try:
-                    self._assign_if_needed(sender.Handle)
-                except Exception:
+                    self._remove_subclass_for_hwnd(hwnd_int, in_callback=True)
+                except BaseException:
                     pass
-
-            def _on_handle_destroyed(self, _sender, _args) -> None:
                 try:
-                    if self.Handle != IntPtr.Zero:
-                        self.ReleaseHandle()
-                except Exception:
-                    pass
+                    return int(comctl32.DefSubclassProc(hwnd, msg, wparam, lparam))
+                except BaseException:
+                    return 0
 
-            def attach(self) -> None:
-                if self._form is None:
-                    return
-                if not self._events_bound:
-                    self._form.HandleCreated += self._on_handle_created
-                    self._form.HandleDestroyed += self._on_handle_destroyed
-                    self._events_bound = True
-                if not getattr(self._form, "IsDisposed", False):
-                    self._assign_if_needed(self._form.Handle)
-
-            def detach(self) -> None:
-                if self._form is not None and self._events_bound:
-                    try:
-                        self._form.HandleCreated -= self._on_handle_created
-                        self._form.HandleDestroyed -= self._on_handle_destroyed
-                    except Exception:
-                        pass
-                    self._events_bound = False
+            if msg_int == WM_NCLBUTTONDOWN:
                 try:
-                    if self.Handle != IntPtr.Zero:
-                        self.ReleaseHandle()
-                except Exception:
-                    pass
-                self._form = None
-
-            @clr.clrmethod(None, [msg_ref_type])
-            def WndProc(self, m):
-                msg_id = int(m.Msg)
-                m = self.DefWndProc(m)
-                if msg_id == WM_GETMINMAXINFO:
-                    try:
+                    wparam_int = int(wparam)
+                    if HTLEFT <= wparam_int <= HTBOTTOMRIGHT and hwnd_int > 0:
                         form = self._form
-                        if form is None or not getattr(form, "is_fullscreen", False):
-                            hwnd = int(m.HWnd.ToInt64())
-                            lparam = int(m.LParam.ToInt64())
+                        is_full = bool(getattr(form, "is_fullscreen", False)) if form is not None else False
+                        user32 = self._user32 if self._user32 is not None else _get_user32()
+                        if not is_full and user32 is not None and not bool(user32.IsZoomed(hwnd_int)):
+                            style_u32 = int(user32.GetWindowLongW(hwnd_int, GWL_STYLE)) & 0xFFFFFFFF
+                            # When WS_SYSMENU is present without WS_THICKFRAME on a frameless form,
+                            # DefWindowProc drops WM_NCLBUTTONDOWN resize edges; forward SC_SIZE directly.
+                            if (style_u32 & WS_SYSMENU) and not (style_u32 & WS_THICKFRAME):
+                                wmsz = wparam_int - HTLEFT + 1
+                                user32.SendMessageW(hwnd_int, WM_SYSCOMMAND, SC_SIZE + wmsz, int(lparam))
+                                return 0
+                except BaseException:
+                    pass
+
+            try:
+                result = int(comctl32.DefSubclassProc(hwnd, msg, wparam, lparam))
+            except BaseException:
+                return 0
+
+            if msg_int == WM_GETMINMAXINFO:
+                try:
+                    form = self._form
+                    if form is None or not bool(getattr(form, "is_fullscreen", False)):
+                        lparam_int = int(lparam)
+                        if hwnd_int > 0 and lparam_int > 0:
                             if apply_workarea_to_minmaxinfo(
-                                hwnd,
-                                lparam,
+                                hwnd_int,
+                                lparam_int,
                                 min_logical_size=self._min_logical_size,
                             ):
-                                m.Result = IntPtr.Zero
-                    except Exception:
-                        pass
-                elif msg_id == WM_NCDESTROY:
-                    try:
-                        if self.Handle != IntPtr.Zero:
-                            self.ReleaseHandle()
-                    except Exception:
-                        pass
-                return m
+                                return 0
+                except BaseException:
+                    pass
 
-        _WINFORMS_WORKAREA_HOOK_CLS = _FramelessWorkAreaNativeWindow
-        return _WINFORMS_WORKAREA_HOOK_CLS
+            return result
+        except BaseException:
+            try:
+                if comctl32 is not None:
+                    return int(comctl32.DefSubclassProc(hwnd, msg, wparam, lparam))
+            except BaseException:
+                pass
+            return 0
+        finally:
+            if entered:
+                with self._state_lock:
+                    self._in_callback_depth = max(0, self._in_callback_depth - 1)
+
+    def _ensure_callback(self):
+        with self._state_lock:
+            cb = self._callback
+        if cb is not None:
+            return cb
+        if _SUBCLASSPROC is None:
+            return None
+        new_cb = _SUBCLASSPROC(self._wnd_proc)
+        with self._state_lock:
+            if self._callback is None:
+                self._callback = new_cb
+            return self._callback
+
+    def _remove_subclass_for_hwnd(self, target_hwnd: int, *, in_callback: bool = False) -> None:
+        if target_hwnd <= 0:
+            return
+        with self._state_lock:
+            sub_id = self._subclass_id
+            cb = self._callback
+            if self._hwnd == target_hwnd:
+                self._hwnd = 0
+            if in_callback and cb is not None and cb not in self._retired_callbacks:
+                self._retired_callbacks.append(cb)
+
+        key = (target_hwnd, sub_id)
+        with _WORKAREA_SUBCLASS_REGISTRY_LOCK:
+            reg_entry = _WORKAREA_SUBCLASS_REGISTRY.get(key)
+
+        if reg_entry is not None and cb is None:
+            cb = reg_entry[0]
+            if in_callback and cb is not None:
+                with self._state_lock:
+                    if cb not in self._retired_callbacks:
+                        self._retired_callbacks.append(cb)
+
+        if cb is not None and reg_entry is not None:
+            comctl32 = self._get_comctl32_dll()
+            if comctl32 is not None:
+                try:
+                    comctl32.RemoveWindowSubclass(target_hwnd, cb, sub_id)
+                except Exception:
+                    pass
+
+        with _WORKAREA_SUBCLASS_REGISTRY_LOCK:
+            _WORKAREA_SUBCLASS_REGISTRY.pop(key, None)
+
+    def _attach_hwnd(self, target_hwnd: int) -> bool:
+        if target_hwnd <= 0:
+            return False
+        comctl32 = self._get_comctl32_dll()
+        if comctl32 is None:
+            return False
+
+        with self._state_lock:
+            prev_hwnd = self._hwnd
+            in_cb = self._in_callback_depth > 0
+            if not in_cb and self._retired_callbacks:
+                self._retired_callbacks.clear()
+
+        if prev_hwnd == target_hwnd:
+            ensure_frameless_taskbar_styles(target_hwnd, user32=self._user32)
+            return True
+
+        if prev_hwnd > 0:
+            self._remove_subclass_for_hwnd(prev_hwnd, in_callback=in_cb)
+
+        cb = self._ensure_callback()
+        if cb is None:
+            return False
+
+        sub_id = self._subclass_id
+        key = (target_hwnd, sub_id)
+        with _WORKAREA_SUBCLASS_REGISTRY_LOCK:
+            _WORKAREA_SUBCLASS_REGISTRY[key] = (cb, self)
+
+        ok = False
+        try:
+            ok = bool(comctl32.SetWindowSubclass(target_hwnd, cb, sub_id, 0))
+        except Exception:
+            ok = False
+
+        if not ok:
+            with _WORKAREA_SUBCLASS_REGISTRY_LOCK:
+                _WORKAREA_SUBCLASS_REGISTRY.pop(key, None)
+            return False
+
+        with self._state_lock:
+            self._hwnd = target_hwnd
+            self._owner_thread_id = threading.get_ident()
+
+        ensure_frameless_taskbar_styles(target_hwnd, user32=self._user32)
+        return True
+
+    def _on_handle_created(self, sender, _args) -> None:
+        try:
+            if self._form is None:
+                return
+            hwnd = _extract_hwnd(sender)
+            if hwnd > 0:
+                self._attach_hwnd(hwnd)
+                # WinForms Form.OnHandleCreated may reset GWL_STYLE right after HandleCreated fires;
+                # schedule an idempotent UI-thread re-check so WS_MINIMIZEBOX | WS_SYSMENU always persist.
+                begin_invoke = getattr(sender, "BeginInvoke", None)
+                if callable(begin_invoke):
+                    def _reapply_styles() -> None:
+                        try:
+                            if self._form is None or getattr(sender, "IsDisposed", False):
+                                return
+                            live_hwnd = _extract_hwnd(sender)
+                            if live_hwnd > 0 and self.hwnd == live_hwnd:
+                                ensure_frameless_taskbar_styles(live_hwnd, user32=self._user32)
+                        except Exception:
+                            pass
+
+                    try:
+                        begin_invoke(_make_winforms_action(_reapply_styles))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _on_handle_destroyed(self, _sender, _args) -> None:
+        try:
+            with self._state_lock:
+                hwnd = self._hwnd
+                in_cb = self._in_callback_depth > 0
+            if hwnd > 0:
+                self._remove_subclass_for_hwnd(hwnd, in_callback=in_cb)
+        except Exception:
+            pass
+
+    def attach(self) -> None:
+        form = self._form
+        if form is None:
+            return
+        if not self._events_bound:
+            form.HandleCreated += self._on_handle_created
+            form.HandleDestroyed += self._on_handle_destroyed
+            self._events_bound = True
+        if not getattr(form, "IsDisposed", False):
+            hwnd = self._get_form_hwnd(form)
+            if hwnd > 0:
+                self._attach_hwnd(hwnd)
+
+    def ensure_attached(self) -> None:
+        form = self._form
+        if form is None or getattr(form, "IsDisposed", False):
+            return
+        if not self._events_bound:
+            self.attach()
+            return
+        hwnd = self._get_form_hwnd(form)
+        if hwnd > 0:
+            self._attach_hwnd(hwnd)
+
+    def detach(self) -> None:
+        with self._state_lock:
+            owner_tid = self._owner_thread_id
+            sub_id = self._subclass_id
+        on_owner_thread = (owner_tid is None) or (threading.get_ident() == owner_tid)
+
+        if not on_owner_thread:
+            with self._state_lock:
+                self._form = None
+                tracked_hwnd = self._hwnd
+                cur_cb = self._callback
+                if cur_cb is not None and cur_cb not in self._retired_callbacks:
+                    self._retired_callbacks.append(cur_cb)
+
+            # Never call RemoveWindowSubclass or release _callback/_retired_callbacks off the UI thread.
+            # Keep live registry entries intact for WM_NCDESTROY; only prune keys whose HWND is already gone.
+            user32 = self._user32 if self._user32 is not None else _get_user32()
+            is_window_fn = getattr(user32, "IsWindow", None) if user32 is not None else None
+            if callable(is_window_fn):
+                with _WORKAREA_SUBCLASS_REGISTRY_LOCK:
+                    candidates = [
+                        (k[0], v[0])
+                        for k, v in _WORKAREA_SUBCLASS_REGISTRY.items()
+                        if k[1] == sub_id
+                    ]
+                dead_keys: list[tuple[int, int]] = []
+                dead_cbs: list[Any] = []
+                for cand_hwnd, cand_cb in candidates:
+                    try:
+                        still_alive = bool(is_window_fn(cand_hwnd))
+                    except Exception:
+                        still_alive = True
+                    if not still_alive:
+                        dead_keys.append((cand_hwnd, sub_id))
+                        if cand_cb is not None:
+                            dead_cbs.append(cand_cb)
+                if dead_cbs:
+                    with self._state_lock:
+                        for cb_obj in dead_cbs:
+                            if cb_obj not in self._retired_callbacks:
+                                self._retired_callbacks.append(cb_obj)
+                if dead_keys:
+                    with _WORKAREA_SUBCLASS_REGISTRY_LOCK:
+                        for key in dead_keys:
+                            _WORKAREA_SUBCLASS_REGISTRY.pop(key, None)
+                    dead_hwnds = {k[0] for k in dead_keys}
+                    with self._state_lock:
+                        if self._hwnd in dead_hwnds:
+                            self._hwnd = 0
+                elif tracked_hwnd > 0:
+                    try:
+                        if not bool(is_window_fn(tracked_hwnd)):
+                            with self._state_lock:
+                                if self._hwnd == tracked_hwnd:
+                                    self._hwnd = 0
+                    except Exception:
+                        pass
+            return
+
+        form = self._form
+        if form is not None and self._events_bound:
+            try:
+                form.HandleCreated -= self._on_handle_created
+                form.HandleDestroyed -= self._on_handle_destroyed
+            except Exception:
+                pass
+            self._events_bound = False
+
+        with self._state_lock:
+            cur_hwnd = self._hwnd
+            in_cb = self._in_callback_depth > 0
+
+        if cur_hwnd > 0:
+            self._remove_subclass_for_hwnd(cur_hwnd, in_callback=in_cb)
+
+        stale_entries: list[tuple[int, Any]] = []
+        with _WORKAREA_SUBCLASS_REGISTRY_LOCK:
+            for key in [k for k in _WORKAREA_SUBCLASS_REGISTRY if k[1] == sub_id]:
+                entry = _WORKAREA_SUBCLASS_REGISTRY.get(key)
+                if entry is not None:
+                    stale_entries.append((key[0], entry[0]))
+
+        comctl32 = self._get_comctl32_dll()
+        if comctl32 is not None:
+            for stale_hwnd, stale_cb in stale_entries:
+                try:
+                    comctl32.RemoveWindowSubclass(stale_hwnd, stale_cb, sub_id)
+                except Exception:
+                    pass
+
+        if stale_entries:
+            with _WORKAREA_SUBCLASS_REGISTRY_LOCK:
+                for stale_hwnd, _ in stale_entries:
+                    _WORKAREA_SUBCLASS_REGISTRY.pop((stale_hwnd, sub_id), None)
+
+        with self._state_lock:
+            self._hwnd = 0
+            self._form = None
+            if self._in_callback_depth == 0:
+                self._callback = None
+                self._retired_callbacks.clear()
+                self._owner_thread_id = None
 
 
 def clamp_notepad_bounds(
@@ -861,6 +1321,52 @@ class NotepadWindowBridge:
     def get_session_token(self) -> str:
         return SESSION_TOKEN
 
+    def start_drag(self) -> bool:
+        """Start an OS-level Win32 native caption drag on the standalone Notepad window."""
+        with self._lock:
+            win = self._window
+        if win is None:
+            return False
+        native = getattr(win, "native", None)
+        if native is None or getattr(native, "IsDisposed", False):
+            return False
+        if hasattr(native, "IsHandleCreated") and not native.IsHandleCreated:
+            return False
+        hwnd = _extract_hwnd(native)
+        if hwnd <= 0 and not (
+            getattr(native, "InvokeRequired", False) and getattr(native, "IsHandleCreated", False)
+        ):
+            return False
+        begin_invoke = getattr(native, "BeginInvoke", None)
+        if not callable(begin_invoke):
+            return False
+
+        def _do_drag() -> None:
+            try:
+                if getattr(native, "IsDisposed", False):
+                    return
+                live_hwnd = _extract_hwnd(native)
+                if live_hwnd <= 0:
+                    return
+                if start_native_window_drag(live_hwnd) and not getattr(native, "IsDisposed", False):
+                    scale = float(getattr(native, "_scale", 1.0) or 1.0)
+                    if scale <= 0:
+                        scale = 1.0
+                    if hasattr(native, "Left") and hasattr(native, "Top"):
+                        nx = int(round(native.Left / scale))
+                        ny = int(round(native.Top / scale))
+                        with self._lock:
+                            self._bounds["x"] = nx
+                            self._bounds["y"] = ny
+            except Exception:
+                pass
+
+        try:
+            begin_invoke(_make_winforms_action(_do_drag))
+            return True
+        except Exception:
+            return False
+
     def start_resize(self, edge: str) -> bool:
         """Start an OS-level Win32 edge/corner resize on the standalone Notepad window."""
         if not isinstance(edge, str) or edge not in RESIZE_EDGE_TO_HT:
@@ -1117,7 +1623,14 @@ class DesktopBridge:
         if hook is not None:
             try:
                 form = getattr(hook, "_form", None)
-                if form is None or not getattr(form, "InvokeRequired", False):
+                if (
+                    form is not None
+                    and getattr(form, "InvokeRequired", False)
+                    and not getattr(form, "IsDisposed", False)
+                ):
+                    if not _invoke_on_native_ui(form, hook.detach, sync=False):
+                        hook.detach()
+                else:
                     hook.detach()
             except Exception:
                 pass
@@ -1475,7 +1988,7 @@ class DesktopBridge:
         return self.open_notepad_window(opts)
 
     def _ensure_native_workarea_hook(self) -> bool:
-        """Attach the WinForms NativeWindow WM_GETMINMAXINFO hook to window.native.Handle once."""
+        """Attach the Win32 comctl32 WM_GETMINMAXINFO hook and taskbar styles on the UI thread."""
         if os.name != "nt" or self._window is None:
             return False
         native = getattr(self._window, "native", None)
@@ -1497,42 +2010,62 @@ class DesktopBridge:
         if not has_surface:
             return False
 
-        with self._hook_lock:
-            if self._native_hook is not None and getattr(self._native_hook, "_form", None) is native:
-                return True
-
         def _install_on_ui_thread() -> bool:
             if getattr(native, "IsDisposed", False):
                 return False
+
             with self._hook_lock:
-                if self._native_hook is not None and getattr(self._native_hook, "_form", None) is native:
-                    return True
-                hook_cls = _get_winforms_workarea_hook_cls()
-                if hook_cls is None:
-                    return False
-                if self._native_hook is not None:
-                    try:
-                        self._native_hook.detach()
-                    except Exception:
-                        pass
-                    self._native_hook = None
-                hook = hook_cls(native, self._min_logical_size)
-                hook.attach()
-                self._native_hook = hook
+                existing = self._native_hook
+
+            if existing is not None and getattr(existing, "_form", None) is native:
+                existing.ensure_attached()
                 return True
+
+            new_hook = _Win32WorkAreaSubclassHook(native, self._min_logical_size)
+            old_hook = None
+            with self._hook_lock:
+                cur = self._native_hook
+                if cur is not None and getattr(cur, "_form", None) is native:
+                    existing = cur
+                else:
+                    old_hook = cur
+                    self._native_hook = new_hook
+                    existing = None
+
+            if existing is not None:
+                existing.ensure_attached()
+                return True
+
+            if old_hook is not None:
+                try:
+                    old_hook.detach()
+                except Exception:
+                    pass
+
+            try:
+                new_hook.attach()
+                return True
+            except Exception:
+                with self._hook_lock:
+                    if self._native_hook is new_hook:
+                        self._native_hook = None
+                try:
+                    new_hook.detach()
+                except Exception:
+                    pass
+                return False
 
         try:
             if getattr(native, "InvokeRequired", False):
                 if not getattr(native, "IsHandleCreated", False):
                     return False
-                from System import Action
 
                 attached = [False]
 
                 def _run() -> None:
                     attached[0] = _install_on_ui_thread()
 
-                native.Invoke(Action(_run))
+                native.Invoke(_make_winforms_action(_run))
                 return attached[0]
             return _install_on_ui_thread()
         except Exception:
@@ -1610,8 +2143,10 @@ class DesktopBridge:
         return SESSION_TOKEN
 
     def minimize_window(self) -> None:
-        if self._window is not None:
-            self._window.minimize()
+        if self._window is None:
+            return
+        self._ensure_native_workarea_hook()
+        self._window.minimize()
 
     def toggle_maximize(self) -> bool:
         if self._window is None:

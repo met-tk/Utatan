@@ -329,9 +329,8 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     notes = (
         f"Utatan {version} 正式发行版\n\n"
-        "- 独立桌面级原生歌词本 / 笔记本悬浮窗：在桌面端点击顶栏笔记本图标或按 `N` 键不再局限于软件内部覆盖，而是弹出真正的 Windows 独立桌面窗口，可自由拖离 Utatan 主界面放置于桌面任意位置或跨屏放置在副屏上，独立悬浮于 DAW、浏览器与其他歌姬软件之上\n"
-        "- 原生窗口控制与系统级半透明：独立歌词本窗口支持无边框标题栏自由拖拽、8 方向原生窗口边缘/四角拖拽缩放、始终置顶开关（Pin）、系统级半透明模式（基于 WinForms `Form.Opacity`，鼠标移入自动提亮）以及一键卷起为 40px 迷你标题栏；关闭歌词本仅隐藏窗口而不退出主程序，主程序关闭或更新时自动联动清理\n"
-        "- 双窗口毫秒级双向实时同步与位置记忆：主窗口与独立歌词本窗口通过 `BroadcastChannel` 与本地内存态接口实时双向同步多页草稿、页签重命名、深浅色 8 套主题与强调色切换；在独立歌词本中直接按 `Ctrl+S` 可触发主工程保存，窗口屏幕坐标、宽高、置顶、半透明与卷起状态统一持久化至 `settings.json`"
+        "- 修复无边框主窗口最小化后在任务栏点击无法还原的问题：将工作区拦截从 `WinForms.NativeWindow` 替换为 Win32 原生 `comctl32.SetWindowSubclass` / `DefSubclassProc`，彻底解决 `pythonnet` 吞掉 `WM_QUERYOPEN` 返回值导致常规态或最大化态最小化后卡死在后台的缺陷；同步补齐 `WS_MINIMIZEBOX | WS_SYSMENU` 任务栏样式位并保持最大化严格贴合工作区及 8 方向边缘缩放\n"
+        "- 修复独立歌词本悬浮窗无法拖动的问题：后端为 `NotepadWindowBridge` 新增 Win32 原生 `start_drag()`（`ReleaseCapture` + `WM_NCLBUTTONDOWN(HTCAPTION)` 跨屏平滑拖拽并即时同步坐标），前端移除易卡顿的 JS 模拟拖动并扩大顶栏与页签栏空白处可拖拽热区，同时收敛顶部缩放热区至 4px 且保留双击顶栏卷起/展开与位置持久化"
     )
     manifest = {
         "tag_name": tag,

@@ -61,6 +61,7 @@ declare global {
         minimize_window?: () => Promise<void>;
         toggle_maximize?: () => Promise<boolean>;
         close_window?: () => Promise<boolean | void>;
+        start_drag?: () => Promise<boolean>;
         start_resize?: (edge: string) => Promise<boolean>;
         is_maximized?: () => Promise<boolean>;
         pick_open_file?: () => Promise<string | null>;
@@ -121,6 +122,10 @@ export function hasNativeNotepadWindow(): boolean {
 
 export function isStandaloneNotepadShell(): boolean {
   return Boolean(window.pywebview?.api?.set_on_top);
+}
+
+export function hasNativeWindowDrag(): boolean {
+  return typeof window.pywebview?.api?.start_drag === "function";
 }
 
 async function extractErrorMessage(res: Response): Promise<string> {

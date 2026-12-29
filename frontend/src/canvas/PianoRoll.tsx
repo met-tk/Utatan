@@ -2803,14 +2803,15 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
     const params = liveTrackParamsRef.current;
     const isLight = themePalette.isLight;
+    const editingPitch = isPitchTool(tool);
     const pitchColor =
       params.pitch_mode === "absolute"
         ? isLight
-          ? "#0284c7"
-          : "#38bdf8"
+          ? "#a21caf"
+          : "#e879f9"
         : isLight
-          ? "#0d9488"
-          : "#2dd4bf";
+          ? "#ea580c"
+          : "#fb923c";
 
     ctx.save();
     ctx.beginPath();
@@ -2922,36 +2923,106 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           }
         };
 
-        // 2. AI Baseline Pitch fine dashed curve (cleanly broken across silent rests)
+        // 2. AI Baseline Pitch subtle fine dashed curve (cleanly broken across silent rests)
         ctx.save();
-        ctx.strokeStyle = isLight ? "rgba(15, 23, 42, 0.36)" : "rgba(226, 232, 240, 0.38)";
-        ctx.lineWidth = 1.15;
-        ctx.setLineDash([4, 3.5]);
+        ctx.strokeStyle = isLight ? "rgba(15, 23, 42, 0.24)" : "rgba(226, 232, 240, 0.26)";
+        ctx.lineWidth = 0.95;
+        ctx.setLineDash([3.5, 3.5]);
         traceMaskedCurve(base);
         ctx.stroke();
         ctx.restore();
 
-        // 3. Final Effective Pitch high-contrast glowing curve (cleanly broken across silent rests)
+        // 3. Final Effective Pitch slender high-contrast curve (never visually heavy over notes)
         ctx.save();
         ctx.lineCap = "round";
         ctx.lineJoin = "round";
-        // Outer luminous halo
-        ctx.strokeStyle = `${pitchColor}44`;
-        ctx.lineWidth = 5.5;
+        ctx.globalAlpha = editingPitch ? 0.96 : 0.80;
+        // Subtle tight halo for legibility without bloating width
+        ctx.strokeStyle = `${pitchColor}24`;
+        ctx.lineWidth = editingPitch ? 2.6 : 2.1;
         traceMaskedCurve(final);
         ctx.stroke();
 
-        // Crisp core line
+        // Razor-crisp core thread
         ctx.strokeStyle = pitchColor;
-        ctx.lineWidth = 2.05;
+        ctx.lineWidth = editingPitch ? 1.45 : 1.2;
         ctx.stroke();
+        ctx.restore();
+      }
+    }
 
-        // Fine white inner specular thread on dark themes for studio legibility
-        if (!isLight) {
-          ctx.strokeStyle = "rgba(255, 255, 255, 0.55)";
-          ctx.lineWidth = 0.75;
-          ctx.stroke();
+    // 3.5. Foreground Lyric & Phoneme Text Protection Pass
+    // Re-draw visible note lyrics and phoneme whispers ABOVE the pitch line with a matching
+    // halo so pitch trajectories always glide cleanly behind letters without obscuring text.
+    if (activeNotes.length > 0) {
+      const accent = engineMeta.accent;
+      const activeDrawId = dragRef.current.kind === "draw" ? dragRef.current.draftId : null;
+      const nh = rowHeight - 3;
+      const badgeW = 13;
+      for (let i = 0; i < activeNotes.length; i++) {
+        const n = activeNotes[i];
+        const nx = tickToX(n.start_pos);
+        const nw = Math.max(10, n.length * pxPerTick);
+        const ny = pitchToY(n.key_number) + 1.5;
+        if (nx + nw < KEY_WIDTH || nx > W || ny + nh + 14 < effectiveHeaderH || ny > rollBottom) {
+          continue;
         }
+
+        const isSelected = selectedNoteIds.has(n.id);
+        const isActiveDrawing = activeDrawId !== null && n.id === activeDrawId;
+        const hasLyric = Boolean(n.lyric) && !n.is_skipped;
+        const dimmed = Boolean(
+          spotlight && activeSlotId && n.slot_id !== activeSlotId && !isSelected && !isActiveDrawing
+        );
+
+        const drawLyricText = hasLyric && nw >= 14 && !isActiveDrawing;
+        const drawPhonemeText = Boolean(showPhonemes && n.phoneme && nw >= 22 && !dimmed);
+        if (!drawLyricText && !drawPhonemeText) continue;
+
+        ctx.save();
+        ctx.globalAlpha = dimmed ? spotlightDim : 1;
+
+        if (drawLyricText) {
+          const hasCandDot = n.reading_candidates.length > 1 && nw > 16;
+          const hasLangBadge = Boolean(n.lyric_language && nw >= 26 && nh >= 14);
+          const rightPad = hasLangBadge ? badgeW + (hasCandDot ? 11 : 5) : 4;
+          const textMaxW = Math.max(8, nw - 2 - rightPad);
+          const capsuleMid = n.is_slur
+            ? shadeHex(accent, isLight ? 8 : -38)
+            : accent;
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(nx + 2, ny, textMaxW, nh);
+          ctx.clip();
+          ctx.font = `700 ${nw < 24 ? 10.5 : 12}px "Yu Gothic UI", "Inter", sans-serif`;
+          ctx.textBaseline = "middle";
+          ctx.lineJoin = "round";
+          ctx.lineWidth = 2.6;
+          ctx.strokeStyle = capsuleMid;
+          ctx.fillStyle = isLight ? "#ffffff" : "#07080a";
+          const tx = nw < 38 ? nx + 2 + textMaxW / 2 : nx + 7;
+          const ty = ny + nh / 2 + 0.5;
+          ctx.textAlign = nw < 38 ? "center" : "left";
+          ctx.strokeText(n.lyric, tx, ty);
+          ctx.fillText(n.lyric, tx, ty);
+          ctx.restore();
+        }
+
+        if (drawPhonemeText && n.phoneme) {
+          const belowPc = (((n.key_number - 1) % 12) + 12) % 12;
+          const haloBg = BLACK_KEYS.has(belowPc) ? themePalette.laneBlack : themePalette.laneWhite;
+          ctx.font = `500 9px "JetBrains Mono", Consolas, monospace`;
+          ctx.textAlign = "left";
+          ctx.textBaseline = "top";
+          ctx.lineJoin = "round";
+          ctx.lineWidth = 2.8;
+          ctx.strokeStyle = haloBg;
+          ctx.strokeText(n.phoneme, nx + 3, ny + nh + 1.5);
+          ctx.fillStyle = isLight ? "rgba(30, 41, 59, 0.78)" : "rgba(210, 222, 238, 0.56)";
+          ctx.fillText(n.phoneme, nx + 3, ny + nh + 1.5);
+        }
+
         ctx.restore();
       }
     }
@@ -3169,7 +3240,17 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     rollBottom,
     effectiveHeaderH,
     themePalette.isLight,
+    themePalette.laneWhite,
+    themePalette.laneBlack,
+    engineMeta.accent,
     activeNotes,
+    selectedNoteIds,
+    spotlight,
+    spotlightDim,
+    activeSlotId,
+    showPhonemes,
+    rowHeight,
+    pitchToY,
     expressionPreview?.base_pitch_cents,
     tempoTimeline,
     ticksPerBeat,

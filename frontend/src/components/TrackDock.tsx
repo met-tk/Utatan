@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from "react";
 import type { BackingAudioMeta } from "../audio/synth";
 import {
+  LYRIC_LANGUAGE_LABELS,
   TRACK_COLORS,
   formatLangBracket,
-  normalizeLanguageCode,
+  formatLangShort,
+  getSupportedLyricLanguages,
   type AuditionMode,
   type BuiltinSingerInfo,
   type InstalledDiffSingerBank,
@@ -23,7 +25,6 @@ import {
   IconVoiceWave,
   IconWaveform,
 } from "./Icons";
-import { LangBadgeGroup } from "./VoicebankHubModal";
 
 export interface TrackVoiceSelection {
   singerId: number | null;
@@ -35,6 +36,7 @@ export interface TrackVoiceSelection {
 interface TrackDockProps {
   tracks: TrackItem[];
   activeTrackIndex: number;
+  projectLanguage: LyricLanguage;
   auditionMode: AuditionMode;
   builtinSingers: BuiltinSingerInfo[];
   installedDiffSingers: InstalledDiffSingerBank[];
@@ -66,6 +68,7 @@ interface TrackDockProps {
   onChangeVolume: (index: number, volume: number) => void;
   onCycleColor: (index: number) => void;
   onChangeTrackVoice: (index: number, selection: TrackVoiceSelection) => void;
+  onChangeTrackLanguage: (trackIndex: number, lang: LyricLanguage) => void;
   onToggleTrackGhost: (index: number) => void;
   onToggleGhostsGlobal: () => void;
 }
@@ -92,6 +95,7 @@ function gridStepLabel(gridTicks: number): string {
 export const TrackDock: React.FC<TrackDockProps> = ({
   tracks,
   activeTrackIndex,
+  projectLanguage,
   auditionMode,
   builtinSingers,
   installedDiffSingers,
@@ -123,6 +127,7 @@ export const TrackDock: React.FC<TrackDockProps> = ({
   onChangeVolume,
   onCycleColor,
   onChangeTrackVoice,
+  onChangeTrackLanguage,
   onToggleTrackGhost,
   onToggleGhostsGlobal,
 }) => {
@@ -587,13 +592,19 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                     } else {
                       missingBankId = trk.diffsinger_bank_id;
                       selectValue = `ds:${trk.diffsinger_bank_id}`;
-                      resolvedLangs = ["ja"];
+                      resolvedLangs = trk.lyric_language ? [trk.lyric_language] : ["ja"];
                     }
                   } else if (typeof trk.singer_id === "number") {
                     selectValue = `vv:${trk.singer_id}`;
                     const matchedVv = builtinSingers.find((s) => s.id === trk.singer_id);
                     resolvedLangs = matchedVv?.languages ?? ["ja"];
                   }
+
+                  const supportedLangs = getSupportedLyricLanguages(resolvedLangs);
+                  const rawTrackLang = trk.lyric_language || projectLanguage;
+                  const effectiveTrackLang: LyricLanguage = supportedLangs.includes(rawTrackLang)
+                    ? rawTrackLang
+                    : supportedLangs[0];
 
                   return (
                     <div className="track-singer-row" onClick={(e) => e.stopPropagation()}>
@@ -618,20 +629,11 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                             const sepIdx = body.indexOf("::");
                             const bankId = sepIdx >= 0 ? body.slice(0, sepIdx) : body;
                             const speaker = sepIdx >= 0 ? body.slice(sepIdx + 2) : null;
-                            const matchedBank = installedDiffSingers.find((b) => b.id === bankId);
-                            const normPrimary = normalizeLanguageCode(
-                              matchedBank?.primary_language || matchedBank?.languages?.[0] || "ja"
-                            );
-                            const primaryLang: LyricLanguage | undefined = matchedBank
-                              ? normPrimary === "zh" || normPrimary === "en"
-                                ? normPrimary
-                                : "ja"
-                              : undefined;
                             onChangeTrackVoice(idx, {
                               singerId: null,
                               diffsingerBankId: bankId,
                               diffsingerSpeaker: speaker,
-                              lyricLanguage: primaryLang,
+                              lyricLanguage: undefined,
                             });
                             return;
                           }
@@ -686,7 +688,35 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                           </optgroup>
                         )}
                       </select>
-                      <LangBadgeGroup languages={resolvedLangs} compact />
+                      <div
+                        className="track-lang-switch"
+                        role="group"
+                        aria-label="Track Render Language"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {supportedLangs.map((lang) => {
+                          const isLangActive = lang === effectiveTrackLang;
+                          return (
+                            <button
+                              key={lang}
+                              type="button"
+                              className={`track-lang-btn lang-${lang} ${isLangActive ? "active" : ""}`}
+                              aria-pressed={isLangActive}
+                              data-tip={
+                                isLangActive
+                                  ? `本轨演唱语言：${LYRIC_LANGUAGE_LABELS[lang]}`
+                                  : `切换本轨演唱语言为${LYRIC_LANGUAGE_LABELS[lang]}`
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onChangeTrackLanguage(idx, lang);
+                              }}
+                            >
+                              {formatLangShort(lang)}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
                   );
                 })()}

@@ -918,6 +918,100 @@ def _export_midi_with_mido(project: KanaProject) -> bytes:
 
 
 _VOCALOID_PLUGINS = {"vsqx", "vsq", "vpr", "vprx", "xvsq", "ppsf"}
+_SVP_LANG_MAP: dict[LyricLanguage, tuple[str, str]] = {
+    "ja": ("japanese", "romaji"),
+    "zh": ("mandarin", "xsampa"),
+    "en": ("english", "arpabet"),
+}
+_ACEP_LANG_MAP: dict[LyricLanguage, str] = {
+    "ja": "JPN",
+    "zh": "CHN",
+    "en": "ENG",
+}
+
+
+def _build_slot_lang_map(track: TrackItem) -> dict[str, LyricLanguage]:
+    return {
+        sl.id: sl.lyric_language
+        for sl in track.slots
+        if sl.lyric_language is not None
+    }
+
+
+def _resolve_note_export_lang(
+    note: NoteItem,
+    track: Optional[TrackItem],
+    slot_lang_by_id: dict[str, LyricLanguage],
+    track_lang: LyricLanguage,
+) -> LyricLanguage:
+    """Resolve four-level export language: note > phrase slot > track > project default."""
+    if note.lyric_language is not None:
+        return note.lyric_language
+    if note.slot_id and note.slot_id in slot_lang_by_id:
+        return slot_lang_by_id[note.slot_id]
+    if note.slot_id is None and slot_lang_by_id and track is not None and track.slots:
+        for sl in track.slots:
+            if sl.lyric_language is not None and (
+                sl.start_tick <= note.start_pos < sl.end_tick
+                or (sl.start_tick == sl.end_tick and note.start_pos == sl.start_tick)
+            ):
+                return sl.lyric_language
+    return track_lang
+
+
+def _resolve_ja_vocaloid_phoneme(
+    note: NoteItem,
+    lyr: str,
+    prev_lyric: Optional[str],
+) -> str:
+    """Resolve VOCALOID Japanese X-SAMPA safely, converting non-ASCII kana/kanji phoneme hints if present."""
+    if note.is_slur:
+        return "-"
+    if note.phoneme:
+        ph = note.phoneme.strip()
+        if ph and ph.isascii():
+            return ph
+        if ph:
+            return resolve_vocaloid_phoneme(ph, prev_lyric=prev_lyric)
+    return resolve_vocaloid_phoneme(lyr, prev_lyric=prev_lyric)
+
+
+def _track_has_non_japanese_notes(track: TrackItem, track_lang: LyricLanguage) -> bool:
+    if track_lang != "ja":
+        return True
+    slot_map = _build_slot_lang_map(track)
+    if any(lg != "ja" for lg in slot_map.values()):
+        return True
+    return any(
+        _resolve_note_export_lang(n, track, slot_map, track_lang) != "ja"
+        for n in track.notes
+    )
+
+
+def _has_multilang_overrides(project: KanaProject, default_export_lang: LyricLanguage) -> bool:
+    proj_lang = project.rules.lyric_language
+    for trk in project.tracks:
+        trk_lang = trk.lyric_language or proj_lang
+        if trk_lang != default_export_lang:
+            return True
+        slot_map = _build_slot_lang_map(trk)
+        for lg in slot_map.values():
+            if lg != trk_lang:
+                return True
+        for n in trk.notes:
+            if _resolve_note_export_lang(n, trk, slot_map, trk_lang) != trk_lang:
+                return True
+    return False
+
+
+@lru_cache(maxsize=2)
+def _get_ds_phoneme_dict(dict_name: str) -> dict[str, str]:
+    try:
+        from libresvip.plugins.ds.utils.phoneme_dict import get_opencpop_dict
+
+        return dict(get_opencpop_dict(dict_name))
+    except Exception:
+        return {}
 
 
 def _kana_to_diffsinger_romaji(lyric: str) -> str:
@@ -992,14 +1086,15 @@ def _finalize_multilang_vsqx(
     notes: list[NoteItem],
     lyric_language: LyricLanguage,
     track_index: int = 0,
+    track: Optional[TrackItem] = None,
 ) -> bytes:
-    """Preserve Chinese/English lyrics and language-native phonemes in exported VSQX without Japanese overrides."""
+    """Preserve per-note Japanese/Chinese/English lyrics and language-native phonemes in exported VSQX."""
     root = parse_safe_xml(_normalize_xml_encoding_to_utf8(xml_bytes), strip_cdata=False)
     is_vsq4 = _local_name(root.tag).lower() == "vsq4"
     part_tag = "vsPart" if is_vsq4 else "musicalPart"
     lyric_tag = "y" if is_vsq4 else "lyric"
     phoneme_tag = "p" if is_vsq4 else "phnms"
-    lang_bs = "4" if lyric_language == "zh" else "1"
+    lang_bs = "0" if lyric_language == "ja" else ("4" if lyric_language == "zh" else "1")
 
     vs_tracks = _find_children(root, "vsTrack")
     if not vs_tracks or track_index >= len(vs_tracks):
@@ -1018,6 +1113,7 @@ def _finalize_multilang_vsqx(
     for part in parts:
         xml_notes.extend(_find_children(part, "note"))
     sorted_notes = sorted(notes, key=lambda n: (n.start_pos, n.key_number))
+    slot_lang_by_id = _build_slot_lang_map(track) if track is not None else {}
 
     def _ns_tag(parent: Any, local: str) -> str:
         t = parent.tag
@@ -1025,13 +1121,17 @@ def _finalize_multilang_vsqx(
             return f"{t.split('}', 1)[0]}}}{local}"
         return local
 
+    prev_lyric: Optional[str] = None
     for note_el, note in zip(xml_notes, sorted_notes):
-        default_lyr = "啊" if lyric_language == "zh" else "la"
-        default_ph = "a" if lyric_language == "zh" else "ah"
+        note_lang = _resolve_note_export_lang(note, track, slot_lang_by_id, lyric_language)
+        default_lyr = "あ" if note_lang == "ja" else ("啊" if note_lang == "zh" else "la")
+        default_ph = "a" if note_lang != "en" else "ah"
         lyr_val = "-" if note.is_slur else (note.lyric or default_lyr)
         if note.is_slur:
             ph_val = "-"
-        elif lyric_language == "zh":
+        elif note_lang == "ja":
+            ph_val = _resolve_ja_vocaloid_phoneme(note, lyr_val, prev_lyric=prev_lyric)
+        elif note_lang == "zh":
             ph_val = _chinese_to_vocaloid_xsampa(note.phoneme or lyr_val)
         else:
             ph_val = note.phoneme or english_text_to_arpabet(lyr_val)
@@ -1051,6 +1151,9 @@ def _finalize_multilang_vsqx(
         if "lock" in p_el.attrib:
             del p_el.attrib["lock"]
 
+        if not note.is_slur:
+            prev_lyric = lyr_val
+
     return etree.tostring(root, encoding="UTF-8", xml_declaration=True, pretty_print=False)
 
 
@@ -1059,9 +1162,9 @@ def _finalize_multilang_vpr(
     notes: list[NoteItem],
     lyric_language: LyricLanguage,
     track_index: int = 0,
+    track: Optional[TrackItem] = None,
 ) -> bytes:
-    """Preserve Chinese/English lyrics, langID, and native phonemes in exported VPR archive."""
-    lang_id = 4 if lyric_language == "zh" else 1
+    """Preserve per-note Japanese/Chinese/English lyrics, langID, and native phonemes in exported VPR archive."""
     src_buf = io.BytesIO(vpr_bytes)
     out_buf = io.BytesIO()
 
@@ -1088,19 +1191,27 @@ def _finalize_multilang_vpr(
             vpr_notes.extend(part.get("notes", []))
 
         sorted_notes = sorted(notes, key=lambda n: (n.start_pos, n.key_number))
-        default_lyr = "啊" if lyric_language == "zh" else "la"
+        slot_lang_by_id = _build_slot_lang_map(track) if track is not None else {}
+        prev_lyric: Optional[str] = None
         for n_obj, note in zip(vpr_notes, sorted_notes):
+            note_lang = _resolve_note_export_lang(note, track, slot_lang_by_id, lyric_language)
+            note_lang_id = 0 if note_lang == "ja" else (4 if note_lang == "zh" else 1)
+            default_lyr = "あ" if note_lang == "ja" else ("啊" if note_lang == "zh" else "la")
             lyr_val = "-" if note.is_slur else (note.lyric or default_lyr)
             if note.is_slur:
                 ph_val = "-"
-            elif lyric_language == "zh":
+            elif note_lang == "ja":
+                ph_val = _resolve_ja_vocaloid_phoneme(note, lyr_val, prev_lyric=prev_lyric)
+            elif note_lang == "zh":
                 ph_val = _chinese_to_vocaloid_xsampa(note.phoneme or lyr_val)
             else:
                 ph_val = note.phoneme or english_text_to_arpabet(lyr_val)
             n_obj["lyric"] = lyr_val
             n_obj["phoneme"] = ph_val
-            n_obj["langID"] = lang_id
+            n_obj["langID"] = note_lang_id
             n_obj["isProtected"] = False
+            if not note.is_slur:
+                prev_lyric = lyr_val
 
         total_copied = 0
         with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
@@ -1121,8 +1232,114 @@ def _finalize_multilang_vpr(
     return out_buf.getvalue()
 
 
-def _finalize_english_ds(ds_bytes: bytes, notes: list[NoteItem]) -> bytes:
-    """Replace placeholder phonemes in LibreSVIP-generated .ds JSON with English ARPABET phonemes."""
+def _finalize_multilang_svp(svp_bytes: bytes, project: KanaProject) -> bytes:
+    """Write per-track database languageOverride and per-note attributes.languageOverride into SynthV .svp JSON."""
+    has_trailing_nul = svp_bytes.endswith(b"\x00")
+    try:
+        svp_data = json.loads(svp_bytes.rstrip(b"\x00").decode("utf-8"))
+    except Exception:
+        return svp_bytes
+    if not isinstance(svp_data, dict):
+        return svp_bytes
+
+    svp_tracks = svp_data.get("tracks")
+    if not isinstance(svp_tracks, list):
+        return svp_bytes
+
+    proj_lang: LyricLanguage = project.rules.lyric_language
+    for trk, svp_trk in zip(project.tracks, svp_tracks):
+        if not isinstance(svp_trk, dict):
+            continue
+        track_lang: LyricLanguage = trk.lyric_language or proj_lang
+        db_lang, db_phoneset = _SVP_LANG_MAP[track_lang]
+        main_ref = svp_trk.get("mainRef")
+        if isinstance(main_ref, dict):
+            db = main_ref.get("database")
+            if isinstance(db, dict):
+                db["languageOverride"] = db_lang
+                db["phonesetOverride"] = db_phoneset
+
+        main_group = svp_trk.get("mainGroup")
+        if not isinstance(main_group, dict):
+            continue
+        svp_notes = main_group.get("notes")
+        if not isinstance(svp_notes, list):
+            continue
+
+        slot_lang_by_id = _build_slot_lang_map(trk)
+        sorted_notes = sorted(trk.notes, key=lambda n: (n.start_pos, n.key_number))
+        for svp_note, note in zip(svp_notes, sorted_notes):
+            if not isinstance(svp_note, dict):
+                continue
+            note_lang = _resolve_note_export_lang(note, trk, slot_lang_by_id, track_lang)
+            if note_lang != track_lang and not note.is_slur:
+                n_lang, n_phoneset = _SVP_LANG_MAP[note_lang]
+                attrs = svp_note.get("attributes")
+                if not isinstance(attrs, dict):
+                    attrs = {}
+                    svp_note["attributes"] = attrs
+                attrs["languageOverride"] = n_lang
+                attrs["phonesetOverride"] = n_phoneset
+
+    encoded = json.dumps(svp_data, ensure_ascii=False).encode("utf-8")
+    return encoded + b"\x00" if has_trailing_nul else encoded
+
+
+def _finalize_multilang_acep(acep_bytes: bytes, project: KanaProject) -> bytes:
+    """Apply per-track and per-note language tags (JPN/CHN/ENG) inside exported ACE Studio .acep archives."""
+    try:
+        from libresvip.plugins.acep import acep_io
+        from libresvip.plugins.acep.options import AcepSerialization
+
+        with tempfile.TemporaryDirectory() as td:
+            in_path = Path(td) / "in.acep"
+            out_path = Path(td) / "out.acep"
+            in_path.write_bytes(acep_bytes)
+            acep_data = acep_io.decompress_ace_studio_project(in_path)
+            if not isinstance(acep_data, dict):
+                return acep_bytes
+            ace_tracks = [
+                t for t in (acep_data.get("tracks") or [])
+                if isinstance(t, dict) and t.get("type") == "sing"
+            ]
+            proj_lang: LyricLanguage = project.rules.lyric_language
+            for trk, ace_trk in zip(project.tracks, ace_tracks):
+                track_lang: LyricLanguage = trk.lyric_language or proj_lang
+                ace_trk["language"] = _ACEP_LANG_MAP[track_lang]
+                slot_lang_by_id = _build_slot_lang_map(trk)
+                sorted_notes = sorted(trk.notes, key=lambda n: (n.start_pos, n.key_number))
+                ace_notes: list[tuple[dict[str, Any], dict[str, Any]]] = []
+                for pat in (ace_trk.get("patterns") or []):
+                    if isinstance(pat, dict):
+                        pat["language"] = _ACEP_LANG_MAP[track_lang]
+                        for an in (pat.get("notes") or []):
+                            if isinstance(an, dict):
+                                ace_notes.append((pat, an))
+                pat_langs: dict[int, list[str]] = {}
+                for (pat, an), note in zip(ace_notes, sorted_notes):
+                    note_lang = _resolve_note_export_lang(note, trk, slot_lang_by_id, track_lang)
+                    ace_lang = _ACEP_LANG_MAP[note_lang]
+                    an["language"] = ace_lang
+                    pat_langs.setdefault(id(pat), []).append(ace_lang)
+                for pat in (ace_trk.get("patterns") or []):
+                    if isinstance(pat, dict):
+                        langs_in_pat = pat_langs.get(id(pat))
+                        if langs_in_pat:
+                            pat["language"] = langs_in_pat[0]
+            acep_io.compress_ace_studio_project(acep_data, out_path, AcepSerialization.JSON)
+            return out_path.read_bytes()
+    except Exception as exc:
+        logger.warning("Failed to post-process multilingual ACEP export: %s", exc)
+        return acep_bytes
+
+
+def _finalize_multilang_ds(
+    ds_bytes: bytes,
+    track: TrackItem,
+    track_lang: LyricLanguage,
+    default_export_lang: LyricLanguage,
+) -> bytes:
+    """Resolve per-note zh/ja/en phonemes inside LibreSVIP-generated .ds JSON."""
     try:
         items = json.loads(ds_bytes.decode("utf-8"))
     except Exception:
@@ -1130,7 +1347,10 @@ def _finalize_english_ds(ds_bytes: bytes, notes: list[NoteItem]) -> bytes:
     if not isinstance(items, list):
         return ds_bytes
 
-    sorted_notes = sorted(notes, key=lambda n: (n.start_pos, n.key_number))
+    sorted_notes = sorted(track.notes, key=lambda n: (n.start_pos, n.key_number))
+    slot_lang_by_id = _build_slot_lang_map(track)
+    zh_dict = _get_ds_phoneme_dict("opencpop-extension")
+    ja_dict = _get_ds_phoneme_dict("japanese_dict_full")
     note_cursor = 0
 
     for item in items:
@@ -1159,20 +1379,41 @@ def _finalize_english_ds(ds_bytes: bytes, notes: list[NoteItem]) -> bytes:
                 new_phs.extend(seg_phs or [tok])
                 new_nums.append(len(seg_phs or [tok]))
                 continue
-            # Advance to next non-slur sung note (slurs are folded into note_slur inside ds items)
             while note_cursor < len(sorted_notes) and sorted_notes[note_cursor].is_slur:
                 note_cursor += 1
             if note_cursor < len(sorted_notes):
                 cur_note = sorted_notes[note_cursor]
                 note_cursor += 1
-                arpa = (cur_note.phoneme or english_text_to_arpabet(cur_note.lyric or tok)).split()
-                arpa = [p for p in arpa if p and p != "-"] or ["ah"]
-                new_phs.extend(arpa)
-                new_nums.append(len(arpa))
+                note_lang = _resolve_note_export_lang(cur_note, track, slot_lang_by_id, track_lang)
+                if note_lang == "en":
+                    arpa = (cur_note.phoneme or english_text_to_arpabet(cur_note.lyric or tok)).split()
+                    arpa = [p for p in arpa if p and p != "-"] or ["ah"]
+                    new_phs.extend(arpa)
+                    new_nums.append(len(arpa))
+                elif note_lang == "zh" and default_export_lang != "zh":
+                    py = _chinese_to_diffsinger_pinyin(cur_note.phoneme or cur_note.lyric or tok)
+                    zh_phs = (zh_dict.get(py) or py or "a").split()
+                    new_phs.extend(zh_phs)
+                    new_nums.append(len(zh_phs))
+                elif note_lang == "ja" and default_export_lang != "ja":
+                    ja_src = cur_note.lyric or tok
+                    if cur_note.phoneme and not cur_note.phoneme.isascii():
+                        ja_src = cur_note.phoneme
+                    rom = _kana_to_diffsinger_romaji(ja_src)
+                    ja_phs = (ja_dict.get(rom) or rom or "a").split()
+                    new_phs.extend(ja_phs)
+                    new_nums.append(len(ja_phs))
+                else:
+                    new_phs.extend(seg_phs or ["a"])
+                    new_nums.append(len(seg_phs or ["a"]))
             else:
-                arpa = english_text_to_arpabet(tok).split() or ["ah"]
-                new_phs.extend(arpa)
-                new_nums.append(len(arpa))
+                if track_lang == "en":
+                    arpa = english_text_to_arpabet(tok).split() or ["ah"]
+                    new_phs.extend(arpa)
+                    new_nums.append(len(arpa))
+                else:
+                    new_phs.extend(seg_phs or ["a"])
+                    new_nums.append(len(seg_phs or ["a"]))
 
         item["ph_seq"] = " ".join(new_phs)
         item["ph_num"] = " ".join(str(x) for x in new_nums)
@@ -1180,12 +1421,18 @@ def _finalize_english_ds(ds_bytes: bytes, notes: list[NoteItem]) -> bytes:
     return json.dumps(items, ensure_ascii=False, indent=2).encode("utf-8")
 
 
+def _finalize_english_ds(ds_bytes: bytes, notes: list[NoteItem]) -> bytes:
+    """Backwards-compatible wrapper for English DiffSinger .ds phoneme post-processing."""
+    dummy_track = TrackItem(id="trk_0", index=0, name="Vocal", notes=notes, lyric_language="en")
+    return _finalize_multilang_ds(ds_bytes, dummy_track, "en", "en")
+
+
 def _build_svip_project(
     project: KanaProject,
     target_engine: EngineType,
     target_plugin: Optional[str] = None,
 ) -> SvipProject:
-    """Convert KanaProject into a LibreSVIP Project tailored for target_engine / target_plugin and language."""
+    """Convert KanaProject into a LibreSVIP Project tailored for target_engine / target_plugin and 4-level language."""
     slur_sym = slur_symbol_for_engine(target_engine)
     if target_plugin is not None:
         is_vocaloid = target_plugin in _VOCALOID_PLUGINS
@@ -1201,20 +1448,23 @@ def _build_svip_project(
     proj_lang: LyricLanguage = project.rules.lyric_language
     svip_tracks: list[SvipSingingTrack] = []
     for trk in project.tracks:
-        lang: LyricLanguage = trk.lyric_language or proj_lang
+        track_lang: LyricLanguage = trk.lyric_language or proj_lang
+        slot_lang_by_id = _build_slot_lang_map(trk)
         svip_notes: list[SvipNote] = []
         prev_lyric: Optional[str] = None
         for note in sorted(trk.notes, key=lambda n: (n.start_pos, n.key_number)):
+            lang: LyricLanguage = _resolve_note_export_lang(note, trk, slot_lang_by_id, track_lang)
             if lang == "ja":
                 lyr = slur_sym if note.is_slur else (note.lyric or "あ")
                 pron: Optional[str] = None
                 if is_vocaloid:
-                    pron = note.phoneme or resolve_vocaloid_phoneme(lyr, prev_lyric=prev_lyric)
+                    pron = _resolve_ja_vocaloid_phoneme(note, lyr, prev_lyric=prev_lyric)
                 elif is_romaji_pron:
                     if note.is_slur:
                         pron = "-" if is_ascii_lyric else None
                     else:
-                        rom = _kana_to_diffsinger_romaji(lyr)
+                        ja_src = note.phoneme if (note.phoneme and not note.phoneme.isascii()) else lyr
+                        rom = _kana_to_diffsinger_romaji(ja_src)
                         pron = rom
                         if is_ascii_lyric and not re.fullmatch(r"[\u4e00-\u9fff-]|[a-z]+", lyr):
                             lyr = rom
@@ -1411,31 +1661,47 @@ def _postprocess_exported_bytes(
     raw: bytes,
     project: KanaProject,
     plugin_id: str,
+    default_export_lang: Optional[LyricLanguage] = None,
 ) -> bytes:
-    """Apply language-aware post-processing after LibreSVIP dump."""
+    """Apply four-level language-aware post-processing after LibreSVIP dump."""
     proj_lang: LyricLanguage = project.rules.lyric_language
+    eff_default_lang: LyricLanguage = default_export_lang or proj_lang
     if plugin_id == "vsqx":
         for idx, trk in enumerate(project.tracks):
             trk_lang: LyricLanguage = trk.lyric_language or proj_lang
-            if trk_lang == "ja":
+            if not _track_has_non_japanese_notes(trk, trk_lang):
                 raw = ensure_vsqx_japanese_phonemes(raw, trk.notes, track_index=idx, sync_geometry=False)
             else:
-                raw = _finalize_multilang_vsqx(raw, trk.notes, trk_lang, track_index=idx)
+                raw = _finalize_multilang_vsqx(raw, trk.notes, trk_lang, track_index=idx, track=trk)
     elif plugin_id == "vpr":
         for idx, trk in enumerate(project.tracks):
             trk_lang = trk.lyric_language or proj_lang
-            if trk_lang == "ja":
+            if not _track_has_non_japanese_notes(trk, trk_lang):
                 raw = ensure_vpr_japanese_phonemes(raw, trk.notes, track_index=idx, sync_geometry=False)
             else:
-                raw = _finalize_multilang_vpr(raw, trk.notes, trk_lang, track_index=idx)
+                raw = _finalize_multilang_vpr(raw, trk.notes, trk_lang, track_index=idx, track=trk)
     elif plugin_id == "ccs":
         for idx, trk in enumerate(project.tracks):
             trk_lang = trk.lyric_language or proj_lang
-            if trk_lang == "ja":
+            if not _track_has_non_japanese_notes(trk, trk_lang):
                 raw = patch_ccs_bytes(raw, trk.notes, track_index=idx, sync_geometry=False)
-    elif plugin_id == "ds" and proj_lang == "en" and project.tracks:
+    elif plugin_id == "svp":
+        if _has_multilang_overrides(project, eff_default_lang):
+            raw = _finalize_multilang_svp(raw, project)
+    elif plugin_id == "acep":
+        if _has_multilang_overrides(project, eff_default_lang):
+            raw = _finalize_multilang_acep(raw, project)
+    elif plugin_id == "ds" and project.tracks:
         active_idx = max(0, min(project.active_track_index, len(project.tracks) - 1))
-        raw = _finalize_english_ds(raw, project.tracks[active_idx].notes)
+        active_trk = project.tracks[active_idx]
+        active_trk_lang: LyricLanguage = active_trk.lyric_language or proj_lang
+        slot_map = _build_slot_lang_map(active_trk)
+        note_langs = {
+            _resolve_note_export_lang(n, active_trk, slot_map, active_trk_lang)
+            for n in active_trk.notes
+        }
+        if "en" in note_langs or any(lg != eff_default_lang for lg in note_langs):
+            raw = _finalize_multilang_ds(raw, active_trk, active_trk_lang, eff_default_lang)
     return raw
 
 
@@ -1450,6 +1716,12 @@ def export_project_to_bytes(
     """
     safe_stem = sanitize_filename_stem(project.name, fallback="Untitled")
     proj_lang: LyricLanguage = project.rules.lyric_language
+    active_idx = max(0, min(project.active_track_index, len(project.tracks) - 1)) if project.tracks else 0
+    default_export_lang: LyricLanguage = (
+        (project.tracks[active_idx].lyric_language or proj_lang)
+        if project.tracks
+        else proj_lang
+    )
 
     if target_plugin:
         clean_plugin = target_plugin.strip().lower()
@@ -1469,7 +1741,7 @@ def export_project_to_bytes(
         inferred_engine = _guess_engine_from_ext(ext)
         svip_proj = _build_svip_project(project, inferred_engine, target_plugin=clean_plugin)
         options = (
-            _language_output_options(inferred_engine, proj_lang)
+            _language_output_options(inferred_engine, default_export_lang)
             if clean_plugin in {m["plugin"] for m in ENGINE_FORMAT_MAP.values()}
             else {}
         )
@@ -1477,7 +1749,7 @@ def export_project_to_bytes(
             out_path = Path(td) / f"export{ext}"
             plugin.dump(out_path, svip_proj, options)
             raw = out_path.read_bytes()
-        raw = _postprocess_exported_bytes(raw, project, clean_plugin)
+        raw = _postprocess_exported_bytes(raw, project, clean_plugin, default_export_lang=default_export_lang)
         return raw, out_filename
 
     meta = ENGINE_FORMAT_MAP[target_engine]
@@ -1491,14 +1763,14 @@ def export_project_to_bytes(
         raise RuntimeError(f"导出插件不可用：{target_engine.value}")
 
     svip_proj = _build_svip_project(project, target_engine)
-    options = _language_output_options(target_engine, proj_lang)
+    options = _language_output_options(target_engine, default_export_lang)
 
     with tempfile.TemporaryDirectory() as td:
         out_path = Path(td) / f"export{meta['ext']}"
         plugin.dump(out_path, svip_proj, options)
         raw = out_path.read_bytes()
 
-    raw = _postprocess_exported_bytes(raw, project, meta["plugin"])
+    raw = _postprocess_exported_bytes(raw, project, meta["plugin"], default_export_lang=default_export_lang)
     return raw, out_filename
 
 

@@ -138,25 +138,6 @@ const IconArchiveZip: React.FC<{ size?: number }> = ({ size = 14 }) => (
 
 export type HubLangFilter = "all" | LyricLanguage;
 
-function resolveHubTargetLanguage(
-  filterLang: HubLangFilter,
-  primaryLanguage: string | undefined,
-  languages: string[]
-): LyricLanguage {
-  if (filterLang !== "all") return filterLang;
-  const normPrimary = normalizeLanguageCode(primaryLanguage || "");
-  if (normPrimary === "zh" || normPrimary === "en" || normPrimary === "ja") {
-    return normPrimary;
-  }
-  for (const code of languages) {
-    const norm = normalizeLanguageCode(code);
-    if (norm === "zh" || norm === "en" || norm === "ja") {
-      return norm;
-    }
-  }
-  return "ja";
-}
-
 interface VoicebankHubModalProps {
   initialLang?: HubLangFilter;
   catalogState: VoicebankCatalogState | null;
@@ -716,11 +697,8 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
                                 primary_language: item.primary_language,
                                 speakers: item.speakers,
                               };
-                              const targetLang: LyricLanguage = resolveHubTargetLanguage(
-                                filterLang,
-                                item.primary_language,
-                                item.languages
-                              );
+                              const targetLang: LyricLanguage | undefined =
+                                filterLang !== "all" ? filterLang : undefined;
                               onSelectBank(bank, targetLang);
                             }}
                           >

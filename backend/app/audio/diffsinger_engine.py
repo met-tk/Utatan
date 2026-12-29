@@ -240,6 +240,11 @@ _PHONEME_FALLBACK_ALIASES: dict[str, tuple[str, ...]] = {
     "sh": ("S", "x", "s"),
     "ch": ("tS", "q", "c"),
     "zh": ("z", "j"),
+    "S": ("sh", "s"),
+    "J": ("ny", "n"),
+    "C": ("hy", "h"),
+    "tS": ("ch", "q"),
+    "dZ": ("j", "zh"),
     "N": ("n", "ng"),
     "v": ("u", "yu", "y"),
     "ve": ("ue", "ie", "e", "v"),
@@ -1984,6 +1989,45 @@ def _load_module_speaker_embeddings(
     return speakers, embeds
 
 
+_CASE_SENSITIVE_PHONEME_TOKENS = frozenset({
+    "M", "S", "J", "N", "E", "C", "Z", "dZ", "tS",
+})
+
+
+def _is_case_sensitive_phoneme(bare: str, language: str) -> bool:
+    """Return True when uppercase symbol carries distinct IPA/X-SAMPA meaning and must not blindly .lower()."""
+    if bare in _CASE_SENSITIVE_PHONEME_TOKENS:
+        if language == "en" and bare in ("S", "Z", "M", "N"):
+            return False
+        return True
+    return False
+
+
+def _get_lang_replacements(config: "DiffSingerBankConfig", language: str) -> dict[str, str]:
+    """Return phoneme replacements scoped strictly to `language` + non-conflicting 'default' entries."""
+    norm_lang = normalize_lang_code(language) or language
+    if config.replacements_by_lang:
+        lang_repl = config.replacements_by_lang.get(norm_lang) or {}
+        def_repl = config.replacements_by_lang.get("default") or {}
+    else:
+        lang_repl = {}
+        def_repl = config.replacements or {}
+
+    if not lang_repl and not def_repl:
+        return {}
+
+    merged: dict[str, str] = {}
+    for rk, rv in def_repl.items():
+        if "/" in rv:
+            rv_pfx = normalize_lang_code(rv.split("/", 1)[0])
+            if rv_pfx in _SUPPORTED_DSDICT_LANGS and rv_pfx != norm_lang:
+                continue
+        merged[rk] = rv
+    if lang_repl:
+        merged.update(lang_repl)
+    return merged
+
+
 def _exact_phoneme_in_vocab(
     tok: str,
     language: str,
@@ -1995,21 +2039,53 @@ def _exact_phoneme_in_vocab(
     if not vocab:
         return None
     ph = replacements.get(tok, tok) if replacements else tok
-    prefixes = list(lang_prefixes.get(language, []))
+    eff_lang = language
+    raw_pfx = ""
+    if "/" in ph:
+        raw_pfx, bare_t = ph.split("/", 1)
+        pfx_norm = normalize_lang_code(raw_pfx)
+        if pfx_norm in _SUPPORTED_DSDICT_LANGS:
+            eff_lang = pfx_norm
+    else:
+        bare_t = ph
+
+    prefixes = list(lang_prefixes.get(eff_lang, []))
     if not prefixes and any("/" in k for k in vocab):
-        prefixes = [language]
+        prefixes = [eff_lang]
+
+    no_lower = _is_case_sensitive_phoneme(bare_t, eff_lang)
+    no_upper = bare_t.islower() and _is_case_sensitive_phoneme(bare_t.upper(), eff_lang)
 
     candidates: list[str] = []
     if "/" in ph:
-        candidates.extend([ph, ph.lower()])
-        bare_t = ph.split("/", 1)[1]
+        candidates.append(ph)
+        if not no_lower:
+            candidates.append(ph.lower())
+        if not no_upper:
+            candidates.append(f"{raw_pfx}/{bare_t.upper()}")
         for pfx in prefixes:
-            candidates.extend([f"{pfx}/{bare_t}", f"{pfx}/{bare_t.lower()}", f"{pfx}/{bare_t.upper()}"])
-        candidates.extend([bare_t, bare_t.lower(), bare_t.upper()])
+            candidates.append(f"{pfx}/{bare_t}")
+            if not no_lower:
+                candidates.append(f"{pfx}/{bare_t.lower()}")
+            if not no_upper:
+                candidates.append(f"{pfx}/{bare_t.upper()}")
+        candidates.append(bare_t)
+        if not no_lower:
+            candidates.append(bare_t.lower())
+        if not no_upper:
+            candidates.append(bare_t.upper())
     else:
         for pfx in prefixes:
-            candidates.extend([f"{pfx}/{ph}", f"{pfx}/{ph.lower()}", f"{pfx}/{ph.upper()}"])
-        candidates.extend([ph, ph.lower(), ph.upper()])
+            candidates.append(f"{pfx}/{ph}")
+            if not no_lower:
+                candidates.append(f"{pfx}/{ph.lower()}")
+            if not no_upper:
+                candidates.append(f"{pfx}/{ph.upper()}")
+        candidates.append(ph)
+        if not no_lower:
+            candidates.append(ph.lower())
+        if not no_upper:
+            candidates.append(ph.upper())
     for cand in candidates:
         if cand in vocab:
             return cand, vocab[cand]
@@ -2026,6 +2102,7 @@ def _pick_vocab_candidate(
     if not candidates:
         return ["a"]
     if config is not None and config.phoneme_to_id:
+        lang_repls = _get_lang_replacements(config, language)
         for cand in candidates:
             if all(
                 _exact_phoneme_in_vocab(
@@ -2033,7 +2110,7 @@ def _pick_vocab_candidate(
                     language,
                     config.phoneme_to_id,
                     config.lang_prefixes,
-                    config.replacements,
+                    lang_repls,
                 )
                 is not None
                 for ph in cand
@@ -2306,6 +2383,7 @@ class DiffSingerBankConfig:
     glide_symbols: set[str] = field(default_factory=set)
     symbol_types: dict[str, str] = field(default_factory=dict)
     replacements: dict[str, str] = field(default_factory=dict)
+    replacements_by_lang: dict[str, dict[str, str]] = field(default_factory=dict)
     speakers: list[str] = field(default_factory=list)
     speaker_embeds: dict[str, Any] = field(default_factory=dict)
     main_config: Optional[DiffSingerModuleConfig] = None
@@ -2795,7 +2873,7 @@ def parse_bank_config(bank_dir: Path, bank_id: str) -> DiffSingerBankConfig:
     vowel_symbols: set[str] = set()
     glide_symbols: set[str] = set()
     symbol_types: dict[str, str] = {}
-    replacements: dict[str, str] = {}
+    replacements_by_lang: dict[str, dict[str, str]] = {"default": {}, "zh": {}, "ja": {}, "en": {}}
 
     parsed_by_size: dict[
         int,
@@ -2841,8 +2919,9 @@ def parse_bank_config(bank_dir: Path, bank_id: str) -> DiffSingerBankConfig:
         entries, _vowels, _glides, sym_types, repls = parsed_tuple
         for sk, sv in sym_types.items():
             symbol_types.setdefault(sk, sv)
+        target_repls = replacements_by_lang[bucket_key]
         for rk, rv in repls.items():
-            replacements.setdefault(rk, rv)
+            target_repls.setdefault(rk, rv)
         target_bucket = dsdicts[bucket_key]
         if not target_bucket:
             dsdicts[bucket_key] = entries
@@ -2941,7 +3020,8 @@ def parse_bank_config(bank_dir: Path, bank_id: str) -> DiffSingerBankConfig:
         vowel_symbols=vowel_symbols,
         glide_symbols=glide_symbols,
         symbol_types=symbol_types,
-        replacements=replacements,
+        replacements=dict(replacements_by_lang["default"]),
+        replacements_by_lang=replacements_by_lang,
         speakers=list(main_mod.speakers),
         speaker_embeds=dict(main_mod.speaker_embeds),
         main_config=main_mod,
@@ -3026,9 +3106,19 @@ def _resolve_phoneme_in_vocab_dict(
         return None
 
     ph = replacements.get(raw_ph, raw_ph) if replacements else raw_ph
-    bare = ph.split("/", 1)[1] if "/" in ph else ph
-    for alias in _PHONEME_FALLBACK_ALIASES.get(bare, ()) + _PHONEME_FALLBACK_ALIASES.get(bare.lower(), ()):
-        hit = _exact_phoneme_in_vocab(alias, language, vocab, lang_prefixes, replacements)
+    eff_lang = language
+    if "/" in ph:
+        raw_pfx, bare = ph.split("/", 1)
+        pfx_norm = normalize_lang_code(raw_pfx)
+        if pfx_norm in _SUPPORTED_DSDICT_LANGS:
+            eff_lang = pfx_norm
+    else:
+        bare = ph
+    aliases = _PHONEME_FALLBACK_ALIASES.get(bare, ())
+    if not _is_case_sensitive_phoneme(bare, eff_lang):
+        aliases = aliases + _PHONEME_FALLBACK_ALIASES.get(bare.lower(), ())
+    for alias in aliases:
+        hit = _exact_phoneme_in_vocab(alias, eff_lang, vocab, lang_prefixes, replacements)
         if hit is not None:
             return hit
 
@@ -3047,7 +3137,7 @@ def _resolve_phoneme_in_vocab(
         language,
         config.phoneme_to_id,
         config.lang_prefixes,
-        config.replacements,
+        _get_lang_replacements(config, language),
         allow_alias=allow_alias,
     )
 
@@ -3066,14 +3156,31 @@ def _default_vowel_token(language: str, config: DiffSingerBankConfig) -> tuple[s
 def _lookup_dict_phonemes(key: str, language: str, config: DiffSingerBankConfig) -> Optional[list[str]]:
     if not key:
         return None
-    lang_dict = config.dsdicts.get(language, {})
+    norm_lang = normalize_lang_code(language) or language
+    lang_dict = config.dsdicts.get(norm_lang, {})
     def_dict = config.dsdicts.get("default", {})
-    for table in (lang_dict, def_dict):
+    for table, is_default in ((lang_dict, False), (def_dict, True)):
+        hit: Optional[list[str]] = None
         if key in table:
-            return list(table[key])
-        low = key.lower()
-        if low in table:
-            return list(table[low])
+            hit = list(table[key])
+        else:
+            low = key.lower()
+            if low in table:
+                hit = list(table[low])
+        if hit is None:
+            continue
+        if is_default and lang_dict:
+            # Guard against a default dsdict.yaml copy belonging to another language hijacking `norm_lang`
+            cross_lang = False
+            for ph in hit:
+                if "/" in ph:
+                    pfx = normalize_lang_code(ph.split("/", 1)[0])
+                    if pfx in _SUPPORTED_DSDICT_LANGS and pfx != norm_lang:
+                        cross_lang = True
+                        break
+            if cross_lang:
+                continue
+        return hit
     return None
 
 
@@ -3142,23 +3249,159 @@ def _g2p_surface_for_language(
                 )
         elif language == "ja":
             hira = katakana_to_hiragana(text)
-            rom = KANA_TO_ROMAJI.get(hira, "")
-            if not rom and hira and not hira.isascii():
-                if len(hira) >= 2 and hira[:2] in KANA_TO_ROMAJI:
-                    rom = KANA_TO_ROMAJI[hira[:2]]
-                elif hira[0] in KANA_TO_ROMAJI:
-                    rom = KANA_TO_ROMAJI[hira[0]]
-            elif not rom and text.isascii():
-                rom = text.lower()
-            raw_phonemes = (
-                _lookup_dict_phonemes(hira, "ja", config)
-                or (_lookup_dict_phonemes(rom, "ja", config) if rom else None)
-                or (_split_japanese_romaji(rom) if rom else None)
-            )
+            raw_phonemes = _lookup_dict_phonemes(hira, "ja", config)
+            if raw_phonemes is None:
+                if _ZH_CJK_RE.search(hira):
+                    try:
+                        from app.core.models import VocalRulesConfig
+                        from app.japanese.analyzer import analyze_japanese_lyrics
+
+                        ja_res = analyze_japanese_lyrics(hira, VocalRulesConfig(lyric_language="ja"))
+                        converted = "".join(
+                            m.kana for m in ja_res.morae if m.kind not in ("newline", "skip")
+                        )
+                        if converted:
+                            hira = converted
+                            raw_phonemes = _lookup_dict_phonemes(hira, "ja", config)
+                    except Exception:
+                        pass
+            if raw_phonemes is None:
+                rom = KANA_TO_ROMAJI.get(hira, "")
+                if rom:
+                    raw_phonemes = (
+                        _lookup_dict_phonemes(rom, "ja", config)
+                        or _split_japanese_romaji(rom)
+                    )
+                elif text.isascii():
+                    rom = text.lower()
+                    raw_phonemes = (
+                        _lookup_dict_phonemes(rom, "ja", config)
+                        or _split_japanese_romaji(rom)
+                    )
+                elif hira:
+                    try:
+                        from app.japanese.analyzer import split_hiragana_to_morae
+
+                        mora_list = split_hiragana_to_morae(hira)[:6]
+                    except Exception:
+                        mora_list = [hira[:2]] if len(hira) >= 2 and hira[:2] in KANA_TO_ROMAJI else [hira[0]]
+                    multi_phs: list[str] = []
+                    for m_kana in mora_list:
+                        m_rom = KANA_TO_ROMAJI.get(m_kana, "")
+                        m_phs = (
+                            _lookup_dict_phonemes(m_kana, "ja", config)
+                            or (_lookup_dict_phonemes(m_rom, "ja", config) if m_rom else None)
+                            or (_split_japanese_romaji(m_rom) if m_rom else None)
+                        )
+                        if m_phs:
+                            multi_phs.extend(m_phs)
+                    if multi_phs:
+                        raw_phonemes = multi_phs
         else:  # "en"
             low = re.sub(r"^[^a-zA-Z']+|[^a-zA-Z']+$", "", text).lower()
             raw_phonemes = _lookup_dict_phonemes(low, "en", config) or _english_rule_g2p(low)
     return _resolve_raw_phoneme_list(raw_phonemes, language, config)
+
+
+def _bank_supported_langs(config: DiffSingerBankConfig) -> list[str]:
+    """Return ordered ('zh'|'ja'|'en') codes explicitly declared by a bank's languages_map or lang_prefixes."""
+    supported: list[str] = []
+    for k in config.languages_map:
+        norm = normalize_lang_code(k)
+        if norm in _SUPPORTED_DSDICT_LANGS and norm not in supported:
+            supported.append(norm)
+    for lcode in ("zh", "ja", "en"):
+        if config.lang_prefixes.get(lcode) and lcode not in supported:
+            supported.append(lcode)
+    return supported
+
+
+def _resolve_note_effective_language(
+    note: NoteItem,
+    default_lang: str,
+    config: DiffSingerBankConfig,
+) -> str:
+    """
+    Resolve effective rendering language for a single note with bank compatibility guard:
+      1) Explicit cross-language prefix in custom_phoneme/phoneme/custom_lyric/lyric (e.g. zh/ba, ja/to, en/hello)
+      2) Explicit note.lyric_language ('zh' | 'ja' | 'en')
+      3) Request default_lang
+    If the bank explicitly declares supported languages (languages_map or lang_prefixes) and the resolved
+    language is unsupported by the bank, safely fall back to default_lang (if supported) or the first supported lang.
+    """
+    norm_default = normalize_lang_code(default_lang) or "ja"
+    if norm_default not in _SUPPORTED_DSDICT_LANGS:
+        norm_default = "ja"
+
+    raw_lyr = note.custom_lyric if note.custom_lyric is not None else note.lyric
+    explicit_ph = note.custom_phoneme if note.custom_phoneme is not None else note.phoneme
+    resolved: Optional[str] = None
+
+    for probe in (explicit_ph, raw_lyr):
+        if isinstance(probe, str):
+            p_str = probe.strip()[:_MAX_NOTE_TEXT_CHARS]
+            if not p_str:
+                continue
+            bracketed = _extract_bracketed_phonemes(p_str)
+            check_str = bracketed if bracketed is not None else p_str
+            parts = check_str.split()
+            if parts:
+                m_pfx = _CROSS_LANG_PREFIX_RE.fullmatch(parts[0])
+                if m_pfx:
+                    norm_p = normalize_lang_code(m_pfx.group(1))
+                    if norm_p in _SUPPORTED_DSDICT_LANGS:
+                        resolved = norm_p
+                        break
+
+    if resolved is None and note.lyric_language:
+        norm_note_lang = normalize_lang_code(str(note.lyric_language))
+        if norm_note_lang in _SUPPORTED_DSDICT_LANGS:
+            resolved = norm_note_lang
+
+    if resolved is None:
+        resolved = norm_default
+
+    supported = _bank_supported_langs(config)
+    if supported and resolved not in supported:
+        if norm_default in supported:
+            return norm_default
+        return supported[0]
+    return resolved
+
+
+def _resolve_effective_explicit_phoneme(
+    note: NoteItem,
+    note_lang: str,
+    raw_lyr: str,
+) -> Optional[str]:
+    """
+    Return the explicit phoneme hint to pass to DiffSinger G2P.
+    Always honors user-entered `note.custom_phoneme`.
+    For Japanese notes without `custom_phoneme`, ignores auto-generated VOCALOID X-SAMPA
+    (e.g. 'k M', 'S i', 'J i', 'j a', '4 a') when `raw_lyr` is present so DiffSinger
+    resolves directly via `dsdict-ja` and Japanese G2P, while preserving explicit `[...]`
+    phoneme blocks, `xx/...` cross-language prefixes, and non-ASCII kana readings (e.g. 'つき').
+    """
+    if note.custom_phoneme is not None:
+        return note.custom_phoneme
+    auto_ph = note.phoneme
+    if not auto_ph:
+        return None
+    if note_lang == "ja" and (raw_lyr or "").strip():
+        ph_s = auto_ph.strip()[:_MAX_NOTE_TEXT_CHARS]
+        if not ph_s:
+            return None
+        if _extract_bracketed_phonemes(ph_s) is not None:
+            return auto_ph
+        parts = ph_s.split()
+        if parts:
+            m_pfx = _CROSS_LANG_PREFIX_RE.fullmatch(parts[0])
+            if m_pfx and normalize_lang_code(m_pfx.group(1)) in _SUPPORTED_DSDICT_LANGS:
+                return auto_ph
+        if not ph_s.isascii():
+            return auto_ph
+        return None
+    return auto_ph
 
 
 def _resolve_cross_lang_token(
@@ -3396,12 +3639,13 @@ def _encode_phonemes_for_module(
             if pfx_norm in ("zh", "ja", "en"):
                 ph_lang = pfx_norm
 
+        lang_repls = _get_lang_replacements(bank_cfg, ph_lang)
         hit = _resolve_phoneme_in_vocab_dict(
             ph_name,
             ph_lang,
             vocab,
             prefixes,
-            bank_cfg.replacements,
+            lang_repls,
             allow_alias=True,
         )
         if hit is None:
@@ -3412,7 +3656,7 @@ def _encode_phonemes_for_module(
                     ph_lang,
                     vocab,
                     prefixes,
-                    bank_cfg.replacements,
+                    lang_repls,
                     allow_alias=True,
                 )
                 if hit is not None:
@@ -4139,14 +4383,16 @@ class DiffSingerEngine:
         """Helper to resolve notes into DiffSinger phoneme lists for a voicebank directory."""
         cfg = parse_bank_config(bank_dir, bank_id)
         lang = normalize_lang_code(language) or "ja"
-        last_vowel = _default_vowel_token(lang, cfg)
+        first_lang = _resolve_note_effective_language(notes[0], lang, cfg) if notes else lang
+        last_vowel = _default_vowel_token(first_lang, cfg)
         out: list[list[str]] = []
         for n in notes:
             raw_lyr = n.custom_lyric if n.custom_lyric is not None else n.lyric
-            explicit_ph = n.custom_phoneme if n.custom_phoneme is not None else n.phoneme
+            note_lang = _resolve_note_effective_language(n, lang, cfg)
+            explicit_ph = _resolve_effective_explicit_phoneme(n, note_lang, raw_lyr or "")
             phs, last_vowel = resolve_note_phonemes(
                 raw_lyr or "",
-                language=lang,
+                language=note_lang,
                 is_slur=bool(n.is_slur),
                 explicit_phoneme=explicit_ph,
                 last_vowel_token=last_vowel,
@@ -4225,14 +4471,16 @@ class DiffSingerEngine:
         max_frames = int(_MAX_RENDER_SECONDS * frame_rate)
 
         sp_name = _find_sp_token(config.phoneme_to_id)[0]
-        last_vowel = _default_vowel_token(lang, config)
+        first_note_lang = _resolve_note_effective_language(valid_notes[0], lang, config)
+        last_vowel = _default_vowel_token(first_note_lang, config)
+        last_vowel_lang = first_note_lang
 
         # Step 1: Collect musical timeline items (Lead-in SP, notes, inter-note SP gaps, Tail-out SP)
         # Each entry: [onset_phs, body_phs, dur_frames, midi_val, is_rest, item_lang]
         raw_items: list[list[Any]] = [
             [[], [sp_name], _LEAD_IN_FRAMES, float(max(24, min(108, int(valid_notes[0].key_number)))), True, lang]
         ]
-        cache_sig_notes: list[tuple[int, int, int, tuple[str, ...]]] = []
+        cache_sig_notes: list[tuple[int, int, int, str, tuple[str, ...]]] = []
 
         cursor_frame = 0
         for n in valid_notes:
@@ -4266,21 +4514,13 @@ class DiffSingerEngine:
 
             dur_f = max(2, end_f - start_f)
             raw_lyr = n.custom_lyric if n.custom_lyric is not None else n.lyric
-            explicit_ph = n.custom_phoneme if n.custom_phoneme is not None else n.phoneme
-            note_lang = lang
-            for probe in (explicit_ph, raw_lyr):
-                if isinstance(probe, str):
-                    p_str = probe.strip()
-                    if p_str and not any(ch.isspace() for ch in p_str):
-                        m_pfx = _CROSS_LANG_PREFIX_RE.fullmatch(p_str)
-                        if m_pfx:
-                            norm_p = normalize_lang_code(m_pfx.group(1))
-                            if norm_p in ("zh", "ja", "en"):
-                                note_lang = norm_p
-                                break
+            note_lang = _resolve_note_effective_language(n, lang, config)
+            explicit_ph = _resolve_effective_explicit_phoneme(n, note_lang, raw_lyr or "")
+            clean_lyr = (raw_lyr or "").strip()[:_MAX_NOTE_TEXT_CHARS]
+            is_slur_note = bool(n.is_slur) or clean_lyr in ("-", "ー", "−", "—", "~", "～")
             phs, last_vowel = resolve_note_phonemes(
                 raw_lyr or "",
-                language=lang,
+                language=note_lang,
                 is_slur=bool(n.is_slur),
                 explicit_phoneme=explicit_ph,
                 last_vowel_token=last_vowel,
@@ -4288,6 +4528,12 @@ class DiffSingerEngine:
             )
             ph_names_note = [p for p, _ in phs]
             note_is_rest = all(_is_rest_or_ap_phoneme(p) for p in ph_names_note)
+            if is_slur_note and not note_is_rest:
+                item_lang = last_vowel_lang
+            else:
+                item_lang = note_lang
+                if not note_is_rest and any(_is_vowel_phoneme(p, config) for p in ph_names_note):
+                    last_vowel_lang = note_lang
             if note_is_rest:
                 onset_phs: list[str] = []
                 body_phs = ph_names_note[:dur_f]
@@ -4299,8 +4545,8 @@ class DiffSingerEngine:
                 if len(body_phs) > dur_f:
                     body_phs = body_phs[:dur_f]
 
-            raw_items.append([onset_phs, body_phs, dur_f, midi_val, note_is_rest, note_lang])
-            cache_sig_notes.append((start_f, dur_f, int(midi_val), tuple(ph_names_note)))
+            raw_items.append([onset_phs, body_phs, dur_f, midi_val, note_is_rest, item_lang])
+            cache_sig_notes.append((start_f, dur_f, int(midi_val), item_lang, tuple(ph_names_note)))
             cursor_frame = start_f + dur_f
 
         if not cache_sig_notes:

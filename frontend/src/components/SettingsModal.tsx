@@ -316,7 +316,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 ))}
               </div>
               <div className="settings-hint">
-                切换语言将同步更新歌词识别对齐规则，并自动联动该语言下的已就绪 AI 歌姬。
+                当前填词与演唱语言可独立于多语歌姬随时切换，并支持在轨道、乐句槽与音符上单独指定。
               </div>
             </div>
 

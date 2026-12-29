@@ -3005,6 +3005,533 @@ def test_security_audit_v112_unc_pre_resolve_apostrophe_alias_and_hardening(
     assert eng._vocoder_gen["custom_vocoder_v2"] == 1
 
 
+def _build_lang_sensitive_acoustic_onnx() -> bytes:
+    """Acoustic ONNX where mel depends directly on languages & tokens so language switches change acoustic output."""
+    init_axis2 = _onnx_tensor_proto("ls_axis2", np.array([2], dtype=np.int64))
+    init_mel_w = _onnx_tensor_proto("ls_mel_w", np.linspace(0.001, 0.005, 128, dtype=np.float32).reshape(1, 1, 128))
+    init_lang_scale = _onnx_tensor_proto("ls_lang_scale", np.array(0.15, dtype=np.float32))
+    init_tok_scale = _onnx_tensor_proto("ls_tok_scale", np.array(0.005, dtype=np.float32))
+    init_reduce_axes = _onnx_tensor_proto("ls_red_axes", np.array([1], dtype=np.int64))
+    nodes = [
+        _onnx_node("Unsqueeze", ["f0", "ls_axis2"], ["f0_3d"], "unsq_f0"),
+        _onnx_node("Mul", ["f0_3d", "ls_mel_w"], ["mel_base"], "mul_mel"),
+        _onnx_node("Cast", ["languages"], ["lang_f"], "cast_lang", [_onnx_attr_int("to", 1)]),
+        _onnx_node("ReduceMean", ["lang_f", "ls_red_axes"], ["lang_mean"], "mean_lang"),
+        _onnx_node("Mul", ["lang_mean", "ls_lang_scale"], ["lang_bias_2d"], "scale_lang"),
+        _onnx_node("Unsqueeze", ["lang_bias_2d", "ls_axis2"], ["lang_bias_3d"], "unsq_lang"),
+        _onnx_node("Cast", ["tokens"], ["tok_f"], "cast_tok", [_onnx_attr_int("to", 1)]),
+        _onnx_node("ReduceMean", ["tok_f", "ls_red_axes"], ["tok_mean"], "mean_tok"),
+        _onnx_node("Mul", ["tok_mean", "ls_tok_scale"], ["tok_bias_2d"], "scale_tok"),
+        _onnx_node("Unsqueeze", ["tok_bias_2d", "ls_axis2"], ["tok_bias_3d"], "unsq_tok"),
+        _onnx_node("Add", ["mel_base", "lang_bias_3d"], ["mel_1"], "add_lang"),
+        _onnx_node("Add", ["mel_1", "tok_bias_3d"], ["mel"], "add_tok"),
+    ]
+    return _onnx_model(
+        "acoustic_lang_sensitive",
+        nodes=nodes,
+        inputs=[
+            _onnx_value_info("tokens", 7, [1, "P"]),
+            _onnx_value_info("languages", 7, [1, "P"]),
+            _onnx_value_info("durations", 7, [1, "P"]),
+            _onnx_value_info("f0", 1, [1, "T"]),
+            _onnx_value_info("spk_embed", 1, [1, "T", 16]),
+            _onnx_value_info("energy", 1, [1, "T"]),
+            _onnx_value_info("breathiness", 1, [1, "T"]),
+            _onnx_value_info("voicing", 1, [1, "T"]),
+            _onnx_value_info("tension", 1, [1, "T"]),
+            _onnx_value_info("steps", 7, []),
+            _onnx_value_info("depth", 1, []),
+        ],
+        outputs=[_onnx_value_info("mel", 1, [1, "T", 128])],
+        initializers=[init_axis2, init_mel_w, init_lang_scale, init_tok_scale, init_reduce_axes],
+        opset=18,
+    )
+
+
+def _build_mel_sensitive_vocoder_onnx(hop_size: int = 512, sample_rate: int = 44100) -> bytes:
+    """Vocoder ONNX whose waveform amplitude scales with mel energy so acoustic differences show in WAV bytes."""
+    init_axis2 = _onnx_tensor_proto("mv_axis2", np.array([2], dtype=np.int64))
+    init_red2 = _onnx_tensor_proto("mv_red2", np.array([2], dtype=np.int64))
+    phase_ramp = (2.0 * math.pi * np.arange(hop_size, dtype=np.float32) / float(sample_rate)).reshape(1, 1, hop_size)
+    init_ramp = _onnx_tensor_proto("mv_ramp", phase_ramp)
+    init_base_gain = _onnx_tensor_proto("mv_base_gain", np.array(0.2, dtype=np.float32))
+    init_mel_gain = _onnx_tensor_proto("mv_mel_gain", np.array(0.25, dtype=np.float32))
+    init_shape = _onnx_tensor_proto("mv_out_shape", np.array([1, -1], dtype=np.int64))
+    nodes = [
+        _onnx_node("Unsqueeze", ["f0", "mv_axis2"], ["f0_3d"], "unsq_vf0"),
+        _onnx_node("Mul", ["f0_3d", "mv_ramp"], ["phase"], "mul_phase"),
+        _onnx_node("Sin", ["phase"], ["sin_3d"], "sin_wave"),
+        _onnx_node("ReduceMean", ["mel", "mv_red2"], ["mel_mean_3d"], "mean_mel"),
+        _onnx_node("Mul", ["mel_mean_3d", "mv_mel_gain"], ["mel_amp"], "mul_mel_gain"),
+        _onnx_node("Add", ["mel_amp", "mv_base_gain"], ["total_gain"], "add_gain"),
+        _onnx_node("Mul", ["sin_3d", "total_gain"], ["wave_scaled"], "mul_gain"),
+        _onnx_node("Reshape", ["wave_scaled", "mv_out_shape"], ["waveform"], "reshape_wave"),
+    ]
+    return _onnx_model(
+        "mel_sensitive_vocoder",
+        nodes=nodes,
+        inputs=[
+            _onnx_value_info("mel", 1, [1, "T", 128]),
+            _onnx_value_info("f0", 1, [1, "T"]),
+        ],
+        outputs=[_onnx_value_info("waveform", 1, [1, "S"])],
+        initializers=[init_axis2, init_red2, init_ramp, init_base_gain, init_mel_gain, init_shape],
+        opset=18,
+    )
+
+
+def test_diffsinger_per_note_mixed_language_g2p_lang_id_and_cache_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    from app.audio.diffsinger_engine import _resolve_note_effective_language
+
+    vb_root = tmp_path / "vb_mixed_lang"
+    voc_dir = vb_root / "vocoders" / DEFAULT_VOCODER_ID
+    voc_dir.mkdir(parents=True, exist_ok=True)
+    (voc_dir / "vocoder.yaml").write_text(
+        "name: mel_voc\nmodel: model.onnx\nsample_rate: 44100\nhop_size: 512\nnum_mel_bins: 128\nmel_base: e\n",
+        encoding="utf-8",
+    )
+    (voc_dir / "model.onnx").write_bytes(_build_mel_sensitive_vocoder_onnx())
+    monkeypatch.setattr("app.audio.diffsinger_catalog.get_voicebanks_dir", lambda create=False: vb_root)
+
+    # Trilingual bank (zh=1, ja=2, en=3) with extra phonemes for 月 (zh/y zh/ve, ja/ts ja/u ja/k ja/i) & ka
+    tri_dir = _create_synthetic_diffsinger_bank(
+        vb_root / "singers" / "tri_mix",
+        name="TriMix",
+        prefixed=True,
+        with_pitch_and_variance=False,
+    )
+    (tri_dir / "dsmain" / "acoustic.onnx").write_bytes(_build_lang_sensitive_acoustic_onnx())
+    extra_phs = ["zh/y", "zh/ve", "zh/k", "ja/ts", "en/k"]
+    (tri_dir / "phonemes.txt").write_text(
+        (tri_dir / "phonemes.txt").read_text(encoding="utf-8") + "\n".join(extra_phs) + "\n",
+        encoding="utf-8",
+    )
+    (tri_dir / "dsdict-zh.yaml").write_text(
+        "entries:\n"
+        "  - grapheme: ni\n    phonemes: [zh/n, zh/i]\n"
+        "  - grapheme: yue\n    phonemes: [zh/y, zh/ve]\n"
+        "  - grapheme: ka\n    phonemes: [zh/k, zh/a]\n"
+        "symbols:\n"
+        "  - symbol: zh/i\n    type: vowel\n"
+        "  - symbol: zh/ve\n    type: vowel\n"
+        "  - symbol: zh/a\n    type: vowel\n",
+        encoding="utf-8",
+    )
+    (tri_dir / "dsdict-ja.yaml").write_text(
+        "entries:\n"
+        "  - grapheme: さ\n    phonemes: [ja/s, ja/a]\n"
+        "  - grapheme: つ\n    phonemes: [ja/ts, ja/u]\n"
+        "  - grapheme: き\n    phonemes: [ja/k, ja/i]\n"
+        "  - grapheme: か\n    phonemes: [ja/k, ja/a]\n"
+        "  - grapheme: ka\n    phonemes: [ja/k, ja/a]\n",
+        encoding="utf-8",
+    )
+    (tri_dir / "dsdict-en.yaml").write_text(
+        "entries:\n"
+        "  - grapheme: star\n    phonemes: [en/s, en/t, en/aa, en/r]\n"
+        "  - grapheme: ka\n    phonemes: [en/k, en/aa]\n",
+        encoding="utf-8",
+    )
+
+    # Japanese-only prefixed bank to test safety compatibility fallback
+    ja_only_dir = vb_root / "singers" / "ja_only_prefixed"
+    ja_only_dir.mkdir(parents=True, exist_ok=True)
+    (ja_only_dir / "phonemes.txt").write_text("SP\nAP\nja/a\nja/s\nja/k\nja/u\nja/r\n", encoding="utf-8")
+    (ja_only_dir / "languages.json").write_text(json.dumps({"ja": 2}), encoding="utf-8")
+    (ja_only_dir / "dsconfig.yaml").write_text(
+        "phonemes: phonemes.txt\nlanguages: languages.json\nsample_rate: 44100\nhop_size: 512\n",
+        encoding="utf-8",
+    )
+
+    # Unprefixed multilingual bank with languages.json (zh=1, ja=2) to verify note_lang cache separation
+    unpref_dir = _create_synthetic_diffsinger_bank(
+        vb_root / "singers" / "unpref_multi",
+        name="UnprefMulti",
+        prefixed=False,
+        with_pitch_and_variance=False,
+    )
+    (unpref_dir / "dsmain" / "acoustic.onnx").write_bytes(_build_lang_sensitive_acoustic_onnx())
+    (unpref_dir / "languages.json").write_text(json.dumps({"zh": 1, "ja": 2}), encoding="utf-8")
+    (unpref_dir / "dsconfig.yaml").write_text(
+        (unpref_dir / "dsconfig.yaml").read_text(encoding="utf-8") + "languages: languages.json\n",
+        encoding="utf-8",
+    )
+
+    tri_cfg = parse_bank_config(tri_dir, "tri_mix")
+    ja_only_cfg = parse_bank_config(ja_only_dir, "ja_only_prefixed")
+
+    # 1. Priority & bank compatibility guard in _resolve_note_effective_language
+    assert _resolve_note_effective_language(
+        NoteItem(id="p1", start_pos=0, length=480, key_number=64, lyric="en/star", lyric_language="zh"),
+        "ja",
+        tri_cfg,
+    ) == "en"
+    assert _resolve_note_effective_language(
+        NoteItem(id="p2", start_pos=0, length=480, key_number=64, lyric="你", lyric_language="zh"),
+        "ja",
+        tri_cfg,
+    ) == "zh"
+    assert _resolve_note_effective_language(
+        NoteItem(id="p3", start_pos=0, length=480, key_number=64, lyric="さ", lyric_language=None),
+        "ja",
+        tri_cfg,
+    ) == "ja"
+    # Unsupported language on a ja-only prefixed bank safely falls back to 'ja'
+    assert _resolve_note_effective_language(
+        NoteItem(id="p4", start_pos=0, length=480, key_number=64, lyric="你", lyric_language="zh"),
+        "zh",
+        ja_only_cfg,
+    ) == "ja"
+
+    # 2. resolve_bank_g2p resolves zh + slur + ja + en + empty-en + Hanzi 月 (zh vs ja) in one sequence
+    engine = DiffSingerEngine()
+    mixed_g2p_notes = [
+        NoteItem(id="m0", start_pos=0, length=480, key_number=64, lyric="你", lyric_language="zh"),
+        NoteItem(id="m1", start_pos=480, length=480, key_number=64, lyric="-", is_slur=True),
+        NoteItem(id="m2", start_pos=960, length=480, key_number=66, lyric="さ", lyric_language="ja"),
+        NoteItem(id="m3", start_pos=1440, length=480, key_number=67, lyric="star", lyric_language="en"),
+        NoteItem(id="m4", start_pos=1920, length=480, key_number=69, lyric="", lyric_language="en"),
+        NoteItem(id="m5", start_pos=2400, length=480, key_number=64, lyric="月", lyric_language="zh"),
+        NoteItem(id="m6", start_pos=2880, length=480, key_number=64, lyric="月", lyric_language="ja"),
+    ]
+    g2p_out = engine.resolve_bank_g2p(tri_dir, mixed_g2p_notes, language="ja")
+    assert g2p_out == [
+        ["zh/n", "zh/i"],
+        ["zh/i"],
+        ["ja/s", "ja/a"],
+        ["en/s", "en/t", "en/aa", "en/r"],
+        ["en/aa"],
+        ["zh/y", "zh/ve"],
+        ["ja/ts", "ja/u", "ja/k", "ja/i"],
+    ]
+
+    # 3. Single render_notes_to_wav call mixing zh + ja + en via NoteItem.lyric_language (no zh/ prefix)
+    loaded, _ = engine._get_or_load_bank("tri_mix")
+    ling_feeds: list[dict[str, Any]] = []
+    ac_feeds: list[dict[str, Any]] = []
+    loaded.linguistic_session = _wrap_session_capture(loaded.linguistic_session, ling_feeds)
+    loaded.acoustic_session = _wrap_session_capture(loaded.acoustic_session, ac_feeds)
+
+    tri_notes = [
+        NoteItem(id="r0", start_pos=0, length=480, key_number=64, lyric="你", lyric_language="zh"),
+        NoteItem(id="r1", start_pos=480, length=480, key_number=66, lyric="さ", lyric_language="ja"),
+        NoteItem(id="r2", start_pos=960, length=480, key_number=67, lyric="star", lyric_language="en"),
+    ]
+    wav_mix = engine.render_notes_to_wav(
+        "tri_mix",
+        tri_notes,
+        [TempoPoint(position=0, bpm=120.0)],
+        language="ja",
+    )
+    assert wav_mix[:4] == b"RIFF"
+
+    id_to_ph = {tid: ph for ph, tid in loaded.config.phoneme_to_id.items()}
+    ac_tok_phs = [id_to_ph[t] for t in ac_feeds[0]["tokens"][0].tolist()]
+    ac_langs = ac_feeds[0]["languages"][0].tolist()
+    ling_langs = ling_feeds[0]["languages"][0].tolist()
+
+    assert ac_tok_phs == [
+        "SP", "zh/n", "zh/i", "ja/s", "ja/a", "en/s", "en/t", "en/aa", "en/r", "SP",
+    ]
+    assert ac_langs == [0, 1, 1, 2, 2, 3, 3, 3, 3, 0]
+    assert ling_langs == [0, 1, 1, 2, 2, 3, 3, 3, 3, 0]
+
+    # 4. Same note switching lyric_language produces distinct cache entries and distinct acoustic WAV output
+    engine.clear_caches()
+    ka_zh = [NoteItem(id="k1", start_pos=0, length=480, key_number=64, lyric="ka", lyric_language="zh")]
+    ka_ja = [NoteItem(id="k1", start_pos=0, length=480, key_number=64, lyric="ka", lyric_language="ja")]
+    ka_en = [NoteItem(id="k1", start_pos=0, length=480, key_number=64, lyric="ka", lyric_language="en")]
+    tempos = [TempoPoint(position=0, bpm=120.0)]
+
+    wav_ka_zh = engine.render_notes_to_wav("tri_mix", ka_zh, tempos, language="zh")
+    wav_ka_ja = engine.render_notes_to_wav("tri_mix", ka_ja, tempos, language="zh")
+    wav_ka_en = engine.render_notes_to_wav("tri_mix", ka_en, tempos, language="zh")
+    assert wav_ka_zh != wav_ka_ja
+    assert wav_ka_ja != wav_ka_en
+    assert wav_ka_zh != wav_ka_en
+    assert len(engine._wav_cache) == 3
+
+    # Identical Hanzi '月' rendered as zh vs ja produces different WAV bytes
+    yue_zh = [NoteItem(id="y1", start_pos=0, length=480, key_number=64, lyric="月", lyric_language="zh")]
+    yue_ja = [NoteItem(id="y1", start_pos=0, length=480, key_number=64, lyric="月", lyric_language="ja")]
+    wav_yue_zh = engine.render_notes_to_wav("tri_mix", yue_zh, tempos, language="zh")
+    wav_yue_ja = engine.render_notes_to_wav("tri_mix", yue_ja, tempos, language="zh")
+    assert wav_yue_zh != wav_yue_ja
+
+    # Unprefixed multilingual bank where 'ka' maps to identical phonemes ('k', 'a') in both zh and ja:
+    # cache_sig_notes includes note_lang so zh vs ja never collides in WAV cache and yields different WAV!
+    wav_unpref_zh = engine.render_notes_to_wav("unpref_multi", ka_zh, tempos, language="zh")
+    wav_unpref_ja = engine.render_notes_to_wav("unpref_multi", ka_ja, tempos, language="zh")
+    assert wav_unpref_zh != wav_unpref_ja
+
+
+def test_diffsinger_v4_xsampa_non_pollution_case_guard_and_lang_isolated_replacements(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    from app.audio.diffsinger_engine import _exact_phoneme_in_vocab, resolve_note_phonemes
+    from app.core.models import EngineType, VocalRulesConfig
+    from app.japanese.aligner import align_structured_slots, auto_detect_structure
+
+    vb_root = tmp_path / "vb_chiaki_regression"
+    _install_synthetic_vocoder(vb_root, DEFAULT_VOCODER_ID)
+    monkeypatch.setattr("app.audio.diffsinger_catalog.get_voicebanks_dir", lambda create=False: vb_root)
+
+    # Simulate a Chiaki-like multilingual bank where dsdict-en.yaml declares 40+ bare-consonant
+    # replacements (`s -> en/s`, `k -> en/k`, `m -> en/m`, `n -> en/n`, `r -> en/r`, etc.),
+    # while ja/zh vocab has its own `ja/s`, `ja/k`, `ja/m`, `ja/n`, `ja/sh`, `ja/ny`, `ja/y`, `ja/j`, `ja/u`, `zh/s`, `zh/k`.
+    bank_dir = _create_synthetic_diffsinger_bank(
+        vb_root / "singers" / "chiaki_like",
+        name="ChiakiLike",
+        prefixed=True,
+        with_pitch_and_variance=False,
+    )
+    extra_phs = [
+        "ja/m", "ja/n", "ja/sh", "ja/ny", "ja/y", "ja/j", "ja/ts", "ja/h", "ja/hy",
+        "zh/s", "zh/k", "zh/y", "zh/ve",
+        "en/k", "en/m", "en/n",
+    ]
+    (bank_dir / "phonemes.txt").write_text(
+        (bank_dir / "phonemes.txt").read_text(encoding="utf-8") + "\n".join(extra_phs) + "\n",
+        encoding="utf-8",
+    )
+    (bank_dir / "dsdict-en.yaml").write_text(
+        "entries:\n"
+        "  - grapheme: star\n    phonemes: [s, t, aa, r]\n"
+        "replacements:\n"
+        "  - {from: s, to: en/s}\n"
+        "  - {from: k, to: en/k}\n"
+        "  - {from: m, to: en/m}\n"
+        "  - {from: n, to: en/n}\n"
+        "  - {from: r, to: en/r}\n",
+        encoding="utf-8",
+    )
+    (bank_dir / "dsdict-ja.yaml").write_text(
+        "entries:\n"
+        "  - grapheme: さ\n    phonemes: [s, a]\n"
+        "  - grapheme: か\n    phonemes: [k, a]\n"
+        "  - grapheme: く\n    phonemes: [k, u]\n"
+        "  - grapheme: ら\n    phonemes: [r, a]\n"
+        "  - grapheme: う\n    phonemes: [u]\n"
+        "  - grapheme: す\n    phonemes: [s, u]\n"
+        "  - grapheme: つ\n    phonemes: [ts, u]\n"
+        "  - grapheme: ぬ\n    phonemes: [n, u]\n"
+        "  - grapheme: む\n    phonemes: [m, u]\n"
+        "  - grapheme: し\n    phonemes: [sh, i]\n"
+        "  - grapheme: や\n    phonemes: [y, a]\n"
+        "  - grapheme: ゆ\n    phonemes: [y, u]\n"
+        "  - grapheme: に\n    phonemes: [ny, i]\n"
+        "  - grapheme: き\n    phonemes: [k, i]\n",
+        encoding="utf-8",
+    )
+    (bank_dir / "dsdict-zh.yaml").write_text(
+        "entries:\n"
+        "  - grapheme: sa\n    phonemes: [s, a]\n"
+        "  - grapheme: yue\n    phonemes: [zh/y, zh/ve]\n",
+        encoding="utf-8",
+    )
+
+    cfg = parse_bank_config(bank_dir, "chiaki_like")
+    # 1. Replacements must be strictly isolated by language bucket
+    assert cfg.replacements_by_lang["en"]["s"] == "en/s"
+    assert "s" not in cfg.replacements_by_lang["ja"]
+    assert "s" not in cfg.replacements_by_lang["zh"]
+
+    # 2. _exact_phoneme_in_vocab must NEVER fold uppercase X-SAMPA M/S/J/C into lowercase m/s/j/c
+    assert _exact_phoneme_in_vocab("M", "ja", cfg.phoneme_to_id, cfg.lang_prefixes) is None
+    assert _exact_phoneme_in_vocab("S", "ja", cfg.phoneme_to_id, cfg.lang_prefixes) is None
+    assert _exact_phoneme_in_vocab("J", "ja", cfg.phoneme_to_id, cfg.lang_prefixes) is None
+    assert _exact_phoneme_in_vocab("N", "ja", cfg.phoneme_to_id, cfg.lang_prefixes) == ("ja/N", cfg.phoneme_to_id["ja/N"])
+
+    # Explicit custom_phoneme with uppercase X-SAMPA still falls back to true phonetic equivalents (M->u, S->sh, J->ny)
+    lv = ("ja/a", cfg.phoneme_to_id["ja/a"])
+    phs_m, _ = resolve_note_phonemes("く", language="ja", is_slur=False, explicit_phoneme="k M", last_vowel_token=lv, config=cfg)
+    assert [p for p, _ in phs_m] == ["ja/k", "ja/u"]
+    phs_s, _ = resolve_note_phonemes("し", language="ja", is_slur=False, explicit_phoneme="S i", last_vowel_token=lv, config=cfg)
+    assert [p for p, _ in phs_s] == ["ja/sh", "ja/i"]
+    phs_j, _ = resolve_note_phonemes("に", language="ja", is_slur=False, explicit_phoneme="J i", last_vowel_token=lv, config=cfg)
+    assert [p for p, _ in phs_j] == ["ja/ny", "ja/i"]
+
+    # 3. End-to-end align_structured_slots (default V4 rules!) -> resolve_bank_g2p -> render_notes_to_wav
+    #    Verify none of the 12 common kana get polluted by V4 X-SAMPA ('k M', 'S i', 'j a', 'J i', '4 a')
+    #    AND none of ja/zh consonants get hijacked by dsdict-en.yaml's `s->en/s`, `k->en/k`, `r->en/r`!
+    kana_list = ["さ", "く", "ら", "か", "う", "す", "つ", "ぬ", "む", "し", "や", "ゆ", "に"]
+    all_notes = [
+        NoteItem(id=f"c_{i}", start_pos=i * 480, length=460, key_number=64, velocity=88)
+        for i in range(len(kana_list) + 2)
+    ]
+    # Put zh '洒' and en 'star' after a phrase gap so we test 3 slots together
+    all_notes[-2].start_pos = (len(kana_list) + 1) * 480
+    all_notes[-1].start_pos = (len(kana_list) + 3) * 480
+    secs, slots = auto_detect_structure(all_notes, phrase_gap_ticks=360, section_gap_ticks=4000, preserve_lyrics=False)
+    assert len(slots) == 3
+    slots[0].lyric_language = "ja"
+    slots[0].lyric_text = "".join(kana_list)
+    slots[1].lyric_language = "zh"
+    slots[1].lyric_text = "洒"
+    slots[2].lyric_language = "en"
+    slots[2].lyric_text = "star"
+
+    v4_rules = VocalRulesConfig(lyric_language="ja", target_engine=EngineType.V4)
+    aligned = align_structured_slots(all_notes, secs, slots, v4_rules)
+    # Confirm V4 aligner indeed produced X-SAMPA phonemes on Japanese notes (e.g. 'k M', 'S i', 'J i', '4 a')
+    assert aligned.notes[1].phoneme == "k M"
+    assert aligned.notes[2].phoneme == "4 a"
+    assert aligned.notes[9].phoneme == "S i"
+    assert aligned.notes[10].phoneme == "j a"
+    assert aligned.notes[12].phoneme == "J i"
+
+    # Materialize slot languages onto notes (as frontend/verifier does before DiffSinger render)
+    slot_lang_map = {sl.id: sl.lyric_language for sl in aligned.slots}
+    render_notes = [
+        n.model_copy(update={"lyric_language": n.lyric_language or slot_lang_map.get(n.slot_id or "") or "ja"})
+        for n in aligned.notes
+    ]
+
+    engine = DiffSingerEngine()
+    g2p_res = engine.resolve_bank_g2p(bank_dir, render_notes, language="ja")
+    assert g2p_res == [
+        ["ja/s", "ja/a"],   # さ (NOT en/s!)
+        ["ja/k", "ja/u"],   # く (NOT ja/m, NOT en/k!)
+        ["ja/r", "ja/a"],   # ら (NOT en/r!)
+        ["ja/k", "ja/a"],   # か (NOT en/k!)
+        ["ja/u"],           # う (NOT ja/m!)
+        ["ja/s", "ja/u"],   # す (NOT ja/m, NOT en/s!)
+        ["ja/ts", "ja/u"],  # つ (NOT ja/m!)
+        ["ja/n", "ja/u"],   # ぬ (NOT ja/m, NOT en/n!)
+        ["ja/m", "ja/u"],   # む (NOT ja/m ja/m!)
+        ["ja/sh", "ja/i"],  # し (NOT ja/s!)
+        ["ja/y", "ja/a"],   # や (NOT ja/j!)
+        ["ja/y", "ja/u"],   # ゆ (NOT ja/j ja/m!)
+        ["ja/ny", "ja/i"],  # に (NOT ja/j!)
+        ["zh/s", "zh/a"],   # 洒 (NOT en/s!)
+        ["en/s", "en/t", "en/aa", "en/r"],  # star (uses dsdict-en replacements!)
+    ]
+
+    # Verify acoustic session receives pure ja lang_id=2 for all ja notes, zh=1 for 洒, en=3 for star
+    loaded, _ = engine._get_or_load_bank("chiaki_like")
+    ac_feeds: list[dict[str, Any]] = []
+    loaded.acoustic_session = _wrap_session_capture(loaded.acoustic_session, ac_feeds)
+    wav = engine.render_notes_to_wav("chiaki_like", render_notes, [TempoPoint(position=0, bpm=120.0)], language="ja")
+    assert wav[:4] == b"RIFF"
+
+    id_to_ph = {tid: ph for ph, tid in loaded.config.phoneme_to_id.items()}
+    ac_phs = [id_to_ph[t] for t in ac_feeds[0]["tokens"][0].tolist()]
+    ac_lids = ac_feeds[0]["languages"][0].tolist()
+    for ph, lid in zip(ac_phs, ac_lids):
+        if ph.startswith("ja/"):
+            assert lid == 2, f"Expected ja lang_id=2 for {ph}, got {lid}"
+        elif ph.startswith("zh/"):
+            assert lid == 1, f"Expected zh lang_id=1 for {ph}, got {lid}"
+        elif ph.startswith("en/"):
+            assert lid == 3, f"Expected en lang_id=3 for {ph}, got {lid}"
+        else:
+            assert ph == "SP" and lid == 0
+
+    # User explicit custom_phoneme on a Japanese note is STILL respected even when raw_lyr is present
+    custom_ja = [
+        NoteItem(id="cp1", start_pos=0, length=480, key_number=64, lyric="さ", custom_phoneme="ja/k ja/a", lyric_language="ja"),
+        NoteItem(id="cp2", start_pos=480, length=480, key_number=64, lyric="月", phoneme="ts M k' i", lyric_language="ja"),
+    ]
+    assert engine.resolve_bank_g2p(bank_dir, custom_ja, language="ja") == [
+        ["ja/k", "ja/a"],
+        ["ja/ts", "ja/u", "ja/k", "ja/i"],
+    ]
+
+
+def test_diffsinger_uppercase_arpabet_english_vocab_preserves_s_z_m_n(tmp_path: Path):
+    from app.audio.diffsinger_engine import _exact_phoneme_in_vocab, _resolve_phoneme_in_vocab_dict
+
+    engine = DiffSingerEngine()
+    en_words = [
+        NoteItem(id="u0", start_pos=0, length=480, key_number=64, lyric="say", lyric_language="en"),
+        NoteItem(id="u1", start_pos=480, length=480, key_number=64, lyric="me", lyric_language="en"),
+        NoteItem(id="u2", start_pos=960, length=480, key_number=64, lyric="sun", lyric_language="en"),
+        NoteItem(id="u3", start_pos=1440, length=480, key_number=64, lyric="eyes", lyric_language="en"),
+        NoteItem(id="u4", start_pos=1920, length=480, key_number=64, lyric="no", lyric_language="en"),
+    ]
+
+    # 1. Prefixed multilingual bank with uppercase English ARPABET (en/S, en/Z, en/M, en/N)
+    #    coexisting with lowercase Japanese consonants (ja/s, ja/m, ja/n, ja/u)
+    pref_dir = tmp_path / "en_upper_pref"
+    pref_dir.mkdir(parents=True)
+    (pref_dir / "phonemes.txt").write_text(
+        "\n".join([
+            "SP", "AP",
+            "en/S", "en/Z", "en/M", "en/N", "en/EY", "en/IY", "en/AH", "en/AY", "en/OW",
+            "ja/s", "ja/m", "ja/n", "ja/u", "ja/a", "ja/k",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    (pref_dir / "languages.json").write_text(json.dumps({"en": 1, "ja": 2}), encoding="utf-8")
+    (pref_dir / "dsconfig.yaml").write_text(
+        "phonemes: phonemes.txt\nlanguages: languages.json\nsample_rate: 44100\nhop_size: 512\n",
+        encoding="utf-8",
+    )
+
+    pref_phs = engine.resolve_bank_g2p(pref_dir, en_words, language="en")
+    assert pref_phs == [
+        ["en/S", "en/EY"],
+        ["en/M", "en/IY"],
+        ["en/S", "en/AH", "en/N"],
+        ["en/AY", "en/Z"],
+        ["en/N", "en/OW"],
+    ]
+
+    # Cross-language prefixed tokens (en/s, en/z, en/m, en/n) passed under default language='ja'
+    # must extract eff_lang='en' and resolve to en/S, en/Z, en/M, en/N (NOT ja/s or None!)
+    pref_cfg = parse_bank_config(pref_dir, "en_upper_pref")
+    for raw_tok, exp in (("en/s", "en/S"), ("en/z", "en/Z"), ("en/m", "en/M"), ("en/n", "en/N")):
+        hit = _exact_phoneme_in_vocab(raw_tok, "ja", pref_cfg.phoneme_to_id, pref_cfg.lang_prefixes)
+        assert hit is not None and hit[0] == exp
+        hit_dict = _resolve_phoneme_in_vocab_dict(raw_tok, "ja", pref_cfg.phoneme_to_id, pref_cfg.lang_prefixes)
+        assert hit_dict is not None and hit_dict[0] == exp
+
+    # Cross-language prefixed token ja/M passed under language='en' must still respect ja case guard (M -> ja/u, NOT ja/m)
+    hit_ja_m = _resolve_phoneme_in_vocab_dict("ja/M", "en", pref_cfg.phoneme_to_id, pref_cfg.lang_prefixes)
+    assert hit_ja_m is not None and hit_ja_m[0] == "ja/u"
+
+    # Cross-language prefixed lyrics inside a Japanese-default track
+    cross_notes = [
+        NoteItem(id="c0", start_pos=0, length=480, key_number=64, lyric="en/say"),
+        NoteItem(id="c1", start_pos=480, length=480, key_number=64, lyric="en/me"),
+        NoteItem(id="c2", start_pos=960, length=480, key_number=64, lyric="[en/s en/ah en/n]"),
+        NoteItem(id="c3", start_pos=1440, length=480, key_number=64, lyric="[en/ay en/z]"),
+    ]
+    assert engine.resolve_bank_g2p(pref_dir, cross_notes, language="ja") == [
+        ["en/S", "en/EY"],
+        ["en/M", "en/IY"],
+        ["en/S", "en/AH", "en/N"],
+        ["en/AY", "en/Z"],
+    ]
+
+    # 2. Unprefixed English bank with bare uppercase ARPABET (S, Z, M, N, EY, IY, AH, AY, OW)
+    bare_dir = tmp_path / "en_upper_bare"
+    bare_dir.mkdir(parents=True)
+    (bare_dir / "phonemes.txt").write_text(
+        "\n".join(["SP", "AP", "S", "Z", "M", "N", "EY", "IY", "AH", "AY", "OW"]) + "\n",
+        encoding="utf-8",
+    )
+    (bare_dir / "dsconfig.yaml").write_text(
+        "phonemes: phonemes.txt\nsample_rate: 44100\nhop_size: 512\n",
+        encoding="utf-8",
+    )
+    bare_phs = engine.resolve_bank_g2p(bare_dir, en_words, language="en")
+    assert bare_phs == [
+        ["S", "EY"],
+        ["M", "IY"],
+        ["S", "AH", "N"],
+        ["AY", "Z"],
+        ["N", "OW"],
+    ]
+
+
+
+
+
 
 
 

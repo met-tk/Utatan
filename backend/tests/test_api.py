@@ -1518,4 +1518,110 @@ def test_lyric_and_render_payload_length_limits_return_422():
     )
 
 
+def test_align_slots_endpoint_mixed_slot_and_note_languages(monkeypatch):
+    from app.audio.diffsinger_engine import diffsinger_engine
+
+    melody = [
+        (480, 240, 64), (720, 240, 66), (960, 240, 68), (1200, 240, 69),
+        (2400, 240, 67), (2640, 240, 69), (2880, 240, 71),
+        (4080, 240, 72), (4320, 480, 74),
+    ]
+    notes = [
+        NoteItem(id=f"mix_n_{i}", start_pos=pos, length=dur, original_length=dur, key_number=pitch, velocity=86)
+        for i, (pos, dur, pitch) in enumerate(melody)
+    ]
+    sections, slots = auto_detect_structure(notes, phrase_gap_ticks=360, section_gap_ticks=2400, preserve_lyrics=False)
+    assert len(slots) == 3
+
+    slots_payload = [sl.model_dump() for sl in slots]
+    slots_payload[0]["lyric_language"] = "zh"
+    slots_payload[0]["lyric_text"] = "月光洒在"
+    slots_payload[1]["lyric_language"] = "ja"
+    slots_payload[1]["lyric_text"] = "さくら"
+    slots_payload[2]["lyric_language"] = "en"
+    slots_payload[2]["lyric_text"] = "starlight"
+
+    notes_payload = [n.model_dump() for n in notes]
+    # Single-note explicit lyric_language override inside Japanese slot 1 (note index 4)
+    notes_payload[4]["custom_lyric"] = "月"
+    notes_payload[4]["lyric_language"] = "zh"
+    # Single-note explicit lyric_language override on an auto-aligned Chinese note (note index 0 -> ja)
+    notes_payload[0]["lyric_language"] = "ja"
+
+    r_align = client.post(
+        "/api/lyrics/align-slots",
+        headers=AUTH_HEADERS,
+        json={
+            "notes": notes_payload,
+            "sections": [s.model_dump() for s in sections],
+            "slots": slots_payload,
+            "rules": VocalRulesConfig(lyric_language="ja", target_engine=EngineType.DIFFSINGER).model_dump(),
+        },
+    )
+    assert r_align.status_code == 200
+    body = r_align.json()
+    aligned_notes = body["notes"]
+    aligned_slots = body["slots"]
+
+    assert [sl["lyric_language"] for sl in aligned_slots] == ["zh", "ja", "en"]
+    # Slot 0 (zh) with note 0 overridden to ja
+    assert [n["lyric"] for n in aligned_notes[:4]] == ["月", "光", "洒", "在"]
+    assert aligned_notes[0]["lyric_language"] == "ja"
+    assert aligned_notes[0]["phoneme"] == "つき"
+    assert [n["phoneme"] for n in aligned_notes[1:4]] == ["guang", "sa", "zai"]
+    # Slot 1 (ja) with note 4 custom_lyric='月' overridden to zh; notes 5,6 receive さ, く
+    assert aligned_notes[4]["lyric"] == "月"
+    assert aligned_notes[4]["lyric_language"] == "zh"
+    assert aligned_notes[4]["phoneme"] == "yue"
+    assert [n["lyric"] for n in aligned_notes[5:7]] == ["さ", "く"]
+    # Slot 2 (en)
+    assert [n["lyric"] for n in aligned_notes[7:9]] == ["star", "light"]
+    assert [n["phoneme"] for n in aligned_notes[7:9]] == ["s t aa r", "l ay t"]
+
+    # Invalid slot or note lyric_language is rejected with 422
+    bad_slots = [dict(slots_payload[0], lyric_language="fr")]
+    assert (
+        client.post(
+            "/api/lyrics/align-slots",
+            headers=AUTH_HEADERS,
+            json={"notes": notes_payload[:4], "sections": [sections[0].model_dump()], "slots": bad_slots},
+        ).status_code
+        == 422
+    )
+    bad_notes = [dict(notes_payload[0], lyric_language="de")]
+    assert (
+        client.post(
+            "/api/lyrics/align-slots",
+            headers=AUTH_HEADERS,
+            json={"notes": bad_notes, "sections": [sections[0].model_dump()], "slots": slots_payload[:1]},
+        ).status_code
+        == 422
+    )
+
+    # /api/voicebank/diffsinger/render preserves per-note lyric_language all the way to engine
+    seen_note_langs: list[str | None] = []
+
+    def _capture_render(bank_id, notes, tempos, *, speaker=None, language="ja", ticks_per_beat=480, fast_preview=False):
+        seen_note_langs.extend(n.lyric_language for n in notes)
+        return b"RIFF\x24\x00\x00\x00WAVEfmt "
+
+    monkeypatch.setattr(diffsinger_engine, "render_notes_to_wav", _capture_render)
+    r_render = client.post(
+        "/api/voicebank/diffsinger/render",
+        headers=AUTH_HEADERS,
+        json={
+            "bank_id": "qixuan",
+            "language": "ja",
+            "notes": [
+                {"id": "rn0", "start_pos": 0, "length": 480, "key_number": 64, "lyric": "你", "lyric_language": "zh"},
+                {"id": "rn1", "start_pos": 480, "length": 480, "key_number": 66, "lyric": "さ", "lyric_language": "ja"},
+                {"id": "rn2", "start_pos": 960, "length": 480, "key_number": 67, "lyric": "star", "lyric_language": "en"},
+            ],
+        },
+    )
+    assert r_render.status_code == 200
+    assert seen_note_langs == ["zh", "ja", "en"]
+
+
+
 

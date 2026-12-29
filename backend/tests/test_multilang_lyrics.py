@@ -829,3 +829,192 @@ def test_chinese_concat_pinyin_and_openutau_linear_performance():
     assert r_unclosed_ph.total_morae == 3000
     assert r_slash_flood.total_morae >= 1000
     assert elapsed < 1.5, f"Adversarial Mandarin/OpenUtau parsing too slow: {elapsed:.3f}s"
+
+
+# ---------------------------------------------------------------------------
+# 8. Four-level render language (note > slot > track > project) alignment & export
+# ---------------------------------------------------------------------------
+
+def test_four_level_slot_and_note_language_alignment():
+    from app.core.models import PhraseSlot
+    from app.japanese.aligner import align_structured_slots
+
+    # Backward compatibility: PhraseSlot & NoteItem default lyric_language=None
+    legacy_slot = PhraseSlot.model_validate({"id": "sl_old", "start_tick": 0, "end_tick": 960})
+    legacy_note = NoteItem.model_validate({"id": "n_old", "start_pos": 0, "length": 480, "key_number": 60})
+    assert legacy_slot.lyric_language is None
+    assert legacy_note.lyric_language is None
+
+    # Single track with 3 phrase slots: Slot 1 = zh, Slot 2 = ja, Slot 3 = en (project default = ja)
+    notes = _make_notes(9, gap_at={4: 600, 7: 600})
+    secs, slots = auto_detect_structure(notes, phrase_gap_ticks=360, section_gap_ticks=2400, preserve_lyrics=False)
+    assert len(slots) == 3
+
+    slots[0].lyric_language = "zh"
+    slots[0].lyric_text = "月光洒在"
+    slots[1].lyric_language = "ja"
+    slots[1].lyric_text = "さくら"
+    slots[2].lyric_language = "en"
+    slots[2].lyric_text = "starlight"
+
+    rules_ds = VocalRulesConfig(lyric_language="ja", target_engine=EngineType.DIFFSINGER)
+    rep = align_structured_slots(notes, secs, slots, rules_ds)
+
+    assert [n.lyric for n in rep.notes[:4]] == ["月", "光", "洒", "在"]
+    assert [n.phoneme for n in rep.notes[:4]] == ["yue", "guang", "sa", "zai"]
+    assert [n.lyric for n in rep.notes[4:7]] == ["さ", "く", "ら"]
+    assert [n.phoneme for n in rep.notes[4:7]] == [None, None, None]
+    assert [n.lyric for n in rep.notes[7:9]] == ["star", "light"]
+    assert [n.phoneme for n in rep.notes[7:9]] == ["s t aa r", "l ay t"]
+    assert [sl.lyric_language for sl in rep.slots] == ["zh", "ja", "en"]
+
+    # Same 3-slot track under V4 derives VOCALOID X-SAMPA for the ja slot
+    rules_v4 = VocalRulesConfig(lyric_language="ja", target_engine=EngineType.V4)
+    rep_v4 = align_structured_slots(notes, secs, slots, rules_v4)
+    assert [n.phoneme for n in rep_v4.notes[4:7]] == ["s a", "k M", "4 a"]
+
+    # Single-note explicit lyric_language override within the same slot (normal, custom_lyric, locked, custom_phoneme)
+    mix_notes = _make_notes(5)
+    mix_secs, mix_slots = auto_detect_structure(mix_notes, phrase_gap_ticks=360, preserve_lyrics=False)
+    mix_slots[0].lyric_language = "zh"
+    mix_slots[0].lyric_text = "月月star"
+
+    mix_notes[0].lyric_language = "zh"
+    mix_notes[1].lyric_language = "ja"  # auto-aligned Hanzi '月' overridden to Japanese
+    mix_notes[2].lyric_language = "en"  # auto-aligned 'star' overridden to English
+    mix_notes[3].custom_lyric = "月"
+    mix_notes[3].lyric_language = "zh"
+    mix_notes[4].locked = True
+    mix_notes[4].lyric = "star"
+    mix_notes[4].lyric_language = "en"
+
+    rep_mix_ds = align_structured_slots(mix_notes, mix_secs, mix_slots, rules_ds)
+    assert rep_mix_ds.notes[0].lyric == "月" and rep_mix_ds.notes[0].phoneme == "yue"
+    assert rep_mix_ds.notes[0].lyric_language == "zh"
+    assert rep_mix_ds.notes[1].lyric == "月" and rep_mix_ds.notes[1].phoneme == "つき"
+    assert rep_mix_ds.notes[1].lyric_language == "ja"
+    assert rep_mix_ds.notes[2].lyric == "star" and rep_mix_ds.notes[2].phoneme == "s t aa r"
+    assert rep_mix_ds.notes[2].lyric_language == "en"
+    assert rep_mix_ds.notes[3].lyric == "月" and rep_mix_ds.notes[3].phoneme == "yue"
+    assert rep_mix_ds.notes[3].lyric_language == "zh"
+    assert rep_mix_ds.notes[4].lyric == "star" and rep_mix_ds.notes[4].phoneme == "s t aa r"
+    assert rep_mix_ds.notes[4].lyric_language == "en"
+
+    # Under V4, Hanzi '月' with lyric_language='ja' derives VOCALOID Japanese X-SAMPA
+    rep_mix_v4 = align_structured_slots(mix_notes, mix_secs, mix_slots, rules_v4)
+    assert rep_mix_v4.notes[1].phoneme == "ts M k' i"
+    assert rep_mix_v4.notes[1].lyric_language == "ja"
+
+    # Japanese track/slot with single-note custom_lyric='月' and lyric_language='zh' -> 'yue',
+    # plus custom_phoneme always wins, plus emptying slot text MUST preserve n.lyric_language,
+    # plus orphan note outside slot preserves lyric_language and derives phoneme
+    ja_notes = _make_notes(4, gap_at={3: 960})
+    ja_secs, ja_slots = auto_detect_structure(ja_notes[:3], phrase_gap_ticks=360, preserve_lyrics=False)
+    ja_slots[0].lyric_language = "ja"
+    ja_slots[0].lyric_text = "さくら"
+    ja_notes[0].custom_lyric = "月"
+    ja_notes[0].lyric_language = "zh"
+    ja_notes[1].lyric_language = "en"
+    ja_notes[1].custom_phoneme = "k ae t"
+    ja_notes[3].custom_lyric = "月"
+    ja_notes[3].lyric_language = "zh"  # orphan note outside slot 0
+
+    rep_ja_ov = align_structured_slots(ja_notes, ja_secs, ja_slots, rules_ds)
+    assert rep_ja_ov.notes[0].lyric == "月" and rep_ja_ov.notes[0].phoneme == "yue"
+    assert rep_ja_ov.notes[0].lyric_language == "zh"
+    assert rep_ja_ov.notes[1].phoneme == "k ae t" and rep_ja_ov.notes[1].lyric_language == "en"
+    assert rep_ja_ov.notes[3].slot_id is None
+    assert rep_ja_ov.notes[3].phoneme == "yue" and rep_ja_ov.notes[3].lyric_language == "zh"
+
+    # Clearing slot text must NEVER wipe out explicit note.lyric_language
+    ja_slots[0].lyric_text = ""
+    ja_notes[2].lyric_language = "zh"
+    rep_empty = align_structured_slots(ja_notes, ja_secs, ja_slots, rules_ds)
+    assert rep_empty.notes[2].lyric == ""
+    assert rep_empty.notes[2].lyric_language == "zh"
+
+
+def test_four_level_language_cross_engine_export(tmp_path: Path):
+    from libresvip.plugins.acep import acep_io
+    from app.japanese.aligner import align_structured_slots
+
+    notes = _make_notes(7, gap_at={2: 600, 5: 600})
+    secs, slots = auto_detect_structure(notes, phrase_gap_ticks=360, section_gap_ticks=2400, preserve_lyrics=False)
+    assert len(slots) == 3
+
+    # Track default = zh (overriding project default = ja), Slot 0 inherits zh, Slot 1 = ja, Slot 2 = en
+    slots[0].lyric_language = None
+    slots[0].lyric_text = "你好"
+    slots[1].lyric_language = "ja"
+    slots[1].lyric_text = "さくら"
+    slots[2].lyric_language = "en"
+    slots[2].lyric_text = "starlight"
+
+    rules_zh = VocalRulesConfig(lyric_language="zh", target_engine=EngineType.DIFFSINGER)
+    aligned = align_structured_slots(notes, secs, slots, rules_zh)
+
+    proj = create_empty_project()
+    proj.name = "MixedFourLevel"
+    proj.rules = VocalRulesConfig(lyric_language="ja", target_engine=EngineType.SYNTHV)
+    proj.tracks[0].lyric_language = "zh"
+    proj.tracks[0].notes = aligned.notes
+    proj.tracks[0].sections = aligned.sections
+    proj.tracks[0].slots = aligned.slots
+
+    # 1. SynthV (.svp): track database uses mandarin; ja/en slot notes receive note-level languageOverride
+    svp_raw, svp_name = export_project_to_bytes(proj, EngineType.SYNTHV)
+    svp = json.loads(svp_raw.rstrip(b"\x00").decode("utf-8"))
+    assert svp["tracks"][0]["mainRef"]["database"]["languageOverride"] == "mandarin"
+    svp_notes = svp["tracks"][0]["mainGroup"]["notes"]
+    assert len(svp_notes) == 7
+    assert "languageOverride" not in svp_notes[0]["attributes"]
+    assert svp_notes[2]["attributes"]["languageOverride"] == "japanese"
+    assert svp_notes[2]["attributes"]["phonesetOverride"] == "romaji"
+    assert svp_notes[5]["attributes"]["languageOverride"] == "english"
+    assert svp_notes[5]["attributes"]["phonesetOverride"] == "arpabet"
+    assert len(import_project_from_bytes(svp_name, svp_raw).tracks[0].notes) == 7
+
+    # 2. VOCALOID 4 (.vsqx): track bs=4 (zh), per-note native phonemes for zh/ja/en
+    vsqx_raw, vsqx_name = export_project_to_bytes(proj, EngineType.V4)
+    vsqx_xml = vsqx_raw.decode("utf-8")
+    assert "<bs>4</bs>" in vsqx_xml
+    assert "<y><![CDATA[你]]></y>" in vsqx_xml
+    assert "<p><![CDATA[s a]]></p>" in vsqx_xml
+    assert "<p><![CDATA[k M]]></p>" in vsqx_xml
+    assert "<p><![CDATA[4 a]]></p>" in vsqx_xml
+    assert "<p><![CDATA[s t aa r]]></p>" in vsqx_xml
+    assert len(import_project_from_bytes(vsqx_name, vsqx_raw).tracks[0].notes) == 7
+
+    # 3. VOCALOID 6 (.vpr): per-note langID (4=zh, 0=ja, 1=en)
+    vpr_raw, vpr_name = export_project_to_bytes(proj, EngineType.V6)
+    vpr_path = tmp_path / vpr_name
+    vpr_path.write_bytes(vpr_raw)
+    with zipfile.ZipFile(vpr_path) as zf:
+        seq = json.loads(zf.read("Project/sequence.json").decode("utf-8"))
+    vpr_notes = seq["tracks"][0]["parts"][0]["notes"]
+    assert [n["langID"] for n in vpr_notes] == [4, 4, 0, 0, 0, 1, 1]
+    assert vpr_notes[2]["phoneme"] == "s a"
+    assert vpr_notes[5]["phoneme"] == "s t aa r"
+    assert len(import_project_from_bytes(vpr_name, vpr_raw).tracks[0].notes) == 7
+
+    # 4. ACE Studio (.acep): per-note CHN / JPN / ENG language attributes
+    acep_raw, acep_name = export_project_to_bytes(proj, EngineType.ACE)
+    acep_path = tmp_path / acep_name
+    acep_path.write_bytes(acep_raw)
+    acep_data = acep_io.decompress_ace_studio_project(acep_path)
+    ace_notes = [
+        n
+        for pat in acep_data["tracks"][0]["patterns"]
+        for n in pat["notes"]
+    ]
+    assert [n["language"] for n in ace_notes] == ["CHN", "CHN", "JPN", "JPN", "JPN", "ENG", "ENG"]
+    assert len(import_project_from_bytes(acep_name, acep_raw).tracks[0].notes) == 7
+
+    # 5. DiffSinger (.ds): mixed zh + ja + en phonemes
+    ds_raw, ds_name = export_project_to_bytes(proj, EngineType.DIFFSINGER)
+    ds_items = json.loads(ds_raw.decode("utf-8"))
+    all_ph_seq = " ".join(item["ph_seq"] for item in ds_items)
+    assert "n i" in all_ph_seq
+    assert "s a" in all_ph_seq
+    assert "s t aa r" in all_ph_seq
+    assert len(import_project_from_bytes(ds_name, ds_raw).tracks[0].notes) == 7

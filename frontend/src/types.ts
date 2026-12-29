@@ -60,6 +60,59 @@ export function formatLangBracket(languages?: string[]): string {
   return `[${labels.join("/")}]`;
 }
 
+function toLyricLanguage(code: string | null | undefined): LyricLanguage | null {
+  if (!code || !code.trim()) return null;
+  const norm = normalizeLanguageCode(code);
+  if (norm === "ja" || norm === "zh" || norm === "en") return norm;
+  return null;
+}
+
+export function resolveEffectiveNoteLanguage(
+  note: Pick<NoteItem, "lyric_language" | "slot_id">,
+  slotLangById:
+    | Map<string, LyricLanguage | null | undefined>
+    | Record<string, LyricLanguage | null | undefined>
+    | null
+    | undefined,
+  trackLang: LyricLanguage | null | undefined,
+  projectLang: LyricLanguage
+): LyricLanguage {
+  const fromNote = toLyricLanguage(note.lyric_language);
+  if (fromNote) return fromNote;
+
+  if (note.slot_id && slotLangById) {
+    const rawSlotLang =
+      slotLangById instanceof Map
+        ? slotLangById.get(note.slot_id)
+        : Object.prototype.hasOwnProperty.call(slotLangById, note.slot_id)
+          ? slotLangById[note.slot_id]
+          : undefined;
+    const fromSlot = toLyricLanguage(rawSlotLang);
+    if (fromSlot) return fromSlot;
+  }
+
+  const fromTrack = toLyricLanguage(trackLang);
+  if (fromTrack) return fromTrack;
+
+  return toLyricLanguage(projectLang) ?? "ja";
+}
+
+export function getSupportedLyricLanguages(languages?: string[] | null): LyricLanguage[] {
+  if (!languages || languages.length === 0) return ["ja"];
+  const seen = new Set<LyricLanguage>();
+  const out: LyricLanguage[] = [];
+  for (const raw of languages) {
+    const norm = normalizeLanguageCode(raw);
+    if (norm === "ja" || norm === "zh" || norm === "en") {
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+      }
+    }
+  }
+  return out.length > 0 ? out : ["ja"];
+}
+
 export interface ParticleRules {
   ha_to_wa: boolean;
   he_to_e: boolean;
@@ -106,6 +159,7 @@ export interface PhraseSlot {
   start_tick: number;
   end_tick: number;
   lyric_text: string;
+  lyric_language?: LyricLanguage | null;
   slur_spans: Record<string, number>;
   reading_overrides: Record<string, string>;
 }
@@ -120,6 +174,7 @@ export interface NoteItem {
   phoneme: string | null;
   custom_lyric: string | null;
   custom_phoneme: string | null;
+  lyric_language?: LyricLanguage | null;
   is_slur: boolean;
   is_sokuon_trimmed: boolean;
   is_skipped: boolean;

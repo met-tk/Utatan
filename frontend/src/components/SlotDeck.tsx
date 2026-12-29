@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type {
-  LyricLanguage,
-  MoraUnit,
-  NoteItem,
-  PhraseSlot,
-  SectionItem,
-  SlotAlignmentDetail,
+import {
+  LYRIC_LANGUAGE_LABELS,
+  formatLangShort,
+  type LyricLanguage,
+  type MoraUnit,
+  type NoteItem,
+  type PhraseSlot,
+  type SectionItem,
+  type SlotAlignmentDetail,
 } from "../types";
 import {
   IconAutoStructure,
@@ -33,6 +35,7 @@ interface SlotDeckProps {
   lyricLanguage?: LyricLanguage;
   onSelectSlot: (slotId: string, scrollRoll?: boolean) => void;
   onUpdateSlotLyric: (slotId: string, lyricText: string) => void;
+  onChangeSlotLanguage: (slotId: string, lang: LyricLanguage | null) => void;
   onPlaySlotLoop: (slot: PhraseSlot) => void;
   onAutoDetectStructure: () => void;
   onAddSection: () => void;
@@ -58,6 +61,19 @@ interface PillBubbleState {
   mora: MoraUnit;
 }
 
+interface SlotLangPopoverState {
+  x: number;
+  y: number;
+  slotId: string;
+}
+
+const SLOT_LANG_CHOICES: Array<{ value: LyricLanguage | null; short: string; label: string }> = [
+  { value: null, short: "轨", label: "跟随轨道" },
+  { value: "zh", short: "中", label: "中文" },
+  { value: "ja", short: "日", label: "日语" },
+  { value: "en", short: "英", label: "英语" },
+];
+
 export const SlotDeck: React.FC<SlotDeckProps> = ({
   sections,
   slots,
@@ -71,6 +87,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
   lyricLanguage = "ja",
   onSelectSlot,
   onUpdateSlotLyric,
+  onChangeSlotLanguage,
   onPlaySlotLoop,
   onAutoDetectStructure,
   onAddSection,
@@ -91,6 +108,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkText, setBulkText] = useState("");
   const [pillBubble, setPillBubble] = useState<PillBubbleState | null>(null);
+  const [langPopover, setLangPopover] = useState<SlotLangPopoverState | null>(null);
   const [collapsedSections, setCollapsedSections] = useState<Set<string>>(new Set());
   const [editingSecId, setEditingSecId] = useState<string | null>(null);
   const [editingSecLabel, setEditingSecLabel] = useState("");
@@ -110,14 +128,22 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
       lastCompositionCommitRef.current = null;
     }
     setComposingDraft((prev) => (prev && !validIds.has(prev.slotId) ? null : prev));
+    setLangPopover((prev) => (prev && !validIds.has(prev.slotId) ? null : prev));
   }, [slots]);
 
-  const slotPlaceholder =
-    lyricLanguage === "zh"
-      ? "汉字 / 拼音"
-      : lyricLanguage === "en"
-        ? "English"
-        : "かな / 漢字";
+  useEffect(() => {
+    if (!langPopover) return;
+    const onDown = () => setLangPopover(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLangPopover(null);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [langPopover]);
 
   // Pointer-event custom Drag-and-Drop (100% reliable in Windows WebView2, zero OS file-drop interference)
   const [pointerDrag, setPointerDrag] = useState<{
@@ -290,10 +316,21 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
     });
   };
 
+  const activePopoverSlot = useMemo(
+    () => (langPopover ? slots.find((s) => s.id === langPopover.slotId) ?? null : null),
+    [langPopover, slots]
+  );
+
   const isExact = totalOverflow === 0 && totalNotes > 0 && totalAssigned === totalNotes;
 
   return (
-    <aside className="slot-deck" onMouseDown={() => setPillBubble(null)}>
+    <aside
+      className="slot-deck"
+      onMouseDown={() => {
+        setPillBubble(null);
+        setLangPopover(null);
+      }}
+    >
       {/* 72px Dual-Row Header Strictly Aligned to Piano Roll BAR/SEC (44px) + SLT (28px) */}
       <div className="slot-deck-header">
         <div className="slot-deck-bar">
@@ -390,7 +427,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
       )}
 
       {/* Draggable Section Groups & Phrase Slot Cards */}
-      <div className="slot-deck-scroll">
+      <div className="slot-deck-scroll" onScroll={() => setLangPopover(null)}>
         {groupedSections.map(({ section, slots: secSlots }) => {
           const isCollapsed = collapsedSections.has(section.id);
           const isSecDropTarget = pointerDrag?.hoverSectionId === section.id;
@@ -489,6 +526,15 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                   const isDragging = pointerDrag?.kind === "slot" && pointerDrag.sourceId === sl.id;
                   const isDropOver = pointerDrag?.hoverSlotId === sl.id;
                   const globalIdx = orderedSlotIds.indexOf(sl.id);
+                  const effectiveSlotLang: LyricLanguage = sl.lyric_language || lyricLanguage;
+                  const isLangOverride = Boolean(sl.lyric_language);
+                  const isLangOpen = langPopover?.slotId === sl.id;
+                  const slotPlaceholder =
+                    effectiveSlotLang === "zh"
+                      ? "汉字 / 拼音"
+                      : effectiveSlotLang === "en"
+                        ? "English"
+                        : "かな / 漢字";
 
                   return (
                     <div
@@ -517,7 +563,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                         onSelectSlot(sl.id, true);
                       }}
                     >
-                      {/* Top Row: Drag Grip + Index + Rhythm Dot Matrix + Ratio + Quick Actions */}
+                      {/* Top Row: Drag Grip + Index + Language Badge + Rhythm Dot Matrix + Ratio + Quick Actions */}
                       <div className="slot-card-top">
                         <span
                           className="slot-grip"
@@ -529,6 +575,37 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                         <span className="slot-index-badge">
                           {String(sl.index + 1).padStart(2, "0")}
                         </span>
+
+                        <button
+                          type="button"
+                          className={`slot-lang-btn ${isLangOverride ? `override lang-${sl.lyric_language}` : "inherited"} ${isLangOpen ? "open" : ""}`}
+                          aria-label="Slot Render Language"
+                          data-tip={
+                            isLangOverride
+                              ? `本句独立演唱语言：${LYRIC_LANGUAGE_LABELS[effectiveSlotLang]}（点击切换或恢复跟随轨道）`
+                              : `跟随轨道演唱语言：${LYRIC_LANGUAGE_LABELS[effectiveSlotLang]}（点击为本句单独指定语言）`
+                          }
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isLangOpen) {
+                              setLangPopover(null);
+                              return;
+                            }
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            const popW = 128;
+                            const popH = 34;
+                            const left = Math.max(8, Math.min(window.innerWidth - popW - 8, rect.left));
+                            const top =
+                              window.innerHeight - rect.bottom < popH + 10
+                                ? Math.max(44, rect.top - popH - 4)
+                                : rect.bottom + 4;
+                            setPillBubble(null);
+                            setLangPopover({ x: left, y: top, slotId: sl.id });
+                          }}
+                        >
+                          {formatLangShort(effectiveSlotLang)}
+                        </button>
 
                         <div className="rhythm-dots">
                           {(rep?.note_ids ?? []).map((nid, idx) => {
@@ -769,6 +846,41 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
           );
         })}
       </div>
+
+      {/* Per-Slot Render Language Micro Capsule Popover */}
+      {langPopover && activePopoverSlot && (
+        <div
+          className="slot-lang-popover"
+          style={{ left: langPopover.x, top: langPopover.y }}
+          role="menu"
+          aria-label="Choose Slot Language"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          {SLOT_LANG_CHOICES.map((opt) => {
+            const isSelected = (activePopoverSlot.lyric_language ?? null) === opt.value;
+            const langCls = opt.value ? `lang-${opt.value}` : "";
+            return (
+              <button
+                key={opt.short}
+                type="button"
+                className={`note-lang-btn ${langCls} ${isSelected ? "active" : ""}`}
+                data-tip={
+                  opt.value === null
+                    ? `跟随轨道语言（${LYRIC_LANGUAGE_LABELS[lyricLanguage]}）`
+                    : `将本句设为${opt.label}`
+                }
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onChangeSlotLanguage(activePopoverSlot.id, opt.value);
+                  setLangPopover(null);
+                }}
+              >
+                {opt.short}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* Multi-Reading Pure Kana Candidate Bubble */}
       {pillBubble && pillBubble.mora.reading_candidates.length > 1 && (

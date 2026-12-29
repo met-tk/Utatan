@@ -92,6 +92,7 @@ interface PianoRollProps {
   onUpdatePitchSustain?: (pitch: number) => void;
   onStopSustain?: () => void;
   onCommitNotes: (nextNotes: NoteItem[]) => void;
+  onChangeNotesLanguage: (noteIds: string[], lang: LyricLanguage | null) => void;
   onCommitStructure: (nextSections: SectionItem[], nextSlots: PhraseSlot[]) => void;
   onChangeSlotSlurSpan: (slotId: string, moraId: string, span: number) => void;
   onSelectSlotReading: (slotId: string, tokenId: string, reading: string) => void;
@@ -135,6 +136,24 @@ function getWhiteKeyBounds(
   return [yTop - extTop, yBot + extBot];
 }
 
+const NOTE_LANG_OPTIONS: Array<{
+  value: LyricLanguage | null;
+  label: string;
+  cls: string;
+  desc: string;
+}> = [
+  { value: null, label: "轨", cls: "", desc: "跟随乐句/轨道" },
+  { value: "zh", label: "中", cls: "lang-zh", desc: "中文" },
+  { value: "ja", label: "日", cls: "lang-ja", desc: "日语" },
+  { value: "en", label: "英", cls: "lang-en", desc: "英语" },
+];
+
+const NOTE_LANG_BADGE_LABELS: Record<LyricLanguage, string> = {
+  zh: "中",
+  ja: "日",
+  en: "英",
+};
+
 interface ContextBubbleState {
   x: number;
   y: number;
@@ -148,6 +167,9 @@ interface InlineEditState {
   note: NoteItem;
   lyric: string;
   phoneme: string;
+  lyricLanguage: LyricLanguage | null;
+  lyricDirty: boolean;
+  phonemeDirty: boolean;
 }
 
 interface SlotContextState {
@@ -296,6 +318,7 @@ function createDraftNote(
     phoneme: null,
     custom_lyric: null,
     custom_phoneme: null,
+    lyric_language: null,
     is_slur: false,
     is_sokuon_trimmed: false,
     is_skipped: false,
@@ -376,6 +399,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   onUpdatePitchSustain,
   onStopSustain,
   onCommitNotes,
+  onChangeNotesLanguage,
   onCommitStructure,
   onChangeSlotSlurSpan,
   onSelectSlotReading,
@@ -1253,30 +1277,100 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
 
       // Multi-reading candidate luminous dot
-      if (n.reading_candidates.length > 1 && nw > 16) {
+      const hasCandDot = n.reading_candidates.length > 1 && nw > 16;
+      if (hasCandDot) {
         ctx.fillStyle = "#ffffff";
         ctx.beginPath();
         ctx.arc(nx + nw - 5.5, ny + 5.5, 2.2, 0, Math.PI * 2);
         ctx.fill();
       }
 
+      const hasLangBadge = Boolean(n.lyric_language && nw >= 26 && nh >= 14);
+      const badgeW = 13;
+
       // Crisp high-contrast kana inside capsule (white on rich light-mode jewel notes, deep charcoal on dark-mode neon notes)
       if (hasLyric && nw >= 14) {
+        const rightPad = hasLangBadge ? badgeW + (hasCandDot ? 11 : 5) : 4;
+        const textMaxW = Math.max(8, nw - 2 - rightPad);
         ctx.fillStyle = isLight ? "#ffffff" : "#07080a";
         ctx.font = `700 ${nw < 24 ? 10.5 : 12}px "Yu Gothic UI", "Inter", sans-serif`;
         ctx.textBaseline = "middle";
         ctx.save();
         ctx.beginPath();
-        ctx.rect(nx + 2, ny, nw - 4, nh);
+        ctx.rect(nx + 2, ny, textMaxW, nh);
         ctx.clip();
         if (nw < 38) {
           ctx.textAlign = "center";
-          ctx.fillText(n.lyric, nx + nw / 2, ny + nh / 2 + 0.5);
+          ctx.fillText(n.lyric, nx + 2 + textMaxW / 2, ny + nh / 2 + 0.5);
         } else {
           ctx.textAlign = "left";
           ctx.fillText(n.lyric, nx + 7, ny + nh / 2 + 0.5);
         }
         ctx.restore();
+      }
+
+      // Explicit per-note rendering language micro badge (top-right corner)
+      if (hasLangBadge && n.lyric_language) {
+        const langCode = n.lyric_language;
+        const badgeLabel = NOTE_LANG_BADGE_LABELS[langCode];
+        const badgeH = Math.min(12, Math.max(10, nh - 3));
+        const badgeX = nx + nw - badgeW - (hasCandDot ? 9.5 : 2.5);
+        const badgeY = ny + 1.5;
+        if (badgeX > nx + 4) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.roundRect(badgeX, badgeY, badgeW, badgeH, 3);
+          if (hasLyric) {
+            ctx.fillStyle = isLight ? "rgba(15, 23, 42, 0.36)" : "rgba(7, 9, 14, 0.56)";
+            ctx.fill();
+            ctx.strokeStyle = isLight ? "rgba(255, 255, 255, 0.34)" : "rgba(255, 255, 255, 0.2)";
+            ctx.lineWidth = 0.7;
+            ctx.stroke();
+            ctx.fillStyle =
+              langCode === "zh"
+                ? isLight
+                  ? "#fef3c7"
+                  : "#fcd34d"
+                : langCode === "en"
+                  ? isLight
+                    ? "#e0f2fe"
+                    : "#7dd3fc"
+                  : isLight
+                    ? "#ccfbf1"
+                    : "#5eead4";
+          } else {
+            ctx.fillStyle =
+              langCode === "zh"
+                ? isLight
+                  ? "rgba(217, 119, 6, 0.16)"
+                  : "rgba(245, 158, 11, 0.22)"
+                : langCode === "en"
+                  ? isLight
+                    ? "rgba(2, 132, 199, 0.16)"
+                    : "rgba(56, 189, 248, 0.2)"
+                  : isLight
+                    ? "rgba(13, 148, 136, 0.16)"
+                    : "rgba(45, 212, 191, 0.2)";
+            ctx.fill();
+            ctx.fillStyle =
+              langCode === "zh"
+                ? isLight
+                  ? "#b45309"
+                  : "#fbbf24"
+                : langCode === "en"
+                  ? isLight
+                    ? "#0369a1"
+                    : "#38bdf8"
+                  : isLight
+                    ? "#0f766e"
+                    : "#2dd4bf";
+          }
+          ctx.font = `700 8.5px "Yu Gothic UI", "Inter", sans-serif`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(badgeLabel, badgeX + badgeW / 2, badgeY + badgeH / 2 + 0.5);
+          ctx.restore();
+        }
       }
 
       // Phoneme whisper below capsule
@@ -2480,10 +2574,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
     if (e.button === 2) {
       if (hit) {
-        onSelectNotes(new Set([hit.note.id]));
+        if (!selectedNoteIds.has(hit.note.id)) {
+          onSelectNotes(new Set([hit.note.id]));
+        }
         setBubble({
           x: Math.min(window.innerWidth - 190, e.clientX + 6),
-          y: Math.min(window.innerHeight - 130, e.clientY + 6),
+          y: Math.min(window.innerHeight - 170, e.clientY + 6),
           note: hit.note,
           noteIndex: hit.index,
         });
@@ -2555,8 +2651,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       if (hit.zone === "candidate") {
         onSelectNotes(new Set([hit.note.id]));
         setBubble({
-          x: Math.min(window.innerWidth - 180, e.clientX + 4),
-          y: Math.min(window.innerHeight - 130, e.clientY + 8),
+          x: Math.min(window.innerWidth - 190, e.clientX + 4),
+          y: Math.min(window.innerHeight - 170, e.clientY + 8),
           note: hit.note,
           noteIndex: hit.index,
         });
@@ -3292,11 +3388,14 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       // Double-click note opens inline lyric & phoneme editor (VOCALOID/SynthV style!)
       inlineComposingRef.current = false;
       setInlineEdit({
-        x: Math.min(window.innerWidth - 170, Math.max(60, e.clientX - 40)),
-        y: Math.min(window.innerHeight - 120, Math.max(52, e.clientY - 36)),
+        x: Math.min(window.innerWidth - 180, Math.max(60, e.clientX - 40)),
+        y: Math.min(window.innerHeight - 165, Math.max(52, e.clientY - 36)),
         note: hit.note,
         lyric: hit.note.custom_lyric ?? hit.note.lyric,
         phoneme: hit.note.custom_phoneme ?? hit.note.phoneme ?? "",
+        lyricLanguage: hit.note.lyric_language ?? null,
+        lyricDirty: false,
+        phonemeDirty: false,
       });
       return;
     }
@@ -3323,17 +3422,37 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     if (!inlineEdit) return;
     const cleanLyric = inlineEdit.lyric.trim();
     const cleanPhoneme = inlineEdit.phoneme.trim();
-    const next = notes.map((n) =>
-      n.id === inlineEdit.note.id
-        ? {
-            ...n,
-            custom_lyric: cleanLyric || null,
-            custom_phoneme: cleanPhoneme || null,
-            lyric: cleanLyric || n.lyric,
-            phoneme: cleanPhoneme || n.phoneme,
-          }
-        : n
-    );
+    const prevLang = inlineEdit.note.lyric_language ?? null;
+    const nextLang = inlineEdit.lyricLanguage ?? null;
+    const langChanged = nextLang !== prevLang;
+
+    const next = notes.map((n) => {
+      if (n.id !== inlineEdit.note.id) return n;
+      const nextCustomLyric = inlineEdit.lyricDirty ? cleanLyric || null : n.custom_lyric;
+      const nextLyric = inlineEdit.lyricDirty ? cleanLyric || n.lyric : n.lyric;
+
+      let nextCustomPhoneme = n.custom_phoneme;
+      let nextPhoneme = n.phoneme;
+      if (inlineEdit.phonemeDirty) {
+        nextCustomPhoneme = cleanPhoneme || null;
+        nextPhoneme = cleanPhoneme || null;
+      } else if (langChanged) {
+        nextCustomPhoneme = null;
+        nextPhoneme = null;
+      } else if (inlineEdit.lyricDirty && !n.custom_phoneme) {
+        nextCustomPhoneme = null;
+        nextPhoneme = null;
+      }
+
+      return {
+        ...n,
+        custom_lyric: nextCustomLyric,
+        custom_phoneme: nextCustomPhoneme,
+        lyric: nextLyric,
+        phoneme: nextPhoneme,
+        lyric_language: nextLang,
+      };
+    });
     setInlineEdit(null);
     onCommitNotes(next);
   };
@@ -3447,177 +3566,269 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       <canvas ref={overlayCanvasRef} className="piano-roll-overlay-canvas" />
 
       {/* Inline Double-Click Lyric & Phoneme Micro Editor */}
-      {inlineEdit && (
-        <div
-          className="inline-note-editor"
-          style={{ left: inlineEdit.x, top: inlineEdit.y }}
-          onMouseDown={(e) => e.stopPropagation()}
-        >
-          <input
-            className="inline-input"
-            autoFocus
-            value={inlineEdit.lyric}
-            placeholder={
-              lyricLanguage === "zh" ? "字" : lyricLanguage === "en" ? "word" : "あ"
-            }
-            onCompositionStart={() => {
-              inlineComposingRef.current = true;
-            }}
-            onCompositionEnd={() => {
-              inlineComposingRef.current = false;
-            }}
-            onBlur={() => {
-              inlineComposingRef.current = false;
-            }}
-            onChange={(e) => setInlineEdit({ ...inlineEdit, lyric: e.target.value })}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229 || inlineComposingRef.current) {
-                return;
-              }
-              if (e.key === "Enter") commitInlineEdit();
-              if (e.key === "Escape") {
-                inlineComposingRef.current = false;
-                setInlineEdit(null);
-              }
-            }}
-          />
-          <input
-            className="inline-input mono"
-            value={inlineEdit.phoneme}
-            placeholder={
-              lyricLanguage === "zh" ? "pinyin" : lyricLanguage === "en" ? "aa" : "a"
-            }
-            onCompositionStart={() => {
-              inlineComposingRef.current = true;
-            }}
-            onCompositionEnd={() => {
-              inlineComposingRef.current = false;
-            }}
-            onBlur={() => {
-              inlineComposingRef.current = false;
-            }}
-            onChange={(e) => setInlineEdit({ ...inlineEdit, phoneme: e.target.value })}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229 || inlineComposingRef.current) {
-                return;
-              }
-              if (e.key === "Enter") commitInlineEdit();
-              if (e.key === "Escape") {
-                inlineComposingRef.current = false;
-                setInlineEdit(null);
-              }
-            }}
-          />
-          <div className="bubble-actions" style={{ justifyContent: "space-between" }}>
-            <button
-              className="icon-btn"
-              aria-label="Reset Override"
-              data-tip="清除手动覆写，恢复自动填词"
-              onClick={() => {
-                onCommitNotes(
-                  notes.map((n) =>
-                    n.id === inlineEdit.note.id
-                      ? { ...n, custom_lyric: null, custom_phoneme: null }
-                      : n
-                  )
+      {inlineEdit && (() => {
+        const slotLang = inlineEdit.note.slot_id
+          ? (slots.find((s) => s.id === inlineEdit.note.slot_id)?.lyric_language ?? null)
+          : null;
+        const effInlineLang: LyricLanguage = inlineEdit.lyricLanguage ?? slotLang ?? lyricLanguage;
+        const origPhoneme = inlineEdit.note.custom_phoneme ?? inlineEdit.note.phoneme ?? "";
+        return (
+          <div
+            className="inline-note-editor"
+            style={{ left: inlineEdit.x, top: inlineEdit.y }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="note-lang-row">
+              {NOTE_LANG_OPTIONS.map((opt) => {
+                const isAct = (inlineEdit.lyricLanguage ?? null) === opt.value;
+                return (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    className={`note-lang-btn ${opt.cls} ${isAct ? "active" : ""}`.trim()}
+                    data-tip={
+                      opt.value === null
+                        ? "恢复跟随乐句/轨道渲染语言"
+                        : `单独设为${opt.desc}渲染`
+                    }
+                    onClick={() =>
+                      setInlineEdit((prev) => {
+                        if (!prev) return null;
+                        const sameAsOrig =
+                          (opt.value ?? null) === (prev.note.lyric_language ?? null);
+                        return {
+                          ...prev,
+                          lyricLanguage: opt.value,
+                          phoneme: prev.phonemeDirty
+                            ? prev.phoneme
+                            : sameAsOrig
+                              ? origPhoneme
+                              : "",
+                        };
+                      })
+                    }
+                  >
+                    {opt.label}
+                  </button>
                 );
-                setInlineEdit(null);
+              })}
+            </div>
+            <input
+              className="inline-input"
+              autoFocus
+              value={inlineEdit.lyric}
+              placeholder={
+                effInlineLang === "zh" ? "字" : effInlineLang === "en" ? "word" : "あ"
+              }
+              onCompositionStart={() => {
+                inlineComposingRef.current = true;
               }}
-            >
-              <IconTrash size={13} />
-            </button>
-            <button
-              className="icon-btn active"
-              aria-label="Apply"
-              data-tip="应用音符假名与音素"
-              onClick={commitInlineEdit}
-            >
-              <IconCheck size={13} />
-            </button>
+              onCompositionEnd={() => {
+                inlineComposingRef.current = false;
+              }}
+              onBlur={() => {
+                inlineComposingRef.current = false;
+              }}
+              onChange={(e) =>
+                setInlineEdit({ ...inlineEdit, lyric: e.target.value, lyricDirty: true })
+              }
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229 || inlineComposingRef.current) {
+                  return;
+                }
+                if (e.key === "Enter") commitInlineEdit();
+                if (e.key === "Escape") {
+                  inlineComposingRef.current = false;
+                  setInlineEdit(null);
+                }
+              }}
+            />
+            <input
+              className="inline-input mono"
+              value={inlineEdit.phoneme}
+              placeholder={
+                effInlineLang === "zh" ? "pinyin" : effInlineLang === "en" ? "aa" : "a"
+              }
+              onCompositionStart={() => {
+                inlineComposingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                inlineComposingRef.current = false;
+              }}
+              onBlur={() => {
+                inlineComposingRef.current = false;
+              }}
+              onChange={(e) =>
+                setInlineEdit({ ...inlineEdit, phoneme: e.target.value, phonemeDirty: true })
+              }
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229 || inlineComposingRef.current) {
+                  return;
+                }
+                if (e.key === "Enter") commitInlineEdit();
+                if (e.key === "Escape") {
+                  inlineComposingRef.current = false;
+                  setInlineEdit(null);
+                }
+              }}
+            />
+            <div className="bubble-actions" style={{ justifyContent: "space-between" }}>
+              <button
+                className="icon-btn"
+                aria-label="Reset Override"
+                data-tip="清除手动覆写与语种设定，恢复自动填词"
+                onClick={() => {
+                  onCommitNotes(
+                    notes.map((n) =>
+                      n.id === inlineEdit.note.id
+                        ? {
+                            ...n,
+                            custom_lyric: null,
+                            custom_phoneme: null,
+                            phoneme: null,
+                            lyric_language: null,
+                          }
+                        : n
+                    )
+                  );
+                  setInlineEdit(null);
+                }}
+              >
+                <IconTrash size={13} />
+              </button>
+              <button
+                className="icon-btn active"
+                aria-label="Apply"
+                data-tip="应用音符假名、音素与渲染语言"
+                onClick={commitInlineEdit}
+              >
+                <IconCheck size={13} />
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Right-Click Note Candidate & Quick-Action Popover */}
-      {bubble && (
-        <div
-          className="candidate-bubble"
-          style={{ left: bubble.x, top: bubble.y }}
-          onMouseDown={(e) => e.stopPropagation()}
-        >
-          {bubble.note.reading_candidates.length > 1 &&
-            bubble.note.token_id &&
-            bubble.note.slot_id && (
-              <div className="candidate-row">
-                {bubble.note.reading_candidates.map((cand) => (
+      {bubble && (() => {
+        const isMultiTarget =
+          selectedNoteIds.has(bubble.note.id) && selectedNoteIds.size > 1;
+        const targetIds = isMultiTarget ? Array.from(selectedNoteIds) : [bubble.note.id];
+        const targetIdSet = new Set(targetIds);
+        const matchedNotes = notes.filter((n) => targetIdSet.has(n.id));
+        const targetNotes = matchedNotes.length > 0 ? matchedNotes : [bubble.note];
+        const firstLang: LyricLanguage | null = targetNotes[0]?.lyric_language ?? null;
+        const isUniformLang = targetNotes.every(
+          (n) => (n.lyric_language ?? null) === firstLang
+        );
+
+        return (
+          <div
+            className="candidate-bubble"
+            style={{ left: bubble.x, top: bubble.y }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            {bubble.note.reading_candidates.length > 1 &&
+              bubble.note.token_id &&
+              bubble.note.slot_id && (
+                <div className="candidate-row">
+                  {bubble.note.reading_candidates.map((cand) => (
+                    <button
+                      key={cand}
+                      className={`candidate-chip ${cand.startsWith(bubble.note.lyric) ? "selected" : ""}`}
+                      onClick={() => {
+                        if (bubble.note.slot_id && bubble.note.token_id) {
+                          onSelectSlotReading(bubble.note.slot_id, bubble.note.token_id, cand);
+                        }
+                        setBubble(null);
+                      }}
+                    >
+                      {cand}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+            <div className="note-lang-row">
+              {NOTE_LANG_OPTIONS.map((opt) => {
+                const isAct = isUniformLang && firstLang === opt.value;
+                const tip = isMultiTarget
+                  ? opt.value === null
+                    ? `批量设定已选 ${targetIds.length} 个音符的渲染语言：恢复跟随乐句/轨道`
+                    : `批量设定已选 ${targetIds.length} 个音符的渲染语言：${opt.desc}`
+                  : opt.value === null
+                    ? "恢复跟随乐句/轨道渲染语言"
+                    : `单独设为${opt.desc}渲染`;
+                return (
                   <button
-                    key={cand}
-                    className={`candidate-chip ${cand.startsWith(bubble.note.lyric) ? "selected" : ""}`}
+                    key={opt.label}
+                    type="button"
+                    className={`note-lang-btn ${opt.cls} ${isAct ? "active" : ""}`.trim()}
+                    data-tip={tip}
                     onClick={() => {
-                      if (bubble.note.slot_id && bubble.note.token_id) {
-                        onSelectSlotReading(bubble.note.slot_id, bubble.note.token_id, cand);
-                      }
+                      onChangeNotesLanguage(targetIds, opt.value);
                       setBubble(null);
                     }}
                   >
-                    {cand}
+                    {opt.label}
                   </button>
-                ))}
-              </div>
-            )}
-
-          <div className="bubble-actions">
-            <button
-              className={`icon-btn ${bubble.note.locked ? "active" : ""}`}
-              aria-label="Lock"
-              data-tip={bubble.note.locked ? "解锁音符" : "锁定音符防自动覆盖"}
-              onClick={() => {
-                onCommitNotes(
-                  notes.map((n) => (n.id === bubble.note.id ? { ...n, locked: !n.locked } : n))
                 );
-                setBubble(null);
-              }}
-            >
-              <IconLock />
-            </button>
-            <button
-              className="icon-btn"
-              aria-label="Split"
-              data-tip="对半切分音符"
-              onClick={() => {
-                splitNoteAt(bubble.note, bubble.note.start_pos + Math.floor(bubble.note.length / 2));
-                setBubble(null);
-              }}
-            >
-              <IconScissors size={14} />
-            </button>
-            <button
-              className="icon-btn"
-              aria-label="Merge"
-              data-tip="与后一音符合并"
-              disabled={bubble.noteIndex >= notes.length - 1}
-              onClick={() => {
-                mergeWithNext(bubble.noteIndex);
-                setBubble(null);
-              }}
-            >
-              <IconGlue size={14} />
-            </button>
-            <button
-              className="icon-btn"
-              aria-label="Delete"
-              data-tip="删除音符"
-              onClick={() => {
-                onCommitNotes(notes.filter((n) => n.id !== bubble.note.id));
-                onSelectNotes(new Set());
-                setBubble(null);
-              }}
-            >
-              <IconTrash size={14} />
-            </button>
+              })}
+            </div>
+
+            <div className="bubble-actions">
+              <button
+                className={`icon-btn ${bubble.note.locked ? "active" : ""}`}
+                aria-label="Lock"
+                data-tip={bubble.note.locked ? "解锁音符" : "锁定音符防自动覆盖"}
+                onClick={() => {
+                  onCommitNotes(
+                    notes.map((n) => (n.id === bubble.note.id ? { ...n, locked: !n.locked } : n))
+                  );
+                  setBubble(null);
+                }}
+              >
+                <IconLock />
+              </button>
+              <button
+                className="icon-btn"
+                aria-label="Split"
+                data-tip="对半切分音符"
+                onClick={() => {
+                  splitNoteAt(bubble.note, bubble.note.start_pos + Math.floor(bubble.note.length / 2));
+                  setBubble(null);
+                }}
+              >
+                <IconScissors size={14} />
+              </button>
+              <button
+                className="icon-btn"
+                aria-label="Merge"
+                data-tip="与后一音符合并"
+                disabled={bubble.noteIndex >= notes.length - 1}
+                onClick={() => {
+                  mergeWithNext(bubble.noteIndex);
+                  setBubble(null);
+                }}
+              >
+                <IconGlue size={14} />
+              </button>
+              <button
+                className="icon-btn"
+                aria-label="Delete"
+                data-tip="删除音符"
+                onClick={() => {
+                  onCommitNotes(notes.filter((n) => n.id !== bubble.note.id));
+                  onSelectNotes(new Set());
+                  setBubble(null);
+                }}
+              >
+                <IconTrash size={14} />
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Right-Click Slot Context Micro Menu */}
       {slotMenu && (

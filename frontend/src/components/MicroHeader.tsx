@@ -7,6 +7,7 @@ import {
   LYRIC_LANGUAGE_LABELS,
   PRIMARY_ENGINES,
   formatLangShort,
+  getSupportedLyricLanguages,
   type AuditionMode,
   type BuiltinSingerInfo,
   type ChoonStrategy,
@@ -75,6 +76,12 @@ interface MicroHeaderProps {
   aiSingerId: number;
   diffsingerBankId: string | null;
   diffsingerSpeaker: string | null;
+  effectiveAuditionMode?: AuditionMode;
+  effectiveAiSingerId?: number;
+  effectiveDiffsingerBankId?: string | null;
+  effectiveDiffsingerSpeaker?: string | null;
+  effectiveLanguage?: LyricLanguage;
+  effectiveSupportedLanguages?: LyricLanguage[];
   builtinReady: boolean;
   builtinSingers: BuiltinSingerInfo[];
   installedDiffSingers: InstalledDiffSingerBank[];
@@ -121,10 +128,19 @@ const GRID_LABEL: Record<number, string> = {
   0: "自由",
 };
 
-const VOICE_LANG_TABS: Array<{ id: LyricLanguage; label: string }> = [
-  { id: "ja", label: "日语" },
-  { id: "zh", label: "中文" },
-  { id: "en", label: "英语" },
+const VOICE_LANG_TABS: Array<{ id: LyricLanguage; label: string; short: string }> = [
+  { id: "ja", label: "日语", short: "日" },
+  { id: "zh", label: "中文", short: "中" },
+  { id: "en", label: "英语", short: "英" },
+];
+
+type VoiceFilterId = "all" | LyricLanguage | "utau";
+
+const VOICE_FILTER_TABS: Array<{ id: Exclude<VoiceFilterId, "utau">; label: string }> = [
+  { id: "all", label: "全部" },
+  { id: "zh", label: "中" },
+  { id: "ja", label: "日" },
+  { id: "en", label: "英" },
 ];
 
 const KANA_OPTS: Array<{ v: KanaOutputMode; s: string }> = [
@@ -166,6 +182,12 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   aiSingerId,
   diffsingerBankId,
   diffsingerSpeaker,
+  effectiveAuditionMode,
+  effectiveAiSingerId,
+  effectiveDiffsingerBankId,
+  effectiveDiffsingerSpeaker,
+  effectiveLanguage,
+  effectiveSupportedLanguages,
   builtinReady,
   builtinSingers,
   installedDiffSingers,
@@ -209,10 +231,16 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   const [rulesOpen, setRulesOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [voiceSearch, setVoiceSearch] = useState("");
-  const currentLang: LyricLanguage = rules.lyric_language || "ja";
-  const [voiceTab, setVoiceTab] = useState<LyricLanguage | "utau">(
-    auditionMode === "utau" && loadedUtau ? "utau" : currentLang
-  );
+  const [voiceFilter, setVoiceFilter] = useState<VoiceFilterId>("all");
+
+  const effAuditionMode: AuditionMode = effectiveAuditionMode ?? auditionMode;
+  const effAiSingerId: number = effectiveAiSingerId ?? aiSingerId;
+  const effDiffsingerBankId: string | null =
+    effectiveDiffsingerBankId !== undefined ? effectiveDiffsingerBankId : diffsingerBankId;
+  const effDiffsingerSpeaker: string | null =
+    effectiveDiffsingerSpeaker !== undefined ? effectiveDiffsingerSpeaker : diffsingerSpeaker;
+  const currentLang: LyricLanguage = effectiveLanguage ?? (rules.lyric_language || "ja");
+
   const exportRef = useRef<HTMLDivElement | null>(null);
   const tracksRef = useRef<HTMLDivElement | null>(null);
   const rulesRef = useRef<HTMLDivElement | null>(null);
@@ -220,12 +248,10 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   const bpmDragRef = useRef<{ startY: number; startBpm: number } | null>(null);
 
   useEffect(() => {
-    if (auditionMode === "utau" && loadedUtau) {
-      setVoiceTab("utau");
-    } else {
-      setVoiceTab(currentLang);
+    if (voiceFilter === "utau" && !loadedUtau) {
+      setVoiceFilter("all");
     }
-  }, [currentLang, auditionMode, loadedUtau]);
+  }, [voiceFilter, loadedUtau]);
 
   useEffect(() => {
     const close = (e: MouseEvent) => {
@@ -241,19 +267,30 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
     return () => window.removeEventListener("mousedown", close);
   }, []);
 
-  const activeAiSinger = builtinSingers.find((s) => s.id === aiSingerId) ?? builtinSingers[0] ?? null;
+  const activeAiSinger =
+    builtinSingers.find((s) => s.id === effAiSingerId) ?? builtinSingers[0] ?? null;
   const activeDiffSinger =
-    diffsingerBankId
-      ? installedDiffSingers.find((b) => b.id === diffsingerBankId) ?? null
+    effDiffsingerBankId
+      ? installedDiffSingers.find((b) => b.id === effDiffsingerBankId) ?? null
       : null;
   const activeMissingVocoder =
-    auditionMode === "diffsinger" && activeDiffSinger?.vocoder_ready === false;
+    effAuditionMode === "diffsinger" && activeDiffSinger?.vocoder_ready === false;
 
-  const renderDiffSingerBankItem = (
-    bank: InstalledDiffSingerBank,
-    targetLang: LyricLanguage
-  ) => {
-    const isBankActive = auditionMode === "diffsinger" && diffsingerBankId === bank.id;
+  const effSupportedLangs: LyricLanguage[] = useMemo(() => {
+    if (effectiveSupportedLanguages && effectiveSupportedLanguages.length > 0) {
+      return effectiveSupportedLanguages;
+    }
+    if (effAuditionMode === "diffsinger" && activeDiffSinger) {
+      return getSupportedLyricLanguages(activeDiffSinger.languages);
+    }
+    if (effAuditionMode === "utau") {
+      return ["ja"];
+    }
+    return getSupportedLyricLanguages(activeAiSinger?.languages ?? ["ja"]);
+  }, [effectiveSupportedLanguages, effAuditionMode, activeDiffSinger, activeAiSinger]);
+
+  const renderDiffSingerBankItem = (bank: InstalledDiffSingerBank) => {
+    const isBankActive = effAuditionMode === "diffsinger" && effDiffsingerBankId === bank.id;
     const missingVocoder = bank.vocoder_ready === false;
     return (
       <div key={bank.id} className="voice-ds-wrap">
@@ -272,8 +309,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
           onClick={() => {
             onSelectDiffSinger(
               bank.id,
-              bank.speakers.length > 0 ? bank.speakers[0] : null,
-              targetLang
+              bank.speakers.length > 0 ? bank.speakers[0] : null
             );
             setVoiceOpen(false);
           }}
@@ -300,9 +336,9 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
             {bank.speakers.map((spk) => (
               <button
                 key={spk}
-                className={`voice-speaker-chip ${(diffsingerSpeaker || bank.speakers[0]) === spk ? "active" : ""}`}
+                className={`voice-speaker-chip ${(effDiffsingerSpeaker || bank.speakers[0]) === spk ? "active" : ""}`}
                 onClick={() => {
-                  onSelectDiffSinger(bank.id, spk, targetLang);
+                  onSelectDiffSinger(bank.id, spk);
                   setVoiceOpen(false);
                 }}
               >
@@ -317,10 +353,10 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
   const langShort = formatLangShort(currentLang);
   const activeVoiceLabel = useMemo(() => {
-    if (auditionMode === "utau" && loadedUtau) {
+    if (effAuditionMode === "utau" && loadedUtau) {
       return `UTAU · ${loadedUtau.name}`;
     }
-    if (auditionMode === "diffsinger" && activeDiffSinger) {
+    if (effAuditionMode === "diffsinger" && activeDiffSinger) {
       return `${langShort} · ${activeDiffSinger.name}`;
     }
     if (currentLang !== "ja") {
@@ -339,7 +375,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
         : "载入中";
     return `${langShort} · ${baseName}`;
   }, [
-    auditionMode,
+    effAuditionMode,
     loadedUtau,
     activeDiffSinger,
     currentLang,
@@ -349,11 +385,13 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
     builtinReady,
   ]);
 
-  const tabDiffSingers = useMemo(() => {
-    if (voiceTab === "utau") return [];
+  const filteredDiffSingers = useMemo(() => {
+    if (voiceFilter === "utau") return [];
     const q = voiceSearch.trim().toLowerCase();
     return installedDiffSingers.filter((bank) => {
-      if (!bankSupportsLanguage(bank.languages, voiceTab)) return false;
+      if (voiceFilter !== "all" && !bankSupportsLanguage(bank.languages, voiceFilter)) {
+        return false;
+      }
       if (!q) return true;
       return (
         bank.name.toLowerCase().includes(q) ||
@@ -361,9 +399,10 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
         (bank.author || "").toLowerCase().includes(q)
       );
     });
-  }, [installedDiffSingers, voiceTab, voiceSearch]);
+  }, [installedDiffSingers, voiceFilter, voiceSearch]);
 
   const filteredBuiltinSingers = useMemo(() => {
+    if (voiceFilter !== "all" && voiceFilter !== "ja") return [];
     const q = voiceSearch.trim().toLowerCase();
     if (!q) return builtinSingers;
     return builtinSingers.filter(
@@ -372,7 +411,15 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
         sg.character.toLowerCase().includes(q) ||
         sg.style.toLowerCase().includes(q)
     );
-  }, [builtinSingers, voiceSearch]);
+  }, [builtinSingers, voiceFilter, voiceSearch]);
+
+  const showUtauInList = useMemo(() => {
+    if (!loadedUtau) return false;
+    if (voiceFilter !== "all" && voiceFilter !== "utau") return false;
+    const q = voiceSearch.trim().toLowerCase();
+    if (!q) return true;
+    return loadedUtau.name.toLowerCase().includes(q) || "utau".includes(q);
+  }, [loadedUtau, voiceFilter, voiceSearch]);
 
   const flashClass = (key: FlashKey) => {
     if (!flash || flash.key !== key) return "";
@@ -708,7 +755,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                   const next = !v;
                   if (next) {
                     setVoiceSearch("");
-                    setVoiceTab(auditionMode === "utau" && loadedUtau ? "utau" : currentLang);
+                    setVoiceFilter("all");
                   }
                   return next;
                 });
@@ -734,58 +781,85 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
             {voiceOpen && (
               <div className="glass-popover voice-popover">
-                <div className="voice-mode-row">
-                  {VOICE_LANG_TABS.map((tab) => (
+                {/* Area A: Active Track Render Language Selector (Independent from Singer Browse Filter) */}
+                <div className="voice-render-lang-bar">
+                  <span className="voice-render-lang-label">演唱语言</span>
+                  <div className="voice-render-lang-seg" role="group" aria-label="Render Language">
+                    {VOICE_LANG_TABS.map((opt) => {
+                      const isActive = currentLang === opt.id;
+                      const isSupported = effSupportedLangs.includes(opt.id);
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`voice-render-lang-btn lang-${opt.id} ${isActive ? "active" : ""} ${!isSupported ? "unsupported" : ""}`}
+                          aria-pressed={isActive}
+                          data-tip={
+                            isSupported
+                              ? isActive
+                                ? `当前轨演唱语言：${opt.label}`
+                                : `切换当前轨演唱语言为${opt.label}（保留兼容的多语歌姬）`
+                              : `当前歌姬不支持${opt.label}，点击将自动切换兼容歌姬或前往声库中心`
+                          }
+                          onClick={() => onSelectLyricLanguage(opt.id)}
+                        >
+                          {opt.short}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Area B: Pure Local Singer List Filter + Search + Singer Selection */}
+                <div className="voice-filter-row" role="tablist" aria-label="Filter Singers">
+                  {VOICE_FILTER_TABS.map((tab) => (
                     <button
                       key={tab.id}
-                      className={`rule-seg-btn ${voiceTab === tab.id ? "active" : ""}`}
-                      onClick={() => {
-                        setVoiceTab(tab.id);
-                        setVoiceSearch("");
-                        onSelectLyricLanguage(tab.id);
-                      }}
+                      type="button"
+                      className={`voice-filter-btn ${voiceFilter === tab.id ? "active" : ""}`}
+                      onClick={() => setVoiceFilter(tab.id)}
                     >
                       {tab.label}
                     </button>
                   ))}
                   {loadedUtau && (
                     <button
-                      className={`rule-seg-btn ${voiceTab === "utau" ? "active" : ""}`}
-                      onClick={() => {
-                        setVoiceTab("utau");
-                        onSelectAuditionMode("utau");
-                      }}
+                      type="button"
+                      className={`voice-filter-btn ${voiceFilter === "utau" ? "active" : ""}`}
+                      onClick={() => setVoiceFilter("utau")}
                     >
                       UTAU
                     </button>
                   )}
                 </div>
 
-                {voiceTab === "ja" && (
-                  <>
-                    <input
-                      type="text"
-                      className="voice-search-input"
-                      placeholder="筛选日语歌姬..."
-                      value={voiceSearch}
-                      onChange={(e) => setVoiceSearch(e.target.value)}
-                    />
+                {voiceFilter !== "utau" && (
+                  <input
+                    type="text"
+                    className="voice-search-input"
+                    placeholder="筛选歌姬..."
+                    value={voiceSearch}
+                    onChange={(e) => setVoiceSearch(e.target.value)}
+                  />
+                )}
 
-                    <div className="voice-list">
-                      {tabDiffSingers.length > 0 && (
-                        <>
-                          <div className="popover-caption voice-group-cap">
-                            DiffSinger 多语歌姬（{tabDiffSingers.length}）
-                          </div>
-                          {tabDiffSingers.map((bank) => renderDiffSingerBankItem(bank, "ja"))}
-                        </>
-                      )}
+                <div className="voice-list">
+                  {filteredDiffSingers.length > 0 && (
+                    <>
+                      <div className="popover-caption voice-group-cap">
+                        DiffSinger 多语歌姬（{filteredDiffSingers.length}）
+                      </div>
+                      {filteredDiffSingers.map((bank) => renderDiffSingerBankItem(bank))}
+                    </>
+                  )}
 
+                  {(voiceFilter === "all" || voiceFilter === "ja") && (
+                    <>
                       <div className="popover-caption voice-group-cap">
                         内置 VOICEVOX 歌姬（{builtinReady ? `${builtinSingers.length} 音色就绪` : "模型预热中..."}）
                       </div>
                       {filteredBuiltinSingers.map((sg) => {
-                        const isActive = auditionMode === "ai" && sg.id === aiSingerId;
+                        const isActive = effAuditionMode === "ai" && sg.id === effAiSingerId;
                         return (
                           <button
                             key={sg.id}
@@ -803,70 +877,68 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                           </button>
                         );
                       })}
-                    </div>
-                  </>
-                )}
+                    </>
+                  )}
 
-                {(voiceTab === "zh" || voiceTab === "en") && (
-                  <div className="voice-list">
-                    {tabDiffSingers.length > 0 ? (
-                      <>
-                        <div className="popover-caption voice-group-cap">
-                          已安装{voiceTab === "zh" ? "中文" : "英语"}歌姬（{tabDiffSingers.length}）
-                        </div>
-                        {tabDiffSingers.map((bank) => renderDiffSingerBankItem(bank, voiceTab))}
-                      </>
-                    ) : (
+                  {showUtauInList && loadedUtau && (
+                    <>
+                      <div className="popover-caption voice-group-cap">本地 UTAU 声库</div>
+                      <button
+                        className={`voice-item ${effAuditionMode === "utau" ? "active" : ""}`}
+                        onClick={() => {
+                          onSelectAuditionMode("utau");
+                          setVoiceOpen(false);
+                        }}
+                      >
+                        <span className="voice-item-name">
+                          {loadedUtau.name}（{loadedUtau.entry_count} 音素）
+                        </span>
+                        <span className="voice-item-badges">
+                          <LangBadgeGroup languages={["ja"]} compact />
+                        </span>
+                      </button>
+                    </>
+                  )}
+
+                  {(voiceFilter === "zh" || voiceFilter === "en") &&
+                    filteredDiffSingers.length === 0 &&
+                    !voiceSearch.trim() && (
                       <div className="voice-empty-guide">
                         <div className="voice-empty-title">
-                          尚未下载{voiceTab === "zh" ? "中文" : "英语"} AI 歌姬
+                          尚未安装{voiceFilter === "zh" ? "中文" : "英语"} DiffSinger 歌姬
                         </div>
                         <div className="voice-empty-desc">
-                          {voiceTab === "zh"
-                            ? "当前已切换至中文歌词识别与拼音对齐；可前往声库中心按需勾选下载绮萱、Alemon、CHiAKi、苡柠、Ria 等中文开源歌姬。"
-                            : "当前已切换至英语音节拆词与 ARPABET 音素对齐；可前往声库中心按需勾选下载 TIGER、Canary、Nishiren Gard、Pururu、Apollo 等英语开源歌姬。"}
+                          {voiceFilter === "zh"
+                            ? "可前往声库中心按需勾选下载绮萱、Alemon、CHiAKi、苡柠、Ria 等中文开源歌姬。"
+                            : "可前往声库中心按需勾选下载 TIGER、Canary、Nishiren Gard、Pururu、Apollo 等英语开源歌姬。"}
                         </div>
                         <button
                           className="action-pill accent voice-guide-cta"
                           onClick={() => {
                             setVoiceOpen(false);
-                            onOpenVoicebankHub(voiceTab);
+                            onOpenVoicebankHub(voiceFilter);
                           }}
                         >
                           <IconDownload size={12} />
-                          <span>打开声库中心（{voiceTab === "zh" ? "中文" : "英语"}）</span>
+                          <span>打开声库中心（{voiceFilter === "zh" ? "中文" : "英语"}）</span>
                         </button>
                       </div>
                     )}
-                  </div>
-                )}
 
-                {voiceTab === "utau" && loadedUtau && (
-                  <div className="voice-list">
-                    <div className="popover-caption voice-group-cap">本地 UTAU 声库</div>
-                    <button
-                      className={`voice-item ${auditionMode === "utau" ? "active" : ""}`}
-                      onClick={() => {
-                        onSelectAuditionMode("utau");
-                        setVoiceOpen(false);
-                      }}
-                    >
-                      <span className="voice-item-name">
-                        {loadedUtau.name}（{loadedUtau.entry_count} 音素）
-                      </span>
-                      <span className="voice-item-badges">
-                        <LangBadgeGroup languages={["ja"]} compact />
-                      </span>
-                    </button>
-                  </div>
-                )}
+                  {voiceSearch.trim() &&
+                    filteredDiffSingers.length === 0 &&
+                    filteredBuiltinSingers.length === 0 &&
+                    !showUtauInList && (
+                      <div className="voice-empty-search">未找到匹配歌姬</div>
+                    )}
+                </div>
 
                 <div className="voice-popover-footer">
                   <button
                     className="voice-hub-entry-btn"
                     onClick={() => {
                       setVoiceOpen(false);
-                      onOpenVoicebankHub(voiceTab === "utau" ? "all" : voiceTab);
+                      onOpenVoicebankHub(voiceFilter === "utau" ? "all" : voiceFilter);
                     }}
                   >
                     <IconDownload size={12} />

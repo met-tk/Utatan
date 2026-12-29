@@ -167,6 +167,85 @@ def _resolve_non_japanese_custom_phoneme(
     )
 
 
+def _contains_cjk_kanji(text: str) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if (
+            0x3400 <= code <= 0x4DBF
+            or 0x4E00 <= code <= 0x9FFF
+            or 0xF900 <= code <= 0xFAFF
+            or 0x20000 <= code <= 0x2EBEF
+        ):
+            return True
+    return False
+
+
+def _derive_note_phoneme_for_language(
+    lyric: str,
+    note_lang: str,
+    rules: VocalRulesConfig,
+    prev_kana: Optional[str] = None,
+) -> Optional[str]:
+    """Derive engine-appropriate phoneme for a single note under its effective language."""
+    s = (lyric or "").strip()
+    if not s:
+        return None
+    if note_lang == "ja":
+        if s.startswith("[") or (s[0].isascii() and "/" in s):
+            explicit_block = resolve_custom_lyric_phoneme(s, "ja", auto_fill=False)
+            if explicit_block is not None:
+                return explicit_block
+        if not rules.auto_fill_phonemes:
+            return None
+        if s in ("-", "ー", "っ", "br"):
+            return resolve_engine_phoneme(
+                engine=rules.target_engine,
+                lyric=s,
+                prev_lyric=prev_kana,
+                auto_fill=True,
+            )
+        if _contains_cjk_kanji(s):
+            ja_rules = (
+                rules
+                if rules.lyric_language == "ja"
+                else rules.model_copy(update={"lyric_language": "ja"})
+            )
+            ja_analysis = analyze_lyrics_by_language(s, ja_rules)
+            hira_reading = "".join(
+                m.kana for m in ja_analysis.morae if m.kind not in ("newline", "skip")
+            )
+            if hira_reading:
+                if rules.target_engine in (EngineType.V4, EngineType.V6):
+                    return resolve_engine_phoneme(
+                        engine=rules.target_engine,
+                        lyric=hira_reading,
+                        prev_lyric=prev_kana,
+                        auto_fill=True,
+                    )
+                return hira_reading
+        if s.isascii() and s.isalpha() and rules.target_engine in (EngineType.V4, EngineType.V6):
+            try:
+                import wanakana
+
+                hira_rom = wanakana.to_hiragana(s.lower())
+                if hira_rom and not hira_rom.isascii():
+                    return resolve_engine_phoneme(
+                        engine=rules.target_engine,
+                        lyric=hira_rom,
+                        prev_lyric=prev_kana,
+                        auto_fill=True,
+                    )
+            except Exception:
+                pass
+        return resolve_engine_phoneme(
+            engine=rules.target_engine,
+            lyric=s,
+            prev_lyric=prev_kana,
+            auto_fill=True,
+        )
+    return _resolve_non_japanese_custom_phoneme(s, note_lang, rules.auto_fill_phonemes)
+
+
 def align_lyrics_to_notes(
     notes: list[NoteItem],
     raw_lyric_text: str,
@@ -216,27 +295,37 @@ def align_lyrics_to_notes(
     engine = rules.target_engine
     slur_sym = slur_symbol_for_engine(engine)
 
-    # Helper to apply inline custom overrides cleanly
+    # Helper to apply inline custom overrides cleanly (never clobbering n.lyric_language)
     def apply_custom_if_present(n: NoteItem, prev_kana: Optional[str]) -> bool:
         if n.custom_lyric is not None:
             n.lyric = n.custom_lyric
             n.is_slur = n.custom_lyric in ("-", "ー")
+            note_eff_lang = n.lyric_language or rules.lyric_language
             if n.custom_phoneme is not None:
                 n.phoneme = n.custom_phoneme
-            elif is_japanese:
-                n.phoneme = resolve_engine_phoneme(
-                    engine=engine,
-                    lyric=n.custom_lyric,
-                    prev_lyric=prev_kana,
-                    auto_fill=rules.auto_fill_phonemes,
-                )
             else:
-                n.phoneme = _resolve_non_japanese_custom_phoneme(
-                    n.custom_lyric,
-                    rules.lyric_language,
-                    rules.auto_fill_phonemes,
+                n.phoneme = _derive_note_phoneme_for_language(
+                    lyric=n.custom_lyric,
+                    note_lang=note_eff_lang,
+                    rules=rules,
+                    prev_kana=prev_kana,
                 )
             return True
+        return False
+
+    def apply_locked_or_custom(n: NoteItem, prev_kana: Optional[str]) -> bool:
+        if apply_custom_if_present(n, prev_kana):
+            return True
+        if n.locked:
+            if n.custom_phoneme is not None:
+                n.phoneme = n.custom_phoneme
+            elif n.lyric_language is not None and n.lyric:
+                n.phoneme = _derive_note_phoneme_for_language(
+                    lyric=n.lyric,
+                    note_lang=n.lyric_language,
+                    rules=rules,
+                    prev_kana=prev_kana,
+                )
         return False
 
     anchor = max(0, min(anchor_note_index, len(sorted_notes)))
@@ -260,6 +349,15 @@ def align_lyrics_to_notes(
                 n.surface = None
                 n.reading_candidates = []
             elif n.lyric:
+                if n.custom_phoneme is not None:
+                    n.phoneme = n.custom_phoneme
+                elif n.lyric_language is not None:
+                    n.phoneme = _derive_note_phoneme_for_language(
+                        lyric=n.lyric,
+                        note_lang=n.lyric_language,
+                        rules=rules,
+                        prev_kana=prev_k,
+                    )
                 assigned += 1
                 prev_k = n.lyric
         return AlignmentReport(
@@ -296,7 +394,7 @@ def align_lyrics_to_notes(
         while idx < len(sorted_notes) and (
             sorted_notes[idx].locked or sorted_notes[idx].custom_lyric is not None
         ):
-            apply_custom_if_present(sorted_notes[idx], last_sung_kana)
+            apply_locked_or_custom(sorted_notes[idx], last_sung_kana)
             idx += 1
         return idx
 
@@ -417,11 +515,20 @@ def align_lyrics_to_notes(
 
         target_note.lyric = display_lyric
         target_note.is_slur = is_slur_note
-        target_note.phoneme = (
-            target_note.custom_phoneme
-            if target_note.custom_phoneme is not None
-            else resolved_phoneme
-        )
+        if target_note.custom_phoneme is not None:
+            target_note.phoneme = target_note.custom_phoneme
+        elif (
+            target_note.lyric_language is not None
+            and target_note.lyric_language != rules.lyric_language
+        ):
+            target_note.phoneme = _derive_note_phoneme_for_language(
+                lyric=display_lyric,
+                note_lang=target_note.lyric_language,
+                rules=rules,
+                prev_kana=last_sung_kana,
+            )
+        else:
+            target_note.phoneme = resolved_phoneme
         target_note.token_id = mora.token_id
         target_note.mora_id = mora.id
         target_note.surface = mora.surface
@@ -446,15 +553,14 @@ def align_lyrics_to_notes(
             slur_note.is_slur = True
             if slur_note.custom_phoneme is not None:
                 slur_note.phoneme = slur_note.custom_phoneme
-            elif is_japanese:
-                slur_note.phoneme = resolve_engine_phoneme(
-                    engine=engine,
-                    lyric=slur_sym,
-                    prev_lyric=last_sung_kana,
-                    auto_fill=rules.auto_fill_phonemes,
-                )
             else:
-                slur_note.phoneme = "-" if rules.auto_fill_phonemes else None
+                slur_eff_lang = slur_note.lyric_language or rules.lyric_language
+                slur_note.phoneme = _derive_note_phoneme_for_language(
+                    lyric=slur_sym,
+                    note_lang=slur_eff_lang,
+                    rules=rules,
+                    prev_kana=last_sung_kana,
+                )
             slur_note.token_id = mora.token_id
             slur_note.mora_id = mora.id
             slur_note.surface = mora.surface
@@ -465,9 +571,9 @@ def align_lyrics_to_notes(
 
         mora_to_note_ids[mora.id] = assigned_note_ids
 
-    # Ensure any remaining trailing custom notes keep their explicit lyric & phoneme
+    # Ensure any remaining trailing custom/locked notes keep their explicit lyric & language-derived phoneme
     for idx in range(note_cursor, len(sorted_notes)):
-        if apply_custom_if_present(sorted_notes[idx], last_sung_kana):
+        if apply_locked_or_custom(sorted_notes[idx], last_sung_kana):
             assigned_count += 1
 
     unfilled = [n.id for n in sorted_notes[anchor:] if not n.lyric and not n.is_skipped]
@@ -547,19 +653,19 @@ def align_slots_to_notes(
         if assigned_slot is not None:
             slot_note_buckets[assigned_slot].append(n)
         else:
-            # Clear unassigned orphan notes unless manually locked/customized
+            # Clear unassigned orphan notes unless manually locked/customized (preserve n.lyric_language)
             if n.custom_lyric is not None:
                 n.lyric = n.custom_lyric
                 n.is_slur = n.custom_lyric in ("-", "ー")
+                note_eff_lang = n.lyric_language or rules.lyric_language
                 if n.custom_phoneme is not None:
                     n.phoneme = n.custom_phoneme
-                elif rules.lyric_language == "ja":
-                    n.phoneme = resolve_engine_phoneme(
-                        rules.target_engine, n.custom_lyric, auto_fill=rules.auto_fill_phonemes
-                    )
                 else:
-                    n.phoneme = _resolve_non_japanese_custom_phoneme(
-                        n.custom_lyric, rules.lyric_language, rules.auto_fill_phonemes
+                    n.phoneme = _derive_note_phoneme_for_language(
+                        lyric=n.custom_lyric,
+                        note_lang=note_eff_lang,
+                        rules=rules,
+                        prev_kana=None,
                     )
             elif not n.locked:
                 n.lyric = ""
@@ -567,6 +673,16 @@ def align_slots_to_notes(
                 n.is_slur = False
                 n.token_id = None
                 n.mora_id = None
+            elif n.lyric:
+                if n.custom_phoneme is not None:
+                    n.phoneme = n.custom_phoneme
+                elif n.lyric_language is not None:
+                    n.phoneme = _derive_note_phoneme_for_language(
+                        lyric=n.lyric,
+                        note_lang=n.lyric_language,
+                        rules=rules,
+                        prev_kana=None,
+                    )
             orphan_notes.append(n)
 
     merged_notes: list[NoteItem] = list(orphan_notes)
@@ -582,10 +698,17 @@ def align_slots_to_notes(
         for k, v in sl.reading_overrides.items():
             local_overrides[k[len(prefix) :] if k.startswith(prefix) else k] = v
 
+        slot_lang = sl.lyric_language or rules.lyric_language
+        slot_rules = (
+            rules
+            if slot_lang == rules.lyric_language
+            else rules.model_copy(update={"lyric_language": slot_lang})
+        )
+
         rep = align_lyrics_to_notes(
             notes=bucket,
             raw_lyric_text=sl.lyric_text,
-            rules=rules,
+            rules=slot_rules,
             anchor_note_index=0,
             slur_spans=sl.slur_spans,
             reading_overrides=local_overrides,
@@ -629,6 +752,10 @@ def align_slots_to_notes(
     )
 
 
+# Canonical alias for structured slot alignment callers
+align_structured_slots = align_slots_to_notes
+
+
 def distribute_bulk_lyrics_to_slots(
     slots: list[PhraseSlot],
     bulk_text: str,
@@ -640,7 +767,19 @@ def distribute_bulk_lyrics_to_slots(
     """
     raw_lines = [line.strip() for line in bulk_text.splitlines() if line.strip()]
     if rules is not None:
-        lines = [line for line in raw_lines if analyze_lyrics_by_language(line, rules).total_morae > 0]
+        candidate_langs = [rules.lyric_language]
+        for sl in slots:
+            if sl.lyric_language and sl.lyric_language not in candidate_langs:
+                candidate_langs.append(sl.lyric_language)
+        lang_rules_list = [
+            rules if lg == rules.lyric_language else rules.model_copy(update={"lyric_language": lg})
+            for lg in candidate_langs
+        ]
+        lines = [
+            line
+            for line in raw_lines
+            if any(analyze_lyrics_by_language(line, lr).total_morae > 0 for lr in lang_rules_list)
+        ]
     else:
         lines = raw_lines
     updated = [sl.model_copy(deep=True) for sl in sorted(slots, key=lambda s: (s.start_tick, s.index))]

@@ -91,10 +91,13 @@ import {
 import {
   DEFAULT_STUDIO_SETTINGS,
   ENGINE_META,
+  LYRIC_LANGUAGE_LABELS,
   SECTION_COLORS,
   THEME_PALETTES,
   TRACK_COLORS,
+  getSupportedLyricLanguages,
   normalizeLanguageCode,
+  resolveEffectiveNoteLanguage,
   type AuditionMode,
   type BuiltinSingerStatus,
   type EditTool,
@@ -171,6 +174,7 @@ function makePitchTemplateNote(pitch: number, lang: LyricLanguage = "ja"): NoteI
     phoneme: null,
     custom_lyric: null,
     custom_phoneme: null,
+    lyric_language: lang,
     is_slur: false,
     is_sokuon_trimmed: false,
     is_skipped: false,
@@ -185,6 +189,45 @@ function makePitchTemplateNote(pitch: number, lang: LyricLanguage = "ja"): NoteI
     source_note_index: null,
     original_length: 1920,
   };
+}
+
+function materializeTrackNotesWithEffectiveLang(
+  track: TrackItem,
+  projectLang: LyricLanguage
+): NoteItem[] {
+  const slotLangById = new Map<string, LyricLanguage | null | undefined>();
+  for (const sl of track.slots) {
+    if (sl.lyric_language) {
+      slotLangById.set(sl.id, sl.lyric_language);
+    }
+  }
+  return track.notes.map((n) => {
+    const effLang = resolveEffectiveNoteLanguage(
+      n,
+      slotLangById,
+      track.lyric_language,
+      projectLang
+    );
+    return n.lyric_language === effLang ? n : { ...n, lyric_language: effLang };
+  });
+}
+
+function resolveNoteEffectiveLanguageInTrack(
+  note: NoteItem,
+  track: TrackItem | null | undefined,
+  projectLang: LyricLanguage
+): LyricLanguage {
+  let slotLang: LyricLanguage | null | undefined = null;
+  if (note.slot_id && track) {
+    const sl = track.slots.find((s) => s.id === note.slot_id);
+    slotLang = sl?.lyric_language ?? null;
+  }
+  return resolveEffectiveNoteLanguage(
+    note,
+    note.slot_id ? { [note.slot_id]: slotLang } : null,
+    track?.lyric_language,
+    projectLang
+  );
 }
 
 /** Deterministic negative virtual singer ID for DiffSinger tracks so chunkCache keys never collide with VOICEVOX IDs. */
@@ -562,6 +605,7 @@ export const App: React.FC = () => {
   const backingFileInputRef = useRef<HTMLInputElement | null>(null);
   const alignSeqRef = useRef<number>(0);
   const bgAlignSeqMapRef = useRef<Map<string, number>>(new Map());
+  const projectLoadEpochRef = useRef<number>(0);
   const playSeqRef = useRef<number>(0);
   const dragPreviewTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -635,6 +679,16 @@ export const App: React.FC = () => {
     }
     return map;
   }, [installedDiffSingers]);
+
+  const findCompatibleDiffSinger = useCallback(
+    (lang: LyricLanguage): InstalledDiffSingerBank | null =>
+      installedDiffSingers.find(
+        (b) => bankSupportsLanguage(b.languages, lang) && b.vocoder_ready !== false
+      ) ??
+      installedDiffSingers.find((b) => bankSupportsLanguage(b.languages, lang)) ??
+      null,
+    [installedDiffSingers]
+  );
 
   const hasActiveDownloads = useMemo(
     () => hasActiveVoicebankDownloads(voicebankCatalog),
@@ -893,11 +947,31 @@ export const App: React.FC = () => {
     root.style.setProperty("--accent-glow", engineMeta.glow);
   }, [engineMeta, themePalette]);
 
-  // Structured per-slot lyric alignment (strictly matched by track.id to prevent cross-track overwrite)
+  const bumpTrackAlignSeq = useCallback((trackId: string): number => {
+    const next = (bgAlignSeqMapRef.current.get(trackId) ?? 0) + 1;
+    bgAlignSeqMapRef.current.set(trackId, next);
+    return next;
+  }, []);
+
+  const invalidateAllTrackAlignSeqs = useCallback(() => {
+    projectLoadEpochRef.current += 1;
+    alignSeqRef.current += 1;
+    bgAlignSeqMapRef.current.clear();
+  }, []);
+
+  // Structured per-slot lyric alignment (strictly matched by project epoch, project_id & track seq to prevent stale overwrite)
   const runSlotAlignment = useCallback(
-    async (track: TrackItem, rules: VocalRulesConfig, _trackIdx?: number) => {
-      const seq = ++alignSeqRef.current;
+    async (
+      track: TrackItem,
+      rules: VocalRulesConfig,
+      _trackIdx?: number,
+      explicitProjectId?: string | null
+    ) => {
+      const loadEpoch = projectLoadEpochRef.current;
+      const targetProjectId = explicitProjectId ?? projectRef.current?.project_id ?? null;
       const targetTrackId = track.id;
+      const seq = ++alignSeqRef.current;
+      const trackSeq = bumpTrackAlignSeq(targetTrackId);
       try {
         const res = await alignSlotsApi({
           notes: track.notes,
@@ -905,10 +979,24 @@ export const App: React.FC = () => {
           slots: track.slots,
           rules,
         });
-        if (seq !== alignSeqRef.current) return;
+        if (
+          loadEpoch !== projectLoadEpochRef.current ||
+          seq !== alignSeqRef.current ||
+          bgAlignSeqMapRef.current.get(targetTrackId) !== trackSeq
+        ) {
+          return;
+        }
         setReport(res);
         setProject((prev) => {
-          if (!prev || !prev.tracks.some((t) => t.id === targetTrackId)) return prev;
+          if (
+            !prev ||
+            (targetProjectId !== null && prev.project_id !== targetProjectId) ||
+            loadEpoch !== projectLoadEpochRef.current ||
+            bgAlignSeqMapRef.current.get(targetTrackId) !== trackSeq ||
+            !prev.tracks.some((t) => t.id === targetTrackId)
+          ) {
+            return prev;
+          }
           const nextTracks = prev.tracks.map((t) =>
             t.id === targetTrackId
               ? { ...t, notes: res.notes, sections: res.sections, slots: res.slots }
@@ -920,7 +1008,7 @@ export const App: React.FC = () => {
         // Retain current state gracefully
       }
     },
-    []
+    [bumpTrackAlignSeq]
   );
 
   const focusTrackNotes = useCallback((trk: TrackItem | undefined, savedState?: EditorState | null) => {
@@ -974,6 +1062,9 @@ export const App: React.FC = () => {
 
   const applyLoadedProject = useCallback(
     async (proj: KanaProject, showImportFlash = false, restoreEditorState = false) => {
+      // Invalidate all in-flight foreground & background alignment requests from the outgoing project
+      invalidateAllTrackAlignSeqs();
+
       // Flush any pending notepad edits belonging to the outgoing external project before switching
       flushCompanionNotepad(projectRef.current, activeNotepadPageIdRef.current);
       if (notepadMirrorTimerRef.current !== null) {
@@ -1156,9 +1247,10 @@ export const App: React.FC = () => {
         setActiveSlotId(preferredSlot);
         focusTrackNotes(trk, savedState);
         if (trk.notes.length > 0 || trk.slots.length > 0) {
-          await runSlotAlignment(trk, normalizedProj.rules, safeIdx);
+          await runSlotAlignment(trk, normalizedProj.rules, safeIdx, normalizedProj.project_id);
         } else {
           alignSeqRef.current++;
+          bumpTrackAlignSeq(trk.id);
           setReport(null);
         }
       } else {
@@ -1169,7 +1261,14 @@ export const App: React.FC = () => {
       }
       autosaveReadyRef.current = true;
     },
-    [flushCompanionNotepad, focusTrackNotes, runSlotAlignment, triggerFlash]
+    [
+      invalidateAllTrackAlignSeqs,
+      bumpTrackAlignSeq,
+      flushCompanionNotepad,
+      focusTrackNotes,
+      runSlotAlignment,
+      triggerFlash,
+    ]
   );
 
   const loadNewBlankProject = useCallback(async (clearSaved = false) => {
@@ -1212,13 +1311,14 @@ export const App: React.FC = () => {
       setActiveSlotId(preferredSlot);
       // Preserve PianoRoll horizontal & vertical scroll position intact on track switches
       if (trk.notes.length > 0 || trk.slots.length > 0) {
-        void runSlotAlignment(trk, nextProj.rules, idx);
+        void runSlotAlignment(trk, nextProj.rules, idx, nextProj.project_id);
       } else {
         alignSeqRef.current++;
+        bumpTrackAlignSeq(trk.id);
         setReport(null);
       }
     },
-    [project, runSlotAlignment]
+    [project, bumpTrackAlignSeq, runSlotAlignment]
   );
 
   // Notepad / Lyrics Book free-text multi-page operations (persisted in .utatan & autosave)
@@ -1335,6 +1435,7 @@ export const App: React.FC = () => {
     };
     const nextTracks = [...project.tracks, newTrack];
     alignSeqRef.current++;
+    bumpTrackAlignSeq(newTrack.id);
     // Adding tracks alters track topology vs original source file: disable in-place overwrite to prevent silent track drop
     setProject({ ...project, tracks: nextTracks, active_track_index: nextIdx, can_in_place_patch: false });
     setUndoStack((prev) => prev.filter((item) => item.kind !== "track"));
@@ -1344,7 +1445,7 @@ export const App: React.FC = () => {
     setReport(null);
     setTrackDockOpen(true);
     showToast(`已新建轨道：${newTrack.name}`, "ok");
-  }, [project, showToast]);
+  }, [project, bumpTrackAlignSeq, showToast]);
 
   const handleDuplicateTrack = useCallback(
     (idx: number) => {
@@ -1364,24 +1465,26 @@ export const App: React.FC = () => {
       }));
       const nextTracks = [...project.tracks, cloned];
       alignSeqRef.current++;
+      bumpTrackAlignSeq(cloned.id);
       setProject({ ...project, tracks: nextTracks, active_track_index: nextIdx, can_in_place_patch: false });
       setUndoStack((prev) => prev.filter((item) => item.kind !== "track"));
       setRedoStack((prev) => prev.filter((item) => item.kind !== "track"));
       setSelectedNoteIds(new Set());
       setActiveSlotId(cloned.slots[0]?.id ?? null);
       if (cloned.notes.length > 0) {
-        void runSlotAlignment(cloned, project.rules, nextIdx);
+        void runSlotAlignment(cloned, project.rules, nextIdx, project.project_id);
       } else {
         setReport(null);
       }
       showToast(`已复制轨道：${cloned.name}`, "ok");
     },
-    [project, runSlotAlignment, showToast]
+    [project, bumpTrackAlignSeq, runSlotAlignment, showToast]
   );
 
   const handleDeleteTrack = useCallback(
     (idx: number) => {
       if (!project || project.tracks.length <= 1 || idx < 0 || idx >= project.tracks.length) return;
+      const deletedTrack = project.tracks[idx];
       const remaining = project.tracks.filter((_, i) => i !== idx).map((t, i) => ({ ...t, index: i }));
       const nextActive = Math.max(0, Math.min(project.active_track_index >= idx ? project.active_track_index - 1 : project.active_track_index, remaining.length - 1));
       // Deleting a track shifts remaining track indices: disable in-place patch so Ctrl+S cannot overwrite wrong track on disk
@@ -1392,6 +1495,7 @@ export const App: React.FC = () => {
         can_in_place_patch: false,
       };
       alignSeqRef.current++;
+      if (deletedTrack) bumpTrackAlignSeq(deletedTrack.id);
       setProject(nextProj);
       audioEngine.updateTrackMix(remaining);
       setUndoStack((prev) => prev.filter((item) => item.kind !== "track"));
@@ -1400,12 +1504,13 @@ export const App: React.FC = () => {
       const trk = remaining[nextActive];
       setActiveSlotId(trk?.slots[0]?.id ?? null);
       if (trk && (trk.notes.length > 0 || trk.slots.length > 0)) {
-        void runSlotAlignment(trk, nextProj.rules, nextActive);
+        void runSlotAlignment(trk, nextProj.rules, nextActive, nextProj.project_id);
       } else {
+        if (trk) bumpTrackAlignSeq(trk.id);
         setReport(null);
       }
     },
-    [project, runSlotAlignment]
+    [project, bumpTrackAlignSeq, runSlotAlignment]
   );
 
   const handleRenameTrack = useCallback(
@@ -1462,46 +1567,77 @@ export const App: React.FC = () => {
     [updateTracksList]
   );
 
+  const runBackgroundTrackAlignment = useCallback(
+    (track: TrackItem, rules: VocalRulesConfig, explicitProjectId?: string | null) => {
+      const loadEpoch = projectLoadEpochRef.current;
+      const targetProjectId = explicitProjectId ?? projectRef.current?.project_id ?? null;
+      const targetTrackId = track.id;
+      const seq = bumpTrackAlignSeq(targetTrackId);
+      void alignSlotsApi({
+        notes: track.notes,
+        sections: track.sections,
+        slots: track.slots,
+        rules,
+      })
+        .then((res) => {
+          if (
+            loadEpoch !== projectLoadEpochRef.current ||
+            bgAlignSeqMapRef.current.get(targetTrackId) !== seq
+          ) {
+            return;
+          }
+          setProject((prev) => {
+            if (
+              !prev ||
+              (targetProjectId !== null && prev.project_id !== targetProjectId) ||
+              loadEpoch !== projectLoadEpochRef.current ||
+              bgAlignSeqMapRef.current.get(targetTrackId) !== seq ||
+              !prev.tracks.some((t) => t.id === targetTrackId)
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              tracks: prev.tracks.map((t) =>
+                t.id === targetTrackId
+                  ? { ...t, notes: res.notes, sections: res.sections, slots: res.slots }
+                  : t
+              ),
+            };
+          });
+        })
+        .catch(() => {});
+    },
+    [bumpTrackAlignSeq]
+  );
+
   const handleTrackVoiceChange = useCallback(
     (idx: number, selection: TrackVoiceSelection) => {
       if (!project || idx < 0 || idx >= project.tracks.length) return;
       const prevTrack = project.tracks[idx];
+      const projectLang = normalizeLyricLanguage(project.rules.lyric_language);
+      const existingLang: LyricLanguage = prevTrack.lyric_language
+        ? normalizeLyricLanguage(prevTrack.lyric_language)
+        : projectLang;
+
       let nextTrackLang: LyricLanguage | null | undefined = prevTrack.lyric_language;
       let selectedDiffSingerBank: InstalledDiffSingerBank | undefined;
 
       if (selection.diffsingerBankId) {
         const bank = installedDiffSingerMap.get(selection.diffsingerBankId);
         selectedDiffSingerBank = bank;
-        const bankPrimaryLang: LyricLanguage | null =
-          selection.lyricLanguage ??
-          (bank
-            ? normalizeLyricLanguage(bank.primary_language || bank.languages[0] || "ja")
-            : null);
-        if (bankPrimaryLang) {
-          const prevTrackLang = prevTrack.lyric_language
-            ? normalizeLyricLanguage(prevTrack.lyric_language)
-            : null;
-          const prevHadDiffSinger = Boolean(prevTrack.diffsinger_bank_id);
-          const sameDiffSingerBank =
-            prevTrack.diffsinger_bank_id === selection.diffsingerBankId;
-          const wasFromVoicevoxOrGlobalNonDs =
-            typeof prevTrack.singer_id === "number" ||
-            (!prevHadDiffSinger && settingsRef.current.auditionMode !== "diffsinger");
-          const bankDoesNotSupportPrev = Boolean(
-            bank && prevTrackLang && !bankSupportsLanguage(bank.languages, prevTrackLang)
+        if (
+          selection.lyricLanguage &&
+          (!bank || bankSupportsLanguage(bank.languages, selection.lyricLanguage))
+        ) {
+          nextTrackLang = selection.lyricLanguage;
+        } else if (bank && !bankSupportsLanguage(bank.languages, existingLang)) {
+          nextTrackLang = normalizeLyricLanguage(
+            bank.primary_language || bank.languages[0] || "ja"
           );
-
-          if (
-            !prevTrackLang ||
-            bankDoesNotSupportPrev ||
-            (!sameDiffSingerBank &&
-              (wasFromVoicevoxOrGlobalNonDs ||
-                bankPrimaryLang === "zh" ||
-                bankPrimaryLang === "en" ||
-                bankPrimaryLang !== prevTrackLang))
-          ) {
-            nextTrackLang = bankPrimaryLang;
-          }
+        } else {
+          // Keep track's existing language (or project default) when the multilingual bank supports it
+          nextTrackLang = prevTrack.lyric_language ?? existingLang;
         }
       } else if (typeof selection.singerId === "number") {
         nextTrackLang = "ja";
@@ -1536,14 +1672,190 @@ export const App: React.FC = () => {
       if (selectedDiffSingerBank && selectedDiffSingerBank.vocoder_ready === false) {
         notifyMissingVocoder(selectedDiffSingerBank, { force: true, reason: "select" });
       }
-      if (shouldUpdateRules) {
-        const updatedTrack = nextTracks[idx];
-        if (updatedTrack && (updatedTrack.notes.length > 0 || updatedTrack.slots.length > 0)) {
-          void runSlotAlignment(updatedTrack, nextRules, idx);
+
+      const effectiveNextLang: LyricLanguage = nextTrackLang
+        ? normalizeLyricLanguage(nextTrackLang)
+        : projectLang;
+      const updatedTrack = nextTracks[idx];
+      if (updatedTrack) {
+        bumpTrackAlignSeq(updatedTrack.id);
+      }
+      if (updatedTrack && (updatedTrack.notes.length > 0 || updatedTrack.slots.length > 0)) {
+        if (isActiveTrack && (shouldUpdateRules || effectiveNextLang !== existingLang)) {
+          void runSlotAlignment(updatedTrack, nextRules, idx, project.project_id);
+        } else if (!isActiveTrack && effectiveNextLang !== existingLang) {
+          runBackgroundTrackAlignment(
+            updatedTrack,
+            {
+              ...project.rules,
+              lyric_language: effectiveNextLang,
+            },
+            project.project_id
+          );
         }
       }
     },
-    [project, installedDiffSingerMap, notifyMissingVocoder, runSlotAlignment]
+    [
+      project,
+      installedDiffSingerMap,
+      notifyMissingVocoder,
+      bumpTrackAlignSeq,
+      runSlotAlignment,
+      runBackgroundTrackAlignment,
+    ]
+  );
+
+  const handleTrackLanguageChange = useCallback(
+    (trackIdx: number, lang: LyricLanguage) => {
+      if (!project || trackIdx < 0 || trackIdx >= project.tracks.length) return;
+      const trk = project.tracks[trackIdx];
+      const isActiveTrack = trackIdx === project.active_track_index;
+
+      let nextSingerId = trk.singer_id ?? null;
+      let nextDsBankId = trk.diffsinger_bank_id ?? null;
+      let nextDsSpeaker = trk.diffsinger_speaker ?? null;
+      let missingLangNotice = false;
+      let switchedBank: InstalledDiffSingerBank | null = null;
+      let updateGlobalSettings:
+        | ((prev: StudioSettings) => StudioSettings)
+        | null = null;
+
+      if (trk.diffsinger_bank_id) {
+        const bank = installedDiffSingerMap.get(trk.diffsinger_bank_id) ?? null;
+        if (!bank || !bankSupportsLanguage(bank.languages, lang)) {
+          const match = findCompatibleDiffSinger(lang);
+          if (match) {
+            nextSingerId = null;
+            nextDsBankId = match.id;
+            nextDsSpeaker = match.speakers[0] ?? null;
+            switchedBank = match;
+          } else if (lang === "ja" && builtinStatus?.ready) {
+            nextSingerId = settingsRef.current.aiSingerId;
+            nextDsBankId = null;
+            nextDsSpeaker = null;
+          } else {
+            missingLangNotice = true;
+          }
+        }
+      } else if (typeof trk.singer_id === "number") {
+        if (lang !== "ja") {
+          const match = findCompatibleDiffSinger(lang);
+          if (match) {
+            nextSingerId = null;
+            nextDsBankId = match.id;
+            nextDsSpeaker = match.speakers[0] ?? null;
+            switchedBank = match;
+          } else {
+            // Unbind incompatible VOICEVOX override and prompt Voicebank Hub
+            nextSingerId = null;
+            missingLangNotice = true;
+          }
+        }
+      } else {
+        // Track follows global singer
+        const curSettings = settingsRef.current;
+        const globalDsBank =
+          curSettings.auditionMode === "diffsinger" && curSettings.diffsingerBankId
+            ? installedDiffSingerMap.get(curSettings.diffsingerBankId) ?? null
+            : null;
+        const globalCompatible = globalDsBank
+          ? bankSupportsLanguage(globalDsBank.languages, lang)
+          : lang === "ja";
+        if (!globalCompatible) {
+          const match = findCompatibleDiffSinger(lang);
+          if (match) {
+            switchedBank = match;
+            if (isActiveTrack) {
+              updateGlobalSettings = (prev) => ({
+                ...prev,
+                auditionMode: "diffsinger",
+                diffsingerBankId: match.id,
+                diffsingerSpeaker: match.speakers[0] ?? null,
+              });
+            } else {
+              nextSingerId = null;
+              nextDsBankId = match.id;
+              nextDsSpeaker = match.speakers[0] ?? null;
+            }
+          } else if (lang === "ja" && builtinStatus?.ready) {
+            if (isActiveTrack) {
+              updateGlobalSettings = (prev) =>
+                prev.auditionMode === "ai" ? prev : { ...prev, auditionMode: "ai" };
+            } else {
+              nextSingerId = curSettings.aiSingerId;
+              nextDsBankId = null;
+              nextDsSpeaker = null;
+            }
+          } else {
+            missingLangNotice = true;
+          }
+        }
+      }
+
+      const nextTracks = project.tracks.map((t, i) =>
+        i === trackIdx
+          ? {
+              ...t,
+              singer_id: nextSingerId,
+              diffsinger_bank_id: nextDsBankId,
+              diffsinger_speaker: nextDsSpeaker,
+              lyric_language: lang,
+            }
+          : t
+      );
+      const nextRules: VocalRulesConfig = isActiveTrack
+        ? { ...project.rules, lyric_language: lang }
+        : project.rules;
+
+      setProject({ ...project, rules: nextRules, tracks: nextTracks });
+      if (updateGlobalSettings) {
+        setSettings(updateGlobalSettings);
+      }
+      if (switchedBank && switchedBank.vocoder_ready === false) {
+        notifyMissingVocoder(switchedBank, { force: true, reason: "select" });
+      }
+      if (missingLangNotice) {
+        showToast(
+          `当前未安装支持${LYRIC_LANGUAGE_LABELS[lang]}的歌姬，已切换为${LYRIC_LANGUAGE_LABELS[lang]}填词`,
+          "info",
+          {
+            label: "前往声库中心",
+            onClick: () => openVoicebankHub(lang),
+          }
+        );
+      }
+
+      const updatedTrack = nextTracks[trackIdx];
+      if (updatedTrack) {
+        bumpTrackAlignSeq(updatedTrack.id);
+      }
+      if (updatedTrack && (updatedTrack.notes.length > 0 || updatedTrack.slots.length > 0)) {
+        if (isActiveTrack) {
+          void runSlotAlignment(updatedTrack, nextRules, trackIdx, project.project_id);
+        } else {
+          runBackgroundTrackAlignment(
+            updatedTrack,
+            {
+              ...project.rules,
+              lyric_language: lang,
+            },
+            project.project_id
+          );
+        }
+      }
+    },
+    [
+      project,
+      installedDiffSingerMap,
+      findCompatibleDiffSinger,
+      builtinStatus?.ready,
+      notifyMissingVocoder,
+      showToast,
+      openVoicebankHub,
+      bumpTrackAlignSeq,
+      runSlotAlignment,
+      runBackgroundTrackAlignment,
+    ]
   );
 
   const handleToggleTrackGhost = useCallback(
@@ -1832,6 +2144,114 @@ export const App: React.FC = () => {
     ]
   );
 
+  // Compute effective active-track singer & language for MicroHeader (eliminates global vs per-track desync)
+  const effectiveActiveVoice = useMemo(() => {
+    const projectLang = normalizeLyricLanguage(project?.rules?.lyric_language);
+    const effectiveLanguage: LyricLanguage = activeTrack?.lyric_language
+      ? normalizeLyricLanguage(activeTrack.lyric_language)
+      : projectLang;
+
+    // 1. Per-track DiffSinger override (preserve UI identity even if vocoder is missing so MicroHeader badge warns clearly)
+    if (activeTrack?.diffsinger_bank_id) {
+      const bank = installedDiffSingerMap.get(activeTrack.diffsinger_bank_id);
+      if (bank) {
+        const spk =
+          activeTrack.diffsinger_speaker && bank.speakers.includes(activeTrack.diffsinger_speaker)
+            ? activeTrack.diffsinger_speaker
+            : (bank.speakers[0] ?? null);
+        return {
+          effectiveAuditionMode: "diffsinger" as AuditionMode,
+          effectiveAiSingerId: settings.aiSingerId,
+          effectiveDiffsingerBankId: bank.id,
+          effectiveDiffsingerSpeaker: spk,
+          effectiveLanguage,
+          effectiveSupportedLanguages: getSupportedLyricLanguages(bank.languages),
+        };
+      }
+    }
+
+    // 2. Per-track VOICEVOX override
+    if (typeof activeTrack?.singer_id === "number") {
+      const matchedVv = builtinStatus?.singers.find((s) => s.id === activeTrack.singer_id);
+      return {
+        effectiveAuditionMode: "ai" as AuditionMode,
+        effectiveAiSingerId: activeTrack.singer_id,
+        effectiveDiffsingerBankId: null as string | null,
+        effectiveDiffsingerSpeaker: null as string | null,
+        effectiveLanguage,
+        effectiveSupportedLanguages: getSupportedLyricLanguages(matchedVv?.languages ?? ["ja"]),
+      };
+    }
+
+    // 3. Global UTAU mode
+    if (settings.auditionMode === "utau" && loadedUtau) {
+      return {
+        effectiveAuditionMode: "utau" as AuditionMode,
+        effectiveAiSingerId: settings.aiSingerId,
+        effectiveDiffsingerBankId: null as string | null,
+        effectiveDiffsingerSpeaker: null as string | null,
+        effectiveLanguage,
+        effectiveSupportedLanguages: ["ja"] as LyricLanguage[],
+      };
+    }
+
+    // 4. Global DiffSinger mode
+    if (settings.auditionMode === "diffsinger" && settings.diffsingerBankId) {
+      const bank = installedDiffSingerMap.get(settings.diffsingerBankId);
+      if (bank) {
+        const spk =
+          settings.diffsingerSpeaker && bank.speakers.includes(settings.diffsingerSpeaker)
+            ? settings.diffsingerSpeaker
+            : (bank.speakers[0] ?? null);
+        return {
+          effectiveAuditionMode: "diffsinger" as AuditionMode,
+          effectiveAiSingerId: settings.aiSingerId,
+          effectiveDiffsingerBankId: bank.id,
+          effectiveDiffsingerSpeaker: spk,
+          effectiveLanguage,
+          effectiveSupportedLanguages: getSupportedLyricLanguages(bank.languages),
+        };
+      }
+    }
+
+    // 5. Fallback via resolveTrackVoice / Global VOICEVOX
+    const resolved = resolveTrackVoice(activeTrack);
+    if (resolved.kind === "diffsinger") {
+      const bank = installedDiffSingerMap.get(resolved.bankId);
+      return {
+        effectiveAuditionMode: "diffsinger" as AuditionMode,
+        effectiveAiSingerId: settings.aiSingerId,
+        effectiveDiffsingerBankId: resolved.bankId,
+        effectiveDiffsingerSpeaker: resolved.speaker,
+        effectiveLanguage,
+        effectiveSupportedLanguages: getSupportedLyricLanguages(
+          bank?.languages ?? [resolved.language]
+        ),
+      };
+    }
+    const effAiId = resolved.kind === "voicevox" ? resolved.singerId : settings.aiSingerId;
+    const matchedVv = builtinStatus?.singers.find((s) => s.id === effAiId);
+    return {
+      effectiveAuditionMode: "ai" as AuditionMode,
+      effectiveAiSingerId: effAiId,
+      effectiveDiffsingerBankId: null as string | null,
+      effectiveDiffsingerSpeaker: null as string | null,
+      effectiveLanguage,
+      effectiveSupportedLanguages: getSupportedLyricLanguages(matchedVv?.languages ?? ["ja"]),
+    };
+  }, [
+    project?.rules?.lyric_language,
+    activeTrack,
+    installedDiffSingerMap,
+    settings.auditionMode,
+    settings.aiSingerId,
+    settings.diffsingerBankId,
+    settings.diffsingerSpeaker,
+    builtinStatus?.singers,
+    loadedUtau,
+    resolveTrackVoice,
+  ]);
+
   // Identify when a track explicitly targets an installed DiffSinger bank that lacks a ready vocoder
   const getMissingVocoderBankForTrack = useCallback(
     (track: TrackItem | null | undefined): InstalledDiffSingerBank | null => {
@@ -1864,10 +2284,13 @@ export const App: React.FC = () => {
 
     const leadFrames = builtinStatus?.lead_in_frames ?? 15;
     const frameRate = builtinStatus?.frame_rate ?? 93.75;
+    const projectLang = normalizeLyricLanguage(project.rules.lyric_language);
+    const materializedNotes = materializeTrackNotesWithEffectiveLang(activeTrack, projectLang);
     const timer = window.setTimeout(() => {
       if (resolved.kind === "voicevox") {
+        const materializedTrack: TrackItem = { ...activeTrack, notes: materializedNotes };
         audioEngine.prewarmOpeningChunk({
-          track: activeTrack,
+          track: materializedTrack,
           tempos: project.tempos,
           ticksPerBeat: project.ticks_per_beat,
           fromTick: audioEngine.getCurrentTick(),
@@ -1886,7 +2309,11 @@ export const App: React.FC = () => {
         });
       } else {
         const virtId = diffsingerVirtualId(resolved.bankId, resolved.speaker, resolved.language);
-        const virtualTrack: TrackItem = { ...activeTrack, singer_id: virtId };
+        const virtualTrack: TrackItem = {
+          ...activeTrack,
+          notes: materializedNotes,
+          singer_id: virtId,
+        };
         audioEngine.prewarmOpeningChunk({
           track: virtualTrack,
           tempos: project.tempos,
@@ -1997,6 +2424,11 @@ export const App: React.FC = () => {
     (updater: (track: TrackItem) => TrackItem, reAlign = true) => {
       if (!project || !activeTrack) return;
       const trackIdx = project.active_track_index;
+      // Invalidate any slower in-flight background/foreground alignment for this track immediately
+      bumpTrackAlignSeq(activeTrack.id);
+      if (!reAlign) {
+        alignSeqRef.current += 1;
+      }
       setUndoStack((prev) => [
         ...prev.slice(-(MAX_HISTORY - 1)),
         { kind: "track", trackId: activeTrack.id, snapshot: cloneTrack(activeTrack) },
@@ -2008,10 +2440,53 @@ export const App: React.FC = () => {
       const nextProj: KanaProject = { ...project, tracks: nextTracks };
       setProject(nextProj);
       if (reAlign) {
-        void runSlotAlignment(updated, nextProj.rules, trackIdx);
+        const effectiveRules: VocalRulesConfig = updated.lyric_language
+          ? {
+              ...nextProj.rules,
+              lyric_language: normalizeLyricLanguage(updated.lyric_language),
+            }
+          : nextProj.rules;
+        void runSlotAlignment(updated, effectiveRules, trackIdx, nextProj.project_id);
       }
     },
-    [project, activeTrack, runSlotAlignment]
+    [project, activeTrack, bumpTrackAlignSeq, runSlotAlignment]
+  );
+
+  const handleSlotLanguageChange = useCallback(
+    (slotId: string, lang: LyricLanguage | null) => {
+      mutateTrack((t) => ({
+        ...t,
+        slots: t.slots.map((sl) =>
+          sl.id === slotId ? { ...sl, lyric_language: lang } : sl
+        ),
+        notes: t.notes.map((n) =>
+          n.slot_id === slotId && !n.lyric_language && !n.custom_phoneme
+            ? { ...n, phoneme: null }
+            : n
+        ),
+      }));
+    },
+    [mutateTrack]
+  );
+
+  const handleNotesLanguageChange = useCallback(
+    (noteIds: string[], lang: LyricLanguage | null) => {
+      if (noteIds.length === 0) return;
+      const idSet = new Set(noteIds);
+      mutateTrack((t) => ({
+        ...t,
+        notes: t.notes.map((n) => {
+          if (!idSet.has(n.id)) return n;
+          const hasCustomPh = Boolean(n.custom_phoneme && n.custom_phoneme.trim());
+          return {
+            ...n,
+            lyric_language: lang,
+            phoneme: hasCustomPh ? n.phoneme : null,
+          };
+        }),
+      }));
+    },
+    [mutateTrack]
   );
 
   // Undo / Redo (supports both note/slot track snapshots and backing timeline offsets)
@@ -2038,8 +2513,9 @@ export const App: React.FC = () => {
     ]);
     const nextTracks = project.tracks.map((t, i) => (i === trackIdx ? entry.snapshot : t));
     setProject({ ...project, tracks: nextTracks });
-    void runSlotAlignment(entry.snapshot, project.rules, trackIdx);
-  }, [project, activeTrack, undoStack, runSlotAlignment]);
+    bumpTrackAlignSeq(entry.snapshot.id);
+    void runSlotAlignment(entry.snapshot, project.rules, trackIdx, project.project_id);
+  }, [project, activeTrack, undoStack, bumpTrackAlignSeq, runSlotAlignment]);
 
   const handleRedo = useCallback(() => {
     if (redoStack.length === 0) return;
@@ -2064,8 +2540,9 @@ export const App: React.FC = () => {
     ]);
     const nextTracks = project.tracks.map((t, i) => (i === trackIdx ? entry.snapshot : t));
     setProject({ ...project, tracks: nextTracks });
-    void runSlotAlignment(entry.snapshot, project.rules, trackIdx);
-  }, [project, activeTrack, redoStack, runSlotAlignment]);
+    bumpTrackAlignSeq(entry.snapshot.id);
+    void runSlotAlignment(entry.snapshot, project.rules, trackIdx, project.project_id);
+  }, [project, activeTrack, redoStack, bumpTrackAlignSeq, runSlotAlignment]);
 
   // Target engine switching
   const handleEngineChange = useCallback(
@@ -2080,7 +2557,7 @@ export const App: React.FC = () => {
             : "shorten_prev",
       };
       setProject({ ...project, rules: nextRules });
-      void runSlotAlignment(activeTrack, nextRules, project.active_track_index);
+      void runSlotAlignment(activeTrack, nextRules, project.active_track_index, project.project_id);
     },
     [project, activeTrack, runSlotAlignment]
   );
@@ -2089,97 +2566,156 @@ export const App: React.FC = () => {
     (nextRules: VocalRulesConfig) => {
       if (!project || !activeTrack) return;
       setProject({ ...project, rules: nextRules });
-      void runSlotAlignment(activeTrack, nextRules, project.active_track_index);
+      void runSlotAlignment(activeTrack, nextRules, project.active_track_index, project.project_id);
     },
     [project, activeTrack, runSlotAlignment]
   );
 
-  // Switch active lyric language tab (ja / zh / en): syncs project.rules.lyric_language, re-aligns lyrics,
-  // and automatically selects a compatible installed singer for that language.
+  // Switch active track's rendering language (ja / zh / en) independently of compatible multilingual singers
   const handleSelectLyricLanguage = useCallback(
     (lang: LyricLanguage) => {
+      const curSettings = settingsRef.current;
+      let missingLangNotice = false;
+      let switchedBank: InstalledDiffSingerBank | null = null;
+      let trackVoicePatch: Partial<TrackItem> | null = null;
+      let updateGlobalSettings: ((prev: StudioSettings) => StudioSettings) | null = null;
+
+      const hasTrackDs = Boolean(activeTrack?.diffsinger_bank_id);
+      const hasTrackVv = !hasTrackDs && typeof activeTrack?.singer_id === "number";
+
+      if (hasTrackDs && activeTrack?.diffsinger_bank_id) {
+        const trackBank = installedDiffSingerMap.get(activeTrack.diffsinger_bank_id) ?? null;
+        if (!trackBank || !bankSupportsLanguage(trackBank.languages, lang)) {
+          const match = findCompatibleDiffSinger(lang);
+          if (match) {
+            switchedBank = match;
+            trackVoicePatch = {
+              singer_id: null,
+              diffsinger_bank_id: match.id,
+              diffsinger_speaker: match.speakers[0] ?? null,
+            };
+          } else if (lang === "ja" && builtinStatus?.ready) {
+            trackVoicePatch = {
+              singer_id: curSettings.aiSingerId,
+              diffsinger_bank_id: null,
+              diffsinger_speaker: null,
+            };
+          } else {
+            missingLangNotice = true;
+          }
+        }
+      } else if (hasTrackVv) {
+        if (lang !== "ja") {
+          const match = findCompatibleDiffSinger(lang);
+          if (match) {
+            switchedBank = match;
+            trackVoicePatch = {
+              singer_id: null,
+              diffsinger_bank_id: match.id,
+              diffsinger_speaker: match.speakers[0] ?? null,
+            };
+          } else {
+            trackVoicePatch = { singer_id: null };
+            missingLangNotice = true;
+          }
+        }
+      } else {
+        // Active track uses global singer
+        const globalBank =
+          curSettings.auditionMode === "diffsinger" && curSettings.diffsingerBankId
+            ? installedDiffSingerMap.get(curSettings.diffsingerBankId) ?? null
+            : null;
+        const keepGlobalDiffSinger =
+          curSettings.auditionMode === "diffsinger" &&
+          Boolean(globalBank && bankSupportsLanguage(globalBank.languages, lang));
+        const keepGlobalJa =
+          !keepGlobalDiffSinger &&
+          lang === "ja" &&
+          (curSettings.auditionMode === "ai" ||
+            (curSettings.auditionMode === "utau" && Boolean(loadedUtau)));
+
+        if (!keepGlobalDiffSinger && !keepGlobalJa) {
+          const match = findCompatibleDiffSinger(lang);
+          if (match) {
+            switchedBank = match;
+            updateGlobalSettings = (prev) => ({
+              ...prev,
+              auditionMode: "diffsinger",
+              diffsingerBankId: match.id,
+              diffsingerSpeaker: match.speakers[0] ?? null,
+            });
+          } else if (lang === "ja" && builtinStatus?.ready) {
+            updateGlobalSettings = (prev) =>
+              prev.auditionMode === "ai" ? prev : { ...prev, auditionMode: "ai" };
+          } else {
+            missingLangNotice = true;
+          }
+        }
+      }
+
       if (project && activeTrack) {
         const nextRules: VocalRulesConfig = {
           ...project.rules,
           lyric_language: lang,
         };
         const updatedTracks = project.tracks.map((t, i) =>
-          i === project.active_track_index ? { ...t, lyric_language: lang } : t
+          i === project.active_track_index
+            ? { ...t, ...(trackVoicePatch ?? {}), lyric_language: lang }
+            : t
         );
         const updatedTrack = updatedTracks[project.active_track_index];
         setProject({ ...project, rules: nextRules, tracks: updatedTracks });
+        if (updatedTrack) {
+          bumpTrackAlignSeq(updatedTrack.id);
+        }
         if (updatedTrack && (updatedTrack.notes.length > 0 || updatedTrack.slots.length > 0)) {
-          void runSlotAlignment(updatedTrack, nextRules, project.active_track_index);
+          void runSlotAlignment(
+            updatedTrack,
+            nextRules,
+            project.active_track_index,
+            project.project_id
+          );
         }
       }
 
-      const curSettings = settingsRef.current;
-      const curBank = curSettings.diffsingerBankId
-        ? installedDiffSingerMap.get(curSettings.diffsingerBankId) ?? null
-        : null;
-      const keepCurBank =
-        curSettings.auditionMode === "diffsinger" &&
-        Boolean(curBank && bankSupportsLanguage(curBank.languages, lang));
-      const autoMatch =
-        !keepCurBank && lang !== "ja"
-          ? installedDiffSingers.find(
-              (b) => bankSupportsLanguage(b.languages, lang) && b.vocoder_ready !== false
-            ) ?? installedDiffSingers.find((b) => bankSupportsLanguage(b.languages, lang))
-          : null;
+      if (updateGlobalSettings) {
+        setSettings(updateGlobalSettings);
+      }
 
-      setSettings((prev) => {
-        const prevBank = prev.diffsingerBankId
-          ? installedDiffSingerMap.get(prev.diffsingerBankId) ?? null
-          : null;
-        if (
-          prev.auditionMode === "diffsinger" &&
-          prevBank &&
-          bankSupportsLanguage(prevBank.languages, lang)
-        ) {
-          return prev;
-        }
-        if (lang === "ja") {
-          return prev.auditionMode === "ai" ? prev : { ...prev, auditionMode: "ai" };
-        }
-        const match =
-          installedDiffSingers.find(
-            (b) => bankSupportsLanguage(b.languages, lang) && b.vocoder_ready !== false
-          ) ?? installedDiffSingers.find((b) => bankSupportsLanguage(b.languages, lang));
-        if (match) {
-          return {
-            ...prev,
-            auditionMode: "diffsinger",
-            diffsingerBankId: match.id,
-            diffsingerSpeaker: match.speakers[0] ?? null,
-          };
-        }
-        return prev.auditionMode === "utau" ? { ...prev, auditionMode: "ai" } : prev;
-      });
+      if (switchedBank && switchedBank.vocoder_ready === false) {
+        notifyMissingVocoder(switchedBank, { force: true, reason: "select" });
+      }
 
-      if (autoMatch && autoMatch.vocoder_ready === false) {
-        notifyMissingVocoder(autoMatch, { force: true, reason: "select" });
+      if (missingLangNotice) {
+        showToast(
+          `当前未安装支持${LYRIC_LANGUAGE_LABELS[lang]}的歌姬，已切换为${LYRIC_LANGUAGE_LABELS[lang]}填词`,
+          "info",
+          {
+            label: "前往声库中心",
+            onClick: () => openVoicebankHub(lang),
+          }
+        );
       }
     },
     [
       project,
       activeTrack,
+      bumpTrackAlignSeq,
       runSlotAlignment,
       installedDiffSingerMap,
-      installedDiffSingers,
+      findCompatibleDiffSinger,
+      builtinStatus?.ready,
+      loadedUtau,
       notifyMissingVocoder,
+      showToast,
+      openVoicebankHub,
     ]
   );
 
   const handleSelectDiffSinger = useCallback(
     (bankId: string, speaker?: string | null, lang?: LyricLanguage) => {
       const bank = installedDiffSingerMap.get(bankId);
-      const nextSpeaker =
-        speaker !== undefined
-          ? speaker
-          : (bank?.speakers[0] ?? null);
-      const prevSettings = settingsRef.current;
-      const wasNotDiffSinger = prevSettings.auditionMode !== "diffsinger";
-      const isSwitchingBank = prevSettings.diffsingerBankId !== bankId;
+      const nextSpeaker = speaker !== undefined ? speaker : (bank?.speakers[0] ?? null);
 
       setSettings((prev) => ({
         ...prev,
@@ -2194,41 +2730,146 @@ export const App: React.FC = () => {
 
       if (!project || !activeTrack) return;
 
-      const curLang = normalizeLyricLanguage(project.rules.lyric_language);
-      const bankPrimary: LyricLanguage | null = bank
-        ? normalizeLyricLanguage(bank.primary_language || bank.languages[0] || "ja")
-        : null;
+      const hadTrackVoiceOverride =
+        Boolean(activeTrack.diffsinger_bank_id) || typeof activeTrack.singer_id === "number";
+      const curLang = activeTrack.lyric_language
+        ? normalizeLyricLanguage(activeTrack.lyric_language)
+        : normalizeLyricLanguage(project.rules.lyric_language);
 
-      // Sync lyric_language when explicitly specified by caller, or when bank's primary language
-      // differs from current language / mode was not DiffSinger / bank changed / current lang unsupported
-      const targetLang: LyricLanguage | null =
-        lang ??
-        (bank &&
-        bankPrimary &&
-        (bankPrimary !== curLang ||
-          wasNotDiffSinger ||
-          isSwitchingBank ||
-          !bankSupportsLanguage(bank.languages, curLang))
-          ? bankPrimary
-          : null);
+      // Only switch language when explicitly requested (and supported) or when the new bank does not support curLang
+      let targetLang: LyricLanguage | null = null;
+      if (lang !== undefined && (!bank || bankSupportsLanguage(bank.languages, lang))) {
+        targetLang = lang;
+      } else if (bank && !bankSupportsLanguage(bank.languages, curLang)) {
+        targetLang = normalizeLyricLanguage(bank.primary_language || bank.languages[0] || "ja");
+      }
 
-      if (
+      const langChanged = Boolean(
         targetLang &&
-        (project.rules.lyric_language !== targetLang ||
-          activeTrack.lyric_language !== targetLang)
+          (project.rules.lyric_language !== targetLang ||
+            activeTrack.lyric_language !== targetLang)
+      );
+
+      if (!hadTrackVoiceOverride && !langChanged) return;
+
+      const nextRules: VocalRulesConfig =
+        langChanged && targetLang
+          ? { ...project.rules, lyric_language: targetLang }
+          : project.rules;
+      const updatedTracks = project.tracks.map((t, i) => {
+        if (i !== project.active_track_index) return t;
+        return {
+          ...t,
+          ...(hadTrackVoiceOverride
+            ? {
+                singer_id: null,
+                diffsinger_bank_id: bankId,
+                diffsinger_speaker: nextSpeaker,
+              }
+            : {}),
+          ...(langChanged && targetLang ? { lyric_language: targetLang } : {}),
+        };
+      });
+      const updatedTrack = updatedTracks[project.active_track_index];
+      setProject({ ...project, rules: nextRules, tracks: updatedTracks });
+      if (langChanged && updatedTrack) {
+        bumpTrackAlignSeq(updatedTrack.id);
+      }
+      if (
+        langChanged &&
+        updatedTrack &&
+        (updatedTrack.notes.length > 0 || updatedTrack.slots.length > 0)
       ) {
-        const nextRules: VocalRulesConfig = { ...project.rules, lyric_language: targetLang };
-        const updatedTracks = project.tracks.map((t, i) =>
-          i === project.active_track_index ? { ...t, lyric_language: targetLang } : t
+        void runSlotAlignment(
+          updatedTrack,
+          nextRules,
+          project.active_track_index,
+          project.project_id
         );
-        const updatedTrack = updatedTracks[project.active_track_index];
-        setProject({ ...project, rules: nextRules, tracks: updatedTracks });
-        if (updatedTrack && (updatedTrack.notes.length > 0 || updatedTrack.slots.length > 0)) {
-          void runSlotAlignment(updatedTrack, nextRules, project.active_track_index);
-        }
       }
     },
-    [installedDiffSingerMap, notifyMissingVocoder, project, activeTrack, runSlotAlignment]
+    [
+      installedDiffSingerMap,
+      notifyMissingVocoder,
+      project,
+      activeTrack,
+      bumpTrackAlignSeq,
+      runSlotAlignment,
+    ]
+  );
+
+  const handleSelectAiSinger = useCallback(
+    (singerId: number) => {
+      setSettings((prev) => ({
+        ...prev,
+        auditionMode: "ai",
+        aiSingerId: singerId,
+      }));
+
+      if (!project || !activeTrack) return;
+
+      const hadTrackVoiceOverride =
+        Boolean(activeTrack.diffsinger_bank_id) || typeof activeTrack.singer_id === "number";
+      const curLang = activeTrack.lyric_language
+        ? normalizeLyricLanguage(activeTrack.lyric_language)
+        : normalizeLyricLanguage(project.rules.lyric_language);
+      const needSwitchToJa = curLang !== "ja" || project.rules.lyric_language !== "ja";
+
+      if (!hadTrackVoiceOverride && !needSwitchToJa) return;
+
+      const nextRules: VocalRulesConfig = needSwitchToJa
+        ? { ...project.rules, lyric_language: "ja" }
+        : project.rules;
+      const updatedTracks = project.tracks.map((t, i) => {
+        if (i !== project.active_track_index) return t;
+        return {
+          ...t,
+          ...(hadTrackVoiceOverride
+            ? {
+                singer_id: singerId,
+                diffsinger_bank_id: null,
+                diffsinger_speaker: null,
+              }
+            : {}),
+          ...(needSwitchToJa ? { lyric_language: "ja" as LyricLanguage } : {}),
+        };
+      });
+      const updatedTrack = updatedTracks[project.active_track_index];
+      setProject({ ...project, rules: nextRules, tracks: updatedTracks });
+      if (needSwitchToJa && updatedTrack) {
+        bumpTrackAlignSeq(updatedTrack.id);
+      }
+      if (
+        needSwitchToJa &&
+        updatedTrack &&
+        (updatedTrack.notes.length > 0 || updatedTrack.slots.length > 0)
+      ) {
+        void runSlotAlignment(
+          updatedTrack,
+          nextRules,
+          project.active_track_index,
+          project.project_id
+        );
+      }
+    },
+    [project, activeTrack, bumpTrackAlignSeq, runSlotAlignment]
+  );
+
+  const handleSelectAuditionMode = useCallback(
+    (mode: AuditionMode) => {
+      setSettings((prev) => ({ ...prev, auditionMode: mode }));
+      if (mode !== "utau" || !project || !activeTrack) return;
+      const hadTrackVoiceOverride =
+        Boolean(activeTrack.diffsinger_bank_id) || typeof activeTrack.singer_id === "number";
+      if (!hadTrackVoiceOverride) return;
+      const updatedTracks = project.tracks.map((t, i) =>
+        i === project.active_track_index
+          ? { ...t, singer_id: null, diffsinger_bank_id: null, diffsinger_speaker: null }
+          : t
+      );
+      setProject({ ...project, tracks: updatedTracks });
+    },
+    [project, activeTrack]
   );
 
   // Voicebank Hub operations (refresh catalog, enqueue batch download, cancel, uninstall, local import)
@@ -2389,36 +3030,53 @@ export const App: React.FC = () => {
       const rawLyric = (note.custom_lyric || note.lyric || "").trim();
       const hasLyric = Boolean(rawLyric) && !note.is_skipped;
 
+      const projectLang = normalizeLyricLanguage(project?.rules?.lyric_language);
       const resolvedVoice = resolveTrackVoice(sourceTrack);
-      const fallbackVowel = defaultPreviewVowel(
-        resolvedVoice.kind === "diffsinger"
-          ? resolvedVoice.language
-          : normalizeLyricLanguage(project?.rules?.lyric_language)
-      );
-
-      // Resolve head lyric when clicking a slur continuation note ("-" / "ー")
-      let previewNotes: NoteItem[] = [
-        {
-          ...note,
-          start_pos: 0,
-          length: 320,
-          key_number: pitch,
-          is_slur: false,
-          is_skipped: false,
-        },
-      ];
+      let effNoteLang = resolveNoteEffectiveLanguageInTrack(note, sourceTrack, projectLang);
+      let headNoteForSlur: NoteItem | null = null;
       let cacheLyric = rawLyric;
+
       if (hasLyric && (note.is_slur || rawLyric === "-" || rawLyric === "ー") && sourceTrack) {
         const idx = sourceTrack.notes.findIndex((n) => n.id === note.id);
-        let headLyric = fallbackVowel;
         for (let k = idx - 1; k >= 0; k--) {
           const cand = sourceTrack.notes[k];
           const candLyr = (cand.custom_lyric || cand.lyric || "").trim();
           if (!cand.is_slur && candLyr && candLyr !== "-" && candLyr !== "ー") {
-            headLyric = candLyr;
+            headNoteForSlur = cand;
+            if (!note.lyric_language) {
+              effNoteLang = resolveNoteEffectiveLanguageInTrack(cand, sourceTrack, projectLang);
+            }
             break;
           }
         }
+      }
+
+      const dsBank =
+        resolvedVoice.kind === "diffsinger"
+          ? installedDiffSingerMap.get(resolvedVoice.bankId) ?? null
+          : null;
+      const dsNoteLang: LyricLanguage =
+        resolvedVoice.kind === "diffsinger"
+          ? dsBank && bankSupportsLanguage(dsBank.languages, effNoteLang)
+            ? effNoteLang
+            : resolvedVoice.language
+          : effNoteLang;
+      const fallbackVowel = defaultPreviewVowel(
+        resolvedVoice.kind === "diffsinger" ? dsNoteLang : effNoteLang
+      );
+
+      const effectiveSourceNote = headNoteForSlur ?? note;
+      const cachePhoneme = (
+        effectiveSourceNote.custom_phoneme ||
+        effectiveSourceNote.phoneme ||
+        ""
+      ).trim();
+
+      let previewNotes: NoteItem[];
+      if (hasLyric && (note.is_slur || rawLyric === "-" || rawLyric === "ー") && sourceTrack) {
+        const headLyric = headNoteForSlur
+          ? (headNoteForSlur.custom_lyric || headNoteForSlur.lyric || "").trim()
+          : fallbackVowel;
         cacheLyric = `slur:${headLyric}`;
         previewNotes = [
           {
@@ -2428,6 +3086,21 @@ export const App: React.FC = () => {
             key_number: pitch,
             lyric: headLyric,
             custom_lyric: null,
+            phoneme: headNoteForSlur ? headNoteForSlur.phoneme : null,
+            custom_phoneme: headNoteForSlur ? headNoteForSlur.custom_phoneme : null,
+            lyric_language: dsNoteLang,
+            is_slur: false,
+            is_skipped: false,
+          },
+        ];
+      } else {
+        previewNotes = [
+          {
+            ...note,
+            start_pos: 0,
+            length: 320,
+            key_number: pitch,
+            lyric_language: dsNoteLang,
             is_slur: false,
             is_skipped: false,
           },
@@ -2437,7 +3110,7 @@ export const App: React.FC = () => {
       const run = () => {
         if (hasLyric && resolvedVoice.kind === "diffsinger") {
           void audioEngine.triggerRenderedNotePreview({
-            cacheKey: `ds:${resolvedVoice.bankId}:${resolvedVoice.speaker ?? ""}:${resolvedVoice.language}:${pitch}:${cacheLyric}`,
+            cacheKey: `ds:${resolvedVoice.bankId}:${resolvedVoice.speaker ?? ""}:${dsNoteLang}:${pitch}:${cacheLyric}:${cachePhoneme}`,
             trimStartSec: 0,
             velocityNorm: velNorm,
             fallbackMidi: pitch,
@@ -2446,7 +3119,7 @@ export const App: React.FC = () => {
               renderDiffSingerWavApi({
                 bank_id: resolvedVoice.bankId,
                 speaker: resolvedVoice.speaker,
-                language: resolvedVoice.language,
+                language: dsNoteLang,
                 notes: previewNotes,
                 tempos: [{ position: 0, bpm: 120 }],
                 ticks_per_beat: 480,
@@ -2468,7 +3141,7 @@ export const App: React.FC = () => {
           const frameRate = builtinStatus?.frame_rate ?? 93.75;
           const trimSec = Math.max(0, leadFrames / frameRate - 0.015);
           void audioEngine.triggerRenderedNotePreview({
-            cacheKey: `ai:${resolvedVoice.singerId}:${pitch}:${cacheLyric}`,
+            cacheKey: `ai:${resolvedVoice.singerId}:${effNoteLang}:${pitch}:${cacheLyric}:${cachePhoneme}`,
             trimStartSec: trimSec,
             velocityNorm: velNorm,
             fallbackMidi: pitch,
@@ -2486,7 +3159,7 @@ export const App: React.FC = () => {
 
         if (hasLyric && resolvedVoice.kind === "utau") {
           void audioEngine.triggerRenderedNotePreview({
-            cacheKey: `utau:${resolvedVoice.voicebankId}:${pitch}:${cacheLyric}`,
+            cacheKey: `utau:${resolvedVoice.voicebankId}:${effNoteLang}:${pitch}:${cacheLyric}:${cachePhoneme}`,
             trimStartSec: 0,
             velocityNorm: velNorm,
             fallbackMidi: pitch,
@@ -2520,6 +3193,7 @@ export const App: React.FC = () => {
     [
       activeTrack,
       project?.rules?.lyric_language,
+      installedDiffSingerMap,
       resolveTrackVoice,
       getMissingVocoderBankForTrack,
       notifyMissingVocoder,
@@ -2540,7 +3214,7 @@ export const App: React.FC = () => {
       const lang: LyricLanguage =
         resolved.kind === "diffsinger"
           ? resolved.language
-          : normalizeLyricLanguage(project?.rules?.lyric_language);
+          : effectiveActiveVoice.effectiveLanguage;
       const vowel = defaultPreviewVowel(lang);
       const vowelNote: NoteItem = {
         id: "__kbd_preview__",
@@ -2552,6 +3226,7 @@ export const App: React.FC = () => {
         phoneme: null,
         custom_lyric: null,
         custom_phoneme: null,
+        lyric_language: lang,
         is_slur: false,
         is_sokuon_trimmed: false,
         is_skipped: false,
@@ -2579,7 +3254,7 @@ export const App: React.FC = () => {
     },
     [
       activeTrack,
-      project?.rules?.lyric_language,
+      effectiveActiveVoice.effectiveLanguage,
       resolveTrackVoice,
       getMissingVocoderBankForTrack,
       notifyMissingVocoder,
@@ -2596,29 +3271,56 @@ export const App: React.FC = () => {
       const rawLyric = (note.custom_lyric || note.lyric || "").trim();
       const hasLyric = Boolean(rawLyric) && !note.is_skipped;
 
+      const projectLang = normalizeLyricLanguage(project?.rules?.lyric_language);
       const resolvedVoice = resolveTrackVoice(sourceTrack);
-      const lang: LyricLanguage =
-        resolvedVoice.kind === "diffsinger"
-          ? resolvedVoice.language
-          : normalizeLyricLanguage(project?.rules?.lyric_language);
-      const defaultVowel = defaultPreviewVowel(lang);
+      let effNoteLang = resolveNoteEffectiveLanguageInTrack(note, sourceTrack, projectLang);
+      let headNoteForSlur: NoteItem | null = null;
 
-      let resolvedLyric = hasLyric ? rawLyric : defaultVowel;
-      let cacheLyric = resolvedLyric;
       if (hasLyric && (note.is_slur || rawLyric === "-" || rawLyric === "ー") && sourceTrack) {
         const idx = sourceTrack.notes.findIndex((n) => n.id === note.id);
-        let headLyric = defaultVowel;
         for (let k = idx - 1; k >= 0; k--) {
           const cand = sourceTrack.notes[k];
           const candLyr = (cand.custom_lyric || cand.lyric || "").trim();
           if (!cand.is_slur && candLyr && candLyr !== "-" && candLyr !== "ー") {
-            headLyric = candLyr;
+            headNoteForSlur = cand;
+            if (!note.lyric_language) {
+              effNoteLang = resolveNoteEffectiveLanguageInTrack(cand, sourceTrack, projectLang);
+            }
             break;
           }
         }
+      }
+
+      const dsBank =
+        resolvedVoice.kind === "diffsinger"
+          ? installedDiffSingerMap.get(resolvedVoice.bankId) ?? null
+          : null;
+      const dsNoteLang: LyricLanguage =
+        resolvedVoice.kind === "diffsinger"
+          ? dsBank && bankSupportsLanguage(dsBank.languages, effNoteLang)
+            ? effNoteLang
+            : resolvedVoice.language
+          : effNoteLang;
+      const defaultVowel = defaultPreviewVowel(
+        resolvedVoice.kind === "diffsinger" ? dsNoteLang : effNoteLang
+      );
+
+      let resolvedLyric = hasLyric ? rawLyric : defaultVowel;
+      let cacheLyric = resolvedLyric;
+      if (hasLyric && (note.is_slur || rawLyric === "-" || rawLyric === "ー") && sourceTrack) {
+        const headLyric = headNoteForSlur
+          ? (headNoteForSlur.custom_lyric || headNoteForSlur.lyric || "").trim()
+          : defaultVowel;
         resolvedLyric = headLyric;
         cacheLyric = `slur:${headLyric}`;
       }
+
+      const effectiveSourceNote = headNoteForSlur ?? note;
+      const cachePhoneme = (
+        effectiveSourceNote.custom_phoneme ||
+        effectiveSourceNote.phoneme ||
+        ""
+      ).trim();
 
       const sustainNotes: NoteItem[] = [
         {
@@ -2628,6 +3330,9 @@ export const App: React.FC = () => {
           key_number: pitch,
           lyric: resolvedLyric,
           custom_lyric: null,
+          phoneme: headNoteForSlur ? headNoteForSlur.phoneme : note.phoneme,
+          custom_phoneme: headNoteForSlur ? headNoteForSlur.custom_phoneme : note.custom_phoneme,
+          lyric_language: dsNoteLang,
           is_slur: false,
           is_skipped: false,
         },
@@ -2640,13 +3345,13 @@ export const App: React.FC = () => {
           mode: "ai",
           lyric: resolvedLyric,
           rendered: {
-            cacheKey: `sustain:ds:${resolvedVoice.bankId}:${resolvedVoice.speaker ?? ""}:${resolvedVoice.language}:${pitch}:${cacheLyric}`,
+            cacheKey: `sustain:ds:${resolvedVoice.bankId}:${resolvedVoice.speaker ?? ""}:${dsNoteLang}:${pitch}:${cacheLyric}:${cachePhoneme}`,
             trimStartSec: 0,
             fetchWav: () =>
               renderDiffSingerWavApi({
                 bank_id: resolvedVoice.bankId,
                 speaker: resolvedVoice.speaker,
-                language: resolvedVoice.language,
+                language: dsNoteLang,
                 notes: sustainNotes,
                 tempos: [{ position: 0, bpm: 120 }],
                 ticks_per_beat: 480,
@@ -2666,7 +3371,7 @@ export const App: React.FC = () => {
           mode: "ai",
           lyric: resolvedLyric,
           rendered: {
-            cacheKey: `sustain:ai:${resolvedVoice.singerId}:${pitch}:${cacheLyric}`,
+            cacheKey: `sustain:ai:${resolvedVoice.singerId}:${effNoteLang}:${pitch}:${cacheLyric}:${cachePhoneme}`,
             trimStartSec: trimSec,
             fetchWav: () =>
               renderBuiltinSingerWavApi({
@@ -2686,7 +3391,7 @@ export const App: React.FC = () => {
           mode: "utau",
           lyric: resolvedLyric,
           rendered: {
-            cacheKey: `sustain:utau:${resolvedVoice.voicebankId}:${pitch}:${cacheLyric}`,
+            cacheKey: `sustain:utau:${resolvedVoice.voicebankId}:${effNoteLang}:${pitch}:${cacheLyric}:${cachePhoneme}`,
             trimStartSec: 0,
             fetchWav: () =>
               renderUtauWavApi({
@@ -2709,6 +3414,7 @@ export const App: React.FC = () => {
     [
       activeTrack,
       project?.rules?.lyric_language,
+      installedDiffSingerMap,
       resolveTrackVoice,
       builtinStatus?.lead_in_frames,
       builtinStatus?.frame_rate,
@@ -2752,8 +3458,10 @@ export const App: React.FC = () => {
           notifyMissingVocoder(missingVocBank, { reason: "audition" });
         }
       }
-      const lang = normalizeLyricLanguage(project?.rules?.lyric_language);
-      audioEngine.startSustainedPreview(buildNoteSustainedParams(makePitchTemplateNote(pitch, lang), pitch));
+      const lang = effectiveActiveVoice.effectiveLanguage;
+      audioEngine.startSustainedPreview(
+        buildNoteSustainedParams(makePitchTemplateNote(pitch, lang), pitch)
+      );
     },
     [
       activeTrack,
@@ -2761,16 +3469,18 @@ export const App: React.FC = () => {
       getMissingVocoderBankForTrack,
       notifyMissingVocoder,
       buildNoteSustainedParams,
-      project?.rules?.lyric_language,
+      effectiveActiveVoice.effectiveLanguage,
     ]
   );
 
   const handleUpdatePitchSustain = useCallback(
     (pitch: number) => {
-      const lang = normalizeLyricLanguage(project?.rules?.lyric_language);
-      audioEngine.updateSustainedPreviewPitch(buildNoteSustainedParams(makePitchTemplateNote(pitch, lang), pitch));
+      const lang = effectiveActiveVoice.effectiveLanguage;
+      audioEngine.updateSustainedPreviewPitch(
+        buildNoteSustainedParams(makePitchTemplateNote(pitch, lang), pitch)
+      );
     },
-    [buildNoteSustainedParams, project?.rules?.lyric_language]
+    [buildNoteSustainedParams, effectiveActiveVoice.effectiveLanguage]
   );
 
   const handleStopSustain = useCallback(() => {
@@ -2808,6 +3518,7 @@ export const App: React.FC = () => {
 
       const hasSolo = tracksToPlay.some((t) => t.solo);
       const activeTrackId = activeTrack?.id ?? null;
+      const projectLang = normalizeLyricLanguage(project.rules.lyric_language);
       let missingVocoderBankForPlayback: InstalledDiffSingerBank | null = null;
       const resolvedTracks: TrackItem[] = [];
 
@@ -2817,6 +3528,7 @@ export const App: React.FC = () => {
           continue;
         }
         const rv = resolveTrackVoice(trk);
+        const materializedNotes = materializeTrackNotesWithEffectiveLang(trk, projectLang);
         const isAudible = (hasSolo ? trk.solo : !trk.muted) && trk.notes.length > 0;
         if (isAudible && rv.kind !== "diffsinger") {
           const missingVoc = getMissingVocoderBankForTrack(trk);
@@ -2832,18 +3544,18 @@ export const App: React.FC = () => {
             speaker: rv.speaker,
             language: rv.language,
           });
-          resolvedTracks.push({ ...trk, singer_id: virtId });
+          resolvedTracks.push({ ...trk, notes: materializedNotes, singer_id: virtId });
           continue;
         }
         if (rv.kind === "voicevox") {
           hasVoicevoxTrack = true;
-          resolvedTracks.push({ ...trk, singer_id: rv.singerId });
+          resolvedTracks.push({ ...trk, notes: materializedNotes, singer_id: rv.singerId });
           continue;
         }
         if (rv.kind === "utau") {
           hasUtauTrack = true;
         }
-        resolvedTracks.push(trk);
+        resolvedTracks.push({ ...trk, notes: materializedNotes });
       }
 
       if (missingVocoderBankForPlayback) {
@@ -3006,37 +3718,20 @@ export const App: React.FC = () => {
         startLivePlayback(nextTracks, curTick);
       }
 
+      bumpTrackAlignSeq(updated.id);
       if (isActiveTrack) {
-        bgAlignSeqMapRef.current.set(updated.id, (bgAlignSeqMapRef.current.get(updated.id) ?? 0) + 1);
-        void runSlotAlignment(updated, nextProj.rules, trackIdx);
+        void runSlotAlignment(updated, nextProj.rules, trackIdx, nextProj.project_id);
       } else {
-        const targetTrackId = updated.id;
-        const seq = (bgAlignSeqMapRef.current.get(targetTrackId) ?? 0) + 1;
-        bgAlignSeqMapRef.current.set(targetTrackId, seq);
-        void alignSlotsApi({
-          notes: updated.notes,
-          sections: updated.sections,
-          slots: updated.slots,
-          rules: nextProj.rules,
-        })
-          .then((res) => {
-            if (bgAlignSeqMapRef.current.get(targetTrackId) !== seq) return;
-            setProject((prev) => {
-              if (!prev || !prev.tracks.some((t) => t.id === targetTrackId)) return prev;
-              return {
-                ...prev,
-                tracks: prev.tracks.map((t) =>
-                  t.id === targetTrackId
-                    ? { ...t, notes: res.notes, sections: res.sections, slots: res.slots }
-                    : t
-                ),
-              };
-            });
-          })
-          .catch(() => {});
+        const bgRules: VocalRulesConfig = updated.lyric_language
+          ? {
+              ...nextProj.rules,
+              lyric_language: normalizeLyricLanguage(updated.lyric_language),
+            }
+          : nextProj.rules;
+        runBackgroundTrackAlignment(updated, bgRules, nextProj.project_id);
       }
     },
-    [project, runSlotAlignment, startLivePlayback]
+    [project, bumpTrackAlignSeq, runSlotAlignment, runBackgroundTrackAlignment, startLivePlayback]
   );
 
   const handleAlignTrackToPlayhead = useCallback(
@@ -3627,6 +4322,7 @@ export const App: React.FC = () => {
         start_tick: tick,
         end_tick: sl.end_tick,
         lyric_text: "",
+        lyric_language: sl.lyric_language ?? null,
         slur_spans: {},
         reading_overrides: {},
       };
@@ -3732,6 +4428,7 @@ export const App: React.FC = () => {
         start_tick: startTick,
         end_tick: endTick,
         lyric_text: src.lyric_text,
+        lyric_language: src.lyric_language ?? null,
         slur_spans: { ...src.slur_spans },
         reading_overrides: { ...src.reading_overrides },
       };
@@ -3762,6 +4459,7 @@ export const App: React.FC = () => {
               return {
                 ...sl,
                 lyric_text: src.lyric_text,
+                lyric_language: src.lyric_language ?? null,
                 slur_spans: { ...src.slur_spans },
                 reading_overrides: { ...src.reading_overrides },
               };
@@ -3770,6 +4468,7 @@ export const App: React.FC = () => {
               return {
                 ...sl,
                 lyric_text: dst.lyric_text,
+                lyric_language: dst.lyric_language ?? null,
                 slur_spans: { ...dst.slur_spans },
                 reading_overrides: { ...dst.reading_overrides },
               };
@@ -3811,8 +4510,11 @@ export const App: React.FC = () => {
   const handleBulkPour = useCallback(
     async (bulkText: string) => {
       if (!project || !activeTrack) return;
-      const seq = ++alignSeqRef.current;
+      const loadEpoch = projectLoadEpochRef.current;
+      const targetProjectId = project.project_id;
       const targetTrackId = activeTrack.id;
+      const seq = ++alignSeqRef.current;
+      const trackSeq = bumpTrackAlignSeq(targetTrackId);
       setUndoStack((prev) => [
         ...prev.slice(-(MAX_HISTORY - 1)),
         { kind: "track", trackId: activeTrack.id, snapshot: cloneTrack(activeTrack) },
@@ -3826,10 +4528,24 @@ export const App: React.FC = () => {
           bulk_text: bulkText,
           rules: project.rules,
         });
-        if (seq !== alignSeqRef.current) return;
+        if (
+          loadEpoch !== projectLoadEpochRef.current ||
+          seq !== alignSeqRef.current ||
+          bgAlignSeqMapRef.current.get(targetTrackId) !== trackSeq
+        ) {
+          return;
+        }
         setReport(res);
         setProject((prev) => {
-          if (!prev || !prev.tracks.some((t) => t.id === targetTrackId)) return prev;
+          if (
+            !prev ||
+            prev.project_id !== targetProjectId ||
+            loadEpoch !== projectLoadEpochRef.current ||
+            bgAlignSeqMapRef.current.get(targetTrackId) !== trackSeq ||
+            !prev.tracks.some((t) => t.id === targetTrackId)
+          ) {
+            return prev;
+          }
           const nextTracks = prev.tracks.map((t) =>
             t.id === targetTrackId
               ? { ...t, notes: res.notes, sections: res.sections, slots: res.slots }
@@ -3841,7 +4557,7 @@ export const App: React.FC = () => {
         // Ignore
       }
     },
-    [project, activeTrack]
+    [project, activeTrack, bumpTrackAlignSeq]
   );
 
   // File I/O handlers
@@ -4512,6 +5228,12 @@ export const App: React.FC = () => {
         aiSingerId={settings.aiSingerId}
         diffsingerBankId={settings.diffsingerBankId}
         diffsingerSpeaker={settings.diffsingerSpeaker}
+        effectiveAuditionMode={effectiveActiveVoice.effectiveAuditionMode}
+        effectiveAiSingerId={effectiveActiveVoice.effectiveAiSingerId}
+        effectiveDiffsingerBankId={effectiveActiveVoice.effectiveDiffsingerBankId}
+        effectiveDiffsingerSpeaker={effectiveActiveVoice.effectiveDiffsingerSpeaker}
+        effectiveLanguage={effectiveActiveVoice.effectiveLanguage}
+        effectiveSupportedLanguages={effectiveActiveVoice.effectiveSupportedLanguages}
         builtinReady={Boolean(builtinStatus?.ready)}
         builtinSingers={builtinStatus?.singers ?? []}
         installedDiffSingers={installedDiffSingers}
@@ -4535,9 +5257,9 @@ export const App: React.FC = () => {
         onToggleRange={handleToggleRange}
         onToggleLoop={() => setLoopEnabled((v) => !v)}
         onToggleMetronome={() => setMetronome((v) => !v)}
-        onSelectAuditionMode={(mode) => setSettings((prev) => ({ ...prev, auditionMode: mode }))}
+        onSelectAuditionMode={handleSelectAuditionMode}
         onSelectLyricLanguage={handleSelectLyricLanguage}
-        onSelectAiSinger={(id) => setSettings((prev) => ({ ...prev, auditionMode: "ai", aiSingerId: id }))}
+        onSelectAiSinger={handleSelectAiSinger}
         onSelectDiffSinger={handleSelectDiffSinger}
         onOpenVoicebankHub={openVoicebankHub}
         onBpmChange={(nextBpm) => {
@@ -4712,6 +5434,7 @@ export const App: React.FC = () => {
           <TrackDock
             tracks={project.tracks}
             activeTrackIndex={project.active_track_index}
+            projectLanguage={normalizeLyricLanguage(project.rules.lyric_language)}
             auditionMode={settings.auditionMode}
             builtinSingers={builtinStatus?.singers ?? []}
             installedDiffSingers={installedDiffSingers}
@@ -4745,6 +5468,7 @@ export const App: React.FC = () => {
             onChangeVolume={handleTrackVolumeChange}
             onCycleColor={handleCycleTrackColor}
             onChangeTrackVoice={handleTrackVoiceChange}
+            onChangeTrackLanguage={handleTrackLanguageChange}
             onToggleTrackGhost={handleToggleTrackGhost}
             onToggleGhostsGlobal={() => setShowGhostsGlobal((v) => !v)}
           />
@@ -4770,7 +5494,7 @@ export const App: React.FC = () => {
             spotlightDim={settings.spotlightDim}
             noteRadius={settings.noteRadius}
             auditionMode={settings.auditionMode === "diffsinger" ? "ai" : settings.auditionMode}
-            lyricLanguage={normalizeLyricLanguage(project?.rules?.lyric_language)}
+            lyricLanguage={effectiveActiveVoice.effectiveLanguage}
             tool={tool}
             gridTicks={gridTicks}
             showPhonemes={showPhonemes}
@@ -4817,6 +5541,7 @@ export const App: React.FC = () => {
             onCommitNotes={(nextNotes) => {
               mutateTrack((t) => ({ ...t, notes: nextNotes }));
             }}
+            onChangeNotesLanguage={handleNotesLanguageChange}
             onCommitStructure={(nextSections, nextSlots) => {
               mutateTrack((t) => ({ ...t, sections: nextSections, slots: nextSlots }));
             }}
@@ -4861,8 +5586,9 @@ export const App: React.FC = () => {
             totalOverflow={report?.total_overflow ?? 0}
             activeSlotId={activeSlotId}
             hoveredMoraId={hoveredMoraId ?? hoveredNoteMoraId}
-            lyricLanguage={normalizeLyricLanguage(project?.rules?.lyric_language)}
+            lyricLanguage={effectiveActiveVoice.effectiveLanguage}
             onSelectSlot={handleSelectSlot}
+            onChangeSlotLanguage={handleSlotLanguageChange}
             onUpdateSlotLyric={(slotId, lyricText) => {
               mutateTrack((t) => ({
                 ...t,
@@ -4938,7 +5664,7 @@ export const App: React.FC = () => {
       {settingsOpen && (
         <SettingsModal
           settings={settings}
-          lyricLanguage={normalizeLyricLanguage(project?.rules?.lyric_language)}
+          lyricLanguage={effectiveActiveVoice.effectiveLanguage}
           builtinStatus={builtinStatus}
           installedDiffSingers={installedDiffSingers}
           hasActiveDownloads={hasActiveDownloads}
@@ -4966,8 +5692,8 @@ export const App: React.FC = () => {
           loading={voicebankLoading}
           refreshing={voicebankRefreshing}
           useMirrors={settings.useUpdateMirrors}
-          activeDiffsingerBankId={settings.diffsingerBankId}
-          auditionMode={settings.auditionMode}
+          activeDiffsingerBankId={effectiveActiveVoice.effectiveDiffsingerBankId}
+          auditionMode={effectiveActiveVoice.effectiveAuditionMode}
           onRefresh={() => void handleRefreshVoicebankCatalog()}
           onDownloadBanks={(ids) => void handleDownloadVoicebanks(ids)}
           onCancelDownload={(bankId) => void handleCancelVoicebankDownload(bankId)}

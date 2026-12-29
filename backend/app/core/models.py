@@ -91,6 +91,7 @@ class PhraseSlot(BaseModel):
     start_tick: int = Field(default=0, ge=0)
     end_tick: int = Field(default=1920, ge=0)
     lyric_text: str = ""
+    lyric_language: Optional[LyricLanguage] = None
     slur_spans: dict[str, int] = Field(default_factory=dict)
     reading_overrides: dict[str, str] = Field(default_factory=dict)
 
@@ -105,6 +106,7 @@ class NoteItem(BaseModel):
     phoneme: Optional[str] = None
     custom_lyric: Optional[str] = None
     custom_phoneme: Optional[str] = None
+    lyric_language: Optional[LyricLanguage] = None
     is_slur: bool = False
     is_sokuon_trimmed: bool = False
     is_skipped: bool = False

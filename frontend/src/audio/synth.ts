@@ -210,13 +210,27 @@ function buildTrackPhraseChunks(
   }
   if (cur.length > 0) groups.push(cur);
 
+  const slotLangById = new Map<string, string>();
+  for (const sl of track.slots || []) {
+    if (sl.lyric_language) slotLangById.set(sl.id, sl.lyric_language);
+  }
+
   return groups.map((g) => {
     const first = g[0];
     const lastEndTick = g.reduce((m, x) => Math.max(m, x.start_pos + x.length), first.start_pos + first.length);
     const startSec = timeline.tickToSec(first.start_pos);
     const endSec = timeline.tickToSec(lastEndTick);
     const bodySig = g
-      .map((x) => `${x.start_pos},${x.length},${x.key_number},${(x.custom_lyric || x.lyric || "").trim()},${x.is_slur ? 1 : 0}`)
+      .map((x) => {
+        const effLyric = (x.custom_lyric || x.lyric || "").trim();
+        const effPhoneme = (x.custom_phoneme || x.phoneme || "").trim();
+        const effLang =
+          x.lyric_language ||
+          (x.slot_id ? slotLangById.get(x.slot_id) : "") ||
+          track.lyric_language ||
+          "";
+        return `${x.start_pos},${x.length},${x.key_number}|${effLyric}|${effPhoneme}|${effLang}|${x.is_slur ? 1 : 0}`;
+      })
       .join(";");
     const cacheKey = `${mode}:${voiceId}:${fnv1aHash(timeline.sig)}:${fnv1aHash(bodySig)}:${g.length}`;
     return {

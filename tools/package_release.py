@@ -339,8 +339,9 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     notes = (
         f"Utatan {version} 正式发行版\n\n"
-        "- OpenUtau DiffSinger ONNX 规范全面对齐：修复 `mel_base` 默认值（对齐 OpenUtau 默认 log10）、补全 `dsdur/dsdict-*.yaml` 词典扫描、`dsmain`/`dsdur`/`dspitch`/`dsvariance` 四子模块独立配置与独立 `.emb` 说话人向量空间、`predict_dur=False` 传入精确 `ph_dur`、`max_depth` 离散/连续缩放与采样参数、方差曲线 dBFS 物理安全兜底（彻底消除 0 dB 气声爆音），以及辅音提前起音与 `PaddedNoteTimeline` 对齐\n"
-        "- 中文歌词与拼音输入体验修复：修复乐句槽与钢琴卷帘窗双击内联框中文输入法（IME）合成冲突与 `Enter` 误跳槽问题；选用中文/英文为主语言的多语种 DiffSinger 声库时自动联动切换当前填词语言并重对齐；新增 418 音节标准普通话连写拼音自动切分（如 `nihao` / `woaini` / `xi'an`）与 OpenUtau `[sh ir]` / `zh/ba` 跨语种音素语法兼容，多音字选择直通 DiffSinger 发音"
+        "- 修复共享声码器下载与兼容兜底：将 `pc_nsf_hifigan` 下载地址修正为 OpenVPI 官方 ONNX `.oudep` 包，为已内置兼容 44.1kHz/128-bin `dsvocoder` 的 8 款精选声库（`chiaki`、`alemon`、`nishiren`、`tiger`、`canary`、`pururu`、`kyoumishii`、`apollo`）免除冗余下载并支持兼容声码器兜底；缺失声码器时顶栏标示「缺声码器」并弹出带「立即下载声码器」按钮的明示提示，不再静默回退日语 VOICEVOX\n"
+        "- 修复短间隙音符吞声母并升级高速流式词典解析：将 `< 12 帧`（约 140 ms）的相邻音符短空隙自动吸收至前音尾音，彻底解决非连音旋律中中文/英文/日语起音辅音被压成 1 帧而吞音的问题；新增支持 36 MiB 级与 80 列折行流式列表的安全 `dsdict*.yaml` 批处理解析器，完整加载绮萱 55.7 MB / Alemon 10 MB 官方词典并大幅提速（千亚纪解析由 5.7s 降至 0.15s）\n"
+        "- 全声库真实歌词全量实测校准：完成内置 VOICEVOX（82 音色）、2 款共享声码器与全部 11 款精选 DiffSinger 声库在各自所有支持语种下的真实下载与 ONNX 发声验证；修正 `apollo` 为英/日/中三语标注，修复无前缀中文单语声库（如 `yining`）的自动语种识别误判"
     )
     manifest = {
         "tag_name": tag,

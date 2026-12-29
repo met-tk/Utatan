@@ -457,7 +457,12 @@ def test_curated_catalog_entries_and_voicevox_language_tags():
     assert by_id["chiaki"]["mirror_kind"] == "huggingface"
     assert by_id["qixuan"]["languages"] == ["zh", "ja", "en"]
     assert by_id["qixuan"]["size_bytes"] == 420707627
-    assert by_id["apollo"]["languages"] == ["en"]
+    for ext_voc_id in ("qixuan", "yining", "ria"):
+        assert by_id[ext_voc_id]["requires_vocoder"] is True
+    assert by_id["apollo"]["languages"] == ["en", "ja", "zh"]
+    for bundled_id in ("alemon", "chiaki", "nishiren", "tiger", "canary", "pururu", "kyoumishii", "apollo"):
+        assert by_id[bundled_id]["requires_vocoder"] is False
+        assert by_id[bundled_id]["vocoder_id"] is None
 
     voc_ids = [v["id"] for v in VOCODER_CATALOG]
     assert "pc_nsf_hifigan" in voc_ids
@@ -669,27 +674,43 @@ def test_nested_pack_zip_import_queue_cancel_and_uninstall_security(
 
     monkeypatch.setattr("app.audio.diffsinger_catalog._open_public_https", _fake_open)
 
-    state0 = mgr.enqueue_downloads(["tiger"], use_mirrors=False)
-    assert "pc_nsf_hifigan" in state0["downloads"]
-    assert "tiger" in state0["downloads"]
+    # 1. Bundled-vocoder singer (tiger, requires_vocoder=False) downloads nested PACK.zip without forcing pc_nsf_hifigan
+    state_tiger = mgr.enqueue_downloads(["tiger"], use_mirrors=False)
+    assert "tiger" in state_tiger["downloads"]
+    assert "pc_nsf_hifigan" not in state_tiger["downloads"]
 
-    # Wait for worker thread to finish both downloads
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        st = mgr.get_catalog_state()
+        if st["downloads"].get("tiger", {}).get("status") == "completed":
+            break
+        time.sleep(0.05)
+
+    assert any(b["id"] == "tiger" for b in mgr.get_catalog_state()["installed_banks"])
+    assert "TIGER_DS_v106_PACK.zip" in requested_urls[0]
+
+    # 2. Singer requiring shared vocoder (qixuan, requires_vocoder=True) auto-prepends pc_nsf_hifigan
+    requested_urls.clear()
+    state0 = mgr.enqueue_downloads(["qixuan"], use_mirrors=False)
+    assert "pc_nsf_hifigan" in state0["downloads"]
+    assert "qixuan" in state0["downloads"]
+
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
         st = mgr.get_catalog_state()
         if (
             st["downloads"].get("pc_nsf_hifigan", {}).get("status") == "completed"
-            and st["downloads"].get("tiger", {}).get("status") == "completed"
+            and st["downloads"].get("qixuan", {}).get("status") == "completed"
         ):
             break
         time.sleep(0.05)
 
     final_st = mgr.get_catalog_state()
     assert final_st["vocoder"]["installed"] is True
-    assert any(b["id"] == "tiger" for b in final_st["installed_banks"])
-    # Verify pc_nsf_hifigan was downloaded BEFORE tiger
+    assert any(b["id"] == "qixuan" for b in final_st["installed_banks"])
+    # Verify pc_nsf_hifigan was downloaded BEFORE qixuan
     assert "pc_nsf_hifigan" in requested_urls[0]
-    assert "TIGER_DS_v106_PACK.zip" in requested_urls[1]
+    assert "Qixuan_v2.7.0_DiffSinger_OpenUtau.zip" in requested_urls[1]
 
     # Cancel download cleans up .part files
     gate = threading.Event()
@@ -850,8 +871,8 @@ def test_end_to_end_real_onnx_render_wav_and_caching(
         n_frames = wf.getnframes()
         raw_pcm = wf.readframes(n_frames)
     assert n_frames > 44100  # 1.5s notes + tail-out (lead-in trimmed to start at t=0s)
-    # 1.5s notes (~66150 samples) + 14 tail-out frames (~7168 samples) = ~73318 samples (no 116ms extra lead-in)
-    assert 66000 <= n_frames <= 76000
+    # 1.5s notes (~66150 samples) + anticipated onset (~3072 samples) + 14 tail-out frames (~7168 samples)
+    assert 66000 <= n_frames <= 78000
     samples = struct.unpack(f"<{n_frames}h", raw_pcm)
     assert max(abs(x) for x in samples) > 1000  # Non-silent real waveform
 
@@ -1948,19 +1969,19 @@ def test_consonant_anticipation_word_div_dur_and_padded_note_timeline(
     assert wav[:4] == b"RIFF"
 
     # Verify WordDivAndDur Consonant Anticipation layout:
-    # Word 0: [SP, zh/n] (div=2, dur=10), Word 1: [zh/i, zh/h] (div=2, dur=43),
+    # Word 0: [SP, zh/n] (div=2, dur=14), Word 1: [zh/i, zh/h] (div=2, dur=43),
     # Word 2: [zh/ao] (div=1, dur=43), Word 3: [AP] (div=1, dur=22), Word 4: [SP] (div=1, dur=14)
     w_div = dur_feeds[0]["word_div"][0].tolist()
     w_dur = dur_feeds[0]["word_dur"][0].tolist()
     assert w_div == [2, 2, 1, 1, 1]
-    assert w_dur[0] == 10 and w_dur[1] == 43 and w_dur[2] == 43 and w_dur[4] == 14
+    assert w_dur[0] == 14 and w_dur[1] == 43 and w_dur[2] == 43 and w_dur[4] == 14
 
     ac_durs = ac_feeds[0]["durations"][0].tolist()
-    # SP + zh/n == 10, with zh/n preserved (not trimmed away!) and zh/i + zh/h == 43 (exact beat alignment)
-    assert ac_durs[0] + ac_durs[1] == 10
-    assert 1 <= ac_durs[1] <= 5
+    # SP + zh/n == 14, with zh/n preserved (not trimmed away!) and zh/i + zh/h == 43 (exact beat alignment)
+    assert ac_durs[0] + ac_durs[1] == 14
+    assert 1 <= ac_durs[1] <= 8
     assert ac_durs[2] + ac_durs[3] == 43
-    # Verify trimmed WAV length kept zh/n (total_frames - ac_durs[0], NOT total_frames - 10)
+    # Verify trimmed WAV length kept zh/n (total_frames - ac_durs[0], NOT total_frames - 14)
     with wave.open(io.BytesIO(wav), "rb") as wf:
         expected_samples = (sum(ac_durs) - ac_durs[0]) * 512
         assert wf.getnframes() == expected_samples
@@ -2433,6 +2454,558 @@ def test_dsmain_reparse_escape_and_unc_path_blocking(
     clamped = build_diffusion_sampling_inputs(bad_mod, target_steps=99999, depth_override=float("inf"), needs_depth=True)
     assert int(clamped["steps"]) == 1000
     assert 0.01 <= float(clamped["depth"]) <= 1.0
+
+
+# ---------------------------------------------------------------------------
+# 7. v1.1.2 fixes: .oudep vocoder + dsvocoder fallback, short-gap consonant
+#    preservation, and streaming 36 MiB dsdict parser with language filtering
+# ---------------------------------------------------------------------------
+
+def test_pc_nsf_hifigan_oudep_url_and_compatible_dsvocoder_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    from app.audio import diffsinger_catalog as cat_mod
+
+    # 1. Verify official OpenVPI ONNX .oudep URL and exact size_bytes
+    voc_by_id = {v["id"]: v for v in VOCODER_CATALOG}
+    pc_voc = voc_by_id["pc_nsf_hifigan"]
+    assert pc_voc["download_url"] == (
+        "https://github.com/openvpi/vocoders/releases/download/"
+        "pc-nsf-hifigan-44.1k-hop512-128bin-2025.02/"
+        "pc_nsf_hifigan_44.1k_hop512_128bin_2025.02.oudep"
+    )
+    assert pc_voc["size_bytes"] == 52760610
+
+    # 2. Compatible singer dsvocoder fallback (44.1kHz / hop512 / 128-bin)
+    vb_root = tmp_path / "vb_fallback"
+    monkeypatch.setattr("app.audio.diffsinger_catalog.get_voicebanks_dir", lambda create=False: vb_root)
+
+    # Singer A (qixuan) has NO local vocoder; Singer B (chiaki) has an INCOMPATIBLE 80-bin dsvocoder first
+    _create_synthetic_diffsinger_bank(vb_root / "singers" / "qixuan", name="QixuanNoVoc")
+    chiaki_dir = _create_synthetic_diffsinger_bank(vb_root / "singers" / "chiaki", name="ChiakiVoc")
+    chiaki_voc = chiaki_dir / "dsvocoder"
+    chiaki_voc.mkdir()
+    (chiaki_voc / "model.onnx").write_bytes(_build_vocoder_onnx())
+    (chiaki_voc / "vocoder.yaml").write_text(
+        "name: bad80\nmodel: model.onnx\nsample_rate: 44100\nhop_size: 512\nnum_mel_bins: 80\n",
+        encoding="utf-8",
+    )
+
+    mgr = VoicebankManager()
+    assert mgr.get_installed_vocoder_dir() is None
+    st_incompat = mgr.get_catalog_state()
+    assert st_incompat["vocoder"]["installed"] is False
+    qixuan_info = next(b for b in st_incompat["installed_banks"] if b["id"] == "qixuan")
+    assert qixuan_info["vocoder_ready"] is False
+
+    # Traversal model path in dsvocoder/vocoder.yaml must be strictly rejected
+    (chiaki_dir / "outside.onnx").write_bytes(_build_vocoder_onnx())
+    (chiaki_voc / "vocoder.yaml").write_text(
+        "name: escape\nmodel: ../outside.onnx\nsample_rate: 44100\nhop_size: 512\nnum_mel_bins: 128\n",
+        encoding="utf-8",
+    )
+    assert mgr.get_installed_vocoder_dir() is None
+
+    # Valid 44.1kHz / hop512 / 128-bin dsvocoder enables shared fallback AND sets vocoder_ready=True,
+    # while catalog_state["vocoder"]["installed"] still truthfully reports False (pc_nsf_hifigan not in vocoders/)
+    (chiaki_voc / "vocoder.yaml").write_text(
+        "name: chiaki_44k\nmodel: model.onnx\nsample_rate: 44100\nhop_size: 512\nnum_mel_bins: 128\nmel_base: e\n",
+        encoding="utf-8",
+    )
+    found_voc = mgr.get_installed_vocoder_dir()
+    assert found_voc == chiaki_voc.resolve()
+
+    st_compat = mgr.get_catalog_state()
+    assert st_compat["vocoder"]["installed"] is False
+    qixuan_info2 = next(b for b in st_compat["installed_banks"] if b["id"] == "qixuan")
+    assert qixuan_info2["vocoder_ready"] is True
+
+    # Reparse point / symlink on dsvocoder must be rejected
+    orig_is_reparse = cat_mod._is_reparse_or_symlink
+    chiaki_voc_res = chiaki_voc.resolve()
+    monkeypatch.setattr(
+        cat_mod,
+        "_is_reparse_or_symlink",
+        lambda p: True if Path(p).resolve() == chiaki_voc_res else orig_is_reparse(p),
+    )
+    assert mgr.get_installed_vocoder_dir() is None
+    monkeypatch.setattr(cat_mod, "_is_reparse_or_symlink", orig_is_reparse)
+
+    # End-to-end render of qixuan using chiaki/dsvocoder fallback + clean eviction on uninstall
+    engine = DiffSingerEngine()
+    notes = [NoteItem(id="n1", start_pos=0, length=480, key_number=64, lyric="你")]
+    wav = engine.render_notes_to_wav("qixuan", notes, [TempoPoint(position=0, bpm=120.0)], language="zh")
+    assert wav[:4] == b"RIFF"
+    assert "local:chiaki" in engine._vocoder_cache
+
+    engine.evict_bank("chiaki")
+    assert "local:chiaki" not in engine._vocoder_cache
+    assert len(engine._wav_cache) == 0
+
+
+def test_short_gap_merges_without_sp_and_preserves_onset_consonants_zero_drift(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    from app.audio.diffsinger_engine import _LEAD_IN_FRAMES, _MIN_REST_SP_FRAMES
+
+    assert _LEAD_IN_FRAMES == 14
+    assert _MIN_REST_SP_FRAMES == 12
+
+    vb_root = tmp_path / "vb_shortgap"
+    _install_synthetic_vocoder(vb_root, DEFAULT_VOCODER_ID)
+    monkeypatch.setattr("app.audio.diffsinger_catalog.get_voicebanks_dir", lambda create=False: vb_root)
+
+    bank_dir = _create_synthetic_diffsinger_bank(vb_root / "singers" / "gap_bank", name="GapBank")
+    # Add Mandarin syllables for "月光洒在海" (y/ve, g/uang, s/a, z/ai, h/ai)
+    extra_ph = [
+        "zh/y", "zh/ve", "zh/g", "zh/uang", "zh/s", "zh/z", "zh/ai",
+    ]
+    ph_txt = (bank_dir / "phonemes.txt").read_text(encoding="utf-8")
+    (bank_dir / "phonemes.txt").write_text(ph_txt + "\n".join(extra_ph) + "\n", encoding="utf-8")
+    (bank_dir / "dsdict-zh.yaml").write_text(
+        "entries:\n"
+        "  - grapheme: yue\n    phonemes: [zh/y, zh/ve]\n"
+        "  - grapheme: guang\n    phonemes: [zh/g, zh/uang]\n"
+        "  - grapheme: sa\n    phonemes: [zh/s, zh/a]\n"
+        "  - grapheme: zai\n    phonemes: [zh/z, zh/ai]\n"
+        "  - grapheme: hai\n    phonemes: [zh/h, zh/ai]\n"
+        "symbols:\n"
+        "  - symbol: zh/ve\n    type: vowel\n"
+        "  - symbol: zh/uang\n    type: vowel\n"
+        "  - symbol: zh/a\n    type: vowel\n"
+        "  - symbol: zh/ai\n    type: vowel\n",
+        encoding="utf-8",
+    )
+
+    engine = DiffSingerEngine()
+    loaded, _ = engine._get_or_load_bank("gap_bank")
+    dur_feeds: list[dict[str, Any]] = []
+    ac_feeds: list[dict[str, Any]] = []
+    loaded.dur_session = _wrap_session_capture(loaded.dur_session, dur_feeds)
+    loaded.acoustic_session = _wrap_session_capture(loaded.acoustic_session, ac_feeds)
+
+    # 120 BPM, 480 TPB -> 1 beat = 0.5s = 43.066 frames.
+    # Notes at 0, 480, 960, 1440 with length=460 -> 20 tick gap (~2 frames < 12)!
+    # Then a real musical rest before Note 4 at tick 2400 (gap = 2400 - 1900 = 500 ticks ~ 45 frames >= 12)!
+    notes = [
+        NoteItem(id="g0", start_pos=0, length=460, key_number=64, lyric="月"),
+        NoteItem(id="g1", start_pos=480, length=460, key_number=66, lyric="光"),
+        NoteItem(id="g2", start_pos=960, length=460, key_number=68, lyric="洒"),
+        NoteItem(id="g3", start_pos=1440, length=460, key_number=66, lyric="在"),
+        NoteItem(id="g4", start_pos=2400, length=460, key_number=64, lyric="海"),
+    ]
+    wav = engine.render_notes_to_wav("gap_bank", notes, [TempoPoint(position=0, bpm=120.0)], language="zh")
+    assert wav[:4] == b"RIFF"
+
+    w_div = dur_feeds[0]["word_div"][0].tolist()
+    w_dur = dur_feeds[0]["word_dur"][0].tolist()
+    ac_tokens = ac_feeds[0]["tokens"][0].tolist()
+    ac_durs = ac_feeds[0]["durations"][0].tolist()
+
+    id_to_ph = {tid: ph for ph, tid in loaded.config.phoneme_to_id.items()}
+    ph_seq = [id_to_ph[t] for t in ac_tokens]
+
+    # Expected words (NO short SP between g0..g3, real SP before g4):
+    # W0: [SP, zh/y] (14)
+    # W1: [zh/ve, zh/g] (43)   <-- 41 + 2 merged gap!
+    # W2: [zh/uang, zh/s] (43) <-- 41 + 2 merged gap!
+    # W3: [zh/a, zh/z] (43)    <-- 41 + 2 merged gap!
+    # W4: [zh/ai] (41)
+    # W5: [SP, zh/h] (45)      <-- real rest >= 12 frames!
+    # W6: [zh/ai] (41)
+    # W7: [SP] (14)
+    assert w_div == [2, 2, 2, 2, 1, 2, 1, 1]
+    assert ph_seq == [
+        "SP", "zh/y",
+        "zh/ve", "zh/g",
+        "zh/uang", "zh/s",
+        "zh/a", "zh/z",
+        "zh/ai",
+        "SP", "zh/h",
+        "zh/ai",
+        "SP",
+    ]
+
+    # Every merged onset consonant g/s/z gets generous natural duration (far above 1 frame!)
+    ph_dur_pairs = list(zip(ph_seq, ac_durs))
+    for cons in ("zh/g", "zh/s", "zh/z"):
+        c_dur = next(d for p, d in ph_dur_pairs if p == cons)
+        assert c_dur >= 6, f"onset consonant {cons} was crushed to {c_dur} frames"
+    # Real rest SP before zh/h is preserved with >= 12 total frames and generous zh/h onset
+    assert w_dur[5] >= 12
+    h_dur = next(d for p, d in ph_dur_pairs if p == "zh/h")
+    assert 4 <= h_dur <= 8
+
+    # Verify exact zero-drift vowel onset positions relative to start_f = round(s_sec * 44100/512)
+    fps = 44100.0 / 512.0
+    lead = w_dur[0]  # 14 frames before Note 0's vowel
+    cum = 0
+    vowel_starts: list[int] = []
+    for p, d in ph_dur_pairs:
+        if p in ("zh/ve", "zh/uang", "zh/a", "zh/ai"):
+            vowel_starts.append(cum - lead)
+        cum += d
+
+    expected_starts = [int(round((tick / 480.0 * 0.5) * fps)) for tick in (0, 480, 960, 1440, 2400)]
+    assert vowel_starts == expected_starts
+
+
+def test_streaming_dsdict_fast_parser_formats_large_file_alias_reject_and_lang_filter(tmp_path: Path):
+    from app.audio.diffsinger_engine import (
+        _MAX_DSDICT_FILE_BYTES,
+        _YamlAliasError,
+        _collect_dsdict_files_by_priority,
+        _parse_dsdict_fast,
+    )
+
+    assert _MAX_DSDICT_FILE_BYTES == 36 * 1024 * 1024
+
+    # 1. Block format (indent 0 & indent 2), single-line flow dict, mapping format, quotes, comments, symbols, replacements
+    mixed_dict = tmp_path / "dsdict-en.yaml"
+    mixed_dict.write_text(
+        "# Header comment with *star and &amp\n"
+        "symbols:\n"
+        "- symbol: en/aa\n"
+        "  type: vowel\n"
+        "- {symbol: en/y, type: glide}\n"
+        "- symbol: SP\n"
+        "  type:\n"
+        "entries:\n"
+        "- grapheme: abandon\n"
+        "  phonemes:\n"
+        "  - en/ah\n"
+        "  - en/b\n"
+        "- grapheme: 'don''t'\n"
+        "  phonemes: [en/d, en/ow, en/n, en/t]\n"
+        "- {grapheme: \"r&b\", phonemes: [\"en/aa\", \"en/r\"]}\n"
+        "- phonemes:\n"
+        "  - en/s\n"
+        "  - en/t\n"
+        "  grapheme: st\n"
+        "- grapheme: spaced\n"
+        "  phonemes: en/s en/p\n"
+        "replacements:\n"
+        "  - {from: en/ax, to: en/ah}\n"
+        "  - from: en/dx\n"
+        "    to: en/t\n",
+        encoding="utf-8",
+    )
+    entries, vowels, glides, sym_types, repls = _parse_dsdict_fast(mixed_dict)
+    assert entries["abandon"] == ["en/ah", "en/b"]
+    assert entries["don't"] == ["en/d", "en/ow", "en/n", "en/t"]
+    assert entries["r&b"] == ["en/aa", "en/r"]
+    assert entries["st"] == ["en/s", "en/t"]
+    assert entries["spaced"] == ["en/s", "en/p"]
+    assert "en/aa" in vowels and "aa" in vowels
+    assert "en/y" in glides and "y" in glides
+    assert sym_types["en/aa"] == "vowel"
+    assert repls == {"en/ax": "en/ah", "en/dx": "en/t"}
+
+    # Mapping format for entries & replacements
+    map_dict = tmp_path / "dsdict-map.yaml"
+    map_dict.write_text(
+        "entries:\n"
+        "  ni: [zh/n, zh/i]\n"
+        "  hao: zh/h zh/ao\n"
+        "  yue:\n"
+        "    - zh/y\n"
+        "    - zh/ve\n"
+        "replacements:\n"
+        "  zh/v: zh/u\n",
+        encoding="utf-8",
+    )
+    m_entries, _, _, _, m_repls = _parse_dsdict_fast(map_dict)
+    assert m_entries["ni"] == ["zh/n", "zh/i"]
+    assert m_entries["hao"] == ["zh/h", "zh/ao"]
+    assert m_entries["yue"] == ["zh/y", "zh/ve"]
+    assert m_repls == {"zh/v": "zh/u"}
+
+    # Wrapped 80-col multi-line flow lists (Alemon dsdict-en.yaml style), including quoted grapheme & chunk-split
+    wrapped_dict = tmp_path / "dsdict-wrapped.yaml"
+    wrapped_dict.write_text(
+        "entries:\n"
+        "- grapheme: a42128\n"
+        "  phonemes: [en/ey, en/f, en/ao, en/r, en/t, en/uw, en/w, en/ah, en/n, en/t, en/uw,\n"
+        "    en/ey, en/t]\n"
+        "- grapheme: 'don''t-wrap'\n"
+        "  phonemes: [en/d, en/ow, en/n, en/t,\n"
+        "    en/w, en/r, en/ae, en/p]\n"
+        "- grapheme: multi\n"
+        "  phonemes: [\n"
+        "    zh/m,\n"
+        "    zh/a\n"
+        "  ]\n",
+        encoding="utf-8",
+    )
+    w_entries, _, _, _, _ = _parse_dsdict_fast(wrapped_dict)
+    assert w_entries["a42128"] == [
+        "en/ey", "en/f", "en/ao", "en/r", "en/t", "en/uw", "en/w", "en/ah", "en/n", "en/t", "en/uw",
+        "en/ey", "en/t",
+    ]
+    assert w_entries["don't-wrap"] == ["en/d", "en/ow", "en/n", "en/t", "en/w", "en/r", "en/ae", "en/p"]
+    assert w_entries["multi"] == ["zh/m", "zh/a"]
+
+    # YAML alias inside a wrapped multi-line flow list must still immediately raise _YamlAliasError
+    wrapped_alias = tmp_path / "dsdict-wrapped-alias.yaml"
+    wrapped_alias.write_text(
+        "entries:\n"
+        "- grapheme: bad\n"
+        "  phonemes: [en/ey,\n"
+        "    *evil]\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(_YamlAliasError, match="YAML aliases are forbidden"):
+        _parse_dsdict_fast(wrapped_alias)
+
+    # Complex top-level inline YAML <= 4 MiB safely falls back to _NoAliasSafeLoader
+    complex_dict = tmp_path / "dsdict-complex.yaml"
+    complex_dict.write_text(
+        "entries: [{grapheme: fb_inline, phonemes: [zh/m, zh/a]}]\n",
+        encoding="utf-8",
+    )
+    c_entries, _, _, _, _ = _parse_dsdict_fast(complex_dict)
+    assert c_entries["fb_inline"] == ["zh/m", "zh/a"]
+
+    # 2. > 8 MiB official-scale dsdict (mixing block & wrapped inline lists across chunk boundaries) parses fast
+    big_dict = tmp_path / "dsdict-big.yaml"
+    lines = ["symbols:\n", "- symbol: zh/a\n", "  type: vowel\n", "entries:\n"]
+    for i in range(150_000):
+        if i % 50 == 0:
+            lines.append(
+                f"- grapheme: w{i}\n"
+                "  phonemes: [zh/n, zh/i,\n"
+                "    zh/a]\n"
+            )
+        else:
+            lines.append(f"- grapheme: w{i}\n  phonemes:\n  - zh/n\n  - zh/i\n  - zh/a\n")
+    big_dict.write_text("".join(lines), encoding="utf-8")
+    assert big_dict.stat().st_size > 8 * 1024 * 1024
+
+    t0 = time.perf_counter()
+    big_entries, big_vowels, _, _, _ = _parse_dsdict_fast(big_dict)
+    elapsed = time.perf_counter() - t0
+    assert len(big_entries) == 150_000
+    assert big_entries["w0"] == ["zh/n", "zh/i", "zh/a"]
+    assert big_entries["w75000"] == ["zh/n", "zh/i", "zh/a"]
+    assert big_entries["w149999"] == ["zh/n", "zh/i", "zh/a"]
+    assert "zh/a" in big_vowels
+    assert elapsed < 1.5, f"Streaming parser too slow for >8 MiB dsdict: {elapsed:.2f}s"
+
+    # 3. YAML anchor & alias bombs must immediately raise _YamlAliasError (even in > 8 MiB files)
+    alias_dict = tmp_path / "dsdict-alias.yaml"
+    alias_dict.write_text(
+        "entries:\n"
+        "  - grapheme: ok\n"
+        "    phonemes: &p [zh/n, zh/i]\n"
+        "  - grapheme: boom\n"
+        "    phonemes: *p\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(_YamlAliasError, match="YAML aliases are forbidden"):
+        _parse_dsdict_fast(alias_dict)
+
+    alias_star_only = tmp_path / "dsdict-star.yaml"
+    alias_star_only.write_text("entries:\n  - *evil\n", encoding="utf-8")
+    with pytest.raises(_YamlAliasError, match="YAML aliases are forbidden"):
+        _parse_dsdict_fast(alias_star_only)
+
+    # 4. Language filter skips ar/be/bg/ko/vi while keeping zh/ja/en and monolingual dsdict.yaml
+    lang_bank = tmp_path / "lang_filter_bank"
+    (lang_bank / "dsdur").mkdir(parents=True)
+    (lang_bank / "phonemes.txt").write_text("SP\nzh/a\nja/a\nen/aa\n", encoding="utf-8")
+    (lang_bank / "dsconfig.yaml").write_text("phonemes: phonemes.txt\n", encoding="utf-8")
+
+    # Unsupported languages (should NEVER be collected or parsed; even an alias bomb in skipped ar dict isn't loaded)
+    for skip_lang in ("ar", "be", "bg", "ko", "vi", "ru", "fr"):
+        (lang_bank / "dsdur" / f"dsdict-{skip_lang}.yaml").write_text(
+            "entries:\n  - grapheme: ignored\n    phonemes: [a]\n",
+            encoding="utf-8",
+        )
+    # Supported languages + monolingual dsdict.yaml
+    (lang_bank / "dsdur" / "dsdict-zh.yaml").write_text("entries:\n  - grapheme: ni\n    phonemes: [zh/a]\n", encoding="utf-8")
+    (lang_bank / "dsdur" / "dsdict-ja.yaml").write_text("entries:\n  - grapheme: あ\n    phonemes: [ja/a]\n", encoding="utf-8")
+    (lang_bank / "dsdur" / "dsdict-en.yaml").write_text("entries:\n  - grapheme: hi\n    phonemes: [en/aa]\n", encoding="utf-8")
+    (lang_bank / "dsdict.yaml").write_text("entries:\n  - grapheme: mono\n    phonemes: [zh/a]\n", encoding="utf-8")
+
+    collected_names = [p.name for p, _ in _collect_dsdict_files_by_priority(lang_bank)]
+    assert "dsdict-zh.yaml" in collected_names
+    assert "dsdict-ja.yaml" in collected_names
+    assert "dsdict-en.yaml" in collected_names
+    assert "dsdict.yaml" in collected_names
+    for skip_lang in ("ar", "be", "bg", "ko", "vi", "ru", "fr"):
+        assert f"dsdict-{skip_lang}.yaml" not in collected_names
+
+    cfg = parse_bank_config(lang_bank, "lang_filter_bank")
+    assert cfg.dsdicts["zh"]["ni"] == ["zh/a"]
+    assert cfg.dsdicts["ja"]["あ"] == ["ja/a"]
+    assert cfg.dsdicts["en"]["hi"] == ["en/aa"]
+    assert cfg.dsdicts["default"]["mono"] == ["zh/a"]
+    assert "ignored" not in cfg.dsdicts["default"]
+
+
+def test_discover_bank_languages_no_openutau_en_false_positive_and_opencpop_probe(tmp_path: Path):
+    from app.audio.diffsinger_catalog import _discover_bank_languages
+
+    # 1. Monolingual Chinese bank (YiNing style): generic DiffSingerPhonemizer + custom phonemes filename in dsconfig.yaml
+    yining_dir = tmp_path / "yining_like"
+    yining_dir.mkdir()
+    (yining_dir / "dsconfig.yaml").write_text("phonemes: Yining2Acu.phonemes.txt\n", encoding="utf-8")
+    (yining_dir / "Yining2Acu.phonemes.txt").write_text(
+        "SP\nAP\na\no\ne\ni\nu\nv\nang\neng\nong\niang\nuang\niong\nve\ni0\nir\n",
+        encoding="utf-8",
+    )
+    assert _discover_bank_languages(
+        yining_dir,
+        phonemizer="OpenUtau.Core.DiffSinger.DiffSingerPhonemizer",
+    ) == ["zh"]
+
+    # 2. Chinese phonemizer class name must NOT pick up 'en' from 'OpenUtau'
+    empty_dir = tmp_path / "zh_cls_only"
+    empty_dir.mkdir()
+    assert _discover_bank_languages(
+        empty_dir,
+        phonemizer="OpenUtau.Core.DiffSinger.DiffSingerChinesePhonemizer",
+    ) == ["zh"]
+
+    # 3. English phonemizer class name still detects 'en'
+    assert _discover_bank_languages(
+        empty_dir,
+        phonemizer="OpenUtau.Core.DiffSinger.DiffSingerEnglishPhonemizer",
+    ) == ["en"]
+
+    # 4. Unprefixed Japanese bank with generic DiffSingerPhonemizer detects 'ja', not 'en'
+    ja_dir = tmp_path / "ja_mono"
+    ja_dir.mkdir()
+    (ja_dir / "phonemes.txt").write_text(
+        "SP\nAP\na\ni\nu\ne\no\ncl\nN\nky\nsh\nts\nry\n",
+        encoding="utf-8",
+    )
+    assert _discover_bank_languages(
+        ja_dir,
+        phonemizer="OpenUtau.Core.DiffSinger.DiffSingerPhonemizer",
+    ) == ["ja"]
+
+
+def test_security_audit_v112_unc_pre_resolve_apostrophe_alias_and_hardening(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    from app.audio import diffsinger_catalog as cat_mod
+    from app.audio.diffsinger_catalog import _discover_bank_languages
+    from app.audio.diffsinger_engine import _YamlAliasError, _parse_dsdict_fast
+
+    # 1. [High #1] _discover_bank_languages must reject UNC/absolute/drive paths BEFORE .resolve()
+    unc_bank = tmp_path / "unc_lang_bank"
+    unc_bank.mkdir()
+    (unc_bank / "dsconfig.yaml").write_text(
+        'languages: "\\\\\\\\attacker.invalid\\\\share\\\\languages.json"\n'
+        'phonemes: "//attacker.invalid/share/phonemes.txt"\n',
+        encoding="utf-8",
+    )
+
+    resolve_hits: list[str] = []
+    orig_resolve = Path.resolve
+
+    def _spy_resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
+        s = str(self)
+        if "attacker.invalid" in s or s.startswith("\\\\") or s.startswith("//"):
+            resolve_hits.append(s)
+        return orig_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", _spy_resolve)
+    assert _discover_bank_languages(unc_bank) == ["ja"]
+    assert resolve_hits == []  # Zero .resolve() calls on UNC targets!
+    monkeypatch.setattr(Path, "resolve", orig_resolve)
+
+    # Symlink/reparse dsmain/dsdur subdirs are ignored by _discover_bank_languages
+    junc_bank = tmp_path / "junc_lang_bank"
+    (junc_bank / "dsdur").mkdir(parents=True)
+    (junc_bank / "dsdur" / "languages.json").write_text('{"zh": 1}', encoding="utf-8")
+    (junc_bank / "dsdur" / "phonemes.txt").write_text("zh/a\n", encoding="utf-8")
+    dsdur_res = (junc_bank / "dsdur").resolve()
+    orig_is_reparse = cat_mod._is_reparse_or_symlink
+    monkeypatch.setattr(
+        cat_mod,
+        "_is_reparse_or_symlink",
+        lambda p: True if Path(p).resolve() == dsdur_res else orig_is_reparse(p),
+    )
+    assert _discover_bank_languages(junc_bank) == ["ja"]
+    monkeypatch.setattr(cat_mod, "_is_reparse_or_symlink", orig_is_reparse)
+
+    # Invalid preferred_id in get_installed_vocoder_dir must be safely skipped
+    vb_root = tmp_path / "vb_voc_id"
+    _install_synthetic_vocoder(vb_root, DEFAULT_VOCODER_ID)
+    monkeypatch.setattr("app.audio.diffsinger_catalog.get_voicebanks_dir", lambda create=False: vb_root)
+    mgr = VoicebankManager()
+    found_v = mgr.get_installed_vocoder_dir(preferred_id="../evil")
+    assert found_v == (vb_root / "vocoders" / DEFAULT_VOCODER_ID).resolve()
+
+    # 2. [High #2] Mid-word apostrophes (don't / t') must NOT suppress YAML alias checks or break flow lists
+    apostrophe_alias_1 = tmp_path / "ap_alias1.yaml"
+    apostrophe_alias_1.write_text(
+        "entries:\n"
+        "- {grapheme: don't, phonemes: &p [en/d, en/ow]}\n"
+        "- {grapheme: boom, phonemes: *p}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(_YamlAliasError, match="YAML aliases are forbidden"):
+        _parse_dsdict_fast(apostrophe_alias_1)
+
+    apostrophe_alias_2 = tmp_path / "ap_alias2.yaml"
+    apostrophe_alias_2.write_text(
+        "entries:\n"
+        "- grapheme: don't\n"
+        "  phonemes: [t', *evil]\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(_YamlAliasError, match="YAML aliases are forbidden"):
+        _parse_dsdict_fast(apostrophe_alias_2)
+
+    # Flow list with palatalized/ejective apostrophe phonemes [t', d'] must parse cleanly into 2 phonemes
+    ap_ok = tmp_path / "ap_ok.yaml"
+    ap_ok.write_text(
+        "entries:\n"
+        "- grapheme: don't\n"
+        "  phonemes: [t', d']\n"
+        "- {grapheme: can't, phonemes: [k', t']}\n"
+        "- grapheme: trailing_comma_space\n"
+        "  phonemes: [zh/n, zh/i, ]\n"
+        "- grapheme: odd_space\n"
+        "  phonemes: [zh/n ,zh/i]\n",
+        encoding="utf-8",
+    )
+    ap_entries, _, _, _, _ = _parse_dsdict_fast(ap_ok)
+    assert ap_entries["don't"] == ["t'", "d'"]
+    assert ap_entries["can't"] == ["k'", "t'"]
+    assert ap_entries["trailing_comma_space"] == ["zh/n", "zh/i"]
+    assert ap_entries["odd_space"] == ["zh/n", "zh/i"]
+
+    # 3. [Medium #2/#4] Deduplicated large dsdict must NOT be polluted by a subsequent small lang override,
+    #    and evict_bank must unconditionally bump _vocoder_gen[bank_id] for custom vocoder IDs
+    dedup_bank = tmp_path / "dedup_cow_bank"
+    (dedup_bank / "dsdur").mkdir(parents=True)
+    (dedup_bank / "phonemes.txt").write_text("SP\nen/aa\n", encoding="utf-8")
+    (dedup_bank / "dsconfig.yaml").write_text("phonemes: phonemes.txt\n", encoding="utf-8")
+    large_body = "entries:\n" + "".join(f"- grapheme: item{i}\n  phonemes: [en/aa]\n" for i in range(2200))
+    assert len(large_body.encode("utf-8")) >= 65536
+    (dedup_bank / "dsdur" / "dsdict-en.yaml").write_text(large_body, encoding="utf-8")
+    (dedup_bank / "dsdur" / "dsdict.yaml").write_text(large_body, encoding="utf-8")
+    (dedup_bank / "dsdict-en.yaml").write_text(
+        "entries:\n- grapheme: root_extra_en_only\n  phonemes: [en/aa]\n",
+        encoding="utf-8",
+    )
+    dedup_cfg = parse_bank_config(dedup_bank, "dedup_cow_bank")
+    assert "root_extra_en_only" in dedup_cfg.dsdicts["en"]
+    assert "root_extra_en_only" not in dedup_cfg.dsdicts["default"]
+
+    eng = DiffSingerEngine()
+    eng.evict_bank("custom_vocoder_v2")
+    assert eng._vocoder_gen["custom_vocoder_v2"] == 1
+
+
+
 
 
 

@@ -34,14 +34,17 @@ logger = logging.getLogger("utatan.diffsinger_engine")
 _MAX_RENDER_SECONDS = 75.0
 _MAX_NOTES = 600
 _MAX_TICK = 10**9
-_LEAD_IN_FRAMES = 10
+_LEAD_IN_FRAMES = 14
 _TAIL_OUT_FRAMES = 14
+_MIN_REST_SP_FRAMES = 12
 _MAX_SESSION_BANKS = 2
 _MAX_SESSION_VOCODERS = 2
 _MAX_WAV_CACHE_ENTRIES = 96
 _MAX_WAV_CACHE_BYTES = 24 * 1024 * 1024  # 24 MiB
 _MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB bounded text read
 _MAX_YAML_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB bounded YAML read
+_MAX_DSDICT_FILE_BYTES = 36 * 1024 * 1024  # 36 MiB streaming dsdict ceiling
+_SUPPORTED_DSDICT_LANGS = frozenset({"zh", "ja", "en"})
 _MAX_NPY_EMBED_BYTES = 256 * 1024  # 256 KiB ceiling for .npy speaker embeddings
 _MAX_EMB_BYTES = 64 * 1024  # 64 KiB ceiling for .emb speaker embeddings
 _MAX_NOTE_TEXT_CHARS = 128
@@ -497,16 +500,17 @@ def _load_languages_map(path: Optional[Path]) -> dict[str, int]:
     return mapping
 
 
-def _parse_dsdict(
+def _parse_dsdict_yaml(
     path: Path,
 ) -> tuple[dict[str, list[str]], set[str], set[str], dict[str, str], dict[str, str]]:
-    """Parse an OpenUtau dsdict*.yaml into (entries, vowel_symbols, glide_symbols, symbol_types, replacements)."""
+    """Safe PyYAML fallback parser for complex dsdict*.yaml files strictly within _MAX_YAML_FILE_BYTES."""
     data = _read_yaml(path)
     entries: dict[str, list[str]] = {}
     vowels: set[str] = set()
     glides: set[str] = set()
     symbol_types: dict[str, str] = {}
     replacements: dict[str, str] = {}
+    ph_intern: dict[str, str] = {}
 
     raw_entries = data.get("entries")
     if isinstance(raw_entries, list):
@@ -518,28 +522,26 @@ def _parse_dsdict(
             if not grapheme:
                 continue
             if isinstance(phs, list):
-                ph_list = [str(p).strip() for p in phs if str(p).strip()]
+                ph_list = [ph_intern.setdefault(s, s) for p in phs if (s := str(p).strip())]
             elif isinstance(phs, str):
-                ph_list = [p for p in phs.strip().split() if p]
+                ph_list = [ph_intern.setdefault(p, p) for p in phs.strip().split() if p]
             else:
                 continue
             if ph_list:
                 entries[grapheme.lower()] = ph_list
-                entries[grapheme] = ph_list
     elif isinstance(raw_entries, dict):
         for k, v in raw_entries.items():
             grapheme = str(k).strip()
             if not grapheme:
                 continue
             if isinstance(v, list):
-                ph_list = [str(p).strip() for p in v if str(p).strip()]
+                ph_list = [ph_intern.setdefault(s, s) for p in v if (s := str(p).strip())]
             elif isinstance(v, str):
-                ph_list = [p for p in v.strip().split() if p]
+                ph_list = [ph_intern.setdefault(p, p) for p in v.strip().split() if p]
             else:
                 continue
             if ph_list:
                 entries[grapheme.lower()] = ph_list
-                entries[grapheme] = ph_list
 
     raw_symbols = data.get("symbols")
     if isinstance(raw_symbols, list):
@@ -576,6 +578,1290 @@ def _parse_dsdict(
                 replacements[str(k).strip()] = str(v).strip()
 
     return entries, vowels, glides, symbol_types, replacements
+
+
+_QUOTE_OPEN_PREV = frozenset((" ", "\t", ":", "-", "[", "{", ","))
+
+
+def _check_yaml_alias_line(line: str) -> None:
+    """Immediately raise _YamlAliasError if an unquoted YAML anchor (&name) or alias (*name) appears."""
+    in_single = False
+    in_double = False
+    n = len(line)
+    i = 0
+    while i < n:
+        ch = line[i]
+        if in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        else:
+            if ch == '"' and (i == 0 or line[i - 1] in _QUOTE_OPEN_PREV):
+                in_double = True
+            elif ch == "'" and (i == 0 or line[i - 1] in _QUOTE_OPEN_PREV):
+                in_single = True
+            elif ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
+                return
+            elif ch in ("&", "*"):
+                prev_ok = i == 0 or line[i - 1] in _QUOTE_OPEN_PREV
+                next_ok = i + 1 < n and line[i + 1] not in (" ", "\t", "\r", "\n", ",", "]", "}", "[", "{")
+                if prev_ok and next_ok:
+                    raise _YamlAliasError("YAML aliases are forbidden")
+        i += 1
+
+
+def _unquote_yaml_scalar(raw: str) -> Optional[str]:
+    """Decode a single-line YAML scalar; returns None on complex/multi-line syntax requiring fallback."""
+    s = raw.strip()
+    if not s:
+        return ""
+    ch0 = s[0]
+    if ch0 == '"':
+        n = len(s)
+        i = 1
+        out_chars: list[str] = []
+        has_esc = False
+        while i < n:
+            ch = s[i]
+            if ch == "\\":
+                if not has_esc:
+                    out_chars.append(s[1:i])
+                    has_esc = True
+                if i + 1 >= n:
+                    return None
+                nxt = s[i + 1]
+                if nxt == '"':
+                    out_chars.append('"')
+                    i += 2
+                elif nxt == "\\":
+                    out_chars.append("\\")
+                    i += 2
+                elif nxt == "/":
+                    out_chars.append("/")
+                    i += 2
+                elif nxt == "n":
+                    out_chars.append("\n")
+                    i += 2
+                elif nxt == "r":
+                    out_chars.append("\r")
+                    i += 2
+                elif nxt == "t":
+                    out_chars.append("\t")
+                    i += 2
+                elif nxt == "u" and i + 6 <= n:
+                    try:
+                        out_chars.append(chr(int(s[i + 2 : i + 6], 16)))
+                        i += 6
+                    except ValueError:
+                        return None
+                else:
+                    return None
+            elif ch == '"':
+                rest = s[i + 1 :].lstrip(" \t")
+                if rest and not rest.startswith("#"):
+                    return None
+                return "".join(out_chars) if has_esc else s[1:i]
+            else:
+                if has_esc:
+                    out_chars.append(ch)
+                i += 1
+        return None
+    if ch0 == "'":
+        n = len(s)
+        i = 1
+        parts: list[str] = []
+        seg_start = 1
+        while i < n:
+            if s[i] == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    parts.append(s[seg_start : i + 1])
+                    i += 2
+                    seg_start = i
+                    continue
+                rest = s[i + 1 :].lstrip(" \t")
+                if rest and not rest.startswith("#"):
+                    return None
+                if not parts:
+                    return s[1:i]
+                parts.append(s[seg_start:i])
+                return "".join(parts)
+            i += 1
+        return None
+    if ch0 in ("|", ">", "!", "?", "%", "@", "`", "{", "["):
+        return None
+    if "#" in s:
+        idx = s.find("#")
+        while idx != -1:
+            if idx == 0 or s[idx - 1] in (" ", "\t"):
+                s = s[:idx].rstrip()
+                break
+            idx = s.find("#", idx + 1)
+    return s
+
+
+def _split_yaml_kv(text: str) -> Optional[tuple[str, str]]:
+    """Split a single-line YAML mapping entry into (raw_key, raw_val) outside quotes."""
+    in_single = False
+    in_double = False
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        else:
+            if ch == '"' and (i == 0 or text[i - 1] in _QUOTE_OPEN_PREV):
+                in_double = True
+            elif ch == "'" and (i == 0 or text[i - 1] in _QUOTE_OPEN_PREV):
+                in_single = True
+            elif ch == "#" and (i == 0 or text[i - 1] in (" ", "\t")):
+                return None
+            elif ch == ":":
+                if (
+                    i + 1 == n
+                    or text[i + 1] in (" ", "\t")
+                    or (i > 0 and text[i - 1] in ('"', "'"))
+                ):
+                    return text[:i], text[i + 1 :]
+        i += 1
+    return None
+
+
+def _parse_flow_list(raw: str, ph_intern: dict[str, str]) -> Optional[list[str]]:
+    """Parse a single-line YAML flow sequence like [zh/n, zh/i]; returns None on complex/unclosed syntax."""
+    s = raw.strip()
+    if not s.startswith("["):
+        return None
+    n = len(s)
+    in_single = False
+    in_double = False
+    close_idx = -1
+    i = 1
+    while i < n:
+        ch = s[i]
+        if in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        else:
+            if ch == '"' and (i == 0 or s[i - 1] in _QUOTE_OPEN_PREV):
+                in_double = True
+            elif ch == "'" and (i == 0 or s[i - 1] in _QUOTE_OPEN_PREV):
+                in_single = True
+            elif ch in ("[", "{"):
+                return None
+            elif ch == "]":
+                close_idx = i
+                break
+        i += 1
+    if close_idx == -1:
+        return None
+    rest = s[close_idx + 1 :].lstrip(" \t")
+    if rest and not rest.startswith("#"):
+        return None
+
+    inner = s[1:close_idx].strip()
+    if not inner:
+        return []
+
+    out: list[str] = []
+    start = 0
+    in_single = False
+    in_double = False
+    m = len(inner)
+    j = 0
+    while j <= m:
+        if j < m:
+            ch = inner[j]
+            if in_double:
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+                j += 1
+                continue
+            if in_single:
+                if ch == "'":
+                    if j + 1 < m and inner[j + 1] == "'":
+                        j += 2
+                        continue
+                    in_single = False
+                j += 1
+                continue
+            if ch == '"' and (j == 0 or inner[j - 1] in _QUOTE_OPEN_PREV):
+                in_double = True
+                j += 1
+                continue
+            if ch == "'" and (j == 0 or inner[j - 1] in _QUOTE_OPEN_PREV):
+                in_single = True
+                j += 1
+                continue
+            if ch != ",":
+                j += 1
+                continue
+        tok = _unquote_yaml_scalar(inner[start:j])
+        if tok is None:
+            return None
+        tok = tok.strip()
+        if tok:
+            out.append(ph_intern.setdefault(tok, tok))
+        start = j + 1
+        j += 1
+    return out
+
+
+def _parse_flow_mapping(raw: str, ph_intern: dict[str, str]) -> Optional[dict[str, Any]]:
+    """Parse a single-line YAML flow mapping like {grapheme: ni, phonemes: [zh/n, zh/i]}."""
+    s = raw.strip()
+    if not s.startswith("{"):
+        return None
+    n = len(s)
+    in_single = False
+    in_double = False
+    bracket_depth = 0
+    close_idx = -1
+    i = 1
+    while i < n:
+        ch = s[i]
+        if in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        else:
+            if ch == '"' and (i == 0 or s[i - 1] in _QUOTE_OPEN_PREV):
+                in_double = True
+            elif ch == "'" and (i == 0 or s[i - 1] in _QUOTE_OPEN_PREV):
+                in_single = True
+            elif ch == "{":
+                return None
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]":
+                bracket_depth -= 1
+                if bracket_depth < 0:
+                    return None
+            elif ch == "}" and bracket_depth == 0:
+                close_idx = i
+                break
+        i += 1
+    if close_idx == -1 or bracket_depth != 0:
+        return None
+    rest = s[close_idx + 1 :].lstrip(" \t")
+    if rest and not rest.startswith("#"):
+        return None
+
+    inner = s[1:close_idx].strip()
+    if not inner:
+        return {}
+
+    result: dict[str, Any] = {}
+    start = 0
+    in_single = False
+    in_double = False
+    bracket_depth = 0
+    m = len(inner)
+    j = 0
+    while j <= m:
+        if j < m:
+            ch = inner[j]
+            if in_double:
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+                j += 1
+                continue
+            if in_single:
+                if ch == "'":
+                    if j + 1 < m and inner[j + 1] == "'":
+                        j += 2
+                        continue
+                    in_single = False
+                j += 1
+                continue
+            if ch == '"' and (j == 0 or inner[j - 1] in _QUOTE_OPEN_PREV):
+                in_double = True
+                j += 1
+                continue
+            if ch == "'" and (j == 0 or inner[j - 1] in _QUOTE_OPEN_PREV):
+                in_single = True
+                j += 1
+                continue
+            if ch == "[":
+                bracket_depth += 1
+                j += 1
+                continue
+            if ch == "]":
+                bracket_depth -= 1
+                j += 1
+                continue
+            if ch != "," or bracket_depth != 0:
+                j += 1
+                continue
+
+        seg = inner[start:j].strip()
+        if seg:
+            kv = _split_yaml_kv(seg)
+            if kv is None:
+                return None
+            k = _unquote_yaml_scalar(kv[0])
+            if k is None:
+                return None
+            k = k.strip()
+            rv = kv[1].strip()
+            if rv.startswith("["):
+                v: Any = _parse_flow_list(rv, ph_intern)
+                if v is None:
+                    return None
+            else:
+                v = _unquote_yaml_scalar(rv)
+                if v is None:
+                    return None
+            result[k] = v
+        start = j + 1
+        j += 1
+    return result
+
+
+_MAX_MULTILINE_FLOW_LINES = 32
+_MAX_MULTILINE_FLOW_CHARS = 4096
+_YAML_SPECIAL_LEAD_CHARS = frozenset({'"', "'", "{", "[", "|", ">", "!", "?", "%", "@", "`", " ", "\t"})
+
+
+def _strip_yaml_comment_outside_quotes(text: str) -> str:
+    """Strip a trailing YAML comment (# preceded by whitespace or at index 0) outside quotes."""
+    if "#" not in text:
+        return text.strip()
+    in_single = False
+    in_double = False
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        else:
+            if ch == '"' and (i == 0 or text[i - 1] in _QUOTE_OPEN_PREV):
+                in_double = True
+            elif ch == "'" and (i == 0 or text[i - 1] in _QUOTE_OPEN_PREV):
+                in_single = True
+            elif ch == "#" and (i == 0 or text[i - 1] in (" ", "\t")):
+                return text[:i].strip()
+        i += 1
+    return text.strip()
+
+
+def _is_open_multiline_flow_list(text: str) -> bool:
+    """Return True if text starts an unclosed flat YAML flow list '[' with no nested '['/'{' or closing ']'."""
+    s = _strip_yaml_comment_outside_quotes(text)
+    if not s.startswith("["):
+        return False
+    in_single = False
+    in_double = False
+    n = len(s)
+    i = 1
+    while i < n:
+        ch = s[i]
+        if in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        else:
+            if ch == '"' and (i == 0 or s[i - 1] in _QUOTE_OPEN_PREV):
+                in_double = True
+            elif ch == "'" and (i == 0 or s[i - 1] in _QUOTE_OPEN_PREV):
+                in_single = True
+            elif ch in ("[", "{", "]"):
+                return False
+        i += 1
+    return not in_single and not in_double
+
+
+def _parse_dsdict_fast(
+    path: Path,
+) -> tuple[dict[str, list[str]], set[str], set[str], dict[str, str], dict[str, str]]:
+    """Streaming high-speed state-machine parser for OpenUtau dsdict*.yaml up to 36 MiB.
+
+    Supports block list, inline/wrapped flow list, single-line flow dict, and mapping formats for
+    symbols/entries/replacements. Uses C-level str.split batching on canonical entry chunks while
+    preserving exact byte-offset fallback to the line state machine. Immediately raises
+    _YamlAliasError on YAML anchors (&) or aliases (*), and safely falls back to _NoAliasSafeLoader
+    (strictly <= _MAX_YAML_FILE_BYTES) on unknown complex YAML syntax.
+    """
+    if not path.is_file() or _is_reparse_or_symlink(path):
+        return {}, set(), set(), {}, {}
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return {}, set(), set(), {}, {}
+    if file_size > _MAX_DSDICT_FILE_BYTES:
+        logger.warning("Skipping oversized dsdict (> %d bytes): %s", _MAX_DSDICT_FILE_BYTES, path.name)
+        return {}, set(), set(), {}, {}
+
+    entries: dict[str, list[str]] = {}
+    vowels: set[str] = set()
+    glides: set[str] = set()
+    symbol_types: dict[str, str] = {}
+    replacements: dict[str, str] = {}
+    ph_intern: dict[str, str] = {}
+    intern_ph = ph_intern.setdefault
+
+    section: Optional[str] = None  # "symbols" | "entries" | "replacements"
+    mode: Optional[str] = None  # "list" | "map"
+    item_indent = -1
+
+    # Learned C-speed batch specs for canonical entries (block or inline flow list)
+    # block_spec = (lead_g, sep_g, sep_p, sep_item, sep_spaces)
+    # inline_spec = (lead_g, sep_g, sep_p_inline)
+    block_spec: Optional[tuple[str, str, str, str, int]] = None
+    inline_spec: Optional[tuple[str, str, str]] = None
+    entry_style_hint = 0  # 1 = block, 2 = inline
+
+    cur_grapheme: Optional[str] = None
+    cur_phonemes: list[str] = []
+    in_phonemes_list = False
+    phonemes_key_indent = -1
+    cur_ph_item_indent = -1
+    in_flow_list = False
+    flow_list_buf: list[str] = []
+    flow_list_chars = 0
+
+    cur_sym: Optional[str] = None
+    cur_sym_type: Optional[str] = None
+
+    cur_repl_from: Optional[str] = None
+    cur_repl_to: Optional[str] = None
+
+    def _commit_entry(grapheme: Optional[str], phs: list[str]) -> None:
+        if grapheme and phs:
+            entries[grapheme.lower()] = phs
+
+    def _commit_symbol(name: Optional[str], stype_raw: Optional[str]) -> None:
+        if not name or not stype_raw:
+            return
+        stype = stype_raw.lower()
+        symbol_types[name] = stype
+        if "/" in name:
+            symbol_types.setdefault(name.split("/", 1)[1], stype)
+        if stype in ("vowel", "nucleus"):
+            vowels.add(name)
+            if "/" in name:
+                vowels.add(name.split("/", 1)[1])
+        elif stype in ("glide", "semivowel"):
+            glides.add(name)
+            if "/" in name:
+                glides.add(name.split("/", 1)[1])
+
+    def _commit_repl(src: Optional[str], dst: Optional[str]) -> None:
+        if src and dst:
+            replacements[src] = dst
+
+    def _flush_current() -> None:
+        nonlocal cur_grapheme, cur_phonemes, in_phonemes_list, phonemes_key_indent, cur_ph_item_indent
+        nonlocal in_flow_list, flow_list_buf, flow_list_chars
+        nonlocal cur_sym, cur_sym_type, cur_repl_from, cur_repl_to
+        if section == "entries":
+            _commit_entry(cur_grapheme, cur_phonemes)
+            cur_grapheme = None
+            cur_phonemes = []
+            in_phonemes_list = False
+            phonemes_key_indent = -1
+            cur_ph_item_indent = -1
+            in_flow_list = False
+            flow_list_buf = []
+            flow_list_chars = 0
+        elif section == "symbols":
+            _commit_symbol(cur_sym, cur_sym_type)
+            cur_sym = None
+            cur_sym_type = None
+        elif section == "replacements":
+            _commit_repl(cur_repl_from, cur_repl_to)
+            cur_repl_from = None
+            cur_repl_to = None
+
+    def _start_or_parse_flow_list(v: str) -> bool:
+        nonlocal cur_phonemes, in_flow_list, flow_list_buf, flow_list_chars
+        parsed = _parse_flow_list(v, ph_intern)
+        if parsed is not None:
+            cur_phonemes = parsed
+            return True
+        if _is_open_multiline_flow_list(v):
+            clean_v = _strip_yaml_comment_outside_quotes(v)
+            if len(clean_v) > _MAX_MULTILINE_FLOW_CHARS:
+                return False
+            in_flow_list = True
+            flow_list_buf = [clean_v]
+            flow_list_chars = len(clean_v)
+            cur_phonemes = []
+            return True
+        return False
+
+    def _apply_entry_kv(key: str, val_raw: str, key_indent: int) -> bool:
+        nonlocal cur_grapheme, cur_phonemes, in_phonemes_list, phonemes_key_indent, cur_ph_item_indent
+        nonlocal inline_spec, entry_style_hint
+        v = val_raw.strip()
+        if key == "grapheme":
+            in_phonemes_list = False
+            if v and v[0] not in _YAML_SPECIAL_LEAD_CHARS and "#" not in v:
+                cur_grapheme = v
+            else:
+                dec = _unquote_yaml_scalar(v)
+                if dec is None:
+                    return False
+                cur_grapheme = dec.strip()
+            return True
+        if key == "phonemes":
+            if not v or v.startswith("#"):
+                in_phonemes_list = True
+                phonemes_key_indent = key_indent
+                cur_ph_item_indent = -1
+                cur_phonemes = []
+                return True
+            in_phonemes_list = False
+            if v.startswith("["):
+                if inline_spec is None and mode == "list" and item_indent >= 0:
+                    lead_g = (" " * item_indent) + "- grapheme: "
+                    inline_spec = (lead_g, "\n" + lead_g, "\n" + (" " * key_indent) + "phonemes: [")
+                    entry_style_hint = 2
+                return _start_or_parse_flow_list(v)
+            dec = _unquote_yaml_scalar(v)
+            if dec is None:
+                return False
+            cur_phonemes = [intern_ph(p, p) for p in dec.split() if p]
+            return True
+        in_phonemes_list = False
+        if not v or v.startswith("#") or v[0] in ("{", "[", "|", ">", "!", "?"):
+            return False
+        return _unquote_yaml_scalar(v) is not None
+
+    def _apply_symbol_kv(key: str, val_raw: str) -> bool:
+        nonlocal cur_sym, cur_sym_type
+        v = val_raw.strip()
+        if not v or v.startswith("#"):
+            return key in ("symbol", "type")
+        dec = _unquote_yaml_scalar(v)
+        if dec is None:
+            return False
+        dec = dec.strip()
+        if key == "symbol":
+            cur_sym = dec
+        elif key == "type":
+            cur_sym_type = dec
+        return True
+
+    def _apply_repl_kv(key: str, val_raw: str) -> bool:
+        nonlocal cur_repl_from, cur_repl_to
+        v = val_raw.strip()
+        if not v or v.startswith("#"):
+            return key in ("from", "to")
+        dec = _unquote_yaml_scalar(v)
+        if dec is None:
+            return False
+        dec = dec.strip()
+        if key == "from":
+            cur_repl_from = dec
+        elif key == "to":
+            cur_repl_to = dec
+        return True
+
+    needs_fallback = False
+    first_chunk = True
+    bytes_read = 0
+    special_leads = _YAML_SPECIAL_LEAD_CHARS
+
+    try:
+        with path.open("rb") as fh:
+            carry = b""
+            eof = False
+            while not eof:
+                chunk = fh.read(512 * 1024)
+                if not chunk:
+                    eof = True
+                    if not carry:
+                        break
+                    block_text = carry.decode("utf-8", errors="replace")
+                    if not block_text.endswith("\n"):
+                        block_text += "\n"
+                    carry = b""
+                else:
+                    bytes_read += len(chunk)
+                    if bytes_read > _MAX_DSDICT_FILE_BYTES:
+                        logger.warning(
+                            "Aborted oversized streaming dsdict (> %d bytes): %s",
+                            _MAX_DSDICT_FILE_BYTES,
+                            path.name,
+                        )
+                        return {}, set(), set(), {}, {}
+                    data = carry + chunk
+                    last_nl = data.rfind(b"\n")
+                    if last_nl == -1:
+                        carry = data
+                        continue
+                    block_text = data[: last_nl + 1].decode("utf-8", errors="replace")
+                    carry = data[last_nl + 1 :]
+
+                if first_chunk:
+                    first_chunk = False
+                    if block_text.startswith("\ufeff"):
+                        block_text = block_text[1:]
+                if "\r" in block_text:
+                    block_text = block_text.replace("\r", "")
+
+                # Chunk-level C-speed alias/anchor scan before any batch or line state-machine runs
+                if "&" in block_text or "*" in block_text:
+                    for ln in block_text.split("\n"):
+                        if "&" in ln or "*" in ln:
+                            _check_yaml_alias_line(ln)
+
+                if needs_fallback:
+                    continue
+
+                pos = 0
+                block_len = len(block_text)
+                while pos < block_len:
+                    # High-speed C str.split batch path for canonical OpenUtau entries lists
+                    if section == "entries" and mode == "list" and not in_flow_list and entry_style_hint:
+                        if entry_style_hint == 1 and block_spec is not None and block_text.startswith(block_spec[0], pos):
+                            lead_g, sep_g, sep_p, sep_item, sep_spaces = block_spec
+                            if cur_grapheme is not None or in_phonemes_list:
+                                _commit_entry(cur_grapheme, cur_phonemes)
+                                cur_grapheme = None
+                                cur_phonemes = []
+                                in_phonemes_list = False
+                                phonemes_key_indent = -1
+                                cur_ph_item_indent = -1
+                            batch_end = block_len if eof else (block_text.rfind(sep_g, pos) + 1)
+                            if batch_end > pos + len(lead_g):
+                                region = block_text[pos + len(lead_g) : batch_end - 1]
+                                sep_g_len = len(sep_g)
+                                cur_pos = pos
+                                # Pre-check region once for rare chars so clean 512 KiB chunks skip per-item scans
+                                region_clean = (
+                                    '"' not in region
+                                    and "#" not in region
+                                    and "\t" not in region
+                                    and "{" not in region
+                                    and "[" not in region
+                                    and "|" not in region
+                                    and ">" not in region
+                                    and "!" not in region
+                                    and "?" not in region
+                                    and "%" not in region
+                                    and "@" not in region
+                                    and "`" not in region
+                                )
+                                for item in region.split(sep_g):
+                                    g_raw, sep_ok, p_raw = item.partition(sep_p)
+                                    if (
+                                        not sep_ok
+                                        or not g_raw
+                                        or "\n" in g_raw
+                                        or g_raw[0] in special_leads
+                                        or (not region_clean and ("#" in g_raw or "\t" in g_raw))
+                                    ):
+                                        break
+                                    raw_list = p_raw.split(sep_item)
+                                    n_sub = len(raw_list) - 1
+                                    if p_raw.count("\n") != n_sub:
+                                        break
+                                    if "'" in p_raw or (
+                                        not region_clean
+                                        and (
+                                            '"' in p_raw
+                                            or "#" in p_raw
+                                            or "\t" in p_raw
+                                            or "{" in p_raw
+                                            or "[" in p_raw
+                                            or "|" in p_raw
+                                            or ">" in p_raw
+                                            or "!" in p_raw
+                                            or "?" in p_raw
+                                            or "%" in p_raw
+                                            or "@" in p_raw
+                                            or "`" in p_raw
+                                        )
+                                    ):
+                                        break
+                                    if p_raw.count(" ") != n_sub * sep_spaces:
+                                        raw_list = [tok.strip() for tok in raw_list if tok.strip()]
+                                        if not raw_list:
+                                            break
+                                    entries[g_raw.rstrip(" ").lower()] = raw_list
+                                    cur_pos += sep_g_len + len(item)
+                                if cur_pos > pos:
+                                    pos = cur_pos
+                                    if pos >= block_len:
+                                        break
+                        elif entry_style_hint == 2 and inline_spec is not None and block_text.startswith(inline_spec[0], pos):
+                            lead_g, sep_g, sep_p_in = inline_spec
+                            if cur_grapheme is not None or in_phonemes_list:
+                                _commit_entry(cur_grapheme, cur_phonemes)
+                                cur_grapheme = None
+                                cur_phonemes = []
+                                in_phonemes_list = False
+                                phonemes_key_indent = -1
+                                cur_ph_item_indent = -1
+                            batch_end = block_len if eof else (block_text.rfind(sep_g, pos) + 1)
+                            if batch_end > pos + len(lead_g):
+                                region = block_text[pos + len(lead_g) : batch_end - 1]
+                                sep_g_len = len(sep_g)
+                                cur_pos = pos
+                                region_clean = (
+                                    '"' not in region
+                                    and "#" not in region
+                                    and "\t" not in region
+                                    and "{" not in region
+                                    and "|" not in region
+                                    and ">" not in region
+                                    and "!" not in region
+                                    and "?" not in region
+                                    and "%" not in region
+                                    and "@" not in region
+                                    and "`" not in region
+                                )
+                                for item in region.split(sep_g):
+                                    g_raw, sep_ok, p_raw = item.partition(sep_p_in)
+                                    if (
+                                        not sep_ok
+                                        or not g_raw
+                                        or "\n" in g_raw
+                                        or g_raw[0] in special_leads
+                                        or (not region_clean and ("#" in g_raw or "\t" in g_raw))
+                                    ):
+                                        break
+                                    p_trim = p_raw.rstrip(" ")
+                                    if not p_trim.endswith("]"):
+                                        break
+                                    inner = p_trim[:-1]
+                                    if (
+                                        "]" in inner
+                                        or "[" in inner
+                                        or "'" in inner
+                                        or (
+                                            not region_clean
+                                            and (
+                                                '"' in inner
+                                                or "#" in inner
+                                                or "\t" in inner
+                                                or "{" in inner
+                                                or "|" in inner
+                                                or ">" in inner
+                                                or "!" in inner
+                                                or "?" in inner
+                                                or "%" in inner
+                                                or "@" in inner
+                                                or "`" in inner
+                                            )
+                                        )
+                                    ):
+                                        break
+                                    if "\n" not in inner:
+                                        if not inner:
+                                            cur_pos += sep_g_len + len(item)
+                                            continue
+                                        if (
+                                            inner.count(", ") == inner.count(",")
+                                            and inner.count(" ") == inner.count(",")
+                                            and not inner.endswith(", ")
+                                        ):
+                                            phs = inner.split(", ")
+                                        else:
+                                            phs = [t for p in inner.split(",") if (t := p.strip())]
+                                    else:
+                                        if inner.count("\n") > 16:
+                                            break
+                                        # Ensure every wrapped newline follows a comma separator
+                                        lines_in = inner.split("\n")
+                                        if any(not ln.rstrip(" ").endswith(",") for ln in lines_in[:-1]):
+                                            break
+                                        phs = [t for p in inner.split(",") if (t := p.strip())]
+                                    if phs:
+                                        entries[g_raw.rstrip(" ").lower()] = phs
+                                    cur_pos += sep_g_len + len(item)
+                                if cur_pos > pos:
+                                    pos = cur_pos
+                                    if pos >= block_len:
+                                        break
+
+                    nl_idx = block_text.find("\n", pos)
+                    if nl_idx == -1:
+                        raw_line = block_text[pos:]
+                        pos = block_len
+                    else:
+                        raw_line = block_text[pos:nl_idx]
+                        pos = nl_idx + 1
+
+                    if not raw_line:
+                        continue
+
+                    stripped = raw_line.lstrip(" ")
+                    if not stripped or stripped[0] == "#":
+                        continue
+                    if stripped[0] == "\t":
+                        needs_fallback = True
+                        break
+
+                    indent = len(raw_line) - len(stripped)
+
+                    # Continuation line of a bounded multi-line flow list (e.g. 80-col wrapped phonemes: [...])
+                    if in_flow_list:
+                        clean_ln = _strip_yaml_comment_outside_quotes(stripped)
+                        if not clean_ln:
+                            continue
+                        if (
+                            len(flow_list_buf) >= _MAX_MULTILINE_FLOW_LINES
+                            or flow_list_chars + len(clean_ln) > _MAX_MULTILINE_FLOW_CHARS
+                        ):
+                            needs_fallback = True
+                            break
+                        if indent == 0 and not clean_ln.startswith("]"):
+                            needs_fallback = True
+                            break
+                        flow_list_buf.append(clean_ln)
+                        flow_list_chars += len(clean_ln)
+                        joined = " ".join(flow_list_buf)
+                        if "]" in clean_ln:
+                            parsed = _parse_flow_list(joined, ph_intern)
+                            if parsed is not None:
+                                cur_phonemes = parsed
+                                in_flow_list = False
+                                flow_list_buf = []
+                                flow_list_chars = 0
+                                continue
+                            if not _is_open_multiline_flow_list(joined):
+                                needs_fallback = True
+                                break
+                        elif not _is_open_multiline_flow_list(joined):
+                            needs_fallback = True
+                            break
+                        continue
+
+                    # Phoneme block sequence item inside entries
+                    if (
+                        in_phonemes_list
+                        and indent >= phonemes_key_indent
+                        and stripped.startswith("- ")
+                        and not (mode == "list" and indent == item_indent)
+                    ):
+                        if cur_ph_item_indent == -1:
+                            cur_ph_item_indent = indent
+                            if block_spec is None and mode == "list" and item_indent >= 0:
+                                lead_g = (" " * item_indent) + "- grapheme: "
+                                sep_i = "\n" + (" " * indent) + "- "
+                                sep_p = "\n" + (" " * phonemes_key_indent) + "phonemes:" + sep_i
+                                block_spec = (lead_g, "\n" + lead_g, sep_p, sep_i, sep_i.count(" "))
+                                entry_style_hint = 1
+                        ph_raw = stripped[2:].strip()
+                        if ph_raw and ph_raw[0] not in special_leads and "#" not in ph_raw:
+                            cur_phonemes.append(intern_ph(ph_raw, ph_raw))
+                        else:
+                            dec_ph = _unquote_yaml_scalar(ph_raw)
+                            if dec_ph is None:
+                                needs_fallback = True
+                                break
+                            dec_ph = dec_ph.strip()
+                            if dec_ph:
+                                cur_phonemes.append(intern_ph(dec_ph, dec_ph))
+                        continue
+
+                    # Block list entry item inside entries
+                    if section == "entries" and mode == "list" and indent == item_indent and (stripped.startswith("- ") or stripped == "-"):
+                        _commit_entry(cur_grapheme, cur_phonemes)
+                        cur_grapheme = None
+                        cur_phonemes = []
+                        in_phonemes_list = False
+                        phonemes_key_indent = -1
+                        cur_ph_item_indent = -1
+                        if stripped == "-":
+                            continue
+                        after = stripped[2:].lstrip(" ")
+                        if not after or after[0] == "#":
+                            continue
+                        if after.startswith("grapheme:"):
+                            val = after[9:].strip()
+                            if val and val[0] not in special_leads and "#" not in val:
+                                cur_grapheme = val
+                            else:
+                                dec = _unquote_yaml_scalar(val)
+                                if dec is None:
+                                    needs_fallback = True
+                                    break
+                                cur_grapheme = dec.strip()
+                            continue
+                        if after[0] == "{":
+                            flow = _parse_flow_mapping(after, ph_intern)
+                            if flow is None:
+                                needs_fallback = True
+                                break
+                            g_val = str(flow.get("grapheme", "")).strip()
+                            p_val = flow.get("phonemes")
+                            if isinstance(p_val, list):
+                                p_list = [intern_ph(s, s) for p in p_val if (s := str(p).strip())]
+                            elif isinstance(p_val, str):
+                                p_list = [intern_ph(p, p) for p in p_val.split() if p]
+                            else:
+                                p_list = []
+                            _commit_entry(g_val, p_list)
+                            continue
+                        kv = _split_yaml_kv(after)
+                        if kv is None:
+                            needs_fallback = True
+                            break
+                        key_s = _unquote_yaml_scalar(kv[0])
+                        if key_s is None or not _apply_entry_kv(key_s.strip(), kv[1], indent + 2):
+                            needs_fallback = True
+                            break
+                        continue
+
+                    # Entry property lines (phonemes: / grapheme:)
+                    if section == "entries" and mode == "list" and indent > item_indent:
+                        if stripped == "phonemes:":
+                            in_phonemes_list = True
+                            phonemes_key_indent = indent
+                            cur_ph_item_indent = -1
+                            cur_phonemes = []
+                            continue
+                        if stripped.startswith("phonemes:"):
+                            if not _apply_entry_kv("phonemes", stripped[9:], indent):
+                                needs_fallback = True
+                                break
+                            continue
+                        if stripped.startswith("grapheme:"):
+                            if not _apply_entry_kv("grapheme", stripped[9:], indent):
+                                needs_fallback = True
+                                break
+                            continue
+                        kv = _split_yaml_kv(stripped)
+                        if kv is None:
+                            needs_fallback = True
+                            break
+                        key_s = _unquote_yaml_scalar(kv[0])
+                        if key_s is None or not _apply_entry_kv(key_s.strip(), kv[1], indent):
+                            needs_fallback = True
+                            break
+                        continue
+
+                    # Top-level lines (indent == 0, excluding sequence items belonging to current section)
+                    is_seq_dash = stripped.startswith("- ") or stripped == "-"
+                    if indent == 0 and not is_seq_dash:
+                        if stripped in ("---", "..."):
+                            _flush_current()
+                            section = None
+                            mode = None
+                            item_indent = -1
+                            continue
+                        _flush_current()
+                        section = None
+                        mode = None
+                        item_indent = -1
+
+                        kv = _split_yaml_kv(stripped)
+                        if kv is None:
+                            needs_fallback = True
+                            break
+                        top_key = _unquote_yaml_scalar(kv[0])
+                        if top_key is None:
+                            needs_fallback = True
+                            break
+                        top_key = top_key.strip()
+                        rest_v = kv[1].strip()
+                        if rest_v.startswith("#"):
+                            rest_v = ""
+                        if top_key in ("symbols", "entries", "replacements"):
+                            if not rest_v:
+                                section = top_key
+                                mode = None
+                                item_indent = -1
+                            elif rest_v in ("[]", "{}"):
+                                section = None
+                            else:
+                                needs_fallback = True
+                                break
+                        else:
+                            if not rest_v or rest_v[0] in ("{", "[", "|", ">", "!", "?") or _unquote_yaml_scalar(rest_v) is None:
+                                needs_fallback = True
+                                break
+                        continue
+
+                    if section is None:
+                        needs_fallback = True
+                        break
+
+                    # Determine list vs map mode from the first child line of the active section
+                    if mode is None:
+                        if is_seq_dash:
+                            mode = "list"
+                            item_indent = indent
+                        elif indent > 0 and section in ("entries", "replacements"):
+                            mode = "map"
+                            item_indent = indent
+                        else:
+                            needs_fallback = True
+                            break
+
+                    # First list item of entries (just transitioned mode -> "list")
+                    if section == "entries" and mode == "list":
+                        if indent == item_indent and is_seq_dash:
+                            _commit_entry(cur_grapheme, cur_phonemes)
+                            cur_grapheme = None
+                            cur_phonemes = []
+                            in_phonemes_list = False
+                            phonemes_key_indent = -1
+                            cur_ph_item_indent = -1
+                            if stripped == "-":
+                                continue
+                            after = stripped[2:].lstrip(" ")
+                            if not after or after[0] == "#":
+                                continue
+                            if after[0] == "{":
+                                flow = _parse_flow_mapping(after, ph_intern)
+                                if flow is None:
+                                    needs_fallback = True
+                                    break
+                                g_val = str(flow.get("grapheme", "")).strip()
+                                p_val = flow.get("phonemes")
+                                if isinstance(p_val, list):
+                                    p_list = [intern_ph(s, s) for p in p_val if (s := str(p).strip())]
+                                elif isinstance(p_val, str):
+                                    p_list = [intern_ph(p, p) for p in p_val.split() if p]
+                                else:
+                                    p_list = []
+                                _commit_entry(g_val, p_list)
+                                continue
+                            kv = _split_yaml_kv(after)
+                            if kv is None:
+                                needs_fallback = True
+                                break
+                            key_s = _unquote_yaml_scalar(kv[0])
+                            if key_s is None or not _apply_entry_kv(key_s.strip(), kv[1], indent + 2):
+                                needs_fallback = True
+                                break
+                        else:
+                            needs_fallback = True
+                            break
+                        continue
+
+                    # Mapping mode for entries: grapheme -> [ph1, ph2] | "ph1 ph2" | block list
+                    if section == "entries" and mode == "map":
+                        if indent == item_indent and not is_seq_dash:
+                            _commit_entry(cur_grapheme, cur_phonemes)
+                            cur_grapheme = None
+                            cur_phonemes = []
+                            in_phonemes_list = False
+                            phonemes_key_indent = -1
+                            cur_ph_item_indent = -1
+                            kv = _split_yaml_kv(stripped)
+                            if kv is None:
+                                needs_fallback = True
+                                break
+                            g_dec = _unquote_yaml_scalar(kv[0])
+                            if g_dec is None:
+                                needs_fallback = True
+                                break
+                            cur_grapheme = g_dec.strip()
+                            rv = kv[1].strip()
+                            if not rv or rv.startswith("#"):
+                                in_phonemes_list = True
+                                phonemes_key_indent = indent
+                            elif rv.startswith("["):
+                                if not _start_or_parse_flow_list(rv):
+                                    needs_fallback = True
+                                    break
+                            else:
+                                dec_v = _unquote_yaml_scalar(rv)
+                                if dec_v is None:
+                                    needs_fallback = True
+                                    break
+                                cur_phonemes = [intern_ph(p, p) for p in dec_v.split() if p]
+                        else:
+                            needs_fallback = True
+                            break
+                        continue
+
+                    # Symbols section (list mode: block or single-line flow dict)
+                    if section == "symbols" and mode == "list":
+                        if indent == item_indent and is_seq_dash:
+                            _commit_symbol(cur_sym, cur_sym_type)
+                            cur_sym = None
+                            cur_sym_type = None
+                            if stripped == "-":
+                                continue
+                            after = stripped[2:].lstrip(" ")
+                            if not after or after[0] == "#":
+                                continue
+                            if after[0] == "{":
+                                flow = _parse_flow_mapping(after, ph_intern)
+                                if flow is None:
+                                    needs_fallback = True
+                                    break
+                                _commit_symbol(
+                                    str(flow.get("symbol", "")).strip(),
+                                    str(flow.get("type", "")).strip(),
+                                )
+                                continue
+                            kv = _split_yaml_kv(after)
+                            if kv is None:
+                                needs_fallback = True
+                                break
+                            key_s = _unquote_yaml_scalar(kv[0])
+                            if key_s is None or not _apply_symbol_kv(key_s.strip(), kv[1]):
+                                needs_fallback = True
+                                break
+                        elif indent > item_indent and not is_seq_dash:
+                            kv = _split_yaml_kv(stripped)
+                            if kv is None:
+                                needs_fallback = True
+                                break
+                            key_s = _unquote_yaml_scalar(kv[0])
+                            if key_s is None or not _apply_symbol_kv(key_s.strip(), kv[1]):
+                                needs_fallback = True
+                                break
+                        else:
+                            needs_fallback = True
+                            break
+                        continue
+
+                    # Replacements section (list mode or map mode)
+                    if section == "replacements":
+                        if mode == "list":
+                            if indent == item_indent and is_seq_dash:
+                                _commit_repl(cur_repl_from, cur_repl_to)
+                                cur_repl_from = None
+                                cur_repl_to = None
+                                if stripped == "-":
+                                    continue
+                                after = stripped[2:].lstrip(" ")
+                                if not after or after[0] == "#":
+                                    continue
+                                if after[0] == "{":
+                                    flow = _parse_flow_mapping(after, ph_intern)
+                                    if flow is None:
+                                        needs_fallback = True
+                                        break
+                                    _commit_repl(
+                                        str(flow.get("from", "")).strip(),
+                                        str(flow.get("to", "")).strip(),
+                                    )
+                                    continue
+                                kv = _split_yaml_kv(after)
+                                if kv is None:
+                                    needs_fallback = True
+                                    break
+                                key_s = _unquote_yaml_scalar(kv[0])
+                                if key_s is None or not _apply_repl_kv(key_s.strip(), kv[1]):
+                                    needs_fallback = True
+                                    break
+                            elif indent > item_indent and not is_seq_dash:
+                                kv = _split_yaml_kv(stripped)
+                                if kv is None:
+                                    needs_fallback = True
+                                    break
+                                key_s = _unquote_yaml_scalar(kv[0])
+                                if key_s is None or not _apply_repl_kv(key_s.strip(), kv[1]):
+                                    needs_fallback = True
+                                    break
+                            else:
+                                needs_fallback = True
+                                break
+                        elif mode == "map" and indent == item_indent and not is_seq_dash:
+                            kv = _split_yaml_kv(stripped)
+                            if kv is None:
+                                needs_fallback = True
+                                break
+                            k_dec = _unquote_yaml_scalar(kv[0])
+                            v_dec = _unquote_yaml_scalar(kv[1])
+                            if k_dec is None or v_dec is None:
+                                needs_fallback = True
+                                break
+                            _commit_repl(k_dec.strip(), v_dec.strip())
+                        else:
+                            needs_fallback = True
+                            break
+                        continue
+
+                if needs_fallback and file_size <= _MAX_YAML_FILE_BYTES:
+                    break
+    except _YamlAliasError:
+        raise
+    except OSError:
+        return {}, set(), set(), {}, {}
+
+    if in_flow_list:
+        needs_fallback = True
+
+    if needs_fallback:
+        if file_size <= _MAX_YAML_FILE_BYTES:
+            return _parse_dsdict_yaml(path)
+        logger.warning(
+            "Skipping unsupported complex YAML structure in oversized dsdict (> %d bytes): %s",
+            _MAX_YAML_FILE_BYTES,
+            path.name,
+        )
+        return {}, set(), set(), {}, {}
+
+    _flush_current()
+    return entries, vowels, glides, symbol_types, replacements
+
+
+def _parse_dsdict(
+    path: Path,
+) -> tuple[dict[str, list[str]], set[str], set[str], dict[str, str], dict[str, str]]:
+    """Parse an OpenUtau dsdict*.yaml into (entries, vowel_symbols, glide_symbols, symbol_types, replacements)."""
+    return _parse_dsdict_fast(path)
 
 
 def _read_embed_file(fpath: Path) -> Optional[Any]:
@@ -1202,6 +2488,16 @@ def _parse_module_config(
     )
 
 
+def _dsdict_lang_bucket(fpath: Path) -> Optional[str]:
+    """Return normalized Utatan language bucket ('zh'|'ja'|'en') for dsdict-*.yaml, or None if unsupported."""
+    stem = fpath.stem.lower()
+    if not stem.startswith("dsdict-"):
+        return None
+    tag = stem[len("dsdict-") :].replace("_", "-")
+    norm = normalize_lang_code(tag) or normalize_lang_code(tag.split("-", 1)[0])
+    return norm if norm in _SUPPORTED_DSDICT_LANGS else None
+
+
 def _dsdict_sort_key(fpath: Path) -> tuple[int, str]:
     """Order canonical language dsdicts (e.g. dsdict-zh.yaml) ahead of dialect variants (dsdict-yue/zh-yue)."""
     stem = fpath.stem.lower()
@@ -1215,8 +2511,10 @@ def _dsdict_sort_key(fpath: Path) -> tuple[int, str]:
 
 
 def _collect_dsdict_files_by_priority(root: Path) -> list[tuple[Path, bool]]:
-    """Collect dsdict*.yaml files in OpenUtau priority order (highest priority first).
+    """Collect Utatan-relevant dsdict*.yaml files in OpenUtau priority order (highest priority first).
 
+    Only loads dsdict.yaml and dsdict-*.yaml whose normalized language is in {'zh', 'ja', 'en'},
+    skipping unrelated languages (ar/be/bg/ko/vi/etc.).
     Priority:
       1. dsdur/dsdict-{lang}.yaml
       2. root/dsdict-{lang}.yaml
@@ -1245,6 +2543,8 @@ def _collect_dsdict_files_by_priority(root: Path) -> list[tuple[Path, bool]]:
         if not sub.is_dir() or _is_reparse_or_symlink(sub):
             return
         for fpath in sorted(sub.glob("dsdict-*.yaml"), key=_dsdict_sort_key):
+            if _dsdict_lang_bucket(fpath) is None:
+                continue
             _add_file(fpath, True)
 
     def _add_default_dict(sub: Path) -> None:
@@ -1263,6 +2563,27 @@ def _collect_dsdict_files_by_priority(root: Path) -> list[tuple[Path, bool]]:
         _add_default_dict(sub)
 
     return ordered
+
+
+def _file_blake2b_bounded(path: Path, max_bytes: int = _MAX_DSDICT_FILE_BYTES) -> Optional[str]:
+    """Compute a fast streaming blake2b digest for deduplicating identical large dsdict files."""
+    if not path.is_file() or _is_reparse_or_symlink(path):
+        return None
+    h = hashlib.blake2b(digest_size=16)
+    total = 0
+    try:
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(512 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    return None
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
 
 
 def _is_safe_config_file(path: Path, bank_root: Path) -> bool:
@@ -1469,27 +2790,73 @@ def parse_bank_config(bank_dir: Path, bank_id: str) -> DiffSingerBankConfig:
     dur_mode = dur_mod.dur_type if dur_cfg_raw.get("dur_type") else main_mod.dur_type
     use_lang_id = bool(main_mod.use_lang_id or dur_mod.use_lang_id or pitch_mod.use_lang_id or var_mod.use_lang_id)
 
-    # Load all dsdict*.yaml files in OpenUtau priority order (higher priority wins via setdefault)
+    # Load Utatan-relevant dsdict*.yaml files in OpenUtau priority order (higher priority wins)
     dsdicts: dict[str, dict[str, list[str]]] = {"default": {}, "zh": {}, "ja": {}, "en": {}}
     vowel_symbols: set[str] = set()
     glide_symbols: set[str] = set()
     symbol_types: dict[str, str] = {}
     replacements: dict[str, str] = {}
 
+    parsed_by_size: dict[
+        int,
+        list[
+            tuple[
+                Path,
+                Optional[str],
+                str,
+                tuple[dict[str, list[str]], set[str], set[str], dict[str, str], dict[str, str]],
+            ]
+        ],
+    ] = {}
+    shared_buckets: set[str] = set()
+
     for dict_path, is_lang_specific in _collect_dsdict_files_by_priority(root):
-        entries, _vowels, _glides, sym_types, repls = _parse_dsdict(dict_path)
+        try:
+            fsize = dict_path.stat().st_size
+        except OSError:
+            continue
+        bucket_key = "default" if not is_lang_specific else (_dsdict_lang_bucket(dict_path) or "default")
+        parsed_tuple: Optional[
+            tuple[dict[str, list[str]], set[str], set[str], dict[str, str], dict[str, str]]
+        ] = None
+        reused_from_bucket: Optional[str] = None
+        same_size_group = parsed_by_size.get(fsize)
+        if same_size_group and fsize >= 65536:
+            cur_digest = _file_blake2b_bounded(dict_path)
+            if cur_digest is not None:
+                for idx_s, (prev_path, prev_digest, prev_bucket, prev_parsed) in enumerate(same_size_group):
+                    if prev_digest is None:
+                        prev_digest = _file_blake2b_bounded(prev_path)
+                        same_size_group[idx_s] = (prev_path, prev_digest, prev_bucket, prev_parsed)
+                    if prev_digest is not None and prev_digest == cur_digest:
+                        parsed_tuple = prev_parsed
+                        reused_from_bucket = prev_bucket
+                        break
+
+        if parsed_tuple is None:
+            parsed_tuple = _parse_dsdict_fast(dict_path)
+            if fsize >= 65536:
+                parsed_by_size.setdefault(fsize, []).append((dict_path, None, bucket_key, parsed_tuple))
+
+        entries, _vowels, _glides, sym_types, repls = parsed_tuple
         for sk, sv in sym_types.items():
             symbol_types.setdefault(sk, sv)
         for rk, rv in repls.items():
             replacements.setdefault(rk, rv)
-        if not is_lang_specific:
-            target_bucket = dsdicts["default"]
+        target_bucket = dsdicts[bucket_key]
+        if not target_bucket:
+            dsdicts[bucket_key] = entries
+            if fsize >= 65536 or reused_from_bucket is not None:
+                shared_buckets.add(bucket_key)
+            if reused_from_bucket is not None:
+                shared_buckets.add(reused_from_bucket)
         else:
-            tag = dict_path.stem.lower()[len("dsdict-") :]
-            norm = normalize_lang_code(tag) or normalize_lang_code(tag.split("-", 1)[0])
-            target_bucket = dsdicts[norm] if norm in dsdicts else dsdicts["default"]
-        for gk, gphs in entries.items():
-            target_bucket.setdefault(gk, gphs)
+            if bucket_key in shared_buckets:
+                target_bucket = dict(target_bucket)
+                dsdicts[bucket_key] = target_bucket
+                shared_buckets.discard(bucket_key)
+            for gk, gphs in entries.items():
+                target_bucket.setdefault(gk, gphs)
 
     for sk, sv in symbol_types.items():
         if sv in ("vowel", "nucleus"):
@@ -1497,19 +2864,31 @@ def parse_bank_config(bank_dir: Path, bank_id: str) -> DiffSingerBankConfig:
         elif sv in ("glide", "semivowel"):
             glide_symbols.add(sk)
 
-    # Local bundled vocoder check
+    # Local bundled vocoder check (strictly non-reparse and inside root)
     local_voc_dir: Optional[Path] = None
     for cand_dir in (root / "dsvocoder", root):
-        if cand_dir.is_dir() and not _is_reparse_or_symlink(cand_dir):
-            if (cand_dir / "vocoder.yaml").is_file() and any(cand_dir.glob("*.onnx")):
-                local_voc_dir = cand_dir
+        if not cand_dir.is_dir() or _is_reparse_or_symlink(cand_dir):
+            continue
+        try:
+            cand_resolved = cand_dir.resolve()
+            cand_resolved.relative_to(root)
+        except ValueError:
+            continue
+        voc_yaml = cand_resolved / "vocoder.yaml"
+        safe_onnx = [
+            fn
+            for fn in cand_resolved.glob("*.onnx")
+            if fn.is_file() and not _is_reparse_or_symlink(fn)
+        ]
+        if voc_yaml.is_file() and not _is_reparse_or_symlink(voc_yaml) and safe_onnx:
+            local_voc_dir = cand_resolved
+            break
+        for fn in safe_onnx:
+            if "hifigan" in fn.name.lower() or "vocoder" in fn.name.lower():
+                local_voc_dir = cand_resolved
                 break
-            for fn in cand_dir.glob("*.onnx"):
-                if "hifigan" in fn.name.lower() or "vocoder" in fn.name.lower():
-                    local_voc_dir = cand_dir
-                    break
-            if local_voc_dir is not None:
-                break
+        if local_voc_dir is not None:
+            break
 
     voc_ref = str(main_cfg.get("vocoder") or "").strip().lower()
     pref_voc = "chiaki_vocoder" if "chiaki" in voc_ref else DEFAULT_VOCODER_ID
@@ -2517,6 +3896,48 @@ def _encode_pcm16_wav(waveform: Any, sample_rate: int) -> bytes:
     return buf.getvalue()
 
 
+def _derive_vocoder_cache_key(voc_dir: Path, fallback_name: str) -> str:
+    """Derive a stable vocoder cache key matching evict_bank() for both vocoders/<id> and singers/<id>/dsvocoder."""
+    res = voc_dir.resolve()
+    parts = res.parts
+    for idx in range(len(parts) - 2, -1, -1):
+        p_low = parts[idx].lower()
+        if p_low == "singers":
+            return f"local:{parts[idx + 1]}"
+        if p_low == "vocoders":
+            return parts[idx + 1]
+    return res.name or fallback_name
+
+
+def _is_cached_bank_fresh(cached_cfg: DiffSingerBankConfig, bank_dir: Path) -> bool:
+    """Fast O(1) stat freshness check so warm renders skip re-parsing 36 MiB dsdicts."""
+    try:
+        root = bank_dir.resolve()
+    except OSError:
+        return False
+    if cached_cfg.root_dir != root:
+        return False
+    sig_parts = [str(cached_cfg.bank_id)]
+    for p in (
+        cached_cfg.acoustic_path,
+        cached_cfg.linguistic_path,
+        cached_cfg.dur_path,
+        cached_cfg.pitch_path,
+        cached_cfg.pitch_linguistic_path,
+        cached_cfg.variance_path,
+        cached_cfg.variance_linguistic_path,
+    ):
+        if p is not None:
+            if not p.is_file() or _is_reparse_or_symlink(p):
+                return False
+            try:
+                st = p.stat()
+            except OSError:
+                return False
+            sig_parts.append(f"{p.name}:{st.st_size}:{int(st.st_mtime)}")
+    return "|".join(sig_parts) == cached_cfg.mtime_sig
+
+
 class DiffSingerEngine:
     """Thread-safe universal OpenUtau DiffSinger ONNX inference engine with LRU session & WAV caches."""
 
@@ -2543,12 +3964,10 @@ class DiffSingerEngine:
             self._bank_cache.pop(bank_id, None)
 
             self._vocoder_gen[local_voc_key] = self._vocoder_gen.get(local_voc_key, 0) + 1
-            self._vocoder_cache.pop(local_voc_key, None)
+            had_local_voc = self._vocoder_cache.pop(local_voc_key, None) is not None
 
-            had_shared_voc = bank_id in self._vocoder_cache
-            if had_shared_voc or bank_id in (DEFAULT_VOCODER_ID, "chiaki_vocoder"):
-                self._vocoder_gen[bank_id] = self._vocoder_gen.get(bank_id, 0) + 1
-                self._vocoder_cache.pop(bank_id, None)
+            self._vocoder_gen[bank_id] = self._vocoder_gen.get(bank_id, 0) + 1
+            had_shared_voc = self._vocoder_cache.pop(bank_id, None) is not None
 
             with self._cache_lock:
                 keys = self._bank_cache_keys.pop(bank_id, set())
@@ -2556,7 +3975,7 @@ class DiffSingerEngine:
                     removed = self._wav_cache.pop(k, None)
                     if removed is not None:
                         self._wav_cache_bytes = max(0, self._wav_cache_bytes - len(removed))
-                if had_shared_voc or bank_id in (DEFAULT_VOCODER_ID, "chiaki_vocoder"):
+                if had_local_voc or had_shared_voc or bank_id in (DEFAULT_VOCODER_ID, "chiaki_vocoder"):
                     self._wav_cache.clear()
                     self._wav_cache_bytes = 0
                     self._bank_cache_keys.clear()
@@ -2582,6 +4001,13 @@ class DiffSingerEngine:
         bank_dir = voicebank_manager.get_installed_bank_dir(bank_id)
         if bank_dir is None:
             raise FileNotFoundError(f"声库未安装: {bank_id}")
+
+        with self._session_lock:
+            if self._bank_gen.get(bank_id, 0) == gen_before:
+                cached = self._bank_cache.get(bank_id)
+                if cached is not None and _is_cached_bank_fresh(cached.config, bank_dir):
+                    self._bank_cache.move_to_end(bank_id)
+                    return cached, gen_before
 
         config = parse_bank_config(bank_dir, bank_id)
         if config.acoustic_path is None:
@@ -2648,7 +4074,7 @@ class DiffSingerEngine:
             voc_dir = voicebank_manager.get_installed_vocoder_dir(config.preferred_vocoder_id)
             if voc_dir is None:
                 raise RuntimeError("尚未安装共享声码器 pc_nsf_hifigan，请先在声库中心下载")
-            voc_key = voc_dir.name
+            voc_key = _derive_vocoder_cache_key(voc_dir, voc_dir.name)
 
         with self._session_lock:
             voc_gen_before = self._vocoder_gen.get(voc_key, 0)
@@ -2826,10 +4252,17 @@ class DiffSingerEngine:
 
             gap = start_f - cursor_frame
             midi_val = float(max(24, min(108, int(n.key_number))))
-            if gap >= 2:
+            if gap >= _MIN_REST_SP_FRAMES:
                 raw_items.append([[], [sp_name], gap, midi_val, True, lang])
-            elif gap == 1:
-                start_f = cursor_frame
+                cursor_frame = start_f
+            elif gap > 0:
+                if len(raw_items) > 1:
+                    # Absorb sub-threshold inter-note gaps (< 12 frames) into the previous note
+                    # so onset consonants get natural duration while keeping the next vowel at start_f.
+                    raw_items[-1][2] += gap
+                    cursor_frame = start_f
+                else:
+                    start_f = cursor_frame
 
             dur_f = max(2, end_f - start_f)
             raw_lyr = n.custom_lyric if n.custom_lyric is not None else n.lyric

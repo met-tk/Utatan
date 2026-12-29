@@ -76,6 +76,7 @@ import {
   VoicebankHubModal,
   bankSupportsLanguage,
   hasActiveVoicebankDownloads,
+  isDownloadActiveStatus,
   normalizeDownloadMap,
   type HubLangFilter,
 } from "./components/VoicebankHubModal";
@@ -592,7 +593,9 @@ export const App: React.FC = () => {
   activeNotepadPageIdRef.current = activeNotepadPageId;
   const prevDownloadsActiveRef = useRef<boolean>(false);
   const prevInstalledIdsRef = useRef<Set<string>>(new Set());
+  const prevVocoderInstalledRef = useRef<boolean>(false);
   const missingBankNotifiedKeyRef = useRef<string>("");
+  const missingVocoderToastRef = useRef<{ bankId: string; at: number } | null>(null);
 
   const showToast = useCallback(
     (
@@ -636,6 +639,82 @@ export const App: React.FC = () => {
   const hasActiveDownloads = useMemo(
     () => hasActiveVoicebankDownloads(voicebankCatalog),
     [voicebankCatalog]
+  );
+
+  const isVocoderDownloading = useMemo(() => {
+    if (!voicebankCatalog) return false;
+    if (voicebankCatalog.vocoder && isDownloadActiveStatus(voicebankCatalog.vocoder.status)) {
+      return true;
+    }
+    const dlMap = normalizeDownloadMap(voicebankCatalog);
+    const vocTask = dlMap.get("pc_nsf_hifigan");
+    if (vocTask && isDownloadActiveStatus(vocTask.status)) return true;
+    return (
+      Array.isArray(voicebankCatalog.queue) &&
+      voicebankCatalog.queue.includes("pc_nsf_hifigan")
+    );
+  }, [voicebankCatalog]);
+
+  const handleDownloadVoicebanks = useCallback(
+    async (bankIds: string[]) => {
+      if (bankIds.length === 0) return;
+      try {
+        const st = await downloadVoicebanksApi(bankIds, settingsRef.current.useUpdateMirrors);
+        setVoicebankCatalog(st);
+        prevDownloadsActiveRef.current = true;
+        showToast(
+          bankIds.length === 1 && bankIds[0] === "pc_nsf_hifigan"
+            ? "已开始下载共享声码器（约 50 MB）"
+            : `已加入下载队列（${bankIds.length} 项）`,
+          "info"
+        );
+      } catch (err) {
+        showToast(
+          `启动声库下载失败：${err instanceof Error ? err.message : "请检查网络或磁盘空间"}`,
+          "error"
+        );
+      }
+    },
+    [showToast]
+  );
+
+  const notifyMissingVocoder = useCallback(
+    (
+      bank: InstalledDiffSingerBank,
+      opts?: { force?: boolean; reason?: "select" | "audition" }
+    ) => {
+      const now = Date.now();
+      const force = Boolean(opts?.force);
+      const last = missingVocoderToastRef.current;
+      if (!force && last && last.bankId === bank.id && now - last.at < 10_000) {
+        return;
+      }
+      missingVocoderToastRef.current = { bankId: bank.id, at: now };
+
+      if (isVocoderDownloading) {
+        showToast(
+          opts?.reason === "audition"
+            ? `「${bank.name}」的共享声码器正在下载中，当前试听已临时回退`
+            : `「${bank.name}」的共享声码器正在下载中，完成后即可发声`,
+          "info",
+          {
+            label: "查看进度",
+            onClick: () => openVoicebankHub("all"),
+          }
+        );
+        return;
+      }
+
+      const text =
+        opts?.reason === "audition"
+          ? `「${bank.name}」缺少共享声码器（约 50 MB），当前试听已临时回退`
+          : `「${bank.name}」需要先下载共享声码器（约 50 MB）才能发声`;
+      showToast(text, "info", {
+        label: "立即下载声码器",
+        onClick: () => void handleDownloadVoicebanks(["pc_nsf_hifigan"]),
+      });
+    },
+    [isVocoderDownloading, showToast, openVoicebankHub, handleDownloadVoicebanks]
   );
 
   const triggerFlash = useCallback((key: FlashKey, ok = true) => {
@@ -1388,9 +1467,11 @@ export const App: React.FC = () => {
       if (!project || idx < 0 || idx >= project.tracks.length) return;
       const prevTrack = project.tracks[idx];
       let nextTrackLang: LyricLanguage | null | undefined = prevTrack.lyric_language;
+      let selectedDiffSingerBank: InstalledDiffSingerBank | undefined;
 
       if (selection.diffsingerBankId) {
         const bank = installedDiffSingerMap.get(selection.diffsingerBankId);
+        selectedDiffSingerBank = bank;
         const bankPrimaryLang: LyricLanguage | null =
           selection.lyricLanguage ??
           (bank
@@ -1452,6 +1533,9 @@ export const App: React.FC = () => {
           : project.rules;
 
       setProject({ ...project, rules: nextRules, tracks: nextTracks });
+      if (selectedDiffSingerBank && selectedDiffSingerBank.vocoder_ready === false) {
+        notifyMissingVocoder(selectedDiffSingerBank, { force: true, reason: "select" });
+      }
       if (shouldUpdateRules) {
         const updatedTrack = nextTracks[idx];
         if (updatedTrack && (updatedTrack.notes.length > 0 || updatedTrack.slots.length > 0)) {
@@ -1459,7 +1543,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [project, installedDiffSingerMap, runSlotAlignment]
+    [project, installedDiffSingerMap, notifyMissingVocoder, runSlotAlignment]
   );
 
   const handleToggleTrackGhost = useCallback(
@@ -1565,6 +1649,9 @@ export const App: React.FC = () => {
         if (cancelled) return;
         setVoicebankCatalog(st);
         prevInstalledIdsRef.current = new Set((st.installed_banks ?? []).map((b) => b.id));
+        prevVocoderInstalledRef.current = Boolean(
+          st.vocoder?.installed || st.vocoders?.some((v) => v.installed)
+        );
         prevDownloadsActiveRef.current = hasActiveVoicebankDownloads(st);
       })
       .catch(() => {})
@@ -1602,14 +1689,22 @@ export const App: React.FC = () => {
     const nowActive = hasActiveDownloads;
     const wasActive = prevDownloadsActiveRef.current;
     const curIds = new Set((voicebankCatalog.installed_banks ?? []).map((b) => b.id));
+    const curVocoderInstalled = Boolean(
+      voicebankCatalog.vocoder?.installed ||
+        voicebankCatalog.vocoders?.some((v) => v.installed)
+    );
 
     if (wasActive && !nowActive) {
       const newlyInstalled = (voicebankCatalog.installed_banks ?? []).filter(
         (b) => !prevInstalledIdsRef.current.has(b.id)
       );
+      const vocoderNewlyInstalled = curVocoderInstalled && !prevVocoderInstalledRef.current;
       if (newlyInstalled.length > 0) {
         const names = newlyInstalled.map((b) => b.name).join("、");
         showToast(`声库安装完成：${names}，现可在顶栏歌姬列表中选用`, "ok");
+      } else if (vocoderNewlyInstalled) {
+        missingVocoderToastRef.current = null;
+        showToast("共享声码器安装完成，DiffSinger 歌姬现可正常发声", "ok");
       } else {
         const tasks = normalizeDownloadMap(voicebankCatalog);
         const failed = Array.from(tasks.values()).find((t) => t.status === "error");
@@ -1621,6 +1716,7 @@ export const App: React.FC = () => {
 
     prevDownloadsActiveRef.current = nowActive;
     prevInstalledIdsRef.current = curIds;
+    prevVocoderInstalledRef.current = curVocoderInstalled;
   }, [voicebankCatalog, hasActiveDownloads, showToast]);
 
   // Gently notify when an opened project references a DiffSinger voicebank not yet installed
@@ -1734,6 +1830,30 @@ export const App: React.FC = () => {
       settings.aiSingerId,
       loadedUtau,
     ]
+  );
+
+  // Identify when a track explicitly targets an installed DiffSinger bank that lacks a ready vocoder
+  const getMissingVocoderBankForTrack = useCallback(
+    (track: TrackItem | null | undefined): InstalledDiffSingerBank | null => {
+      if (track?.diffsinger_bank_id) {
+        const bank = installedDiffSingerMap.get(track.diffsinger_bank_id);
+        if (bank) {
+          return bank.vocoder_ready === false ? bank : null;
+        }
+        return null;
+      }
+      if (typeof track?.singer_id === "number") {
+        return null;
+      }
+      if (settings.auditionMode === "diffsinger" && settings.diffsingerBankId) {
+        const bank = installedDiffSingerMap.get(settings.diffsingerBankId);
+        if (bank && bank.vocoder_ready === false) {
+          return bank;
+        }
+      }
+      return null;
+    },
+    [installedDiffSingerMap, settings.auditionMode, settings.diffsingerBankId]
   );
 
   // Proactive 1-chunk pre-warm after load/edit so even the very first Space press sings instantly
@@ -1993,21 +2113,38 @@ export const App: React.FC = () => {
         }
       }
 
+      const curSettings = settingsRef.current;
+      const curBank = curSettings.diffsingerBankId
+        ? installedDiffSingerMap.get(curSettings.diffsingerBankId) ?? null
+        : null;
+      const keepCurBank =
+        curSettings.auditionMode === "diffsinger" &&
+        Boolean(curBank && bankSupportsLanguage(curBank.languages, lang));
+      const autoMatch =
+        !keepCurBank && lang !== "ja"
+          ? installedDiffSingers.find(
+              (b) => bankSupportsLanguage(b.languages, lang) && b.vocoder_ready !== false
+            ) ?? installedDiffSingers.find((b) => bankSupportsLanguage(b.languages, lang))
+          : null;
+
       setSettings((prev) => {
-        const curBank = prev.diffsingerBankId
+        const prevBank = prev.diffsingerBankId
           ? installedDiffSingerMap.get(prev.diffsingerBankId) ?? null
           : null;
         if (
           prev.auditionMode === "diffsinger" &&
-          curBank &&
-          bankSupportsLanguage(curBank.languages, lang)
+          prevBank &&
+          bankSupportsLanguage(prevBank.languages, lang)
         ) {
           return prev;
         }
         if (lang === "ja") {
           return prev.auditionMode === "ai" ? prev : { ...prev, auditionMode: "ai" };
         }
-        const match = installedDiffSingers.find((b) => bankSupportsLanguage(b.languages, lang));
+        const match =
+          installedDiffSingers.find(
+            (b) => bankSupportsLanguage(b.languages, lang) && b.vocoder_ready !== false
+          ) ?? installedDiffSingers.find((b) => bankSupportsLanguage(b.languages, lang));
         if (match) {
           return {
             ...prev,
@@ -2018,8 +2155,19 @@ export const App: React.FC = () => {
         }
         return prev.auditionMode === "utau" ? { ...prev, auditionMode: "ai" } : prev;
       });
+
+      if (autoMatch && autoMatch.vocoder_ready === false) {
+        notifyMissingVocoder(autoMatch, { force: true, reason: "select" });
+      }
     },
-    [project, activeTrack, runSlotAlignment, installedDiffSingerMap, installedDiffSingers]
+    [
+      project,
+      activeTrack,
+      runSlotAlignment,
+      installedDiffSingerMap,
+      installedDiffSingers,
+      notifyMissingVocoder,
+    ]
   );
 
   const handleSelectDiffSinger = useCallback(
@@ -2039,6 +2187,10 @@ export const App: React.FC = () => {
         diffsingerBankId: bankId,
         diffsingerSpeaker: nextSpeaker,
       }));
+
+      if (bank && bank.vocoder_ready === false) {
+        notifyMissingVocoder(bank, { force: true, reason: "select" });
+      }
 
       if (!project || !activeTrack) return;
 
@@ -2076,7 +2228,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [installedDiffSingerMap, project, activeTrack, runSlotAlignment]
+    [installedDiffSingerMap, notifyMissingVocoder, project, activeTrack, runSlotAlignment]
   );
 
   // Voicebank Hub operations (refresh catalog, enqueue batch download, cancel, uninstall, local import)
@@ -2099,24 +2251,6 @@ export const App: React.FC = () => {
       setVoicebankRefreshing(false);
     }
   }, [showToast]);
-
-  const handleDownloadVoicebanks = useCallback(
-    async (bankIds: string[]) => {
-      if (bankIds.length === 0) return;
-      try {
-        const st = await downloadVoicebanksApi(bankIds, settingsRef.current.useUpdateMirrors);
-        setVoicebankCatalog(st);
-        prevDownloadsActiveRef.current = true;
-        showToast(`已加入下载队列（${bankIds.length} 项）`, "info");
-      } catch (err) {
-        showToast(
-          `启动声库下载失败：${err instanceof Error ? err.message : "请检查网络或磁盘空间"}`,
-          "error"
-        );
-      }
-    },
-    [showToast]
-  );
 
   const handleCancelVoicebankDownload = useCallback(
     async (bankId?: string | null) => {
@@ -2322,6 +2456,13 @@ export const App: React.FC = () => {
           return;
         }
 
+        if (hasLyric) {
+          const missingVocBank = getMissingVocoderBankForTrack(sourceTrack);
+          if (missingVocBank) {
+            notifyMissingVocoder(missingVocBank, { reason: "audition" });
+          }
+        }
+
         if (hasLyric && resolvedVoice.kind === "voicevox") {
           const leadFrames = builtinStatus?.lead_in_frames ?? 15;
           const frameRate = builtinStatus?.frame_rate ?? 93.75;
@@ -2380,6 +2521,8 @@ export const App: React.FC = () => {
       activeTrack,
       project?.rules?.lyric_language,
       resolveTrackVoice,
+      getMissingVocoderBankForTrack,
+      notifyMissingVocoder,
       builtinStatus?.lead_in_frames,
       builtinStatus?.frame_rate,
     ]
@@ -2388,6 +2531,12 @@ export const App: React.FC = () => {
   const handlePreviewKeyboardKey = useCallback(
     (pitch: number) => {
       const resolved = resolveTrackVoice(activeTrack);
+      if (resolved.kind !== "diffsinger") {
+        const missingVocBank = getMissingVocoderBankForTrack(activeTrack);
+        if (missingVocBank) {
+          notifyMissingVocoder(missingVocBank, { reason: "audition" });
+        }
+      }
       const lang: LyricLanguage =
         resolved.kind === "diffsinger"
           ? resolved.language
@@ -2428,7 +2577,14 @@ export const App: React.FC = () => {
       // Silent-safe vocal fallback when no AI singer is available
       audioEngine.triggerPreview(pitch, 0.28, 0.84, "vocal", vowel);
     },
-    [activeTrack, project?.rules?.lyric_language, resolveTrackVoice, handlePreviewNote]
+    [
+      activeTrack,
+      project?.rules?.lyric_language,
+      resolveTrackVoice,
+      getMissingVocoderBankForTrack,
+      notifyMissingVocoder,
+      handlePreviewNote,
+    ]
   );
 
   // Sustained voice audition builders (hold note / draw note / hold piano key -> continuous singing)
@@ -2561,9 +2717,23 @@ export const App: React.FC = () => {
 
   const handleStartNoteSustain = useCallback(
     (note: NoteItem, overridePitch?: number, overrideTrack?: TrackItem) => {
+      const sourceTrack = overrideTrack ?? activeTrack;
+      const resolved = resolveTrackVoice(sourceTrack);
+      if (resolved.kind !== "diffsinger") {
+        const missingVocBank = getMissingVocoderBankForTrack(sourceTrack);
+        if (missingVocBank) {
+          notifyMissingVocoder(missingVocBank, { reason: "audition" });
+        }
+      }
       audioEngine.startSustainedPreview(buildNoteSustainedParams(note, overridePitch, overrideTrack));
     },
-    [buildNoteSustainedParams]
+    [
+      activeTrack,
+      resolveTrackVoice,
+      getMissingVocoderBankForTrack,
+      notifyMissingVocoder,
+      buildNoteSustainedParams,
+    ]
   );
 
   const handleUpdateNoteSustainPitch = useCallback(
@@ -2575,10 +2745,24 @@ export const App: React.FC = () => {
 
   const handleStartPitchSustain = useCallback(
     (pitch: number) => {
+      const resolved = resolveTrackVoice(activeTrack);
+      if (resolved.kind !== "diffsinger") {
+        const missingVocBank = getMissingVocoderBankForTrack(activeTrack);
+        if (missingVocBank) {
+          notifyMissingVocoder(missingVocBank, { reason: "audition" });
+        }
+      }
       const lang = normalizeLyricLanguage(project?.rules?.lyric_language);
       audioEngine.startSustainedPreview(buildNoteSustainedParams(makePitchTemplateNote(pitch, lang), pitch));
     },
-    [buildNoteSustainedParams, project?.rules?.lyric_language]
+    [
+      activeTrack,
+      resolveTrackVoice,
+      getMissingVocoderBankForTrack,
+      notifyMissingVocoder,
+      buildNoteSustainedParams,
+      project?.rules?.lyric_language,
+    ]
   );
 
   const handleUpdatePitchSustain = useCallback(
@@ -2622,9 +2806,24 @@ export const App: React.FC = () => {
       let hasDiffSingerTrack = false;
       let hasUtauTrack = false;
 
-      const resolvedTracks: TrackItem[] = tracksToPlay.map((trk) => {
-        if (trk.track_type === "instrumental") return trk;
+      const hasSolo = tracksToPlay.some((t) => t.solo);
+      const activeTrackId = activeTrack?.id ?? null;
+      let missingVocoderBankForPlayback: InstalledDiffSingerBank | null = null;
+      const resolvedTracks: TrackItem[] = [];
+
+      for (const trk of tracksToPlay) {
+        if (trk.track_type === "instrumental") {
+          resolvedTracks.push(trk);
+          continue;
+        }
         const rv = resolveTrackVoice(trk);
+        const isAudible = (hasSolo ? trk.solo : !trk.muted) && trk.notes.length > 0;
+        if (isAudible && rv.kind !== "diffsinger") {
+          const missingVoc = getMissingVocoderBankForTrack(trk);
+          if (missingVoc && (!missingVocoderBankForPlayback || trk.id === activeTrackId)) {
+            missingVocoderBankForPlayback = missingVoc;
+          }
+        }
         if (rv.kind === "diffsinger") {
           hasDiffSingerTrack = true;
           const virtId = diffsingerVirtualId(rv.bankId, rv.speaker, rv.language);
@@ -2633,17 +2832,23 @@ export const App: React.FC = () => {
             speaker: rv.speaker,
             language: rv.language,
           });
-          return { ...trk, singer_id: virtId };
+          resolvedTracks.push({ ...trk, singer_id: virtId });
+          continue;
         }
         if (rv.kind === "voicevox") {
           hasVoicevoxTrack = true;
-          return { ...trk, singer_id: rv.singerId };
+          resolvedTracks.push({ ...trk, singer_id: rv.singerId });
+          continue;
         }
         if (rv.kind === "utau") {
           hasUtauTrack = true;
         }
-        return trk;
-      });
+        resolvedTracks.push(trk);
+      }
+
+      if (missingVocoderBankForPlayback) {
+        notifyMissingVocoder(missingVocoderBankForPlayback, { reason: "audition" });
+      }
 
       const useAiOrDsStream = hasVoicevoxTrack || hasDiffSingerTrack;
       const effectiveMode: AuditionMode =
@@ -2725,10 +2930,13 @@ export const App: React.FC = () => {
     },
     [
       project,
+      activeTrack?.id,
       activePlayRange,
       loopEnabled,
       metronome,
       resolveTrackVoice,
+      getMissingVocoderBankForTrack,
+      notifyMissingVocoder,
       settings.backingVolume,
       settings.aiSingerId,
       backingMuted,
@@ -4773,7 +4981,9 @@ export const App: React.FC = () => {
               targetLang
             );
             setVoicebankHubOpen(false);
-            showToast(`已切换当前歌姬：${bank.name}`, "ok");
+            if (bank.vocoder_ready !== false) {
+              showToast(`已切换当前歌姬：${bank.name}`, "ok");
+            }
           }}
           onToggleMirrors={(next) => setSettings((prev) => ({ ...prev, useUpdateMirrors: next }))}
           onClose={() => setVoicebankHubOpen(false)}

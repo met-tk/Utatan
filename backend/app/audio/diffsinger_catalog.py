@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -114,10 +115,10 @@ VOCODER_CATALOG: tuple[dict[str, Any], ...] = (
         "name": "PC-NSF-HiFiGAN (OpenVPI 44.1kHz)",
         "author": "OpenVPI",
         "version": "2025.02",
-        "size_bytes": 52638515,
+        "size_bytes": 52760610,
         "license_summary": "MIT / OpenVPI 共享声码器",
         "homepage": "https://github.com/openvpi/vocoders",
-        "download_url": "https://github.com/openvpi/vocoders/releases/download/pc-nsf-hifigan-44.1k-hop512-128bin-2025.02/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02.zip",
+        "download_url": "https://github.com/openvpi/vocoders/releases/download/pc-nsf-hifigan-44.1k-hop512-128bin-2025.02/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02.oudep",
         "mirror_kind": "github",
         "kind": "vocoder",
     },
@@ -165,8 +166,8 @@ BUILTIN_SINGER_CATALOG: tuple[dict[str, Any], ...] = (
         "homepage": "https://github.com/tuskinekinase/alemon_ds",
         "download_url": "https://github.com/tuskinekinase/alemon_ds/releases/download/v3.5/Alemon_CN.EN.JP_v3.5.zip",
         "mirror_kind": "github",
-        "requires_vocoder": True,
-        "vocoder_id": DEFAULT_VOCODER_ID,
+        "requires_vocoder": False,
+        "vocoder_id": None,
     },
     {
         "id": "chiaki",
@@ -181,8 +182,8 @@ BUILTIN_SINGER_CATALOG: tuple[dict[str, Any], ...] = (
         "homepage": "https://huggingface.co/chiakic/chiaki-diffsinger",
         "download_url": "https://huggingface.co/chiakic/chiaki-diffsinger/resolve/main/Chiaki.zip",
         "mirror_kind": "huggingface",
-        "requires_vocoder": True,
-        "vocoder_id": DEFAULT_VOCODER_ID,
+        "requires_vocoder": False,
+        "vocoder_id": None,
     },
     {
         "id": "yining",
@@ -229,8 +230,8 @@ BUILTIN_SINGER_CATALOG: tuple[dict[str, Any], ...] = (
         "homepage": "https://github.com/Gardanana/Nishiren-AI-Diffsinger",
         "download_url": "https://github.com/Gardanana/Nishiren-AI-Diffsinger/releases/download/v2.1/Nishiren.Diffsinger.v2.1.zip",
         "mirror_kind": "github",
-        "requires_vocoder": True,
-        "vocoder_id": DEFAULT_VOCODER_ID,
+        "requires_vocoder": False,
+        "vocoder_id": None,
     },
     {
         "id": "tiger",
@@ -245,8 +246,8 @@ BUILTIN_SINGER_CATALOG: tuple[dict[str, Any], ...] = (
         "homepage": "https://github.com/spicytigermeat/tiger_diffsinger",
         "download_url": "https://github.com/spicytigermeat/tiger_diffsinger/releases/download/v106/TIGER_DS_v106_PACK.zip",
         "mirror_kind": "github",
-        "requires_vocoder": True,
-        "vocoder_id": DEFAULT_VOCODER_ID,
+        "requires_vocoder": False,
+        "vocoder_id": None,
     },
     {
         "id": "canary",
@@ -261,8 +262,8 @@ BUILTIN_SINGER_CATALOG: tuple[dict[str, Any], ...] = (
         "homepage": "https://github.com/spicytigermeat/canary_diffsinger",
         "download_url": "https://github.com/spicytigermeat/canary_diffsinger/releases/download/v106/Canary_DS_v106_PACK.zip",
         "mirror_kind": "github",
-        "requires_vocoder": True,
-        "vocoder_id": DEFAULT_VOCODER_ID,
+        "requires_vocoder": False,
+        "vocoder_id": None,
     },
     {
         "id": "pururu",
@@ -277,8 +278,8 @@ BUILTIN_SINGER_CATALOG: tuple[dict[str, Any], ...] = (
         "homepage": "https://github.com/Team-BRAPA/diffsinger-models",
         "download_url": "https://github.com/Team-BRAPA/diffsinger-models/releases/download/i4/Pururu_DS_v110.zip",
         "mirror_kind": "github",
-        "requires_vocoder": True,
-        "vocoder_id": DEFAULT_VOCODER_ID,
+        "requires_vocoder": False,
+        "vocoder_id": None,
     },
     {
         "id": "kyoumishii",
@@ -293,24 +294,24 @@ BUILTIN_SINGER_CATALOG: tuple[dict[str, Any], ...] = (
         "homepage": "https://github.com/Team-BRAPA/diffsinger-models",
         "download_url": "https://github.com/Team-BRAPA/diffsinger-models/releases/download/i4/Kyoumishii_DS_v120.zip",
         "mirror_kind": "github",
-        "requires_vocoder": True,
-        "vocoder_id": DEFAULT_VOCODER_ID,
+        "requires_vocoder": False,
+        "vocoder_id": None,
     },
     {
         "id": "apollo",
         "name": "Apollo (Team BRAPA)",
         "author": "Team-BRAPA",
-        "languages": ["en"],
+        "languages": ["en", "ja", "zh"],
         "primary_language": "en",
-        "voice_style": "沉稳清朗纯英语男声",
+        "voice_style": "沉稳清朗英日中三语男声",
         "size_bytes": 299892736,
         "version": "v110",
         "license_summary": "Team BRAPA 开源声库，使用请署名",
         "homepage": "https://github.com/Team-BRAPA/diffsinger-models",
         "download_url": "https://github.com/Team-BRAPA/diffsinger-models/releases/download/i4/Apollo_DS_v110.zip",
         "mirror_kind": "github",
-        "requires_vocoder": True,
-        "vocoder_id": DEFAULT_VOCODER_ID,
+        "requires_vocoder": False,
+        "vocoder_id": None,
     },
 )
 
@@ -801,6 +802,105 @@ def _read_character_meta(bank_dir: Path) -> tuple[Optional[str], Optional[str], 
     return name, author, phonemizer
 
 
+_PHONEMIZER_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|$)|[A-Z]?[a-z]+|[0-9]+")
+_ZH_UNPREFIXED_FINALS = frozenset(
+    {"uang", "iang", "iong", "uai", "iao", "ian", "uan", "ang", "eng", "ong", "i0", "ir", "ve", "van", "vn"}
+)
+_EN_UNPREFIXED_VOWELS = frozenset(
+    {"aa", "ae", "ah", "ao", "aw", "ay", "eh", "er", "ey", "ih", "iy", "ow", "oy", "uh", "uw"}
+)
+_JA_UNPREFIXED_MARKERS = frozenset({"cl", "N", "ky", "gy", "ny", "hy", "by", "py", "my", "ry", "ts"})
+
+
+def _extract_bare_phonemes_from_text(text: str, *, is_json: bool) -> set[str]:
+    """Extract unprefixed phoneme tokens from a bounded phonemes.txt or phonemes.json payload."""
+    tokens: set[str] = set()
+    if is_json:
+        try:
+            data = json.loads(text)
+            raw_items = data.keys() if isinstance(data, dict) else (data if isinstance(data, list) else ())
+            for item in raw_items:
+                s = str(item).strip()
+                if s and "/" not in s:
+                    tokens.add(s)
+            return tokens
+        except Exception:
+            return tokens
+    for line in text.splitlines():
+        entry = line.strip()
+        if not entry:
+            continue
+        tok = entry.split()[0]
+        if tok and "/" not in tok:
+            tokens.add(tok)
+    return tokens
+
+
+def _resolve_safe_file_inside(
+    base_dir: Path,
+    rel_path: str,
+    boundary_root: Path,
+    *,
+    required_suffix: Optional[str] = None,
+) -> Optional[Path]:
+    """Resolve a relative regular file strictly inside boundary_root, rejecting symlinks/reparse/UNC/traversal pre-resolve."""
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        return None
+    raw_stripped = rel_path.strip()
+    if "\x00" in raw_stripped:
+        return None
+    cleaned = raw_stripped.replace("\\", "/")
+    if (
+        cleaned.startswith("/")
+        or cleaned.startswith("//")
+        or ":" in cleaned
+        or Path(raw_stripped).is_absolute()
+        or Path(cleaned).is_absolute()
+    ):
+        return None
+
+    boundary_resolved = boundary_root.resolve()
+    base_resolved = base_dir.resolve()
+    try:
+        base_resolved.relative_to(boundary_resolved)
+    except ValueError:
+        return None
+
+    cur = base_resolved
+    for part in cleaned.split("/"):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            cur = cur.parent
+            try:
+                cur.relative_to(boundary_resolved)
+            except ValueError:
+                return None
+            if _is_reparse_or_symlink(cur):
+                return None
+            continue
+        cur = cur / part
+        if not os.path.lexists(cur) or _is_reparse_or_symlink(cur):
+            return None
+
+    cand = cur.resolve()
+    try:
+        cand.relative_to(boundary_resolved)
+    except ValueError:
+        return None
+    if not os.path.lexists(cand) or _is_reparse_or_symlink(cand):
+        return None
+    try:
+        st = cand.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    if required_suffix is not None and cand.suffix.lower() != required_suffix.lower():
+        return None
+    return cand
+
+
 def _discover_bank_languages(bank_dir: Path, phonemizer: Optional[str] = None) -> list[str]:
     """Detect supported languages (zh/ja/en) from languages.json, dsdict-*.yaml, phonemes, and config."""
     found: list[str] = []
@@ -809,12 +909,29 @@ def _discover_bank_languages(bank_dir: Path, phonemizer: Optional[str] = None) -
         if code in _ALLOWED_LANGUAGES and code not in found:
             found.append(code)
 
-    # 1. Inspect languages.json anywhere in root or module subdirs (bounded <= 2 MiB)
-    for cand in (
-        bank_dir / "languages.json",
-        bank_dir / "dsmain" / "languages.json",
-        bank_dir / "dsdur" / "languages.json",
-    ):
+    if not bank_dir.is_dir() or _is_reparse_or_symlink(bank_dir):
+        return ["ja"]
+    bank_resolved = bank_dir.resolve()
+
+    def _safe_subdirs(candidates: tuple[Path, ...]) -> list[Path]:
+        out: list[Path] = []
+        for sub in candidates:
+            if not sub.is_dir() or _is_reparse_or_symlink(sub):
+                continue
+            try:
+                sub_res = sub.resolve()
+                sub_res.relative_to(bank_resolved)
+            except ValueError:
+                continue
+            out.append(sub_res)
+        return out
+
+    safe_std_dirs = _safe_subdirs((bank_dir, bank_dir / "dsmain", bank_dir / "dsdur"))
+    safe_dict_dirs = _safe_subdirs((bank_dir / "dsdur", bank_dir, bank_dir / "dsmain"))
+
+    # 1. Inspect languages.json anywhere in root or safe module subdirs (bounded <= 2 MiB)
+    for sub in safe_std_dirs:
+        cand = sub / "languages.json"
         raw_text = _read_text_bounded(cand, max_bytes=MAX_TEXT_META_BYTES)
         if raw_text is not None:
             try:
@@ -829,10 +946,7 @@ def _discover_bank_languages(bank_dir: Path, phonemizer: Optional[str] = None) -
                 pass
 
     # 2. Inspect dsdict-*.yaml filenames across dsdur, root, and dsmain
-    bank_resolved = bank_dir.resolve()
-    for sub in (bank_dir / "dsdur", bank_dir, bank_dir / "dsmain"):
-        if not sub.is_dir() or _is_reparse_or_symlink(sub):
-            continue
+    for sub in safe_dict_dirs:
         for fpath in sorted(sub.glob("dsdict-*.yaml")):
             if not fpath.is_file() or _is_reparse_or_symlink(fpath):
                 continue
@@ -846,62 +960,87 @@ def _discover_bank_languages(bank_dir: Path, phonemizer: Optional[str] = None) -
             if "-" in tag:
                 _add(normalize_lang_code(tag.split("-", 1)[0]))
 
-    # 3. Inspect dsconfig.yaml languages & phoneme prefix hints
-    for cfg_path in (
-        bank_dir / "dsconfig.yaml",
-        bank_dir / "dsmain" / "dsconfig.yaml",
-        bank_dir / "dsdur" / "dsconfig.yaml",
-    ):
+    # 3. Inspect dsconfig.yaml languages & phoneme prefix hints (strict pre-resolve path validation)
+    cfg_phoneme_texts: list[tuple[bool, str]] = []
+    for sub in safe_std_dirs:
+        cfg_path = sub / "dsconfig.yaml"
         cfg = _read_yaml_safe(cfg_path)
         if not isinstance(cfg, dict):
             continue
         langs = cfg.get("languages")
         if isinstance(langs, str):
-            lang_file = (cfg_path.parent / langs).resolve()
-            try:
-                lang_file.relative_to(bank_dir.resolve())
-                lang_text = _read_text_bounded(lang_file, max_bytes=MAX_TEXT_META_BYTES)
-                if lang_text is not None:
-                    data = json.loads(lang_text)
-                    if isinstance(data, dict):
-                        for k in data.keys():
-                            _add(normalize_lang_code(str(k)))
-            except Exception:
-                pass
+            lang_file = _resolve_safe_file_inside(sub, langs, bank_resolved)
+            if lang_file is not None:
+                try:
+                    lang_text = _read_text_bounded(lang_file, max_bytes=MAX_TEXT_META_BYTES)
+                    if lang_text is not None:
+                        data = json.loads(lang_text)
+                        if isinstance(data, dict):
+                            for k in data.keys():
+                                _add(normalize_lang_code(str(k)))
+                except Exception:
+                    pass
         elif isinstance(langs, list):
             for item in langs:
                 _add(normalize_lang_code(str(item)))
 
         ph_rel = cfg.get("phonemes")
         if isinstance(ph_rel, str):
-            ph_path = (cfg_path.parent / ph_rel).resolve()
-            try:
-                ph_path.relative_to(bank_dir.resolve())
-                ph_text = _read_text_bounded(ph_path, max_bytes=MAX_TEXT_META_BYTES)
-                if ph_text is not None:
-                    for token in re.findall(r"\b([a-zA-Z]{2,3})/", ph_text):
-                        _add(normalize_lang_code(token))
-            except Exception:
-                pass
+            ph_path = _resolve_safe_file_inside(sub, ph_rel, bank_resolved)
+            if ph_path is not None:
+                try:
+                    ph_text = _read_text_bounded(ph_path, max_bytes=MAX_TEXT_META_BYTES)
+                    if ph_text is not None:
+                        cfg_phoneme_texts.append((ph_path.suffix.lower() == ".json", ph_text))
+                        for token in re.findall(r"\b([a-zA-Z]{2,3})/", ph_text):
+                            _add(normalize_lang_code(token))
+                except Exception:
+                    pass
 
-    # 4. Inspect phonemes.txt / phonemes.json directly (bounded <= 2 MiB)
+    # 4. Inspect phonemes.txt / phonemes.json directly across safe module subdirs (bounded <= 2 MiB)
     for ph_name in ("phonemes.txt", "phonemes.json"):
-        for sub in (bank_dir, bank_dir / "dsmain", bank_dir / "dsdur"):
+        for sub in safe_std_dirs:
             p = sub / ph_name
             text = _read_text_bounded(p, max_bytes=MAX_TEXT_META_BYTES)
             if text is not None:
                 for token in re.findall(r"\b([a-zA-Z]{2,3})/", text):
                     _add(normalize_lang_code(token))
 
-    # 5. Inspect default_phonemizer hint from character.yaml
+    # 5. Inspect default_phonemizer hint from character.yaml (short class name tokens only; avoids 'en' in 'OpenUtau')
     if not found and phonemizer:
-        low = phonemizer.lower()
-        if "chinese" in low or "mandarin" in low or "cantonese" in low or "zh" in low:
+        short_cls = phonemizer.strip().rsplit(".", 1)[-1]
+        cls_tokens = {tok.lower() for tok in _PHONEMIZER_TOKEN_RE.findall(short_cls)}
+        if cls_tokens & {"chinese", "mandarin", "cantonese", "zh", "cn", "chn", "cmn", "yue"}:
             _add("zh")
-        if "japanese" in low or "jp" in low or "ja" in low:
+        if cls_tokens & {"japanese", "ja", "jp", "jpn"}:
             _add("ja")
-        if "english" in low or "en" in low:
+        if cls_tokens & {"english", "en", "eng", "arpasing", "arpa"}:
             _add("en")
+
+    # 6. Probe unprefixed phoneme inventory for monolingual banks (e.g. generic DiffSingerPhonemizer like YiNing)
+    if not found:
+        bare_phonemes: set[str] = set()
+        for is_json_cfg, ph_text_cfg in cfg_phoneme_texts:
+            bare_phonemes.update(_extract_bare_phonemes_from_text(ph_text_cfg, is_json=is_json_cfg))
+        for ph_name in ("phonemes.txt", "phonemes.json"):
+            is_json = ph_name.endswith(".json")
+            for sub in safe_std_dirs:
+                p = sub / ph_name
+                text = _read_text_bounded(p, max_bytes=MAX_TEXT_META_BYTES)
+                if text is not None:
+                    bare_phonemes.update(_extract_bare_phonemes_from_text(text, is_json=is_json))
+        if bare_phonemes:
+            bare_low = {tok.lower() for tok in bare_phonemes}
+            if len(bare_low & _ZH_UNPREFIXED_FINALS) >= 3:
+                _add("zh")
+            if len(bare_low & _EN_UNPREFIXED_VOWELS) >= 5:
+                _add("en")
+            if (
+                not found
+                and {"a", "i", "u", "e", "o"}.issubset(bare_low)
+                and len(bare_phonemes & _JA_UNPREFIXED_MARKERS) >= 3
+            ):
+                _add("ja")
 
     return found or ["ja"]
 
@@ -935,6 +1074,81 @@ def _discover_bank_speakers(bank_dir: Path) -> list[str]:
                 _add(emb.stem)
 
     return speakers
+
+
+def _exact_positive_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) and val.is_integer() and val > 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            num = int(s)
+            return num if num > 0 else None
+    return None
+
+
+def _resolve_safe_onnx_inside(base_dir: Path, rel_path: str, boundary_root: Path) -> Optional[Path]:
+    """Resolve a relative ONNX path strictly inside boundary_root, rejecting symlinks/reparse/UNC/traversal."""
+    return _resolve_safe_file_inside(base_dir, rel_path, boundary_root, required_suffix=".onnx")
+
+
+def _is_compatible_shared_dsvocoder(dsvoc_dir: Path, bank_root: Path) -> bool:
+    """Return True iff bank_root/dsvocoder is a safe, valid 44.1kHz/hop512/128-bin ONNX vocoder."""
+    if not dsvoc_dir.is_dir() or _is_reparse_or_symlink(dsvoc_dir):
+        return False
+    bank_resolved = bank_root.resolve()
+    dsvoc_resolved = dsvoc_dir.resolve()
+    try:
+        dsvoc_resolved.relative_to(bank_resolved)
+    except ValueError:
+        return False
+
+    voc_yaml = dsvoc_resolved / "vocoder.yaml"
+    if not voc_yaml.is_file() or _is_reparse_or_symlink(voc_yaml):
+        return False
+    try:
+        voc_yaml.resolve().relative_to(dsvoc_resolved)
+    except ValueError:
+        return False
+
+    try:
+        voc_cfg = _read_yaml_safe(voc_yaml)
+    except (_YamlAliasError, ValueError, OSError):
+        return False
+    if not isinstance(voc_cfg, dict):
+        return False
+
+    sr = _exact_positive_int(voc_cfg.get("sample_rate"))
+    hop = _exact_positive_int(voc_cfg.get("hop_size"))
+    raw_mels = voc_cfg.get("num_mel_bins") if "num_mel_bins" in voc_cfg else voc_cfg.get("audio_num_mel_bins")
+    mels = _exact_positive_int(raw_mels)
+    if sr != 44100 or hop != 512 or mels != 128:
+        return False
+
+    if "model" in voc_cfg and voc_cfg.get("model") is not None:
+        model_rel = voc_cfg.get("model")
+        if not isinstance(model_rel, str):
+            return False
+        return _resolve_safe_onnx_inside(dsvoc_resolved, model_rel, dsvoc_resolved) is not None
+
+    try:
+        for cand in sorted(dsvoc_resolved.glob("*.onnx")):
+            if _is_reparse_or_symlink(cand):
+                continue
+            try:
+                cand.resolve().relative_to(dsvoc_resolved)
+                st = cand.lstat()
+            except (ValueError, OSError):
+                continue
+            if stat.S_ISREG(st.st_mode):
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def _has_local_vocoder(bank_dir: Path) -> bool:
@@ -1317,21 +1531,59 @@ class VoicebankManager:
             return None
         return target
 
+    def _find_compatible_singer_dsvocoder(self, vb_root: Path) -> Optional[Path]:
+        """Fallback scan for a safe compatible 44.1kHz/hop512/128-bin dsvocoder inside installed singers."""
+        singers_root = vb_root / "singers"
+        if not singers_root.is_dir() or _is_reparse_or_symlink(singers_root):
+            return None
+        singers_resolved = singers_root.resolve()
+        try:
+            entries = sorted(singers_root.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return None
+        for bank_dir in entries:
+            if not bank_dir.is_dir() or _is_reparse_or_symlink(bank_dir):
+                continue
+            if not BANK_ID_RE.fullmatch(bank_dir.name):
+                continue
+            try:
+                bank_resolved = bank_dir.resolve()
+                bank_resolved.relative_to(singers_resolved)
+            except ValueError:
+                continue
+            dsvoc_dir = bank_resolved / "dsvocoder"
+            if _is_compatible_shared_dsvocoder(dsvoc_dir, bank_resolved):
+                return dsvoc_dir.resolve()
+        return None
+
     def get_installed_vocoder_dir(self, preferred_id: str = DEFAULT_VOCODER_ID) -> Optional[Path]:
         vb_root = get_voicebanks_dir(create=False)
         if vb_root is None:
             return None
         voc_root = vb_root / "vocoders"
-        if not voc_root.is_dir() or _is_reparse_or_symlink(voc_root):
-            return None
-        order = [preferred_id] + [v["id"] for v in self._vocoders if v["id"] != preferred_id]
-        for vid in order:
-            cand = voc_root / vid
-            if cand.is_dir() and not _is_reparse_or_symlink(cand):
-                found = _locate_vocoder_root(cand)
-                if found is not None:
-                    return found
-        return None
+        if voc_root.is_dir() and not _is_reparse_or_symlink(voc_root):
+            order = [preferred_id] + [v["id"] for v in self._vocoders if v["id"] != preferred_id]
+            checked: set[str] = set()
+            for vid in order:
+                if not isinstance(vid, str) or not BANK_ID_RE.fullmatch(vid) or vid in checked:
+                    continue
+                checked.add(vid)
+                cand = voc_root / vid
+                if cand.is_dir() and not _is_reparse_or_symlink(cand):
+                    found = _locate_vocoder_root(cand)
+                    if found is not None:
+                        return found
+            try:
+                for child in sorted(voc_root.iterdir(), key=lambda p: p.name.lower()):
+                    if child.name in checked or not BANK_ID_RE.fullmatch(child.name):
+                        continue
+                    if child.is_dir() and not _is_reparse_or_symlink(child):
+                        found = _locate_vocoder_root(child)
+                        if found is not None:
+                            return found
+            except OSError:
+                pass
+        return self._find_compatible_singer_dsvocoder(vb_root)
 
     def _scan_installed_singers(self, catalog_by_id: dict[str, dict[str, Any]], any_voc_ready: bool) -> list[dict[str, Any]]:
         vb_root = get_voicebanks_dir(create=False)
@@ -1407,7 +1659,8 @@ class VoicebankManager:
             )
 
         primary_voc = next((v for v in voc_statuses if v["id"] == DEFAULT_VOCODER_ID), voc_statuses[0])
-        installed_banks = self._scan_installed_singers(catalog_by_id, any_voc_installed)
+        any_voc_ready = any_voc_installed or (self.get_installed_vocoder_dir() is not None)
+        installed_banks = self._scan_installed_singers(catalog_by_id, any_voc_ready)
         installed_by_id = {b["id"]: b for b in installed_banks}
 
         enriched_catalog: list[dict[str, Any]] = []
@@ -2032,7 +2285,7 @@ class VoicebankManager:
             )
             info["vocoder_ready"] = bool(
                 info.get("has_local_vocoder")
-                or self._any_vocoder_installed() is not None
+                or self.get_installed_vocoder_dir() is not None
                 or not info.get("requires_vocoder")
             )
             return info

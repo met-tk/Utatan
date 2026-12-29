@@ -246,6 +246,74 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
     diffsingerBankId
       ? installedDiffSingers.find((b) => b.id === diffsingerBankId) ?? null
       : null;
+  const activeMissingVocoder =
+    auditionMode === "diffsinger" && activeDiffSinger?.vocoder_ready === false;
+
+  const renderDiffSingerBankItem = (
+    bank: InstalledDiffSingerBank,
+    targetLang: LyricLanguage
+  ) => {
+    const isBankActive = auditionMode === "diffsinger" && diffsingerBankId === bank.id;
+    const missingVocoder = bank.vocoder_ready === false;
+    return (
+      <div key={bank.id} className="voice-ds-wrap">
+        <button
+          className={`voice-item ${isBankActive ? "active" : ""}`}
+          aria-label={
+            missingVocoder
+              ? `${bank.name}（缺声码器，点击后可一键下载共享声码器）`
+              : bank.name
+          }
+          data-tip={
+            missingVocoder
+              ? `「${bank.name}」缺少共享声码器，点击后可一键下载共享声码器`
+              : undefined
+          }
+          onClick={() => {
+            onSelectDiffSinger(
+              bank.id,
+              bank.speakers.length > 0 ? bank.speakers[0] : null,
+              targetLang
+            );
+            setVoiceOpen(false);
+          }}
+        >
+          <span className="voice-item-name">{bank.name}</span>
+          <span className="voice-item-badges">
+            {missingVocoder && (
+              <span
+                className="lang-pill compact"
+                style={{
+                  background: "color-mix(in srgb, var(--danger) 14%, transparent)",
+                  color: "var(--danger)",
+                  borderColor: "color-mix(in srgb, var(--danger) 38%, transparent)",
+                }}
+              >
+                缺声码器
+              </span>
+            )}
+            <LangBadgeGroup languages={bank.languages} compact />
+          </span>
+        </button>
+        {isBankActive && bank.speakers.length > 1 && (
+          <div className="voice-speaker-row">
+            {bank.speakers.map((spk) => (
+              <button
+                key={spk}
+                className={`voice-speaker-chip ${(diffsingerSpeaker || bank.speakers[0]) === spk ? "active" : ""}`}
+                onClick={() => {
+                  onSelectDiffSinger(bank.id, spk, targetLang);
+                  setVoiceOpen(false);
+                }}
+              >
+                {spk}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const langShort = formatLangShort(currentLang);
   const activeVoiceLabel = useMemo(() => {
@@ -625,8 +693,16 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
           <div className="popover-anchor" ref={voiceRef}>
             <button
               className={`icon-btn voice-trigger-btn ${voiceOpen ? "active" : ""}`}
-              aria-label="Audition Voice"
-              data-tip={`当前填词语言：${LYRIC_LANGUAGE_LABELS[currentLang]}，点击切换三语歌姬与声库中心`}
+              aria-label={
+                activeMissingVocoder && activeDiffSinger
+                  ? `Audition Voice (${activeDiffSinger.name} missing vocoder)`
+                  : "Audition Voice"
+              }
+              data-tip={
+                activeMissingVocoder && activeDiffSinger
+                  ? `当前歌姬「${activeDiffSinger.name}」缺声码器，点击列表项后可一键下载共享声码器`
+                  : `当前填词语言：${LYRIC_LANGUAGE_LABELS[currentLang]}，点击切换三语歌姬与声库中心`
+              }
               onClick={() => {
                 setVoiceOpen((v) => {
                   const next = !v;
@@ -640,7 +716,20 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
             >
               <IconVoiceWave size={13} />
               <span className="micro-meta voice-crumb">{activeVoiceLabel}</span>
-              {hasActiveDownloads && <span className="voice-dl-dot" />}
+              {hasActiveDownloads ? (
+                <span className="voice-dl-dot" />
+              ) : activeMissingVocoder ? (
+                <span
+                  aria-hidden="true"
+                  style={{
+                    width: 5.5,
+                    height: 5.5,
+                    borderRadius: 999,
+                    background: "var(--danger)",
+                    flexShrink: 0,
+                  }}
+                />
+              ) : null}
             </button>
 
             {voiceOpen && (
@@ -688,46 +777,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                           <div className="popover-caption voice-group-cap">
                             DiffSinger 多语歌姬（{tabDiffSingers.length}）
                           </div>
-                          {tabDiffSingers.map((bank) => {
-                            const isBankActive =
-                              auditionMode === "diffsinger" && diffsingerBankId === bank.id;
-                            return (
-                              <div key={bank.id} className="voice-ds-wrap">
-                                <button
-                                  className={`voice-item ${isBankActive ? "active" : ""}`}
-                                  onClick={() => {
-                                    onSelectDiffSinger(
-                                      bank.id,
-                                      bank.speakers.length > 0 ? bank.speakers[0] : null,
-                                      "ja"
-                                    );
-                                    setVoiceOpen(false);
-                                  }}
-                                >
-                                  <span className="voice-item-name">{bank.name}</span>
-                                  <span className="voice-item-badges">
-                                    <LangBadgeGroup languages={bank.languages} compact />
-                                  </span>
-                                </button>
-                                {isBankActive && bank.speakers.length > 1 && (
-                                  <div className="voice-speaker-row">
-                                    {bank.speakers.map((spk) => (
-                                      <button
-                                        key={spk}
-                                        className={`voice-speaker-chip ${(diffsingerSpeaker || bank.speakers[0]) === spk ? "active" : ""}`}
-                                        onClick={() => {
-                                          onSelectDiffSinger(bank.id, spk, "ja");
-                                          setVoiceOpen(false);
-                                        }}
-                                      >
-                                        {spk}
-                                      </button>
-                                    ))}
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
+                          {tabDiffSingers.map((bank) => renderDiffSingerBankItem(bank, "ja"))}
                         </>
                       )}
 
@@ -764,46 +814,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                         <div className="popover-caption voice-group-cap">
                           已安装{voiceTab === "zh" ? "中文" : "英语"}歌姬（{tabDiffSingers.length}）
                         </div>
-                        {tabDiffSingers.map((bank) => {
-                          const isBankActive =
-                            auditionMode === "diffsinger" && diffsingerBankId === bank.id;
-                          return (
-                            <div key={bank.id} className="voice-ds-wrap">
-                              <button
-                                className={`voice-item ${isBankActive ? "active" : ""}`}
-                                onClick={() => {
-                                  onSelectDiffSinger(
-                                    bank.id,
-                                    bank.speakers.length > 0 ? bank.speakers[0] : null,
-                                    voiceTab
-                                  );
-                                  setVoiceOpen(false);
-                                }}
-                              >
-                                <span className="voice-item-name">{bank.name}</span>
-                                <span className="voice-item-badges">
-                                  <LangBadgeGroup languages={bank.languages} compact />
-                                </span>
-                              </button>
-                              {isBankActive && bank.speakers.length > 1 && (
-                                <div className="voice-speaker-row">
-                                  {bank.speakers.map((spk) => (
-                                    <button
-                                      key={spk}
-                                      className={`voice-speaker-chip ${(diffsingerSpeaker || bank.speakers[0]) === spk ? "active" : ""}`}
-                                      onClick={() => {
-                                        onSelectDiffSinger(bank.id, spk, voiceTab);
-                                        setVoiceOpen(false);
-                                      }}
-                                    >
-                                      {spk}
-                                    </button>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
+                        {tabDiffSingers.map((bank) => renderDiffSingerBankItem(bank, voiceTab))}
                       </>
                     ) : (
                       <div className="voice-empty-guide">

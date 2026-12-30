@@ -12,6 +12,7 @@ import {
   clearLyricsForSelectedNotes,
   clearSingleSlotLyrics,
   createSlotForRange,
+  regroupNotesIntoSlot,
   setNotesAsSlur,
 } from "../src/utils/slotRangeOps.ts";
 
@@ -402,4 +403,163 @@ test("createSlotForRange does not duplicate lyrics when splitting a surrounding 
   assert.equal(res.slots[0].lyric_text, "あいう");
   assert.equal(res.slots[1].lyric_text, "");
   assert.equal(res.slots[2].lyric_text, "");
+});
+
+test("regroupNotesIntoSlot splits single filled slot into 3 slots preserving all lyrics", () => {
+  const sec = makeSection("sec_1", 0, 2000);
+  const sl = makeSlot("sl_1", 0, 1680, "あいうえおかき", { lyric_language: "ja" });
+  const notes = [
+    makeNote("n0", 0, 240, { slot_id: "sl_1", lyric: "あ" }),
+    makeNote("n1", 240, 240, { slot_id: "sl_1", lyric: "い" }),
+    makeNote("n2", 480, 240, { slot_id: "sl_1", lyric: "う" }),
+    makeNote("n3", 720, 240, { slot_id: "sl_1", lyric: "え" }),
+    makeNote("n4", 960, 240, { slot_id: "sl_1", lyric: "お" }),
+    makeNote("n5", 1200, 240, { slot_id: "sl_1", lyric: "か" }),
+    makeNote("n6", 1440, 240, { slot_id: "sl_1", lyric: "き" }),
+  ];
+
+  const res = regroupNotesIntoSlot({
+    sections: [sec],
+    slots: [sl],
+    notes,
+    startTick: 480,
+    endTick: 960,
+  });
+
+  assert.equal(res.reusedExisting, false);
+  assert.equal(res.slots.length, 3);
+  assert.equal(res.slots[0].lyric_text, "あい");
+  assert.equal(res.slots[1].id, res.createdSlotId);
+  assert.equal(res.slots[1].lyric_text, "うえ");
+  assert.equal(res.slots[1].lyric_language, "ja");
+  assert.equal(res.slots[2].lyric_text, "おかき");
+});
+
+test("regroupNotesIntoSlot combines notes across two slots and preserves romaji spacing", () => {
+  const sec = makeSection("sec_1", 0, 2000);
+  const s1 = makeSlot("s1", 0, 720, "ra ra ra", { lyric_language: "ja" });
+  const s2 = makeSlot("s2", 720, 1440, "la la la", { lyric_language: "ja" });
+  const notes = [
+    makeNote("n0", 0, 240, { slot_id: "s1", lyric: "ra" }),
+    makeNote("n1", 240, 240, { slot_id: "s1", lyric: "ra" }),
+    makeNote("n2", 480, 240, { slot_id: "s1", lyric: "ra" }),
+    makeNote("n3", 720, 240, { slot_id: "s2", lyric: "la" }),
+    makeNote("n4", 960, 240, { slot_id: "s2", lyric: "la" }),
+    makeNote("n5", 1200, 240, { slot_id: "s2", lyric: "la" }),
+  ];
+
+  const res = regroupNotesIntoSlot({
+    sections: [sec],
+    slots: [s1, s2],
+    notes,
+    startTick: 240,
+    endTick: 1200,
+  });
+
+  assert.equal(res.slots.length, 3);
+  assert.equal(res.slots[0].lyric_text, "ra");
+  assert.equal(res.slots[1].id, res.createdSlotId);
+  assert.equal(res.slots[1].lyric_text, "ra ra la la");
+  assert.equal(res.slots[2].lyric_text, "la");
+});
+
+test("regroupNotesIntoSlot preserves full Kanji token and falls back to kana when split mid-token", () => {
+  const sec = makeSection("sec_1", 0, 2000);
+  const sl = makeSlot("sl_1", 0, 1680, "運命の扉");
+  const report: SlotAlignmentDetail = {
+    slot_id: "sl_1",
+    note_ids: ["n0", "n1", "n2", "n3", "n4", "n5", "n6"],
+    note_count: 7,
+    assigned_count: 7,
+    tokens: [
+      { ...makeToken("sl_1_t0", "運命", 0, 2), mora_ids: ["m0", "m1", "m2"] },
+      { ...makeToken("sl_1_t1", "の", 2, 3), mora_ids: ["m3"] },
+      { ...makeToken("sl_1_t2", "扉", 3, 4), mora_ids: ["m4", "m5", "m6"] },
+    ],
+    morae: [],
+    overflow_morae: [],
+    unfilled_note_ids: [],
+    mora_to_note_ids: {
+      m0: ["n0"],
+      m1: ["n1"],
+      m2: ["n2"],
+      m3: ["n3"],
+      m4: ["n4"],
+      m5: ["n5"],
+      m6: ["n6"],
+    },
+    rhythm_weights: [],
+  };
+  const notes = [
+    makeNote("n0", 0, 240, { slot_id: "sl_1", lyric: "う", token_id: "sl_1_t0" }),
+    makeNote("n1", 240, 240, { slot_id: "sl_1", lyric: "ん", token_id: "sl_1_t0" }),
+    makeNote("n2", 480, 240, { slot_id: "sl_1", lyric: "め", token_id: "sl_1_t0" }),
+    makeNote("n3", 720, 240, { slot_id: "sl_1", lyric: "の", token_id: "sl_1_t1" }),
+    makeNote("n4", 960, 240, { slot_id: "sl_1", lyric: "と", token_id: "sl_1_t2" }),
+    makeNote("n5", 1200, 240, { slot_id: "sl_1", lyric: "び", token_id: "sl_1_t2" }),
+    makeNote("n6", 1440, 240, { slot_id: "sl_1", lyric: "ら", token_id: "sl_1_t2" }),
+  ];
+
+  // Selecting only 'め' from '運命' + full 'の' + full '扉'
+  const res = regroupNotesIntoSlot({
+    sections: [sec],
+    slots: [sl],
+    notes,
+    startTick: 480,
+    endTick: 1680,
+    slotReports: { sl_1: report },
+  });
+
+  assert.equal(res.slots.length, 2);
+  assert.equal(res.slots[0].lyric_text, "うん");
+  assert.equal(res.slots[1].id, res.createdSlotId);
+  assert.equal(res.slots[1].lyric_text, "めの扉");
+});
+
+test("regroupNotesIntoSlot keeps leading slash for skipped notes, ignores locked/custom notes, and absorbs fully enclosed slots", () => {
+  const sec = makeSection("sec_1", 0, 2000);
+  const s1 = makeSlot("s1", 0, 720, "/あ");
+  const s2 = makeSlot("s2", 720, 1440, "いう");
+  const notes = [
+    makeNote("n0", 0, 240, { slot_id: "s1", lyric: "", is_skipped: true }),
+    makeNote("n1", 240, 240, { slot_id: "s1", lyric: "あ" }),
+    makeNote("n2", 480, 240, { slot_id: "s1", lyric: "x", custom_lyric: "x", locked: true }),
+    makeNote("n3", 720, 240, { slot_id: "s2", lyric: "い" }),
+    makeNote("n4", 960, 240, { slot_id: "s2", lyric: "う" }),
+  ];
+
+  const res = regroupNotesIntoSlot({
+    sections: [sec],
+    slots: [s1, s2],
+    notes,
+    startTick: 0,
+    endTick: 1440,
+  });
+
+  assert.equal(res.slots.length, 1);
+  assert.equal(res.slots[0].id, res.createdSlotId);
+  assert.equal(res.slots[0].lyric_text, "/あいう");
+});
+
+test("regroupNotesIntoSlot reuses existing filled slot when wrapping exact note set", () => {
+  const sec = makeSection("sec_1", 0, 1200);
+  const sl = makeSlot("sl_filled", 240, 1200, "さくら");
+  const notes = [
+    makeNote("n1", 480, 240, { slot_id: "sl_filled", lyric: "さ" }),
+    makeNote("n2", 720, 240, { slot_id: "sl_filled", lyric: "く" }),
+    makeNote("n3", 960, 240, { slot_id: "sl_filled", lyric: "ら" }),
+  ];
+
+  const res = regroupNotesIntoSlot({
+    sections: [sec],
+    slots: [sl],
+    notes,
+    startTick: 480,
+    endTick: 1200,
+  });
+
+  assert.equal(res.reusedExisting, true);
+  assert.equal(res.createdSlotId, "sl_filled");
+  assert.equal(res.slots[0].start_tick, 480);
+  assert.equal(res.slots[0].lyric_text, "さくら");
 });

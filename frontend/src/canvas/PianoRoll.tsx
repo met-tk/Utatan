@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { audioEngine, TempoTimeline, type BackingAudioMeta } from "../audio/synth";
 import {
+  IconAutoStructure,
   IconCheck,
   IconClipboard,
   IconDuplicate,
@@ -13,11 +14,14 @@ import {
   IconLyricClear,
   IconMagnet,
   IconPaste,
+  IconPen,
   IconPlay,
+  IconPlus,
   IconRetakeDice,
   IconScissors,
   IconSelectAll,
   IconSlotAdd,
+  IconSlotRegroup,
   IconSlotSlice,
   IconSlurNote,
   IconSnapPlayhead,
@@ -25,23 +29,24 @@ import {
   IconWinClose,
 } from "../components/Icons";
 import { formatShortcutLabel, type ResolvedKeymap, type ShortcutActionId } from "../shortcuts";
-import type {
-  AiRetakeRegion,
-  CurveChannelKey,
-  CurvePoint,
-  EditTool,
-  EngineMeta,
-  ExpressionCurvesResponse,
-  ExpressionLaneKey,
-  LyricLanguage,
-  NoteItem,
-  PhraseSlot,
-  PitchControlPoint,
-  SectionItem,
-  SlotAlignmentDetail,
-  TempoPoint,
-  ThemePalette,
-  TrackParams,
+import {
+  SECTION_COLORS,
+  type AiRetakeRegion,
+  type CurveChannelKey,
+  type CurvePoint,
+  type EditTool,
+  type EngineMeta,
+  type ExpressionCurvesResponse,
+  type ExpressionLaneKey,
+  type LyricLanguage,
+  type NoteItem,
+  type PhraseSlot,
+  type PitchControlPoint,
+  type SectionItem,
+  type SlotAlignmentDetail,
+  type TempoPoint,
+  type ThemePalette,
+  type TrackParams,
 } from "../types";
 import {
   MIN_NOTE_TICKS,
@@ -147,9 +152,19 @@ interface PianoRollProps {
   keymap?: ResolvedKeymap;
   hasCopiedNotes?: boolean;
   onCreateSlotFromRange?: (startTick: number, endTick: number) => void;
+  onRegroupNotesIntoSlot?: (startTick: number, endTick: number) => void;
   onClearNotesLyrics?: (noteIds: string[]) => void;
   onClearSlotLyrics?: (slotId: string) => void;
   onDuplicateSlot?: (slotId: string) => void;
+  onPlaySectionLoop?: (section: SectionItem) => void;
+  onRenameSection?: (sectionId: string, label: string) => void;
+  onChangeSectionColor?: (sectionId: string, color: string) => void;
+  onAddSlotInSection?: (sectionId: string) => void;
+  onSplitSectionAtTick?: (sectionId: string, tick: number) => void;
+  onMergeSectionWithNext?: (sectionId: string) => void;
+  onDeleteSection?: (sectionId: string) => void;
+  onCreateSectionAtRange?: (startTick: number, endTick: number) => void;
+  onAutoDetectStructure?: () => void;
   onSetNotesSlur?: (noteIds: string[]) => void;
   onTransposeNotes?: (semitones: number, targetIds?: Set<string>) => void;
   onQuantizeNotes?: (targetIds?: Set<string>) => void;
@@ -183,6 +198,11 @@ interface PianoRollProps {
   ) => void;
   onSelectRetakeTake?: (regionId: string, takeIndex: number) => void;
 }
+
+export const MIN_ZOOM_X = 0.02;
+export const MAX_ZOOM_X = 48.0;
+export const MIN_ROW_HEIGHT = 4;
+export const MAX_ROW_HEIGHT = 144;
 
 const KEY_WIDTH = 64;
 const BLACK_KEY_W = 39;
@@ -328,6 +348,21 @@ interface SlotContextState {
   y: number;
   slot: PhraseSlot | null;
   tick: number;
+}
+
+interface SectionContextState {
+  x: number;
+  y: number;
+  section: SectionItem | null;
+  tick: number;
+}
+
+interface SectionInlineEditState {
+  sectionId: string;
+  x: number;
+  y: number;
+  width: number;
+  value: string;
 }
 
 interface RangeContextState {
@@ -721,9 +756,19 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   keymap,
   hasCopiedNotes = false,
   onCreateSlotFromRange,
+  onRegroupNotesIntoSlot,
   onClearNotesLyrics,
   onClearSlotLyrics,
   onDuplicateSlot,
+  onPlaySectionLoop,
+  onRenameSection,
+  onChangeSectionColor,
+  onAddSlotInSection,
+  onSplitSectionAtTick,
+  onMergeSectionWithNext,
+  onDeleteSection,
+  onCreateSectionAtRange,
+  onAutoDetectStructure,
   onSetNotesSlur,
   onTransposeNotes,
   onQuantizeNotes,
@@ -777,6 +822,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const [inlineEdit, setInlineEdit] = useState<InlineEditState | null>(null);
   const inlineComposingRef = useRef<boolean>(false);
   const [slotMenu, setSlotMenu] = useState<SlotContextState | null>(null);
+  const [sectionMenu, setSectionMenu] = useState<SectionContextState | null>(null);
+  const [sectionInlineEdit, setSectionInlineEdit] = useState<SectionInlineEditState | null>(null);
+  const sectionInlineComposingRef = useRef<boolean>(false);
   const [rangeMenu, setRangeMenu] = useState<RangeContextState | null>(null);
   const [hoveredRangeClose, setHoveredRangeClose] = useState<boolean>(false);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
@@ -798,11 +846,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
   // Dismiss any open right-click context menu on Escape, outside pointerdown, or window blur
   useEffect(() => {
-    if (!bubble && !canvasMenu && !slotMenu && !anchorMenu && !rangeMenu) return;
+    if (!bubble && !canvasMenu && !slotMenu && !sectionMenu && !anchorMenu && !rangeMenu) return;
     const closeAllMenus = () => {
       setBubble(null);
       setCanvasMenu(null);
       setSlotMenu(null);
+      setSectionMenu(null);
       setAnchorMenu(null);
       setRangeMenu(null);
     };
@@ -825,13 +874,18 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("blur", closeAllMenus);
     };
-  }, [bubble, canvasMenu, slotMenu, anchorMenu, rangeMenu]);
+  }, [bubble, canvasMenu, slotMenu, sectionMenu, anchorMenu, rangeMenu]);
 
   // Clamp active context menu strictly within the window viewport after layout
   useLayoutEffect(() => {
     const el = contextMenuRef.current;
-    if (!el || (!bubble && !canvasMenu && !slotMenu && !rangeMenu && !anchorMenu)) return;
-    const anchor = bubble ?? canvasMenu ?? slotMenu ?? rangeMenu ?? anchorMenu;
+    if (
+      !el ||
+      (!bubble && !canvasMenu && !slotMenu && !sectionMenu && !rangeMenu && !anchorMenu)
+    ) {
+      return;
+    }
+    const anchor = bubble ?? canvasMenu ?? slotMenu ?? sectionMenu ?? rangeMenu ?? anchorMenu;
     if (!anchor) return;
     const pad = 8;
     const rect = el.getBoundingClientRect();
@@ -839,7 +893,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     const clampedTop = Math.max(pad, Math.min(window.innerHeight - rect.height - pad, anchor.y));
     el.style.left = `${clampedLeft}px`;
     el.style.top = `${clampedTop}px`;
-  }, [bubble, canvasMenu, slotMenu, rangeMenu, anchorMenu]);
+  }, [bubble, canvasMenu, slotMenu, sectionMenu, rangeMenu, anchorMenu]);
   const [internalActiveLanes, setInternalActiveLanes] = useState<ExpressionLaneKey[]>(["pitch_dev"]);
   const [internalDrawerH, setInternalDrawerH] = useState<number>(DEFAULT_DRAWER_H);
   const [previewDrawerH, setPreviewDrawerH] = useState<number | null>(null);
@@ -1497,8 +1551,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           if (gn.is_skipped) continue;
           const gnx = tickToX(gn.start_pos);
           const gnw = Math.max(8, gn.length * pxPerTick);
-          const gny = pitchToY(gn.key_number) + 2;
-          const gnh = Math.max(4, rowHeight - 4);
+          const gny = pitchToY(gn.key_number) + (rowHeight >= 10 ? 2 : 0.5);
+          const gnh = Math.max(2, rowHeight - (rowHeight >= 10 ? 4 : 1));
           if (x >= gnx && x <= gnx + gnw && y >= gny && y <= gny + gnh) {
             return { trackIndex: gt.trackIndex, note: gn };
           }
@@ -1746,12 +1800,20 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
     }
 
-    // Bar, beat, and quantization vertical lines
-    const startTickVis = Math.max(0, Math.floor(xToTick(KEY_WIDTH) / ticksPerBeat) * ticksPerBeat);
-    const endTickVis = xToTick(W) + ticksPerBeat * 2;
+    // Bar, beat, and quantization vertical lines (adaptive step prevents subpixel clutter at extreme zoom-out)
+    const startTickVis = Math.max(0, Math.floor(xToTick(KEY_WIDTH) / ticksPerBar) * ticksPerBar);
+    const endTickVis = xToTick(W) + ticksPerBar * 2;
     const stepGrid = gridTicks > 0 ? Math.min(gridTicks, ticksPerBeat) : ticksPerBeat / 2;
+    let drawStep = Math.max(1, stepGrid);
+    if (drawStep * pxPerTick < 8) drawStep = Math.max(1, ticksPerBeat);
+    if (drawStep * pxPerTick < 8) drawStep = Math.max(1, ticksPerBar);
+    if (Number.isFinite(pxPerTick) && pxPerTick > 0 && Number.isFinite(drawStep)) {
+      while (drawStep * pxPerTick < 10) {
+        drawStep *= 2;
+      }
+    }
 
-    for (let t = Math.floor(startTickVis / stepGrid) * stepGrid; t <= endTickVis; t += stepGrid) {
+    for (let t = Math.floor(startTickVis / drawStep) * drawStep; t <= endTickVis; t += drawStep) {
       const x = Math.round(tickToX(t)) + 0.5;
       if (x < KEY_WIDTH) continue;
       const isBar = t % ticksPerBar === 0;
@@ -1836,8 +1898,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           if (gn.is_skipped) continue;
           const gnx = tickToX(gn.start_pos);
           const gnw = Math.max(8, gn.length * pxPerTick);
-          const gny = pitchToY(gn.key_number) + 2;
-          const gnh = Math.max(4, rowHeight - 4);
+          const gny = pitchToY(gn.key_number) + (rowHeight >= 10 ? 2 : 0.5);
+          const gnh = Math.max(2, rowHeight - (rowHeight >= 10 ? 4 : 1));
           if (gnx + gnw < KEY_WIDTH || gnx > W || gny + gnh < effectiveHeaderH || gny > rollBottom) continue;
 
           const isGhostHovered =
@@ -1855,7 +1917,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           ctx.globalAlpha = isGhostHovered ? 0.88 : isLight ? 0.45 : 0.36;
           ctx.lineWidth = isGhostHovered ? 1.4 : 1;
           ctx.stroke();
-          if (gn.lyric && gnw >= 24) {
+          if (gn.lyric && gnw >= 24 && rowHeight >= 12) {
             ctx.fillStyle = isLight ? "#1e293b" : "#e2e8f0";
             ctx.globalAlpha = isGhostHovered ? 0.82 : isLight ? 0.48 : 0.38;
             ctx.font = `500 10px "Yu Gothic UI", sans-serif`;
@@ -1874,8 +1936,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const n = activeNotes[i];
       const nx = tickToX(n.start_pos);
       const nw = Math.max(10, n.length * pxPerTick);
-      const ny = pitchToY(n.key_number) + 1.5;
-      const nh = rowHeight - 3;
+      const ny = pitchToY(n.key_number) + (rowHeight >= 10 ? 1.5 : 0.5);
+      const nh = Math.max(2, rowHeight - (rowHeight >= 10 ? 3 : 1));
 
       if (nx + nw < KEY_WIDTH || nx > W || ny + nh < effectiveHeaderH || ny > rollBottom) continue;
 
@@ -1990,11 +2052,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const badgeW = 13;
 
       // Crisp high-contrast kana inside capsule (white on rich light-mode jewel notes, deep charcoal on dark-mode neon notes)
-      if (hasLyric && nw >= 14) {
+      if (hasLyric && nw >= 14 && rowHeight >= 12) {
         const rightPad = hasLangBadge ? badgeW + (hasCandDot ? 11 : 5) : 4;
         const textMaxW = Math.max(8, nw - 2 - rightPad);
+        const fontSize = Math.min(14, Math.max(9.5, nw < 24 ? 10.5 : Math.min(12.5, rowHeight * 0.52)));
         ctx.fillStyle = isLight ? "#ffffff" : "#07080a";
-        ctx.font = `700 ${nw < 24 ? 10.5 : 12}px "Yu Gothic UI", "Inter", sans-serif`;
+        ctx.font = `700 ${fontSize.toFixed(1)}px "Yu Gothic UI", "Inter", sans-serif`;
         ctx.textBaseline = "middle";
         ctx.save();
         ctx.beginPath();
@@ -2075,7 +2138,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
 
       // Phoneme whisper below capsule
-      if (showPhonemes && n.phoneme && nw >= 22 && !dimmed) {
+      if (showPhonemes && n.phoneme && nw >= 22 && rowHeight >= 14 && !dimmed) {
         ctx.fillStyle = isLight ? "rgba(30, 41, 59, 0.72)" : "rgba(210, 222, 238, 0.48)";
         ctx.font = `500 9px "JetBrains Mono", Consolas, monospace`;
         ctx.textAlign = "left";
@@ -2103,8 +2166,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const slotNotes = activeNotes.filter((n) => n.slot_id === activeSlotObj.id);
       const lastEnd = slotNotes.reduce((m, n) => Math.max(m, n.start_pos + n.length), activeSlotObj.end_tick);
       const ghostPitch = slotNotes.length > 0 ? slotNotes[slotNotes.length - 1].key_number : 67;
-      const gy = pitchToY(ghostPitch) + 1.5;
-      const gh = rowHeight - 3;
+      const gy = pitchToY(ghostPitch) + (rowHeight >= 10 ? 1.5 : 0.5);
+      const gh = Math.max(2, rowHeight - (rowHeight >= 10 ? 3 : 1));
       const gw = Math.max(24, ticksPerBeat * 0.45 * pxPerTick);
       for (let k = 0; k < Math.min(8, over.length); k++) {
         const gx = tickToX(lastEnd) + 8 + k * (gw + 4);
@@ -2143,8 +2206,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const snapPitch = yToPitch(hoverPos.y);
       const gx = tickToX(snapTick);
       const gw = Math.max(10, step * pxPerTick);
-      const gy = pitchToY(snapPitch) + 1.5;
-      const gh = Math.max(4, rowHeight - 3);
+      const gy = pitchToY(snapPitch) + (rowHeight >= 10 ? 1.5 : 0.5);
+      const gh = Math.max(2, rowHeight - (rowHeight >= 10 ? 3 : 1));
       if (gx + gw >= KEY_WIDTH && gx <= W && gy + gh >= effectiveHeaderH && gy <= rollBottom) {
         ctx.save();
         ctx.fillStyle = isLight ? `${accent}28` : `${accent}22`;
@@ -2262,8 +2325,19 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
     const firstBar = Math.max(0, Math.floor(xToTick(KEY_WIDTH) / ticksPerBar));
     const lastBar = Math.ceil(xToTick(W) / ticksPerBar) + 1;
-    for (let b = firstBar; b <= lastBar; b++) {
+    const pxPerBar = ticksPerBar * pxPerTick;
+    let barStride = 1;
+    for (const candidate of [1, 2, 4, 8, 16, 32, 64]) {
+      if (pxPerBar * candidate >= 30) {
+        barStride = candidate;
+        break;
+      }
+      barStride = candidate;
+    }
+    for (let b = Math.floor(firstBar / barStride) * barStride; b <= lastBar; b += barStride) {
+      if (b < 0) continue;
       const bx = Math.round(tickToX(b * ticksPerBar)) + 0.5;
+      if (bx < KEY_WIDTH - 24) continue;
       ctx.strokeStyle = isLight ? "rgba(15,23,42,0.22)" : "rgba(255,255,255,0.18)";
       ctx.beginPath();
       ctx.moveTo(bx, RULER_H - 7);
@@ -2455,8 +2529,13 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       ctx.fillStyle = isLight ? "rgba(15, 23, 42, 0.035)" : "rgba(0, 0, 0, 0.24)";
       ctx.fillRect(KEY_WIDTH, waveTop, W - KEY_WIDTH, waveLaneH);
 
-      // Subtle bar/beat reference lines through waveform lane for visual transient alignment
-      for (let t = Math.floor(startTickVis / ticksPerBeat) * ticksPerBeat; t <= endTickVis; t += ticksPerBeat) {
+      // Subtle bar/beat reference lines through waveform lane (adaptive stride at extreme zoom-out)
+      let waveStep = Math.max(1, ticksPerBeat);
+      if (waveStep * pxPerTick < 8) waveStep = Math.max(1, ticksPerBar);
+      if (Number.isFinite(pxPerTick) && pxPerTick > 0 && Number.isFinite(waveStep)) {
+        while (waveStep * pxPerTick < 10) waveStep *= 2;
+      }
+      for (let t = Math.floor(startTickVis / waveStep) * waveStep; t <= endTickVis; t += waveStep) {
         const bx = Math.round(tickToX(t)) + 0.5;
         if (bx < KEY_WIDTH) continue;
         const isBar = t % ticksPerBar === 0;
@@ -2696,14 +2775,17 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       // C-note octave label centered cleanly inside the C pitch lane on the right face
       if (pc === 0) {
         const laneY = pitchToY(p);
-        ctx.fillStyle = isActiveKey ? accent : isLight ? "#334155" : "#b8c2d2";
-        ctx.font = `700 9.5px "JetBrains Mono", monospace`;
-        ctx.textAlign = "right";
-        ctx.textBaseline = "middle";
-        ctx.fillText(pitchName(p), KEY_WIDTH - 6, laneY + rowHeight / 2 + 0.5);
+        const showLabel = rowHeight >= 6 || p % 24 === 0;
+        if (showLabel) {
+          ctx.fillStyle = isActiveKey ? accent : isLight ? "#334155" : "#b8c2d2";
+          ctx.font = `700 ${rowHeight < 10 ? 8 : 9.5}px "JetBrains Mono", monospace`;
+          ctx.textAlign = "right";
+          ctx.textBaseline = "middle";
+          ctx.fillText(pitchName(p), KEY_WIDTH - 6, laneY + rowHeight / 2 + 0.5);
+        }
         ctx.fillStyle = accent;
         ctx.globalAlpha = isActiveKey ? 1 : 0.72;
-        ctx.fillRect(KEY_WIDTH - 3, laneY + 2, 2, rowHeight - 4);
+        ctx.fillRect(KEY_WIDTH - 3, laneY + (rowHeight >= 8 ? 2 : 0.5), 2, Math.max(1, rowHeight - (rowHeight >= 8 ? 4 : 1)));
         ctx.globalAlpha = 1;
       }
     }
@@ -2730,7 +2812,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const isActiveKey = highlightedPitch === p;
       const isPressed = pressedKey === p;
       const bkTop = y + 0.5;
-      const bkH = Math.max(6, rowHeight - 1);
+      const bkH = Math.max(3, rowHeight - 1);
 
       // Soft cast shadow onto white keys underneath
       ctx.fillStyle = isLight ? "rgba(15,23,42,0.22)" : "rgba(0,0,0,0.52)";
@@ -3658,10 +3740,15 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     ctx.fillStyle = themePalette.railBg;
     ctx.fillRect(0, 0, W, H);
 
-    // Continuous vertical bar & beat grid lines strictly aligned to Piano Roll above
-    const visStartTick = Math.max(0, Math.floor(scrollX / pxPerTick / ticksPerBeat) * ticksPerBeat);
-    const visEndTick = (scrollX + W) / pxPerTick + ticksPerBeat;
-    for (let t = visStartTick; t <= visEndTick; t += ticksPerBeat) {
+    // Continuous vertical bar & beat grid lines strictly aligned to Piano Roll above (adaptive stride at extreme zoom-out)
+    let drawerGridStep = Math.max(1, ticksPerBeat);
+    if (drawerGridStep * pxPerTick < 8) drawerGridStep = Math.max(1, ticksPerBar);
+    if (Number.isFinite(pxPerTick) && pxPerTick > 0 && Number.isFinite(drawerGridStep)) {
+      while (drawerGridStep * pxPerTick < 10) drawerGridStep *= 2;
+    }
+    const visStartTick = Math.max(0, Math.floor(scrollX / pxPerTick / drawerGridStep) * drawerGridStep);
+    const visEndTick = (scrollX + W) / pxPerTick + drawerGridStep;
+    for (let t = visStartTick; t <= visEndTick; t += drawerGridStep) {
       const lx = Math.round(t * pxPerTick - scrollX) + 0.5;
       if (lx < 0 || lx > W) continue;
       const isBar = t % ticksPerBar === 0;
@@ -4256,6 +4343,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     setBubble(null);
     setCanvasMenu(null);
     setSlotMenu(null);
+    setSectionMenu(null);
+    setSectionInlineEdit(null);
     setRangeMenu(null);
     setInlineEdit(null);
     setAnchorMenu(null);
@@ -5889,7 +5978,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const spanTicks = Math.max(240, range.end - range.start);
       const availW = Math.max(200, viewport.width - KEY_WIDTH);
       const targetPxPerTick = (availW * 0.78) / spanTicks;
-      const nextZoom = Math.max(0.1, Math.min(12.0, Number((targetPxPerTick / 0.16).toFixed(2))));
+      const nextZoom = Math.max(
+        MIN_ZOOM_X,
+        Math.min(MAX_ZOOM_X, Number((targetPxPerTick / 0.16).toFixed(3)))
+      );
       const nextPxPerTick = 0.16 * nextZoom;
       const centerTick = (range.start + range.end) * 0.5;
       const nextScrollX = Math.max(0, centerTick * nextPxPerTick - availW * 0.5);
@@ -5931,6 +6023,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       setBubble(null);
       setCanvasMenu(null);
       setSlotMenu(null);
+      setSectionMenu(null);
+      setSectionInlineEdit(null);
       setAnchorMenu(null);
       setRangeMenu(null);
       setInlineEdit(null);
@@ -5950,6 +6044,19 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         x: e.clientX + 4,
         y: e.clientY + 6,
         range: { start: effectivePlayRange.start, end: effectivePlayRange.end },
+      });
+      return;
+    }
+
+    // 1b. Section lane context menu
+    if (y >= RULER_H && y < RULER_H + SECTION_H && x >= KEY_WIDTH) {
+      const hitSec = hitTestSection(x, y);
+      resetMenus();
+      setSectionMenu({
+        x: e.clientX + 4,
+        y: e.clientY + 6,
+        section: hitSec ? hitSec.section : null,
+        tick: quantizeFloor(xToTick(x), gridTicks || 120),
       });
       return;
     }
@@ -6086,6 +6193,25 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       return;
     }
 
+    // Double-click a section pill to inline-rename directly on the section lane
+    if (y >= RULER_H && y < RULER_H + SECTION_H && x >= KEY_WIDTH) {
+      const hitSec = hitTestSection(x, y);
+      if (hitSec && onRenameSection) {
+        sectionInlineComposingRef.current = false;
+        const secX0 = Math.max(KEY_WIDTH + 4, tickToX(hitSec.section.start_tick));
+        const secX1 = Math.min(viewport.width - 12, tickToX(hitSec.section.end_tick));
+        setSectionMenu(null);
+        setSectionInlineEdit({
+          sectionId: hitSec.section.id,
+          x: Math.max(8, Math.min(viewport.width - 136, secX0)),
+          y: RULER_H + 1,
+          width: Math.max(92, Math.min(180, secX1 - secX0)),
+          value: hitSec.section.label,
+        });
+      }
+      return;
+    }
+
     // Double-click a phrase slot pill to instantly loop-audition that phrase!
     const hitSl = hitTestSlot(x, y);
     if (hitSl) {
@@ -6218,8 +6344,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       if (rawDelta === 0) return;
       const curH = liveRowHeightRef.current;
       const curScrollY = liveScrollYRef.current;
-      const step = curH >= 36 ? 4 : curH >= 20 ? 3 : 2;
-      const nextH = Math.max(8, Math.min(72, curH + (rawDelta < 0 ? step : -step)));
+      const step =
+        curH >= 96 ? 8 : curH >= 56 ? 6 : curH >= 32 ? 4 : curH >= 16 ? 2 : 1;
+      const nextH = Math.max(
+        MIN_ROW_HEIGHT,
+        Math.min(MAX_ROW_HEIGHT, curH + (rawDelta < 0 ? step : -step))
+      );
       if (nextH !== curH) {
         const cursorY = rect ? e.clientY - rect.top : effectiveHeaderH + (rollBottom - effectiveHeaderH) / 2;
         const relY = Math.max(0, Math.min(rollBottom - effectiveHeaderH, cursorY - effectiveHeaderH));
@@ -6241,7 +6371,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const curZoom = liveZoomXRef.current;
       const curScrollX = liveScrollXRef.current;
       const factor = rawDelta < 0 ? 1.2 : 1 / 1.2;
-      const nextZoom = Math.max(0.1, Math.min(12.0, curZoom * factor));
+      const nextZoom = Math.max(MIN_ZOOM_X, Math.min(MAX_ZOOM_X, curZoom * factor));
       if (nextZoom !== curZoom) {
         const cursorX = rect ? e.clientX - rect.left : KEY_WIDTH + (viewport.width - KEY_WIDTH) / 2;
         const relX = Math.max(0, cursorX - KEY_WIDTH);
@@ -6293,7 +6423,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         const curZoom = liveZoomXRef.current;
         const curScrollX = liveScrollXRef.current;
         const factor = rawDelta < 0 ? 1.2 : 1 / 1.2;
-        const nextZoom = Math.max(0.1, Math.min(12.0, curZoom * factor));
+        const nextZoom = Math.max(MIN_ZOOM_X, Math.min(MAX_ZOOM_X, curZoom * factor));
         if (nextZoom !== curZoom) {
           const rect = el.getBoundingClientRect();
           const relX = Math.max(0, ev.clientX - rect.left);
@@ -6415,6 +6545,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     setBubble(null);
     setCanvasMenu(null);
     setSlotMenu(null);
+    setSectionMenu(null);
+    setSectionInlineEdit(null);
     setRangeMenu(null);
     setInlineEdit(null);
     setAnchorMenu(null);
@@ -7706,14 +7838,31 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="New Lyric Block"
-                data-tip={isMultiTarget ? "以选区范围新建歌词块" : "以此音符新建歌词块"}
+                aria-label="New Blank Lyric Block"
+                data-tip={isMultiTarget ? "以选区范围新建空白歌词块" : "以此音符新建空白歌词块"}
                 onClick={() => {
                   onCreateSlotFromRange?.(selStart, selEnd);
                   setBubble(null);
                 }}
               >
                 <IconSlotAdd size={14} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Regroup Notes Into Lyric Block"
+                disabled={!hasAnyLyric}
+                data-tip={
+                  isMultiTarget
+                    ? "将所选音符重划为独立歌词块（保留原歌词）"
+                    : "将此音符重划为独立歌词块（保留原歌词）"
+                }
+                onClick={() => {
+                  onRegroupNotesIntoSlot?.(selStart, selEnd);
+                  setBubble(null);
+                }}
+              >
+                <IconSlotRegroup size={14} />
               </button>
               <button
                 type="button"
@@ -8251,22 +8400,293 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 </button>
               </>
             ) : (
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label="New Lyric Block"
-                data-tip="在此位置新建空白歌词块"
-                onClick={() => {
-                  const span = Math.max(gridTicks * 4, 960);
-                  onCreateSlotFromRange?.(slotMenu.tick, slotMenu.tick + span);
-                  setSlotMenu(null);
-                }}
-              >
-                <IconSlotAdd size={14} />
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="New Blank Lyric Block"
+                  data-tip="在此位置新建空白歌词块"
+                  onClick={() => {
+                    const span = Math.max(gridTicks * 4, 960);
+                    onCreateSlotFromRange?.(slotMenu.tick, slotMenu.tick + span);
+                    setSlotMenu(null);
+                  }}
+                >
+                  <IconSlotAdd size={14} />
+                </button>
+                {onRegroupNotesIntoSlot &&
+                  (() => {
+                    const span = Math.max(gridTicks * 4, 960);
+                    const hasLyricsBelow = activeNotes.some(
+                      (n) =>
+                        n.start_pos >= slotMenu.tick &&
+                        n.start_pos < slotMenu.tick + span &&
+                        !n.is_skipped &&
+                        (Boolean((n.lyric || "").trim()) || n.is_slur)
+                    );
+                    if (!hasLyricsBelow) return null;
+                    return (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label="Regroup Notes Into Lyric Block"
+                        data-tip="将下方有词音符重划为独立歌词块（保留原歌词）"
+                        onClick={() => {
+                          onRegroupNotesIntoSlot(slotMenu.tick, slotMenu.tick + span);
+                          setSlotMenu(null);
+                        }}
+                      >
+                        <IconSlotRegroup size={14} />
+                      </button>
+                    );
+                  })()}
+              </>
             )}
           </div>
         </div>
+      )}
+
+      {/* Right-Click Section Lane Context Micro Menu */}
+      {sectionMenu && (
+        <div
+          ref={contextMenuRef}
+          className="candidate-bubble ctx-menu-palette"
+          style={{ left: sectionMenu.x, top: sectionMenu.y, minWidth: 0 }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          {sectionMenu.section ? (
+            <>
+              <div className="ctx-row" style={{ borderTop: "none", paddingTop: 0 }}>
+                {onPlaySectionLoop && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="Loop Section"
+                    data-tip="循环试听本段落"
+                    onClick={() => {
+                      if (sectionMenu.section) onPlaySectionLoop(sectionMenu.section);
+                      setSectionMenu(null);
+                    }}
+                  >
+                    <IconPlay size={13} />
+                  </button>
+                )}
+                {onRenameSection && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="Rename Section"
+                    data-tip="重命名曲式段落"
+                    onClick={() => {
+                      const sec = sectionMenu.section;
+                      if (sec) {
+                        sectionInlineComposingRef.current = false;
+                        const sx0 = Math.max(KEY_WIDTH + 4, tickToX(sec.start_tick));
+                        const sx1 = Math.min(viewport.width - 12, tickToX(sec.end_tick));
+                        setSectionInlineEdit({
+                          sectionId: sec.id,
+                          x: Math.max(8, Math.min(viewport.width - 136, sx0)),
+                          y: RULER_H + 1,
+                          width: Math.max(92, Math.min(180, sx1 - sx0)),
+                          value: sec.label,
+                        });
+                      }
+                      setSectionMenu(null);
+                    }}
+                  >
+                    <IconPen size={13} />
+                  </button>
+                )}
+                {onAddSlotInSection && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="Add Slot In Section"
+                    data-tip="在本段追加空白乐句槽位"
+                    onClick={() => {
+                      if (sectionMenu.section) onAddSlotInSection(sectionMenu.section.id);
+                      setSectionMenu(null);
+                    }}
+                  >
+                    <IconSlotAdd size={14} />
+                  </button>
+                )}
+                {onSplitSectionAtTick && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="Split Section"
+                    disabled={
+                      sectionMenu.tick <= sectionMenu.section.start_tick + 120 ||
+                      sectionMenu.tick >= sectionMenu.section.end_tick - 120
+                    }
+                    data-tip="在此处拆分曲式段落"
+                    onClick={() => {
+                      if (sectionMenu.section) {
+                        onSplitSectionAtTick(sectionMenu.section.id, sectionMenu.tick);
+                      }
+                      setSectionMenu(null);
+                    }}
+                  >
+                    <IconSlotSlice size={14} />
+                  </button>
+                )}
+                {onMergeSectionWithNext &&
+                  (() => {
+                    const orderedSecs = [...activeSections].sort(
+                      (a, b) => a.start_tick - b.start_tick || a.index - b.index
+                    );
+                    const secIdx = orderedSecs.findIndex((s) => s.id === sectionMenu.section?.id);
+                    const canMerge = secIdx >= 0 && secIdx < orderedSecs.length - 1;
+                    return (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label="Merge With Next Section"
+                        disabled={!canMerge}
+                        data-tip="与下一段落合并"
+                        onClick={() => {
+                          if (sectionMenu.section) {
+                            onMergeSectionWithNext(sectionMenu.section.id);
+                          }
+                          setSectionMenu(null);
+                        }}
+                      >
+                        <IconGlue size={14} />
+                      </button>
+                    );
+                  })()}
+                {onDeleteSection && (
+                  <button
+                    type="button"
+                    className="icon-btn danger"
+                    aria-label="Delete Section"
+                    disabled={activeSections.length <= 1}
+                    data-tip="删除曲式段落（所属乐句归入相邻段落）"
+                    onClick={() => {
+                      if (sectionMenu.section) onDeleteSection(sectionMenu.section.id);
+                      setSectionMenu(null);
+                    }}
+                  >
+                    <IconTrash size={14} />
+                  </button>
+                )}
+              </div>
+              {onChangeSectionColor && (
+                <div className="ctx-color-row">
+                  {SECTION_COLORS.map((color) => {
+                    const active =
+                      sectionMenu.section?.color?.toLowerCase() === color.toLowerCase();
+                    return (
+                      <button
+                        key={color}
+                        type="button"
+                        className={`ctx-color-dot ${active ? "active" : ""}`}
+                        style={{ backgroundColor: color }}
+                        aria-label={`Section Color ${color}`}
+                        data-tip="切换段落色标"
+                        onClick={() => {
+                          if (sectionMenu.section) {
+                            onChangeSectionColor(sectionMenu.section.id, color);
+                          }
+                          setSectionMenu(null);
+                        }}
+                      />
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="ctx-row" style={{ borderTop: "none", paddingTop: 0 }}>
+              {onCreateSectionAtRange && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="New Section"
+                  data-tip="在此位置新建曲式段落"
+                  onClick={() => {
+                    const orderedSecs = [...activeSections].sort(
+                      (a, b) => a.start_tick - b.start_tick || a.index - b.index
+                    );
+                    const nextSec = orderedSecs.find((s) => s.start_tick > sectionMenu.tick);
+                    const defaultSpan = Math.max(gridTicks * 8, 1920);
+                    const endTick = nextSec
+                      ? Math.max(sectionMenu.tick + 960, nextSec.start_tick)
+                      : sectionMenu.tick + defaultSpan;
+                    onCreateSectionAtRange(sectionMenu.tick, endTick);
+                    setSectionMenu(null);
+                  }}
+                >
+                  <IconPlus size={14} />
+                </button>
+              )}
+              {onAutoDetectStructure && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="Auto Structure"
+                  data-tip="按休止符自动重排段落与乐句槽位"
+                  onClick={() => {
+                    onAutoDetectStructure();
+                    setSectionMenu(null);
+                  }}
+                >
+                  <IconAutoStructure size={14} />
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Section Lane Double-Click Inline Rename Editor */}
+      {sectionInlineEdit && (
+        <input
+          className="section-rename-input"
+          autoFocus
+          style={{
+            position: "absolute",
+            left: sectionInlineEdit.x,
+            top: sectionInlineEdit.y,
+            width: sectionInlineEdit.width,
+            height: SECTION_H - 2,
+            zIndex: 35,
+          }}
+          value={sectionInlineEdit.value}
+          onChange={(e) =>
+            setSectionInlineEdit((prev) => (prev ? { ...prev, value: e.target.value } : null))
+          }
+          onCompositionStart={() => {
+            sectionInlineComposingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            sectionInlineComposingRef.current = false;
+          }}
+          onBlur={() => {
+            const trimmed = sectionInlineEdit.value.trim();
+            if (trimmed && onRenameSection) {
+              onRenameSection(sectionInlineEdit.sectionId, trimmed);
+            }
+            setSectionInlineEdit(null);
+          }}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.nativeEvent.isComposing || e.keyCode === 229 || sectionInlineComposingRef.current) {
+              return;
+            }
+            if (e.key === "Enter") {
+              const trimmed = sectionInlineEdit.value.trim();
+              if (trimmed && onRenameSection) {
+                onRenameSection(sectionInlineEdit.sectionId, trimmed);
+              }
+              setSectionInlineEdit(null);
+            } else if (e.key === "Escape") {
+              setSectionInlineEdit(null);
+            }
+          }}
+        />
       )}
 
       {/* Hover Tooltip for Ruler Play-Range Close Hotzone */}
@@ -8277,6 +8697,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           bubble ||
           canvasMenu ||
           slotMenu ||
+          sectionMenu ||
           anchorMenu
         ) {
           return null;

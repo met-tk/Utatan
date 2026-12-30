@@ -15,6 +15,7 @@ export interface CreateSlotForRangeInput {
   endTick: number;
   slotReports?: Record<string, SlotAlignmentDetail>;
   defaultLyricLanguage?: LyricLanguage | null;
+  preserveLyrics?: boolean;
 }
 
 export interface CreateSlotForRangeResult {
@@ -380,11 +381,195 @@ export function clearSingleSlotLyrics(
   return { notes: nextNotes, slots: nextSlots };
 }
 
+function buildGroupedRangeLyric(
+  selStart: number,
+  selEnd: number,
+  notes: NoteItem[],
+  orderedSlots: PhraseSlot[],
+  slotReports?: Record<string, SlotAlignmentDetail>
+): { lyricText: string; lyricLanguage: LyricLanguage | null; contributingSlots: PhraseSlot[] } {
+  const insideNotes = sortNotesByStart(
+    notes.filter((n) => n.start_pos >= selStart && n.start_pos < selEnd)
+  );
+  // Match aligner.py semantics: locked and custom_lyric notes do not consume slot lyric_text
+  const flowNotes = insideNotes.filter((n) => !n.locked && n.custom_lyric === null);
+  const insideFlowIds = new Set(flowNotes.map((n) => n.id));
+  const insideAllIds = new Set(insideNotes.map((n) => n.id));
+
+  let lastFilledIdx = -1;
+  for (let i = 0; i < flowNotes.length; i++) {
+    const n = flowNotes[i];
+    if (!n.is_skipped && (n.is_slur || Boolean((n.lyric || "").trim()))) {
+      lastFilledIdx = i;
+    }
+  }
+
+  const slotById = new Map<string, PhraseSlot>();
+  for (const sl of orderedSlots) slotById.set(sl.id, sl);
+
+  // Determine exact token -> all flow note IDs within each source slot
+  const slotFlowNotesById = new Map<string, NoteItem[]>();
+  for (const n of notes) {
+    if (n.locked || n.custom_lyric !== null) continue;
+    const sid = resolveSlotIdForNote(n, orderedSlots);
+    if (!sid) continue;
+    let bucket = slotFlowNotesById.get(sid);
+    if (!bucket) {
+      bucket = [];
+      slotFlowNotesById.set(sid, bucket);
+    }
+    bucket.push(n);
+  }
+
+  const contributingSlotSet = new Set<string>();
+  const contributingSlots: PhraseSlot[] = [];
+  const tokenBySlotAndId = new Map<string, Map<string, LyricToken>>();
+  const tokenCountBySlotAndId = new Map<string, Map<string, number>>();
+  const tokenInsideCountBySlotAndId = new Map<string, Map<string, number>>();
+
+  for (const n of flowNotes) {
+    const sid = resolveSlotIdForNote(n, orderedSlots);
+    if (!sid) continue;
+    const sl = slotById.get(sid);
+    if (!sl) continue;
+    if (!contributingSlotSet.has(sid)) {
+      contributingSlotSet.add(sid);
+      contributingSlots.push(sl);
+      tokenBySlotAndId.set(sid, buildTokenLookup(slotReports?.[sid]));
+      const allSlotFlow = slotFlowNotesById.get(sid) ?? [];
+      tokenCountBySlotAndId.set(sid, countFlowTokens(allSlotFlow));
+      tokenInsideCountBySlotAndId.set(
+        sid,
+        countFlowTokens(allSlotFlow.filter((x) => insideFlowIds.has(x.id)))
+      );
+    }
+  }
+
+  // Inherit uniform explicit lyric_language from contributing slots
+  const nonNullLangs = new Set<LyricLanguage>();
+  let sawNullLang = false;
+  for (const sl of contributingSlots) {
+    if (sl.lyric_language) nonNullLangs.add(sl.lyric_language);
+    else sawNullLang = true;
+  }
+  const lyricLanguage: LyricLanguage | null =
+    !sawNullLang && nonNullLangs.size === 1 ? [...nonNullLangs][0] : null;
+
+  if (lastFilledIdx < 0) {
+    return { lyricText: "", lyricLanguage, contributingSlots };
+  }
+
+  const parts: string[] = [];
+  let i = 0;
+  while (i <= lastFilledIdx) {
+    const n = flowNotes[i];
+    if (n.is_skipped || (!n.is_slur && !(n.lyric || "").trim())) {
+      parts.push("/");
+      i++;
+      continue;
+    }
+    if (n.is_slur) {
+      parts.push("-");
+      i++;
+      continue;
+    }
+
+    const sid = resolveSlotIdForNote(n, orderedSlots);
+    const sl = sid ? slotById.get(sid) : undefined;
+    const tid = n.token_id;
+    const report = sid ? slotReports?.[sid] : undefined;
+    const tok = sid && tid ? tokenBySlotAndId.get(sid)?.get(tid) : undefined;
+
+    if (sid && sl && tid && tok) {
+      // Check mora_to_note_ids coverage first when provided, plus all flow notes sharing this token_id
+      let allTokenNotesInside = true;
+      if (report?.mora_to_note_ids && tok.mora_ids.length > 0) {
+        let sawMapped = false;
+        for (const mid of tok.mora_ids) {
+          const mappedIds = report.mora_to_note_ids[mid] ?? [];
+          for (const mappedId of mappedIds) {
+            sawMapped = true;
+            if (!insideAllIds.has(mappedId)) {
+              allTokenNotesInside = false;
+              break;
+            }
+          }
+          if (!allTokenNotesInside) break;
+        }
+        if (!sawMapped) {
+          const expectedTotal = tokenCountBySlotAndId.get(sid)?.get(tid) ?? 0;
+          const insideTotal = tokenInsideCountBySlotAndId.get(sid)?.get(tid) ?? 0;
+          allTokenNotesInside = expectedTotal > 0 && insideTotal === expectedTotal;
+        }
+      } else {
+        const expectedTotal = tokenCountBySlotAndId.get(sid)?.get(tid) ?? 0;
+        const insideTotal = tokenInsideCountBySlotAndId.get(sid)?.get(tid) ?? 0;
+        allTokenNotesInside = expectedTotal > 0 && insideTotal === expectedTotal;
+      }
+
+      // Contiguous run inside flowNotes sharing same (sid, tid)
+      let runEnd = i;
+      while (
+        runEnd + 1 < flowNotes.length &&
+        resolveSlotIdForNote(flowNotes[runEnd + 1], orderedSlots) === sid &&
+        flowNotes[runEnd + 1].token_id === tid
+      ) {
+        const nxt = flowNotes[runEnd + 1];
+        if (nxt.is_skipped || (!nxt.is_slur && !(nxt.lyric || "").trim())) {
+          allTokenNotesInside = false;
+          break;
+        }
+        runEnd++;
+      }
+
+      const rawSlice =
+        tok.char_start >= 0 &&
+        tok.char_end > tok.char_start &&
+        tok.char_end <= sl.lyric_text.length
+          ? sl.lyric_text.slice(tok.char_start, tok.char_end).trim()
+          : "";
+      const hasOverride = getReadingOverrideForToken(sl, tid) !== undefined;
+
+      if (allTokenNotesInside && !hasOverride && rawSlice) {
+        let trailingSlurs = 0;
+        let scan = runEnd;
+        while (scan > i && flowNotes[scan].is_slur) {
+          trailingSlurs++;
+          scan--;
+        }
+        let sawBaseAfterSlur = false;
+        for (let k = i; k <= scan; k++) {
+          if (flowNotes[k].is_slur) {
+            sawBaseAfterSlur = true;
+            break;
+          }
+        }
+        if (!sawBaseAfterSlur) {
+          parts.push(rawSlice);
+          for (let s = 0; s < trailingSlurs; s++) {
+            parts.push("-");
+          }
+          i = runEnd + 1;
+          continue;
+        }
+      }
+    }
+
+    parts.push((n.lyric || "").trim());
+    i++;
+  }
+
+  return { lyricText: joinLyricParts(parts), lyricLanguage, contributingSlots };
+}
+
 /**
- * Create a new empty PhraseSlot spanning [startTick, endTick].
+ * Create a new PhraseSlot spanning [startTick, endTick].
+ * When preserveLyrics is false (default), creates an empty lyric block.
+ * When preserveLyrics is true, reconstructs and retains existing lyrics for flow notes in range.
  * Overlapping slots are cleanly trimmed or split without losing lyrics on notes outside the range.
  */
 export function createSlotForRange(input: CreateSlotForRangeInput): CreateSlotForRangeResult {
+  const preserveLyrics = Boolean(input.preserveLyrics);
   const selStart = Math.max(0, Math.round(input.startTick));
   const selEnd = Math.max(selStart + MIN_SLOT_SPAN, Math.round(input.endTick));
 
@@ -446,35 +631,44 @@ export function createSlotForRange(input: CreateSlotForRangeInput): CreateSlotFo
     bucket.push(n);
   }
 
-  // Reuse an existing empty slot if it uniquely wraps the exact same note set (or exact tick bounds when no notes)
+  // Reuse an existing matching slot (empty when !preserveLyrics, or filled when preserveLyrics)
   const overlapping = orderedSlots.filter((sl) => sl.end_tick > selStart && sl.start_tick < selEnd);
-  if (overlapping.length === 1 && !overlapping[0].lyric_text.trim()) {
+  if (overlapping.length === 1) {
     const candidate = overlapping[0];
-    const candNotes = slotNotesMap.get(candidate.id) ?? [];
-    const insideCount = candNotes.filter(
-      (n) => n.start_pos >= selStart && n.start_pos < selEnd
-    ).length;
-    const exactMatch =
-      candNotes.length === 0
-        ? candidate.start_tick === selStart && candidate.end_tick === selEnd
-        : insideCount > 0 && insideCount === candNotes.length;
-    if (exactMatch) {
-      const updatedSlots = orderedSlots
-        .map((sl) =>
-          sl.id === candidate.id
-            ? { ...sl, start_tick: selStart, end_tick: selEnd }
-            : sl
-        )
-        .sort((a, b) => a.start_tick - b.start_tick || a.index - b.index)
-        .map((sl, idx) => ({ ...sl, index: idx }));
-      return {
-        sections: nextSections,
-        slots: updatedSlots,
-        createdSlotId: candidate.id,
-        reusedExisting: true,
-      };
+    const hasCandText = Boolean(candidate.lyric_text.trim());
+    const canReuse = preserveLyrics ? hasCandText : !hasCandText;
+    if (canReuse) {
+      const candNotes = slotNotesMap.get(candidate.id) ?? [];
+      const insideCount = candNotes.filter(
+        (n) => n.start_pos >= selStart && n.start_pos < selEnd
+      ).length;
+      const exactMatch =
+        candNotes.length === 0
+          ? candidate.start_tick === selStart && candidate.end_tick === selEnd
+          : insideCount > 0 && insideCount === candNotes.length;
+      if (exactMatch) {
+        const updatedSlots = orderedSlots
+          .map((sl) =>
+            sl.id === candidate.id
+              ? { ...sl, start_tick: selStart, end_tick: selEnd }
+              : sl
+          )
+          .sort((a, b) => a.start_tick - b.start_tick || a.index - b.index)
+          .map((sl, idx) => ({ ...sl, index: idx }));
+        return {
+          sections: nextSections,
+          slots: updatedSlots,
+          createdSlotId: candidate.id,
+          reusedExisting: true,
+        };
+      }
     }
   }
+
+  // Reconstruct grouped lyric BEFORE trimming/splitting old slots
+  const preserved = preserveLyrics
+    ? buildGroupedRangeLyric(selStart, selEnd, input.notes, orderedSlots, input.slotReports)
+    : null;
 
   const nextSlotsRaw: PhraseSlot[] = [];
 
@@ -599,8 +793,10 @@ export function createSlotForRange(input: CreateSlotForRangeInput): CreateSlotFo
     index: nextSlotsRaw.length,
     start_tick: selStart,
     end_tick: selEnd,
-    lyric_text: "",
-    lyric_language: input.defaultLyricLanguage ?? null,
+    lyric_text: preserved ? preserved.lyricText : "",
+    lyric_language: preserved
+      ? (preserved.lyricLanguage ?? input.defaultLyricLanguage ?? null)
+      : (input.defaultLyricLanguage ?? null),
     slur_spans: {},
     reading_overrides: {},
   };
@@ -616,6 +812,14 @@ export function createSlotForRange(input: CreateSlotForRangeInput): CreateSlotFo
     createdSlotId,
     reusedExisting: false,
   };
+}
+
+/**
+ * Regroup notes inside [startTick, endTick] into a standalone PhraseSlot while preserving
+ * their existing lyrics and adapting (splitting/trimming/absorbing) overlapped old slots.
+ */
+export function regroupNotesIntoSlot(input: CreateSlotForRangeInput): CreateSlotForRangeResult {
+  return createSlotForRange({ ...input, preserveLyrics: true });
 }
 
 /**

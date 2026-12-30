@@ -38,6 +38,10 @@ _ALLOWED_MCP_WRAPPER_KEYS = _SERVER_ALIAS_KEYS | _TOOL_ALIAS_KEYS | _ARGS_ALIAS_
 _MAX_RPC_LINE_BYTES = 32 * 1024 * 1024  # 32 MiB ceiling per JSON-RPC line
 _MODELS_CACHE_TTL_SEC = 300.0
 _MODELS_PROBE_TIMEOUT_SEC = 12.0
+_TURN_IDLE_TIMEOUT_SEC = 300.0
+_TURN_MAX_TOTAL_TIMEOUT_SEC = 1800.0
+_TURN_POLL_SLICE_SEC = 10.0
+_SHOW_LINES_PREFIX_RE = re.compile(r"^Show\s+lines?\s+\d+-\d+\s+of\s+\d+\s+\d+:\s*", re.IGNORECASE)
 _TOOL_PREFIX_RE = re.compile(
     r"^(?:mcp\s+tool|mcp_tool|mcp__utatan__|mcp__[a-z0-9_-]+__|mcp_utatan_|utatan__|utatan_|utatan[:/.]|mcp:|tool:)\s*:?\s*",
     re.IGNORECASE,
@@ -102,7 +106,10 @@ def _strip_tool_name_prefixes(raw: str) -> str:
 
 
 def _extract_mcp_wrapper_fields(raw_input: Any) -> tuple[str, Any]:
-    """If raw_input looks like an MCP wrapper dict, return (inner_tool_name, inner_args)."""
+    """If raw_input looks like an MCP wrapper dict, return (inner_tool_name, inner_args).
+
+    Note: display-name extraction only; permission checks use strict fail-closed validation separately.
+    """
     if not isinstance(raw_input, dict):
         return "", raw_input
     inner_tool = ""
@@ -112,7 +119,7 @@ def _extract_mcp_wrapper_fields(raw_input: Any) -> tuple[str, Any]:
         if not isinstance(k, str):
             continue
         lk = k.strip().lower()
-        if lk in ("toolname", "tool", "tool_name") and isinstance(v, str) and v.strip():
+        if lk in ("toolname", "tool", "tool_name", "name", "method") and isinstance(v, str) and v.strip():
             inner_tool = v.strip()
         elif lk in ("arguments", "args", "input"):
             inner_args = v
@@ -151,12 +158,13 @@ def _resolve_acp_display_tool_name(
         candidate = _strip_tool_name_prefixes(inner_tool)
     elif cleaned_raw and cleaned_raw.lower() not in _MCP_WRAPPER_TOOL_NAMES:
         candidate = _strip_tool_name_prefixes(cleaned_raw)
+    elif cleaned_raw and cleaned_raw.lower() in _MCP_WRAPPER_TOOL_NAMES:
+        # Preserve explicit wrapper name so frontend never degrades to generic "tool"
+        return "call_mcp_tool", "调用 MCP 工具"
     elif cleaned_title:
         candidate = _strip_tool_name_prefixes(cleaned_title)
-    elif cleaned_raw:
-        candidate = cleaned_raw
 
-    tool_name = candidate or "mcp_tool"
+    tool_name = candidate or "call_mcp_tool"
     utatan_title = _get_utatan_tool_title(tool_name)
     stripped_title = _strip_tool_name_prefixes(cleaned_title)
     is_redundant_title = (
@@ -172,6 +180,50 @@ def _resolve_acp_display_tool_name(
     else:
         title = utatan_title or tool_name
     return tool_name, title
+
+
+def _simplify_read_file_summary(summary_text: str) -> tuple[str, Optional[str]]:
+    """Turn raw AGY lazy-schema or spilled-result read_file text into a clean summary.
+
+    Returns (cleaned_summary, override_kind_or_none).
+    """
+    raw = (summary_text or "").strip()
+    if not raw:
+        return "", None
+    stripped = _SHOW_LINES_PREFIX_RE.sub("", raw).strip()
+    json_slice = stripped
+    brace_idx = stripped.find("{")
+    if brace_idx >= 0:
+        json_slice = stripped[brace_idx:]
+    parsed: Any = None
+    try:
+        parsed = json.loads(json_slice)
+    except Exception:
+        # Handle truncated single-line JSON dumps from ACP output previews
+        name_m = re.search(r'"name"\s*:\s*"([a-zA-Z0-9_.:-]+)"', stripped)
+        desc_m = re.search(r'"description"\s*:\s*"', stripped)
+        if name_m and desc_m:
+            return f"读取工具定义：{name_m.group(1)}", "internal_schema"
+        tn_m = re.search(r'"tool_name"\s*:\s*"([a-zA-Z0-9_.:-]+)"', stripped)
+        sum_m = re.search(r'"summary"\s*:\s*"([^"\\]{1,180})', stripped)
+        if sum_m and tn_m:
+            return sum_m.group(1).strip(), None
+        if tn_m:
+            return f"读取工具结果：{tn_m.group(1)}", None
+        return raw, None
+
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get("tool_name"), str) and parsed["tool_name"].strip():
+            tn = parsed["tool_name"].strip()
+            sm = parsed.get("summary")
+            if isinstance(sm, str) and sm.strip():
+                return sm.strip()[:240], None
+            return f"读取工具结果：{tn}", None
+        if isinstance(parsed.get("name"), str) and parsed["name"].strip() and (
+            "description" in parsed or "parameters" in parsed or "inputSchema" in parsed
+        ):
+            return f"读取工具定义：{parsed['name'].strip()}", "internal_schema"
+    return raw, None
 
 
 def _extract_acp_tool_feedback(
@@ -591,6 +643,7 @@ class _AcpSessionHandle:
     active_ctx: Optional[DriverTurnContext] = None
     turn_text_chunks: list[str] = field(default_factory=list)
     tool_call_meta: dict[str, dict[str, str]] = field(default_factory=dict)
+    last_activity_at: float = field(default_factory=time.monotonic)
     available_models: list[dict[str, Any]] = field(default_factory=list)
     default_model_id: str = ""
     current_model_id: str = ""
@@ -676,6 +729,8 @@ class AcpDriver(BaseAiDriver):
         params: dict[str, Any],
         *,
         timeout: float = 30.0,
+        idle_timeout: Optional[float] = None,
+        max_total_timeout: Optional[float] = None,
         cancel_event: Optional[asyncio.Event] = None,
     ) -> dict[str, Any]:
         rpc_id = handle.next_rpc_id
@@ -683,40 +738,52 @@ class AcpDriver(BaseAiDriver):
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         handle.pending[rpc_id] = fut
+        started_at = time.monotonic()
+        handle.last_activity_at = started_at
         try:
             await self._send_json(
                 handle,
                 {"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params},
             )
-            if cancel_event is None:
+            if cancel_event is None and idle_timeout is None:
                 return await asyncio.wait_for(fut, timeout=timeout)
 
-            cancel_task = asyncio.create_task(cancel_event.wait())
+            cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+            effective_idle = idle_timeout if idle_timeout is not None else timeout
+            effective_total = max_total_timeout if max_total_timeout is not None else max(timeout, effective_idle)
+            wait_set = {fut} if cancel_task is None else {fut, cancel_task}
             try:
-                done, _ = await asyncio.wait(
-                    {fut, cancel_task},
-                    timeout=timeout,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if cancel_task in done:
-                    if handle.acp_session_id:
-                        try:
-                            await self._send_json(
-                                handle,
-                                {
-                                    "jsonrpc": "2.0",
-                                    "method": "session/cancel",
-                                    "params": {"sessionId": handle.acp_session_id},
-                                },
-                            )
-                        except Exception:
-                            pass
-                    raise asyncio.CancelledError("ACP 对话已被用户中断")
-                if fut in done:
-                    return fut.result()
-                raise asyncio.TimeoutError(f"ACP 请求 {method} 超时 ({timeout}s)")
+                while True:
+                    now = time.monotonic()
+                    idle_elapsed = now - handle.last_activity_at
+                    total_elapsed = now - started_at
+                    if idle_elapsed >= effective_idle:
+                        await self._send_cancel_quietly(handle)
+                        raise asyncio.TimeoutError(
+                            f"ACP 代理连续 {int(effective_idle)}s 无响应，已自动中止本次任务"
+                        )
+                    if total_elapsed >= effective_total:
+                        await self._send_cancel_quietly(handle)
+                        raise asyncio.TimeoutError(
+                            f"ACP 单轮执行已达到 {max(1, int(effective_total // 60))} 分钟安全上限，已自动中止本次任务"
+                        )
+                    slice_timeout = min(
+                        _TURN_POLL_SLICE_SEC,
+                        max(0.05, effective_idle - idle_elapsed),
+                        max(0.05, effective_total - total_elapsed),
+                    )
+                    done, _ = await asyncio.wait(
+                        wait_set,
+                        timeout=slice_timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if cancel_task is not None and cancel_task in done:
+                        await self._send_cancel_quietly(handle)
+                        raise asyncio.CancelledError("ACP 对话已被用户中断")
+                    if fut in done:
+                        return fut.result()
             finally:
-                if not cancel_task.done():
+                if cancel_task is not None and not cancel_task.done():
                     cancel_task.cancel()
                     try:
                         await cancel_task
@@ -724,6 +791,24 @@ class AcpDriver(BaseAiDriver):
                         pass
         finally:
             handle.pending.pop(rpc_id, None)
+
+    async def _send_cancel_quietly(self, handle: _AcpSessionHandle) -> None:
+        if not handle.acp_session_id:
+            return
+        try:
+            await asyncio.wait_for(
+                self._send_json(
+                    handle,
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": {"sessionId": handle.acp_session_id},
+                    },
+                ),
+                timeout=2.0,
+            )
+        except Exception:
+            pass
 
     async def _handle_permission_request(
         self,
@@ -863,6 +948,13 @@ class AcpDriver(BaseAiDriver):
             default_status = "running" if kind == "tool_call" else ""
             norm_status = _normalize_acp_tool_status(update.get("status"), default=default_status)
             summary_text, error_text, is_error = _extract_acp_tool_feedback(update, norm_status)
+            emit_kind = str(update.get("kind") or "mcp")
+            if tool_name == "read_file" and summary_text and not is_error:
+                simplified, override_kind = _simplify_read_file_summary(summary_text)
+                if simplified:
+                    summary_text = simplified
+                if override_kind:
+                    emit_kind = override_kind
             if is_error and norm_status != "denied":
                 norm_status = "error"
             elif not norm_status:
@@ -875,7 +967,7 @@ class AcpDriver(BaseAiDriver):
                     "tool_name": tool_name,
                     "title": title,
                     "status": norm_status,
-                    "kind": str(update.get("kind") or "mcp"),
+                    "kind": emit_kind,
                     "summary": summary_text,
                     "error": error_text,
                     "args_preview": args_preview,
@@ -905,6 +997,7 @@ class AcpDriver(BaseAiDriver):
                     continue
                 if not isinstance(msg, dict):
                     continue
+                handle.last_activity_at = time.monotonic()
 
                 if "id" in msg and "method" not in msg:
                     rpc_id = msg.get("id")
@@ -1427,6 +1520,10 @@ class AcpDriver(BaseAiDriver):
         parts: list[str] = []
         if handle.prompt_count == 0:
             parts.append(f"[Utatan 系统规则]\n{UTATAN_SYSTEM_PROMPT}")
+            parts.append(
+                "[ACP/MCP 协议提示：若通过 call_mcp_tool 调用 Utatan 工具，请严格使用区分大小写的字段 "
+                'ServerName="utatan"、ToolName="<具体工具名>" 与 Arguments={...}；涉及多轨大范围调整时请分批稳健执行，避免单步并发大量未校验调用。]'
+            )
             if ctx.config.read_only_mode:
                 parts.append("[只读保护模式已开启：仅允许只读查询类 MCP 工具，禁止修改工程。]")
         if ctx.context_summary:
@@ -1439,6 +1536,7 @@ class AcpDriver(BaseAiDriver):
         handle.active_ctx = ctx
         handle.turn_text_chunks = []
         handle.tool_call_meta.clear()
+        handle.last_activity_at = time.monotonic()
         prompt_text = self._build_prompt_text(handle, ctx)
 
         try:
@@ -1449,7 +1547,9 @@ class AcpDriver(BaseAiDriver):
                     "sessionId": handle.acp_session_id,
                     "prompt": [{"type": "text", "text": prompt_text}],
                 },
-                timeout=300.0,
+                timeout=_TURN_IDLE_TIMEOUT_SEC,
+                idle_timeout=_TURN_IDLE_TIMEOUT_SEC,
+                max_total_timeout=_TURN_MAX_TOTAL_TIMEOUT_SEC,
                 cancel_event=ctx.cancel_event,
             )
             handle.prompt_count += 1

@@ -30,6 +30,9 @@ _HIGH_RISK_UTATAN_TOOLS = frozenset({"request_user_save"})
 _MAX_RPC_LINE_BYTES = 32 * 1024 * 1024  # 32 MiB ceiling per JSON-RPC line
 _MODELS_CACHE_TTL_SEC = 300.0
 _MODELS_PROBE_TIMEOUT_SEC = 12.0
+_TURN_IDLE_TIMEOUT_SEC = 300.0
+_TURN_MAX_TOTAL_TIMEOUT_SEC = 1800.0
+_TURN_POLL_SLICE_SEC = 10.0
 _TOOL_PREFIX_RE = re.compile(
     r"^(?:mcp\s+tool|mcp_tool|mcp__utatan__|mcp__[a-z0-9_-]+__|mcp_utatan_|utatan__|utatan_|utatan[:/.]|mcp:|tool:)\s*:?\s*",
     re.IGNORECASE,
@@ -415,6 +418,7 @@ class _CodexSessionHandle:
     mcp_startup_error: Optional[str] = None
     active_mcp_calls: dict[str, tuple[str, str]] = field(default_factory=dict)
     tool_call_meta: dict[str, dict[str, str]] = field(default_factory=dict)
+    last_activity_at: float = field(default_factory=time.monotonic)
     current_model: str = ""
     default_model: str = ""
 
@@ -897,6 +901,7 @@ class CodexDriver(BaseAiDriver):
                     continue
                 if not isinstance(msg, dict):
                     continue
+                handle.last_activity_at = time.monotonic()
 
                 if "id" in msg and "method" not in msg:
                     rpc_id = msg.get("id")
@@ -1348,19 +1353,39 @@ class CodexDriver(BaseAiDriver):
             handle.active_turn_id = str(turn_obj.get("id") or "") if isinstance(turn_obj, dict) else ""
 
             cancel_task = asyncio.create_task(ctx.cancel_event.wait())
+            started_at = time.monotonic()
+            handle.last_activity_at = started_at
             try:
-                done, _ = await asyncio.wait(
-                    {handle.turn_done_future, cancel_task},
-                    timeout=300.0,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if cancel_task in done:
-                    await self.cancel_session(ctx.session_id)
-                    raise asyncio.CancelledError("Codex 对话已被用户中断")
-                if handle.turn_done_future not in done:
-                    await self.cancel_session(ctx.session_id)
-                    raise asyncio.TimeoutError("Codex 响应超时 (300s)")
-                turn_result = handle.turn_done_future.result()
+                while True:
+                    now = time.monotonic()
+                    idle_elapsed = now - handle.last_activity_at
+                    total_elapsed = now - started_at
+                    if idle_elapsed >= _TURN_IDLE_TIMEOUT_SEC:
+                        await self.cancel_session(ctx.session_id)
+                        raise asyncio.TimeoutError(
+                            f"Codex 连续 {int(_TURN_IDLE_TIMEOUT_SEC)}s 无响应，已自动中止本次任务"
+                        )
+                    if total_elapsed >= _TURN_MAX_TOTAL_TIMEOUT_SEC:
+                        await self.cancel_session(ctx.session_id)
+                        raise asyncio.TimeoutError(
+                            f"Codex 单轮执行已达到 {max(1, int(_TURN_MAX_TOTAL_TIMEOUT_SEC // 60))} 分钟安全上限，已自动中止本次任务"
+                        )
+                    slice_timeout = min(
+                        _TURN_POLL_SLICE_SEC,
+                        max(0.05, _TURN_IDLE_TIMEOUT_SEC - idle_elapsed),
+                        max(0.05, _TURN_MAX_TOTAL_TIMEOUT_SEC - total_elapsed),
+                    )
+                    done, _ = await asyncio.wait(
+                        {handle.turn_done_future, cancel_task},
+                        timeout=slice_timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if cancel_task in done:
+                        await self.cancel_session(ctx.session_id)
+                        raise asyncio.CancelledError("Codex 对话已被用户中断")
+                    if handle.turn_done_future in done:
+                        turn_result = handle.turn_done_future.result()
+                        break
             finally:
                 if not cancel_task.done():
                     cancel_task.cancel()
@@ -1399,11 +1424,14 @@ class CodexDriver(BaseAiDriver):
             and handle.active_turn_id
         ):
             try:
-                await self._rpc_call(
-                    handle,
-                    "turn/interrupt",
-                    {"threadId": handle.thread_id, "turnId": handle.active_turn_id},
-                    timeout=5.0,
+                await asyncio.wait_for(
+                    self._rpc_call(
+                        handle,
+                        "turn/interrupt",
+                        {"threadId": handle.thread_id, "turnId": handle.active_turn_id},
+                        timeout=2.0,
+                    ),
+                    timeout=2.5,
                 )
             except Exception:
                 pass

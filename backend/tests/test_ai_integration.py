@@ -3511,3 +3511,117 @@ def test_audit_regression_config_model_type_and_control_char_rejections():
     assert cur_cfg["codex_model"] == "gpt-6.3-astra"
     assert cur_cfg["acp_model"] == "acp-safe-v1"
     assert cur_cfg["api"]["model"] == "gpt-4o-mini"
+
+
+def test_acp_driver_activity_aware_idle_timeout_and_cancel():
+    """Verify ACP turn stays alive while streaming notifications and cancels cleanly on idle timeout."""
+    import time
+
+    async def _run_cases():
+        drv = AcpDriver(mode="antigravity")
+        sent: list[dict[str, Any]] = []
+
+        async def _fake_send(_h: _AcpSessionHandle, obj: dict[str, Any]) -> None:
+            sent.append(obj)
+
+        drv._send_json = _fake_send  # type: ignore[method-assign]
+        handle = _AcpSessionHandle(
+            session_key="s_idle_ok",
+            signature=("antigravity", ("agy",), "", ""),
+            managed=process_guard.ManagedSubprocess(["agy"]),
+            acp_session_id="acp_idle_1",
+            initialized=True,
+        )
+
+        # Case 1: Active heartbeat events keep the call alive past idle_timeout
+        async def _heartbeat_and_finish() -> None:
+            while not sent:
+                await asyncio.sleep(0.005)
+            rpc_id = sent[-1]["id"]
+            for _ in range(7):
+                handle.last_activity_at = time.monotonic()
+                await asyncio.sleep(0.07)
+            handle.last_activity_at = time.monotonic()
+            fut = handle.pending.get(rpc_id)
+            if fut is not None and not fut.done():
+                fut.set_result({"stopReason": "end_turn"})
+
+        task = asyncio.create_task(_heartbeat_and_finish())
+        res = await drv._rpc_call(
+            handle,
+            "session/prompt",
+            {"sessionId": "acp_idle_1", "prompt": []},
+            timeout=0.30,
+            idle_timeout=0.30,
+            max_total_timeout=2.0,
+        )
+        await task
+        assert res["stopReason"] == "end_turn"
+        assert not any(m.get("method") == "session/cancel" for m in sent)
+
+        # Case 2: True silence exceeds idle_timeout -> sends session/cancel and raises TimeoutError
+        sent.clear()
+        with pytest.raises(asyncio.TimeoutError, match="连续"):
+            await drv._rpc_call(
+                handle,
+                "session/prompt",
+                {"sessionId": "acp_idle_1", "prompt": []},
+                timeout=0.15,
+                idle_timeout=0.15,
+                max_total_timeout=2.0,
+            )
+        assert any(
+            m.get("method") == "session/cancel"
+            and m.get("params", {}).get("sessionId") == "acp_idle_1"
+            for m in sent
+        )
+
+    _run(_run_cases())
+
+
+def test_acp_display_name_and_read_file_schema_simplification():
+    """Verify call_mcp_tool keeps real wrapper name and read_file MCP schema dumps are summarized."""
+    from app.ai.drivers.acp_driver import (
+        _resolve_acp_display_tool_name,
+        _simplify_read_file_summary,
+    )
+
+    # Missing ToolName wrapper keeps explicit name instead of collapsing to generic "tool"
+    name, title = _resolve_acp_display_tool_name("call_mcp_tool", "call_mcp_tool", {})
+    assert name == "call_mcp_tool"
+    assert title == "调用 MCP 工具"
+
+    # Non-redundant schema read_file output -> friendly label + internal_schema kind
+    schema_text = (
+        'Show lines 1-1 of 1 1: {"name":"analyze_musical_context",'
+        '"description":"一次性分析全曲调性","parameters":{"properties":{}}}'
+    )
+    cleaned, kind = _simplify_read_file_summary(schema_text)
+    assert cleaned == "读取工具定义：analyze_musical_context"
+    assert kind == "internal_schema"
+
+    # Spilled tool output read_file -> extract real summary
+    result_text = (
+        'Show lines 1-1 of 1 1: {"ok": true, "tool_name": "analyze_musical_context", '
+        '"summary": "分析音轨全局音乐语境：D# major"}'
+    )
+    cleaned2, kind2 = _simplify_read_file_summary(result_text)
+    assert cleaned2 == "分析音轨全局音乐语境：D# major"
+    assert kind2 is None
+
+    # Truncated schema line still extracts tool name
+    trunc_text = 'Show lines 1-1 of 1 1: {"name":"manage_sections","description":"对曲式段落执行...'
+    cleaned3, kind3 = _simplify_read_file_summary(trunc_text)
+    assert cleaned3 == "读取工具定义：manage_sections"
+    assert kind3 == "internal_schema"
+
+    # Ensure permission check remains strictly fail-closed when ToolName is missing
+    from app.ai.drivers.acp_driver import _resolve_utatan_mcp_permission
+
+    matched, exempt = _resolve_utatan_mcp_permission(
+        "call_mcp_tool",
+        "execute",
+        {"ServerName": "utatan", "name": "analyze_musical_context"},
+        frozenset({"analyze_musical_context"}),
+    )
+    assert matched is None and exempt is False

@@ -87,6 +87,7 @@ export interface StandaloneAiAppProps {
   onFloatingPrefsChange?: (next: AiWindowPrefs) => void;
   onCloseEmbedded?: () => void;
   onRequestSaveFromEmbedded?: () => void;
+  onRunningStateChange?: (running: boolean, statusLine: string) => void;
   externalContextHint?: AiWorkspaceContextHint | null;
 }
 
@@ -332,20 +333,127 @@ function isToolError(status: string): boolean {
   return status === "error" || status === "denied" || status === "failed";
 }
 
+function formatElapsedTimer(totalSeconds: number): string {
+  const s = Math.max(0, Math.floor(totalSeconds));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
 function cleanToolName(raw: string | null | undefined): string {
   let name = String(raw ?? "").trim();
-  if (!name) return "tool";
+  if (!name) return "call_mcp_tool";
+  const lower = name.toLowerCase();
+  if (lower === "call_mcp_tool" || lower === "mcp_tool" || lower === "mcp_call") {
+    return lower === "mcp_call" ? "call_mcp_tool" : lower;
+  }
   let prev = "";
   while (name !== prev) {
     prev = name;
     name = name
       .replace(
-        /^(?:mcp\s+tool|mcp_tool|mcp__utatan__|mcp__[a-z0-9_-]+__|utatan__|utatan\.|tool\s*:)\s*:?\s*/i,
+        /^(?:mcp\s+tool|mcp__utatan__|mcp__[a-z0-9_-]+__|mcp_utatan_|utatan__|utatan\.|utatan:|mcp:|tool\s*:)\s*:?\s*/i,
         ""
       )
       .trim();
   }
-  return name || "tool";
+  return name || "call_mcp_tool";
+}
+
+function simplifyReadFileText(rawText: string): { text: string; isSchema: boolean; schemaTool: string } {
+  const raw = rawText.trim();
+  if (!raw) return { text: "", isSchema: false, schemaTool: "" };
+  const stripped = raw.replace(/^Show\s+lines?\s+\d+-\d+\s+of\s+\d+\s+\d+:\s*/i, "").trim();
+  const braceIdx = stripped.indexOf("{");
+  const jsonCandidate = braceIdx >= 0 ? stripped.slice(braceIdx) : stripped;
+  try {
+    const parsed = JSON.parse(jsonCandidate) as Record<string, unknown>;
+    if (parsed && typeof parsed === "object") {
+      if (typeof parsed.tool_name === "string" && parsed.tool_name.trim()) {
+        const tn = parsed.tool_name.trim();
+        const sm = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
+        return { text: sm || `读取工具结果：${tn}`, isSchema: false, schemaTool: "" };
+      }
+      if (
+        typeof parsed.name === "string" &&
+        parsed.name.trim() &&
+        ("description" in parsed || "parameters" in parsed || "inputSchema" in parsed)
+      ) {
+        const tn = parsed.name.trim();
+        return { text: `读取工具定义：${tn}`, isSchema: true, schemaTool: tn };
+      }
+    }
+  } catch {
+    const nameM = /"name"\s*:\s*"([a-zA-Z0-9_.:-]+)"/.exec(stripped);
+    const descM = /"description"\s*:\s*"/.exec(stripped);
+    if (nameM && descM) {
+      return { text: `读取工具定义：${nameM[1]}`, isSchema: true, schemaTool: nameM[1] };
+    }
+    const tnM = /"tool_name"\s*:\s*"([a-zA-Z0-9_.:-]+)"/.exec(stripped);
+    const sumM = /"summary"\s*:\s*"([^"\\]{1,180})/.exec(stripped);
+    if (sumM && tnM) {
+      return { text: sumM[1].trim(), isSchema: false, schemaTool: "" };
+    }
+    if (tnM) {
+      return { text: `读取工具结果：${tnM[1]}`, isSchema: false, schemaTool: "" };
+    }
+  }
+  return { text: raw, isSchema: false, schemaTool: "" };
+}
+
+function getSchemaReadToolName(t: ToolExecutionRecord): string | null {
+  if (t.category === "internal_schema") {
+    const sum = (t.summary || "").trim();
+    const m = /读取工具定义[:：]\s*([a-zA-Z0-9_.:-]+)/.exec(sum);
+    return m ? m[1] : sum || t.tool_name;
+  }
+  const nm = cleanToolName(t.tool_name || t.title).toLowerCase();
+  if (nm === "read_file" && !isToolError(t.status)) {
+    const raw = (t.summary || t.result_preview || "").trim();
+    if (raw) {
+      const info = simplifyReadFileText(raw);
+      if (info.isSchema) return info.schemaTool || info.text;
+    }
+  }
+  return null;
+}
+
+interface GroupedToolEntry {
+  key: string;
+  record: ToolExecutionRecord;
+  name: string;
+  detail: string;
+  isError: boolean;
+  count: number;
+}
+
+function aggregateToolRows(
+  items: ToolExecutionRecord[],
+  fallbackErrorText: string
+): GroupedToolEntry[] {
+  const out: GroupedToolEntry[] = [];
+  const errIndexBySig = new Map<string, number>();
+  for (const t of items) {
+    const disp = resolveToolDisplay(t, { fallbackErrorText });
+    if (disp.isError) {
+      const sig = `${disp.name}\0${disp.detail}`;
+      const existingIdx = errIndexBySig.get(sig);
+      if (existingIdx !== undefined) {
+        out[existingIdx] = { ...out[existingIdx], count: out[existingIdx].count + 1 };
+        continue;
+      }
+      errIndexBySig.set(sig, out.length);
+    }
+    out.push({
+      key: t.id,
+      record: t,
+      name: disp.name,
+      detail: disp.detail,
+      isError: disp.isError,
+      count: 1,
+    });
+  }
+  return out;
 }
 
 function isRedundantWithToolName(
@@ -369,7 +477,7 @@ function resolveToolDisplay(
   t: ToolExecutionRecord,
   opts?: { fallbackErrorText?: string }
 ): { name: string; detail: string; isError: boolean } {
-  const rawName = String(t.tool_name || t.title || "tool");
+  const rawName = String(t.tool_name || t.title || "call_mcp_tool");
   const name = cleanToolName(rawName);
   const errState = isToolError(t.status);
   const candidates: Array<{ text: string | null | undefined; asErr: boolean }> = [
@@ -379,7 +487,12 @@ function resolveToolDisplay(
     { text: t.title, asErr: false },
   ];
   for (const item of candidates) {
-    const txt = typeof item.text === "string" ? item.text.trim() : "";
+    const rawTxt = typeof item.text === "string" ? item.text.trim() : "";
+    if (!rawTxt) continue;
+    const txt =
+      name.toLowerCase() === "read_file" && !item.asErr && !errState
+        ? simplifyReadFileText(rawTxt).text
+        : rawTxt;
     if (txt && !isRedundantWithToolName(txt, name, rawName)) {
       return { name, detail: txt, isError: item.asErr || errState };
     }
@@ -879,6 +992,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
   onFloatingPrefsChange,
   onCloseEmbedded,
   onRequestSaveFromEmbedded,
+  onRunningStateChange,
   externalContextHint = null,
 }) => {
   const senderIdRef = useRef<string>(
@@ -944,7 +1058,10 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
   const [sseConnected, setSseConnected] = useState<boolean>(false);
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [liveStatusLine, setLiveStatusLine] = useState<string>("就绪");
+  const [elapsedSec, setElapsedSec] = useState<number>(0);
+  const runStartRef = useRef<number | null>(null);
   const [externalMcpPulse, setExternalMcpPulse] = useState<boolean>(false);
+  const [expandedSchemas, setExpandedSchemas] = useState<Record<string, boolean>>({});
 
   // Composer & UI state
   const [draft, setDraft] = useState<string>("");
@@ -1001,6 +1118,54 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
       setContextHint(externalContextHint);
     }
   }, [externalContextHint]);
+
+  const onRunningStateChangeRef = useRef(onRunningStateChange);
+  onRunningStateChangeRef.current = onRunningStateChange;
+
+  // Live elapsed timer & BroadcastChannel / parent sync while AI is actively working
+  useEffect(() => {
+    onRunningStateChangeRef.current?.(isRunning, liveStatusLine);
+    if (!embedded) {
+      channelRef.current?.postMessage({
+        type: "activity_state",
+        senderId: senderIdRef.current,
+        running: isRunning,
+        statusLine: liveStatusLine,
+      } satisfies AiWindowSyncMessage);
+    }
+  }, [embedded, isRunning, liveStatusLine]);
+
+  useEffect(() => {
+    return () => {
+      onRunningStateChangeRef.current?.(false, "");
+      if (!embedded) {
+        channelRef.current?.postMessage({
+          type: "activity_state",
+          senderId: senderIdRef.current,
+          running: false,
+          statusLine: "",
+        } satisfies AiWindowSyncMessage);
+      }
+    };
+  }, [embedded]);
+
+  useEffect(() => {
+    if (!isRunning) {
+      runStartRef.current = null;
+      setElapsedSec(0);
+      return;
+    }
+    if (runStartRef.current === null) {
+      runStartRef.current = Date.now();
+    }
+    const tick = () => {
+      if (runStartRef.current === null) return;
+      setElapsedSec(Math.floor((Date.now() - runStartRef.current) / 1000));
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [isRunning]);
 
   // Apply theme to document ONLY when running as standalone native subwindow
   useEffect(() => {
@@ -1638,7 +1803,6 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         const errMsg = typeof p.error === "string" && p.error ? p.error : null;
         setIsRunning(false);
         setLiveStatusLine(errMsg ? "执行出错" : isCancelled ? "已中断" : "就绪");
-        if (errMsg) setErrorBanner(errMsg);
         updateTurnAssistant((m) => ({
           ...m,
           content: finalText && !m.content ? finalText : m.content,
@@ -1659,7 +1823,6 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         const errMsg = String(p.error ?? p.message ?? "AI 执行发生错误");
         setIsRunning(false);
         setLiveStatusLine("执行出错");
-        setErrorBanner(errMsg);
         updateTurnAssistant((m) => ({ ...m, status: "error", error: errMsg }));
         break;
       }
@@ -2486,7 +2649,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
       onMouseLeave={() => setIsHovered(false)}
     >
       <div
-        className={`ai-ribbon${legacyDragClass}`}
+        className={`ai-ribbon${isRunning ? " is-running" : ""}${legacyDragClass}`}
         aria-hidden="true"
         onMouseDown={(e) => handleNativeDragMouseDown(e, true)}
       />
@@ -2522,13 +2685,25 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
             <IconAiStudio size={13} />
           </span>
           <div className="ai-collapsed-status">
-            <span
-              className={`ai-status-dot ${
-                isRunning ? "busy" : isWorkspaceLive ? "ready" : "offline"
-              }`}
-            />
+            {isRunning && collapsed ? (
+              <span className="ai-eq-bars mini" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+            ) : (
+              <span
+                className={`ai-status-dot ${
+                  isRunning ? "busy" : isWorkspaceLive ? "ready" : "offline"
+                }`}
+              />
+            )}
             <span className="ai-collapsed-text">
-              {collapsed ? liveStatusLine : "Utatan AI"}
+              {collapsed
+                ? isRunning
+                  ? `${liveStatusLine} · ${formatElapsedTimer(elapsedSec)}`
+                  : liveStatusLine
+                : "Utatan AI"}
             </span>
           </div>
         </div>
@@ -3278,31 +3453,72 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
 
                     const isThinkingOpen = Boolean(expandedThinking[msg.id]);
                     const isRetryOpen = Boolean(expandedRetries[msg.id]);
+                    const isSchemaOpen = Boolean(expandedSchemas[msg.id]);
                     const rawTools = msg.tools ?? [];
                     const isMsgStreaming =
                       msg.status === "streaming" || rawTools.some((t) => isToolRunning(t.status));
-                    const isTurnSucceededWithSteps =
+                    const schemaNames: string[] = [];
+                    const seenSchemaSet = new Set<string>();
+                    const nonSchemaTools: ToolExecutionRecord[] = [];
+                    for (const t of rawTools) {
+                      const schemaName = getSchemaReadToolName(t);
+                      if (schemaName) {
+                        if (!seenSchemaSet.has(schemaName)) {
+                          seenSchemaSet.add(schemaName);
+                          schemaNames.push(schemaName);
+                        }
+                        continue;
+                      }
+                      nonSchemaTools.push(t);
+                    }
+                    let lastSuccessIdx = -1;
+                    for (let ti = 0; ti < nonSchemaTools.length; ti++) {
+                      if (isToolOk(nonSchemaTools[ti].status)) {
+                        lastSuccessIdx = ti;
+                      }
+                    }
+                    const turnFinishedCleanly =
                       !isMsgStreaming &&
                       msg.status !== "error" &&
                       msg.status !== "cancelled" &&
-                      !msg.error &&
-                      turnTxList.length > 0;
-                    const foldedRetryTools = isTurnSucceededWithSteps
-                      ? rawTools.filter((t) => isToolError(t.status))
-                      : [];
-                    const visibleTools = isTurnSucceededWithSteps
-                      ? []
-                      : rawTools.filter(
-                          (t) =>
-                            isToolRunning(t.status) ||
-                            isToolError(t.status) ||
-                            turnTxList.length === 0
-                        );
+                      !msg.error;
+                    const isTurnSucceededWithSteps = turnFinishedCleanly && turnTxList.length > 0;
+                    const foldedRetryRaw: ToolExecutionRecord[] = [];
+                    const visibleRawTools: ToolExecutionRecord[] = [];
+                    for (let ti = 0; ti < nonSchemaTools.length; ti++) {
+                      const t = nonSchemaTools[ti];
+                      if (isToolError(t.status)) {
+                        const recoveredLater =
+                          ti < lastSuccessIdx || isTurnSucceededWithSteps || turnFinishedCleanly;
+                        if (recoveredLater) {
+                          foldedRetryRaw.push(t);
+                        } else {
+                          visibleRawTools.push(t);
+                        }
+                      } else if (
+                        isToolRunning(t.status) ||
+                        (!isTurnSucceededWithSteps && turnTxList.length === 0)
+                      ) {
+                        visibleRawTools.push(t);
+                      }
+                    }
+                    const groupedRetryTools = aggregateToolRows(
+                      foldedRetryRaw,
+                      "参数校验未通过，Agent 已自动重试"
+                    );
+                    const groupedVisibleTools = aggregateToolRows(
+                      visibleRawTools,
+                      "参数校验未通过，Agent 正在重试"
+                    );
 
                     return (
                       <div key={msg.id} className="ai-msg-row role-assistant">
                         {msg.thinking && (
-                          <div className="ai-thinking-box">
+                          <div
+                            className={`ai-thinking-box ${
+                              isMsgStreaming && !msg.content ? "is-active" : ""
+                            }`.trim()}
+                          >
                             <button
                               type="button"
                               className="ai-thinking-toggle"
@@ -3329,7 +3545,39 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                           </div>
                         )}
 
-                        {foldedRetryTools.length > 0 && (
+                        {schemaNames.length > 0 && (
+                          <div className="ai-schema-collapse">
+                            <button
+                              type="button"
+                              className="ai-schema-toggle"
+                              onClick={() =>
+                                setExpandedSchemas((prev) => ({
+                                  ...prev,
+                                  [msg.id]: !prev[msg.id],
+                                }))
+                              }
+                            >
+                              <span className="ai-tool-left">
+                                <span className="ai-tool-icon-ok">
+                                  <IconCheck size={11} />
+                                </span>
+                                <span>加载工具定义 ({schemaNames.length})</span>
+                              </span>
+                              <IconChevron size={11} collapsed={!isSchemaOpen} />
+                            </button>
+                            {isSchemaOpen && (
+                              <div className="ai-schema-list">
+                                {schemaNames.map((sn) => (
+                                  <span key={sn} className="ai-schema-chip">
+                                    {sn}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {foldedRetryRaw.length > 0 && (
                           <div className="ai-retry-collapse">
                             <button
                               type="button"
@@ -3350,80 +3598,77 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                                 <span className="ai-retry-icon">
                                   <IconAlertCircle size={11.5} />
                                 </span>
-                                <span>自动重试 {foldedRetryTools.length} 次</span>
+                                <span>自动重试 {foldedRetryRaw.length} 次</span>
                               </span>
                               <IconChevron size={11} collapsed={!isRetryOpen} />
                             </button>
                             {isRetryOpen && (
                               <div className="ai-retry-list">
-                                {foldedRetryTools.map((t) => {
-                                  const disp = resolveToolDisplay(t, {
-                                    fallbackErrorText: "参数校验未通过，Agent 已自动重试",
-                                  });
-                                  return (
-                                    <div key={t.id} className="ai-retry-item">
-                                      <div className="ai-retry-item-head">
-                                        <span className="ai-tool-icon-err">
-                                          <IconAlertCircle size={11} />
+                                {groupedRetryTools.map((g) => (
+                                  <div key={g.key} className="ai-retry-item">
+                                    <div className="ai-retry-item-head">
+                                      <span className="ai-tool-icon-err">
+                                        <IconAlertCircle size={11} />
+                                      </span>
+                                      <span className="ai-tool-name">{g.name}</span>
+                                      {g.count > 1 && (
+                                        <span className="ai-tool-repeat-pill amber">
+                                          ×{g.count}
                                         </span>
-                                        <span className="ai-tool-name">{disp.name}</span>
-                                      </div>
-                                      {disp.detail && (
-                                        <div className="ai-tool-err-detail" title={disp.detail}>
-                                          {disp.detail}
-                                        </div>
                                       )}
                                     </div>
-                                  );
-                                })}
+                                    {g.detail && (
+                                      <div className="ai-tool-err-detail" title={g.detail}>
+                                        {g.detail}
+                                      </div>
+                                    )}
+                                  </div>
+                                ))}
                               </div>
                             )}
                           </div>
                         )}
 
-                        {visibleTools.length > 0 && (
+                        {groupedVisibleTools.length > 0 && (
                           <div className="ai-tool-list">
-                            {visibleTools.map((t) => {
-                              const errRow = isToolError(t.status);
-                              const disp = resolveToolDisplay(t, {
-                                fallbackErrorText: "参数校验未通过，Agent 正在重试",
-                              });
-                              return (
-                                <div
-                                  key={t.id}
-                                  className={`ai-tool-row ${errRow ? "status-error" : ""}`}
-                                >
-                                  <div className="ai-tool-row-main">
-                                    <span className="ai-tool-left">
-                                      {isToolRunning(t.status) ? (
-                                        <span className="ai-tool-spinner" />
-                                      ) : errRow ? (
-                                        <span className="ai-tool-icon-err">
-                                          <IconAlertCircle size={12} />
-                                        </span>
-                                      ) : isToolOk(t.status) ? (
-                                        <span className="ai-tool-icon-ok">
-                                          <IconCheck size={12} />
-                                        </span>
-                                      ) : (
-                                        <IconToolNode size={12} />
-                                      )}
-                                      <span className="ai-tool-name">{disp.name}</span>
-                                    </span>
-                                    {!errRow && disp.detail && (
-                                      <span className="ai-tool-summary" title={disp.detail}>
-                                        {disp.detail}
+                            {groupedVisibleTools.map((g) => (
+                              <div
+                                key={g.key}
+                                className={`ai-tool-row ${g.isError ? "status-error" : ""}`}
+                              >
+                                <div className="ai-tool-row-main">
+                                  <span className="ai-tool-left">
+                                    {isToolRunning(g.record.status) ? (
+                                      <span className="ai-tool-spinner" />
+                                    ) : g.isError ? (
+                                      <span className="ai-tool-icon-err">
+                                        <IconAlertCircle size={12} />
                                       </span>
+                                    ) : isToolOk(g.record.status) ? (
+                                      <span className="ai-tool-icon-ok">
+                                        <IconCheck size={12} />
+                                      </span>
+                                    ) : (
+                                      <IconToolNode size={12} />
                                     )}
-                                  </div>
-                                  {errRow && disp.detail && (
-                                    <div className="ai-tool-err-detail" title={disp.detail}>
-                                      {disp.detail}
-                                    </div>
+                                    <span className="ai-tool-name">{g.name}</span>
+                                    {g.count > 1 && (
+                                      <span className="ai-tool-repeat-pill">×{g.count}</span>
+                                    )}
+                                  </span>
+                                  {!g.isError && g.detail && (
+                                    <span className="ai-tool-summary" title={g.detail}>
+                                      {g.detail}
+                                    </span>
                                   )}
                                 </div>
-                              );
-                            })}
+                                {g.isError && g.detail && (
+                                  <div className="ai-tool-err-detail" title={g.detail}>
+                                    {g.detail}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
                           </div>
                         )}
 
@@ -3552,9 +3797,25 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                   )}
                 </div>
 
+                {/* Live Studio Vocal Equalizer Working Banner */}
+                {isRunning && (
+                  <div className="ai-working-banner" role="status" aria-live="polite">
+                    <div className="ai-working-left">
+                      <span className="ai-eq-bars" aria-hidden="true">
+                        <span />
+                        <span />
+                        <span />
+                        <span />
+                      </span>
+                      <span className="ai-working-text">{liveStatusLine || "正在处理..."}</span>
+                    </div>
+                    <span className="ai-working-timer">{formatElapsedTimer(elapsedSec)}</span>
+                  </div>
+                )}
+
                 {/* Bottom Multi-line Composer */}
                 <div className="ai-composer-wrap">
-                  <div className="ai-composer-box">
+                  <div className={`ai-composer-box${isRunning ? " is-running" : ""}`}>
                     <textarea
                       ref={composerRef}
                       className="ai-composer-input"

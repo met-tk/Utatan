@@ -36,6 +36,7 @@ export type AiWindowSyncMessage =
   | { type: "request_theme"; senderId: string }
   | { type: "prefs_update"; senderId: string; prefs: AiWindowPrefs }
   | { type: "visibility"; senderId: string; open: boolean }
+  | { type: "activity_state"; senderId: string; running: boolean; statusLine?: string }
   | { type: "request_save"; senderId: string };
 
 export function openAiSyncChannel(): BroadcastChannel | null {

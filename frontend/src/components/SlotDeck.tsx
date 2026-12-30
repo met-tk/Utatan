@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   LYRIC_LANGUAGE_LABELS,
+  SECTION_COLORS,
   formatLangShort,
   type LyricLanguage,
   type MoraUnit,
@@ -17,6 +18,8 @@ import {
   IconDuplicate,
   IconGlue,
   IconGrip,
+  IconLyricClear,
+  IconPen,
   IconPlay,
   IconPlus,
   IconTrash,
@@ -42,7 +45,12 @@ interface SlotDeckProps {
   onAddSection: () => void;
   onRenameSection: (sectionId: string, label: string) => void;
   onReorderSections: (sourceSectionId: string, targetSectionId: string) => void;
+  onPlaySectionLoop?: (section: SectionItem) => void;
+  onChangeSectionColor?: (sectionId: string, color: string) => void;
+  onMergeSectionWithNext?: (sectionId: string) => void;
+  onDeleteSection?: (sectionId: string) => void;
   onAddSlotInSection: (sectionId: string) => void;
+  onClearSlotLyrics?: (slotId: string) => void;
   onDuplicateSlot: (slotId: string) => void;
   onMergeSlotWithNext: (slotId: string) => void;
   onDeleteSlot: (slotId: string) => void;
@@ -66,6 +74,18 @@ interface SlotLangPopoverState {
   x: number;
   y: number;
   slotId: string;
+}
+
+interface DeckSectionMenuState {
+  x: number;
+  y: number;
+  section: SectionItem;
+}
+
+interface DeckSlotMenuState {
+  x: number;
+  y: number;
+  slot: PhraseSlot;
 }
 
 const SLOT_LANG_CHOICES: Array<{ value: LyricLanguage | null; short: string; label: string }> = [
@@ -95,7 +115,12 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
   onAddSection,
   onRenameSection,
   onReorderSections,
+  onPlaySectionLoop,
+  onChangeSectionColor,
+  onMergeSectionWithNext,
+  onDeleteSection,
   onAddSlotInSection,
+  onClearSlotLyrics,
   onDuplicateSlot,
   onMergeSlotWithNext,
   onDeleteSlot,
@@ -111,6 +136,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
   const [bulkText, setBulkText] = useState("");
   const [pillBubble, setPillBubble] = useState<PillBubbleState | null>(null);
   const [langPopover, setLangPopover] = useState<SlotLangPopoverState | null>(null);
+  const [deckSectionMenu, setDeckSectionMenu] = useState<DeckSectionMenuState | null>(null);
+  const [deckSlotMenu, setDeckSlotMenu] = useState<DeckSlotMenuState | null>(null);
   const [collapsedSections, setCollapsedSections] = useState<Set<string>>(new Set());
   const [editingSecId, setEditingSecId] = useState<string | null>(null);
   const [editingSecLabel, setEditingSecLabel] = useState("");
@@ -134,18 +161,29 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
   }, [slots]);
 
   useEffect(() => {
-    if (!langPopover) return;
-    const onDown = () => setLangPopover(null);
+    if (!langPopover && !deckSectionMenu && !deckSlotMenu) return;
+    const closeAll = () => {
+      setLangPopover(null);
+      setDeckSectionMenu(null);
+      setDeckSlotMenu(null);
+    };
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".candidate-bubble, .slot-lang-popover")) return;
+      closeAll();
+    };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setLangPopover(null);
+      if (e.key === "Escape") closeAll();
     };
-    window.addEventListener("mousedown", onDown);
+    window.addEventListener("pointerdown", onDown, true);
     window.addEventListener("keydown", onKey);
+    window.addEventListener("blur", closeAll);
     return () => {
-      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("blur", closeAll);
     };
-  }, [langPopover]);
+  }, [langPopover, deckSectionMenu, deckSlotMenu]);
 
   // Pointer-event custom Drag-and-Drop (100% reliable in Windows WebView2, zero OS file-drop interference)
   const [pointerDrag, setPointerDrag] = useState<{
@@ -460,10 +498,19 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
       )}
 
       {/* Draggable Section Groups & Phrase Slot Cards */}
-      <div className="slot-deck-scroll" onScroll={() => setLangPopover(null)}>
-        {groupedSections.map(({ section, slots: secSlots }) => {
+      <div
+        className="slot-deck-scroll"
+        onScroll={() => {
+          setLangPopover(null);
+          setDeckSectionMenu(null);
+          setDeckSlotMenu(null);
+        }}
+      >
+        {groupedSections.map(({ section, slots: secSlots }, secGroupIdx) => {
           const isCollapsed = collapsedSections.has(section.id);
           const isSecDropTarget = pointerDrag?.hoverSectionId === section.id;
+          const canMergeSec = secGroupIdx < groupedSections.length - 1;
+          const canDeleteSec = groupedSections.length > 1;
 
           return (
             <div
@@ -476,13 +523,25 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
               <div
                 className="section-header-strip"
                 onPointerDown={(e) => {
-                  if (editingSecId === section.id) return;
+                  if (editingSecId === section.id || e.button !== 0) return;
                   beginPointerDrag(e, {
                     kind: "section",
                     sourceId: section.id,
                     sourceSectionId: section.id,
                     badge: "段",
                     label: section.label,
+                  });
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setLangPopover(null);
+                  setPillBubble(null);
+                  setDeckSlotMenu(null);
+                  setDeckSectionMenu({
+                    x: Math.min(window.innerWidth - 210, Math.max(8, e.clientX + 4)),
+                    y: Math.min(window.innerHeight - 108, Math.max(8, e.clientY + 4)),
+                    section,
                   });
                 }}
               >
@@ -534,15 +593,65 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                   )}
                 </div>
 
-                <button
-                  className="icon-btn"
-                  style={{ height: 20, minWidth: 20 }}
-                  aria-label="Add Slot"
-                  data-tip="在本段追加空白乐句槽位"
-                  onClick={() => onAddSlotInSection(section.id)}
-                >
-                  <IconPlus size={12} />
-                </button>
+                <div className="section-header-actions">
+                  {onPlaySectionLoop && (
+                    <button
+                      type="button"
+                      className="icon-btn sec-hover-act"
+                      style={{ height: 20, minWidth: 20 }}
+                      aria-label="Loop Section"
+                      data-tip="循环试听本段落"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onPlaySectionLoop(section);
+                      }}
+                    >
+                      <IconPlay size={11} />
+                    </button>
+                  )}
+                  {onMergeSectionWithNext && (
+                    <button
+                      type="button"
+                      className="icon-btn sec-hover-act"
+                      style={{ height: 20, minWidth: 20 }}
+                      aria-label="Merge With Next Section"
+                      disabled={!canMergeSec}
+                      data-tip="与下一段落合并"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onMergeSectionWithNext(section.id);
+                      }}
+                    >
+                      <IconGlue size={11.5} />
+                    </button>
+                  )}
+                  {onDeleteSection && (
+                    <button
+                      type="button"
+                      className="icon-btn danger sec-hover-act"
+                      style={{ height: 20, minWidth: 20 }}
+                      aria-label="Delete Section"
+                      disabled={!canDeleteSec}
+                      data-tip="删除曲式段落（所属乐句归入相邻段落）"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteSection(section.id);
+                      }}
+                    >
+                      <IconTrash size={11.5} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ height: 20, minWidth: 20 }}
+                    aria-label="Add Slot"
+                    data-tip="在本段追加空白乐句槽位"
+                    onClick={() => onAddSlotInSection(section.id)}
+                  >
+                    <IconPlus size={12} />
+                  </button>
+                </div>
               </div>
 
               {!isCollapsed &&
@@ -583,12 +692,26 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                         .filter(Boolean)
                         .join(" ")}
                       onPointerDown={(e) => {
+                        if (e.button !== 0) return;
                         beginPointerDrag(e, {
                           kind: "slot",
                           sourceId: sl.id,
                           sourceSectionId: section.id,
                           badge: String(sl.index + 1).padStart(2, "0"),
                           label: sl.lyric_text.trim() || "空白槽位",
+                        });
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setLangPopover(null);
+                        setPillBubble(null);
+                        setDeckSectionMenu(null);
+                        onSelectSlot(sl.id, false);
+                        setDeckSlotMenu({
+                          x: Math.min(window.innerWidth - 196, Math.max(8, e.clientX + 4)),
+                          y: Math.min(window.innerHeight - 64, Math.max(8, e.clientY + 4)),
+                          slot: sl,
                         });
                       }}
                       onClick={() => {
@@ -938,6 +1061,194 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
           </div>
         </div>
       )}
+      {/* Right-Click Section Header Micro Menu */}
+      {deckSectionMenu && (
+        <div
+          className="candidate-bubble ctx-menu-palette"
+          style={{ left: deckSectionMenu.x, top: deckSectionMenu.y, minWidth: 0 }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div className="ctx-row" style={{ borderTop: "none", paddingTop: 0 }}>
+            {onPlaySectionLoop && (
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Loop Section"
+                data-tip="循环试听本段落"
+                onClick={() => {
+                  onPlaySectionLoop(deckSectionMenu.section);
+                  setDeckSectionMenu(null);
+                }}
+              >
+                <IconPlay size={13} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Rename Section"
+              data-tip="重命名曲式段落"
+              onClick={() => {
+                setEditingSecId(deckSectionMenu.section.id);
+                setEditingSecLabel(deckSectionMenu.section.label);
+                setDeckSectionMenu(null);
+              }}
+            >
+              <IconPen size={13} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Add Slot In Section"
+              data-tip="在本段追加空白乐句槽位"
+              onClick={() => {
+                onAddSlotInSection(deckSectionMenu.section.id);
+                setDeckSectionMenu(null);
+              }}
+            >
+              <IconPlus size={14} />
+            </button>
+            {onMergeSectionWithNext &&
+              (() => {
+                const idx = groupedSections.findIndex(
+                  (g) => g.section.id === deckSectionMenu.section.id
+                );
+                const canMerge = idx >= 0 && idx < groupedSections.length - 1;
+                return (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="Merge With Next Section"
+                    disabled={!canMerge}
+                    data-tip="与下一段落合并"
+                    onClick={() => {
+                      onMergeSectionWithNext(deckSectionMenu.section.id);
+                      setDeckSectionMenu(null);
+                    }}
+                  >
+                    <IconGlue size={14} />
+                  </button>
+                );
+              })()}
+            {onDeleteSection && (
+              <button
+                type="button"
+                className="icon-btn danger"
+                aria-label="Delete Section"
+                disabled={groupedSections.length <= 1}
+                data-tip="删除曲式段落（所属乐句归入相邻段落）"
+                onClick={() => {
+                  onDeleteSection(deckSectionMenu.section.id);
+                  setDeckSectionMenu(null);
+                }}
+              >
+                <IconTrash size={14} />
+              </button>
+            )}
+          </div>
+          {onChangeSectionColor && (
+            <div className="ctx-color-row">
+              {SECTION_COLORS.map((color) => {
+                const active =
+                  deckSectionMenu.section.color?.toLowerCase() === color.toLowerCase();
+                return (
+                  <button
+                    key={color}
+                    type="button"
+                    className={`ctx-color-dot ${active ? "active" : ""}`}
+                    style={{ backgroundColor: color }}
+                    aria-label={`Section Color ${color}`}
+                    data-tip="切换段落色标"
+                    onClick={() => {
+                      onChangeSectionColor(deckSectionMenu.section.id, color);
+                      setDeckSectionMenu(null);
+                    }}
+                  />
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Right-Click Slot Card Micro Menu */}
+      {deckSlotMenu && (
+        <div
+          className="candidate-bubble ctx-menu-palette"
+          style={{ left: deckSlotMenu.x, top: deckSlotMenu.y, minWidth: 0 }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div className="ctx-row" style={{ borderTop: "none", paddingTop: 0 }}>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Loop Slot"
+              data-tip="循环试听本句"
+              onClick={() => {
+                onPlaySlotLoop(deckSlotMenu.slot);
+                setDeckSlotMenu(null);
+              }}
+            >
+              <IconPlay size={13} />
+            </button>
+            {onClearSlotLyrics && (
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Clear Slot Lyrics"
+                disabled={!deckSlotMenu.slot.lyric_text.trim()}
+                data-tip="清空本句歌词"
+                onClick={() => {
+                  onClearSlotLyrics(deckSlotMenu.slot.id);
+                  setDeckSlotMenu(null);
+                }}
+              >
+                <IconLyricClear size={14} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Duplicate Slot"
+              data-tip="克隆此句槽位"
+              onClick={() => {
+                onDuplicateSlot(deckSlotMenu.slot.id);
+                setDeckSlotMenu(null);
+              }}
+            >
+              <IconDuplicate size={13} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Merge Slot"
+              data-tip="与下一槽位合并"
+              onClick={() => {
+                onMergeSlotWithNext(deckSlotMenu.slot.id);
+                setDeckSlotMenu(null);
+              }}
+            >
+              <IconGlue size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn danger"
+              aria-label="Delete Slot"
+              disabled={slots.length <= 1}
+              data-tip="删除乐句槽位"
+              onClick={() => {
+                onDeleteSlot(deckSlotMenu.slot.id);
+                setDeckSlotMenu(null);
+              }}
+            >
+              <IconTrash size={14} />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Floating Translucent Drag Preview Ghost */}
       {pointerDrag && (
         <div

@@ -70,13 +70,20 @@ import {
   type PreviewPrewarmItem,
   type SustainedPreviewParams,
 } from "./audio/synth";
-import { PianoRoll } from "./canvas/PianoRoll";
+import {
+  MAX_ROW_HEIGHT,
+  MAX_ZOOM_X,
+  MIN_ROW_HEIGHT,
+  MIN_ZOOM_X,
+  PianoRoll,
+} from "./canvas/PianoRoll";
 import { MIN_NOTE_TICKS, resolveMonophonicOverlap } from "./utils/noteOverlap";
 import {
   applyLegatoToSelectedNotes,
   clearLyricsForSelectedNotes,
   clearSingleSlotLyrics,
   createSlotForRange,
+  regroupNotesIntoSlot,
   setNotesAsSlur,
 } from "./utils/slotRangeOps";
 import {
@@ -933,6 +940,8 @@ export const App: React.FC = () => {
   const [builtinStatus, setBuiltinStatus] = useState<BuiltinSingerStatus | null>(null);
   const [audioComputeStatus, setAudioComputeStatus] = useState<AudioComputeStatus | null>(null);
   const [computeSwitching, setComputeSwitching] = useState<boolean>(false);
+  const [aiBusy, setAiBusy] = useState<boolean>(false);
+  const [aiBusyLabel, setAiBusyLabel] = useState<string>("");
   const [updateState, setUpdateState] = useState<UpdateState | null>(null);
   const [updateDialogOpen, setUpdateDialogOpen] = useState<boolean>(false);
   const [isSynthesizing, setIsSynthesizing] = useState<boolean>(false);
@@ -1590,8 +1599,12 @@ export const App: React.FC = () => {
         setShowPitchOverlay(true);
       }
       if (savedState) {
-        if (typeof savedState.zoom_x === "number") setZoomX(Math.max(0.1, Math.min(12.0, savedState.zoom_x)));
-        if (typeof savedState.row_height === "number") setRowHeight(Math.max(8, Math.min(72, savedState.row_height)));
+        if (typeof savedState.zoom_x === "number") {
+          setZoomX(Math.max(MIN_ZOOM_X, Math.min(MAX_ZOOM_X, savedState.zoom_x)));
+        }
+        if (typeof savedState.row_height === "number") {
+          setRowHeight(Math.max(MIN_ROW_HEIGHT, Math.min(MAX_ROW_HEIGHT, savedState.row_height)));
+        }
         const restoredTick = Math.max(0, savedState.playhead_tick ?? 0);
         setPlayheadTick(restoredTick);
         audioEngine.setCurrentTick(restoredTick);
@@ -4839,6 +4852,22 @@ export const App: React.FC = () => {
     [startAudition]
   );
 
+  const handlePlaySectionLoop = useCallback(
+    (section: SectionItem) => {
+      const range = {
+        start: Math.max(0, section.start_tick),
+        end: Math.max(section.end_tick, section.start_tick + 480),
+      };
+      setCustomRange(range);
+      setRangeEnabled(true);
+      setLoopEnabled(true);
+      setPlayheadTick(range.start);
+      audioEngine.setCurrentTick(range.start);
+      void startAudition(range.start, range, true);
+    },
+    [startAudition]
+  );
+
   // Fetch live audio compute device status (DiffSinger + VOICEVOX GPU/CPU backends)
   useEffect(() => {
     let cancelled = false;
@@ -5456,6 +5485,232 @@ export const App: React.FC = () => {
     [mutateTrack]
   );
 
+  const handleChangeSectionColor = useCallback(
+    (sectionId: string, color: string) => {
+      mutateTrack(
+        (t) => ({
+          ...t,
+          sections: t.sections.map((s) => (s.id === sectionId ? { ...s, color } : s)),
+        }),
+        false
+      );
+    },
+    [mutateTrack]
+  );
+
+  const handleAiRunningStateChange = useCallback((running: boolean, statusLine: string) => {
+    setAiBusy(running);
+    setAiBusyLabel(running ? statusLine : "");
+  }, []);
+
+  const handleDeleteSection = useCallback(
+    (sectionId: string) => {
+      if (!activeTrack || activeTrack.sections.length <= 1) return;
+      const snapshotOrdered = [...activeTrack.sections].sort(
+        (a, b) => a.start_tick - b.start_tick || a.index - b.index
+      );
+      if (snapshotOrdered.findIndex((s) => s.id === sectionId) < 0) return;
+
+      mutateTrack(
+        (t) => {
+          if (t.sections.length <= 1) return t;
+          const ordered = [...t.sections].sort(
+            (a, b) => a.start_tick - b.start_tick || a.index - b.index
+          );
+          const idx = ordered.findIndex((s) => s.id === sectionId);
+          if (idx < 0) return t;
+          const fallback = idx > 0 ? ordered[idx - 1] : ordered[idx + 1];
+          if (!fallback) return t;
+          const movedSlots = t.slots.filter((sl) => sl.section_id === sectionId);
+          const nextSlots = t.slots.map((sl) =>
+            sl.section_id === sectionId ? { ...sl, section_id: fallback.id } : sl
+          );
+          const movedMin = movedSlots.length
+            ? Math.min(...movedSlots.map((sl) => sl.start_tick))
+            : null;
+          const movedMax = movedSlots.length
+            ? Math.max(...movedSlots.map((sl) => sl.end_tick))
+            : null;
+          const nextSections = ordered
+            .filter((s) => s.id !== sectionId)
+            .map((s, i) => {
+              if (s.id === fallback.id) {
+                return {
+                  ...s,
+                  index: i,
+                  start_tick: movedMin !== null ? Math.min(s.start_tick, movedMin) : s.start_tick,
+                  end_tick: movedMax !== null ? Math.max(s.end_tick, movedMax) : s.end_tick,
+                };
+              }
+              return { ...s, index: i };
+            });
+          return { ...t, sections: nextSections, slots: nextSlots };
+        },
+        false
+      );
+      showToast("已删除曲式段落（所属乐句已归入相邻段落）", "info");
+    },
+    [activeTrack, mutateTrack, showToast]
+  );
+
+  const handleCreateSectionAtRange = useCallback(
+    (startTick: number, endTick: number, label?: string) => {
+      if (!activeTrack) return;
+      const s = Math.max(0, Math.round(startTick));
+      const e = Math.max(s + 960, Math.round(endTick));
+      const nextIdx = activeTrack.sections.length;
+      const newSec: SectionItem = {
+        id: `sec_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        index: nextIdx,
+        label: (label || ROMAN[nextIdx] || `S${nextIdx + 1}`).trim(),
+        color: SECTION_COLORS[nextIdx % SECTION_COLORS.length],
+        start_tick: s,
+        end_tick: e,
+      };
+      mutateTrack(
+        (t) => {
+          const adjusted: SectionItem[] = [];
+          const rightIdByOldSec = new Map<string, string>();
+          const removedIds = new Set<string>();
+          for (const sec of t.sections) {
+            if (sec.end_tick <= s || sec.start_tick >= e) {
+              adjusted.push(sec);
+            } else if (sec.start_tick < s && sec.end_tick > e) {
+              if (s - sec.start_tick >= 120) {
+                adjusted.push({ ...sec, end_tick: s });
+              } else {
+                removedIds.add(sec.id);
+              }
+              if (sec.end_tick - e >= 240) {
+                const rightId = `sec_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}_r`;
+                rightIdByOldSec.set(sec.id, rightId);
+                adjusted.push({
+                  ...sec,
+                  id: rightId,
+                  start_tick: e,
+                });
+              }
+            } else if (sec.start_tick < s) {
+              if (s - sec.start_tick >= 120) {
+                adjusted.push({ ...sec, end_tick: s });
+              } else {
+                removedIds.add(sec.id);
+              }
+            } else if (sec.end_tick > e) {
+              if (sec.end_tick - e >= 120) {
+                adjusted.push({ ...sec, start_tick: e });
+              } else {
+                removedIds.add(sec.id);
+              }
+            } else {
+              removedIds.add(sec.id);
+            }
+          }
+          adjusted.push(newSec);
+          const nextSections = adjusted
+            .sort((a, b) => a.start_tick - b.start_tick || a.index - b.index)
+            .map((sec, i) => ({ ...sec, index: i }));
+          const nextSlots = t.slots.map((sl) => {
+            const mid = (sl.start_tick + sl.end_tick) * 0.5;
+            if (mid >= s && mid < e) {
+              return { ...sl, section_id: newSec.id };
+            }
+            const rightId = sl.section_id ? rightIdByOldSec.get(sl.section_id) : undefined;
+            if (rightId && mid >= e) {
+              return { ...sl, section_id: rightId };
+            }
+            if (sl.section_id && removedIds.has(sl.section_id)) {
+              return { ...sl, section_id: newSec.id };
+            }
+            return sl;
+          });
+          return { ...t, sections: nextSections, slots: nextSlots };
+        },
+        false
+      );
+      showToast(`已新建曲式段落「${newSec.label}」`, "ok");
+    },
+    [activeTrack, mutateTrack, showToast]
+  );
+
+  const handleSplitSectionAtTick = useCallback(
+    (sectionId: string, tick: number) => {
+      if (!activeTrack) return;
+      const sec = activeTrack.sections.find((s) => s.id === sectionId);
+      if (!sec || tick <= sec.start_tick + 120 || tick >= sec.end_tick - 120) return;
+      const splitTick = Math.round(tick);
+      const nextIdx = activeTrack.sections.length;
+      const rightSec: SectionItem = {
+        id: `sec_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        index: sec.index + 1,
+        label: ROMAN[nextIdx] ?? `S${nextIdx + 1}`,
+        color: SECTION_COLORS[nextIdx % SECTION_COLORS.length],
+        start_tick: splitTick,
+        end_tick: sec.end_tick,
+      };
+      mutateTrack(
+        (t) => {
+          const nextSections = t.sections
+            .flatMap((s) => (s.id === sectionId ? [{ ...s, end_tick: splitTick }, rightSec] : [s]))
+            .sort((a, b) => a.start_tick - b.start_tick || a.index - b.index)
+            .map((s, i) => ({ ...s, index: i }));
+          const nextSlots = t.slots.map((sl) => {
+            if (sl.section_id !== sectionId) return sl;
+            const mid = (sl.start_tick + sl.end_tick) * 0.5;
+            return mid >= splitTick ? { ...sl, section_id: rightSec.id } : sl;
+          });
+          return { ...t, sections: nextSections, slots: nextSlots };
+        },
+        false
+      );
+      showToast(`已拆分为段落「${sec.label}」与「${rightSec.label}」`, "ok");
+    },
+    [activeTrack, mutateTrack, showToast]
+  );
+
+  const handleMergeSectionWithNext = useCallback(
+    (sectionId: string) => {
+      if (!activeTrack) return;
+      const snapshotOrdered = [...activeTrack.sections].sort(
+        (a, b) => a.start_tick - b.start_tick || a.index - b.index
+      );
+      const snapIdx = snapshotOrdered.findIndex((s) => s.id === sectionId);
+      if (snapIdx < 0 || snapIdx >= snapshotOrdered.length - 1) return;
+      const snapCurr = snapshotOrdered[snapIdx];
+      const snapNxt = snapshotOrdered[snapIdx + 1];
+      mutateTrack(
+        (t) => {
+          const ordered = [...t.sections].sort(
+            (a, b) => a.start_tick - b.start_tick || a.index - b.index
+          );
+          const idx = ordered.findIndex((s) => s.id === sectionId);
+          if (idx < 0 || idx >= ordered.length - 1) return t;
+          const curr = ordered[idx];
+          const nxt = ordered[idx + 1];
+          const nextSections = ordered
+            .filter((s) => s.id !== nxt.id)
+            .map((s) =>
+              s.id === curr.id
+                ? {
+                    ...s,
+                    start_tick: Math.min(curr.start_tick, nxt.start_tick),
+                    end_tick: Math.max(curr.end_tick, nxt.end_tick),
+                  }
+                : s
+            )
+            .map((s, i) => ({ ...s, index: i }));
+          const nextSlots = t.slots.map((sl) =>
+            sl.section_id === nxt.id ? { ...sl, section_id: curr.id } : sl
+          );
+          return { ...t, sections: nextSections, slots: nextSlots };
+        },
+        false
+      );
+      showToast(`已合并段落「${snapCurr.label}」与「${snapNxt.label}」`, "ok");
+    },
+    [activeTrack, mutateTrack, showToast]
+  );
+
   const handleReorderSections = useCallback(
     (sourceSectionId: string, targetSectionId: string) => {
       if (sourceSectionId === targetSectionId) return;
@@ -6060,6 +6315,39 @@ export const App: React.FC = () => {
     [activeTrack, report?.slot_reports, mutateTrack, showToast]
   );
 
+  const handleRegroupNotesIntoSlot = useCallback(
+    (startTick: number, endTick: number) => {
+      if (!activeTrack) return;
+      const res = regroupNotesIntoSlot({
+        sections: activeTrack.sections,
+        slots: activeTrack.slots,
+        notes: activeTrack.notes,
+        startTick,
+        endTick,
+        slotReports: report?.slot_reports,
+        defaultLyricLanguage: activeTrack.lyric_language ?? null,
+      });
+      mutateTrack((t) => ({
+        ...t,
+        sections: res.sections,
+        slots: res.slots,
+      }));
+      setActiveSlotId(res.createdSlotId);
+      setDeckOpen(true);
+      setFocusSlotInputTrigger((prev) => ({
+        slotId: res.createdSlotId,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+      showToast(
+        res.reusedExisting
+          ? "已定位并收紧现有歌词块范围"
+          : "已将所选音符重划为独立歌词块（已保留原歌词）",
+        "ok"
+      );
+    },
+    [activeTrack, report?.slot_reports, mutateTrack, showToast]
+  );
+
   const handleClearNotesLyrics = useCallback(
     (noteIds: string[]) => {
       if (!activeTrack || noteIds.length === 0) return;
@@ -6211,6 +6499,9 @@ export const App: React.FC = () => {
           }
         } else if (msg.type === "visibility") {
           setAiChatOpen(Boolean(msg.open));
+        } else if (msg.type === "activity_state") {
+          setAiBusy(Boolean(msg.running));
+          setAiBusyLabel(msg.running ? String(msg.statusLine || "") : "");
         } else if (msg.type === "request_save") {
           notepadSaveActionRef.current();
         }
@@ -7263,6 +7554,8 @@ export const App: React.FC = () => {
         deckOpen={deckOpen}
         notepadOpen={notepadOpen}
         aiChatOpen={aiChatOpen}
+        aiBusy={aiBusy}
+        aiBusyLabel={aiBusyLabel}
         auditionMode={settings.auditionMode}
         aiSingerId={settings.aiSingerId}
         diffsingerBankId={settings.diffsingerBankId}
@@ -7640,9 +7933,19 @@ export const App: React.FC = () => {
             keymap={keymap}
             hasCopiedNotes={hasCopiedNotes}
             onCreateSlotFromRange={handleCreateSlotFromRange}
+            onRegroupNotesIntoSlot={handleRegroupNotesIntoSlot}
             onClearNotesLyrics={handleClearNotesLyrics}
             onClearSlotLyrics={handleClearSlotLyrics}
             onDuplicateSlot={handleDuplicateSlot}
+            onPlaySectionLoop={handlePlaySectionLoop}
+            onRenameSection={handleRenameSection}
+            onChangeSectionColor={handleChangeSectionColor}
+            onAddSlotInSection={handleAddSlotInSection}
+            onSplitSectionAtTick={handleSplitSectionAtTick}
+            onMergeSectionWithNext={handleMergeSectionWithNext}
+            onDeleteSection={handleDeleteSection}
+            onCreateSectionAtRange={handleCreateSectionAtRange}
+            onAutoDetectStructure={() => void handleAutoDetectStructure()}
             onSetNotesSlur={handleSetNotesSlur}
             onTransposeNotes={handleTransposeNotes}
             onQuantizeNotes={handleQuantizeNotes}
@@ -7687,7 +7990,12 @@ export const App: React.FC = () => {
             onAddSection={handleAddSection}
             onRenameSection={handleRenameSection}
             onReorderSections={handleReorderSections}
+            onPlaySectionLoop={handlePlaySectionLoop}
+            onChangeSectionColor={handleChangeSectionColor}
+            onMergeSectionWithNext={handleMergeSectionWithNext}
+            onDeleteSection={handleDeleteSection}
             onAddSlotInSection={handleAddSlotInSection}
+            onClearSlotLyrics={handleClearSlotLyrics}
             onDuplicateSlot={handleDuplicateSlot}
             onMergeSlotWithNext={handleMergeSlotWithNext}
             onDeleteSlot={handleDeleteSlot}
@@ -7753,8 +8061,13 @@ export const App: React.FC = () => {
           embedded
           floatingPrefs={settings.aiWindow ?? null}
           onFloatingPrefsChange={handleAiWindowPrefsChange}
-          onCloseEmbedded={() => setAiChatOpen(false)}
+          onCloseEmbedded={() => {
+            setAiBusy(false);
+            setAiBusyLabel("");
+            setAiChatOpen(false);
+          }}
           onRequestSaveFromEmbedded={() => notepadSaveActionRef.current()}
+          onRunningStateChange={handleAiRunningStateChange}
           externalContextHint={currentAiContextHint}
         />
       )}

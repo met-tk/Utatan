@@ -74,6 +74,8 @@ interface MicroHeaderProps {
   deckOpen: boolean;
   notepadOpen: boolean;
   aiChatOpen: boolean;
+  aiBusy?: boolean;
+  aiBusyLabel?: string;
   auditionMode: AuditionMode;
   aiSingerId: number;
   diffsingerBankId: string | null;
@@ -182,6 +184,8 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   deckOpen,
   notepadOpen,
   aiChatOpen,
+  aiBusy = false,
+  aiBusyLabel = "",
   auditionMode,
   aiSingerId,
   diffsingerBankId,
@@ -1188,9 +1192,13 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
           </button>
 
           <button
-            className={`icon-btn ${aiChatOpen ? "active" : ""}`}
+            className={`icon-btn ${aiChatOpen ? "active" : ""} ${aiBusy ? "ai-busy" : ""}`.trim()}
             aria-label="AI Assistant"
-            data-tip="打开 / 隐藏 AI 助手悬浮窗"
+            data-tip={
+              aiBusy
+                ? `Utatan AI 正在处理中：${aiBusyLabel || "运行中..."}`
+                : "打开 / 隐藏 AI 助手悬浮窗"
+            }
             data-kbd={keymap["view.toggleAiChat"] ? formatShortcutLabel(keymap["view.toggleAiChat"]) : undefined}
             onClick={onToggleAiChat}
           >

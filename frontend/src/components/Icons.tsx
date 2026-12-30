@@ -622,6 +622,16 @@ export const IconSlotAdd: React.FC<IconProps> = ({ size = 14, className }) => (
   </svg>
 );
 
+export const IconSlotRegroup: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M7.5 4.8H5.4a1.6 1.6 0 0 0-1.6 1.6v11.2a1.6 1.6 0 0 0 1.6 1.6h2.1" />
+    <path d="M16.5 4.8h2.1a1.6 1.6 0 0 1 1.6 1.6v11.2a1.6 1.6 0 0 1-1.6 1.6h-2.1" />
+    <path d="M8.5 9.2h7" />
+    <path d="M8.5 12.6h5.4" />
+    <path d="M8.5 16h3.8" />
+  </svg>
+);
+
 export const IconLyricClear: React.FC<IconProps> = ({ size = 14, className }) => (
   <svg {...base(size)} className={className}>
     <path d="M4.5 7.5h8.5" />

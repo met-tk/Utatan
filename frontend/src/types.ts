@@ -587,6 +587,16 @@ export interface StickyNotePrefs {
   onTop?: boolean;
 }
 
+export interface AiWindowPrefs {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  collapsed: boolean;
+  translucent: boolean;
+  onTop?: boolean;
+}
+
 export interface StudioSettings {
   theme: ThemePresetId;
   accentMode: "engine" | "custom";
@@ -608,6 +618,7 @@ export interface StudioSettings {
   ignoredUpdateVersion: string | null;
   shortcutOverrides: ShortcutOverrides;
   stickyNote?: StickyNotePrefs | null;
+  aiWindow?: AiWindowPrefs | null;
 }
 
 export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
@@ -631,6 +642,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   ignoredUpdateVersion: null,
   shortcutOverrides: {},
   stickyNote: null,
+  aiWindow: null,
 };
 
 export interface ThemePalette {

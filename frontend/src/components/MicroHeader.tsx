@@ -22,6 +22,7 @@ import {
   type VocalRulesConfig,
 } from "../types";
 import {
+  IconAiStudio,
   IconAudioTrack,
   IconCheck,
   IconClipboard,
@@ -72,6 +73,7 @@ interface MicroHeaderProps {
   showPhonemes: boolean;
   deckOpen: boolean;
   notepadOpen: boolean;
+  aiChatOpen: boolean;
   auditionMode: AuditionMode;
   aiSingerId: number;
   diffsingerBankId: string | null;
@@ -117,6 +119,7 @@ interface MicroHeaderProps {
   onTogglePhonemes: () => void;
   onToggleDeck: () => void;
   onToggleNotepad: () => void;
+  onToggleAiChat: () => void;
   onOpenSettings: () => void;
 }
 
@@ -178,6 +181,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   showPhonemes,
   deckOpen,
   notepadOpen,
+  aiChatOpen,
   auditionMode,
   aiSingerId,
   diffsingerBankId,
@@ -223,6 +227,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   onTogglePhonemes,
   onToggleDeck,
   onToggleNotepad,
+  onToggleAiChat,
   onOpenSettings,
 }) => {
   const [exportOpen, setExportOpen] = useState(false);
@@ -1149,6 +1154,16 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
             onClick={onOpenSettings}
           >
             <IconSettings />
+          </button>
+
+          <button
+            className={`icon-btn ${aiChatOpen ? "active" : ""}`}
+            aria-label="AI Assistant"
+            data-tip="打开 / 隐藏 AI 助手悬浮窗"
+            data-kbd={keymap["view.toggleAiChat"] ? formatShortcutLabel(keymap["view.toggleAiChat"]) : undefined}
+            onClick={onToggleAiChat}
+          >
+            <IconAiStudio />
           </button>
 
           <button

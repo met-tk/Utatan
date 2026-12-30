@@ -1,0 +1,654 @@
+"""Direct HTTP LLM API driver with streaming SSE and multi-round tool-calling loop."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from typing import Any, Callable, Optional
+
+import httpx
+
+from app.ai.drivers.base import BaseAiDriver, DriverTurnContext, UTATAN_SYSTEM_PROMPT
+from app.core.security import assert_safe_llm_base_url
+
+logger = logging.getLogger("utatan.ai.api_driver")
+
+MAX_TOOL_ROUNDS = 16
+MAX_TOOL_RESULT_CHARS = 32_000
+_SAFE_GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def redact_api_key(text: str, api_key: str) -> str:
+    """Replace any non-empty API key occurrence with [REDACTED] to prevent credential leakage."""
+    if not text:
+        return ""
+    cleaned_key = (api_key or "").strip()
+    if cleaned_key and len(cleaned_key) >= 4:
+        return text.replace(cleaned_key, "[REDACTED]")
+    return text
+
+
+def _truncate_json_result(payload: Any, max_chars: int = MAX_TOOL_RESULT_CHARS) -> str:
+    try:
+        text = json.dumps(payload, ensure_ascii=False)
+    except Exception:
+        text = str(payload)
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 64] + '... [结果过长已截断]"}'
+
+
+def _safe_parse_json_args(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _sanitize_gemini_schema(schema: Any) -> Any:
+    """Strip JSON Schema fields rejected by Gemini REST functionDeclarations."""
+    if isinstance(schema, list):
+        return [_sanitize_gemini_schema(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    cleaned: dict[str, Any] = {}
+    for k, v in schema.items():
+        if k in ("$schema", "additionalProperties", "default", "title", "examples", "$defs", "definitions"):
+            continue
+        if k == "anyOf" and isinstance(v, list):
+            # Pick first non-null branch for Gemini schema compatibility
+            non_null = [b for b in v if not (isinstance(b, dict) and b.get("type") == "null")]
+            if non_null:
+                branch = _sanitize_gemini_schema(non_null[0])
+                if isinstance(branch, dict):
+                    cleaned.update(branch)
+                continue
+        if k == "type" and isinstance(v, list):
+            non_null_types = [t for t in v if t != "null"]
+            cleaned[k] = non_null_types[0] if non_null_types else "string"
+            continue
+        cleaned[k] = _sanitize_gemini_schema(v)
+    if "type" not in cleaned and "properties" in cleaned:
+        cleaned["type"] = "object"
+    return cleaned
+
+
+def _openai_tools_to_anthropic(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    for item in tools:
+        fn = item.get("function") if item.get("type") == "function" else item
+        if not isinstance(fn, dict) or not fn.get("name"):
+            continue
+        converted.append({
+            "name": str(fn["name"]),
+            "description": str(fn.get("description") or ""),
+            "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+        })
+    return converted
+
+
+def _openai_tools_to_gemini(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    decls: list[dict[str, Any]] = []
+    for item in tools:
+        fn = item.get("function") if item.get("type") == "function" else item
+        if not isinstance(fn, dict) or not fn.get("name"):
+            continue
+        params = _sanitize_gemini_schema(fn.get("parameters") or {"type": "object", "properties": {}})
+        decl: dict[str, Any] = {
+            "name": str(fn["name"]),
+            "description": str(fn.get("description") or ""),
+        }
+        if isinstance(params, dict) and params.get("properties"):
+            decl["parameters"] = params
+        decls.append(decl)
+    return [{"functionDeclarations": decls}] if decls else []
+
+
+def _format_http_error(status_code: int, body_text: str, *, api_key: str = "") -> str:
+    redacted = redact_api_key(body_text or "", api_key)
+    snippet = redacted.strip().replace("\r", " ").replace("\n", " ")[:300]
+    if 300 <= status_code < 400:
+        return f"安全策略禁止 LLM API 端点重定向 (HTTP {status_code})：请填写最终直连地址。"
+    if status_code == 401:
+        return f"API 认证失败 (401)：请检查 API Key 是否正确或已过期。{snippet}"
+    if status_code == 403:
+        return f"API 拒绝访问 (403)：当前密钥无权访问该模型或接口。{snippet}"
+    if status_code == 404:
+        return f"API 地址或模型不存在 (404)：请检查 Base URL 与模型名称。{snippet}"
+    if status_code == 429:
+        return f"API 请求触发限流或配额不足 (429)：请稍后重试。{snippet}"
+    return f"API 请求失败 (HTTP {status_code})：{snippet or '无详细返回'}"
+
+
+async def _aiter_lines_cancellable(
+    response: httpx.Response,
+    cancel_event: asyncio.Event,
+):
+    """Iterate response lines while immediately waking up on cancellation."""
+    aiter = response.aiter_lines()
+    cancel_task = asyncio.create_task(cancel_event.wait())
+    try:
+        while True:
+            if cancel_event.is_set():
+                raise asyncio.CancelledError("AI 对话已被用户中断")
+            next_task = asyncio.create_task(aiter.__anext__())
+            done, _ = await asyncio.wait(
+                {next_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancel_task in done:
+                next_task.cancel()
+                try:
+                    await next_task
+                except (asyncio.CancelledError, StopAsyncIteration):
+                    pass
+                raise asyncio.CancelledError("AI 对话已被用户中断")
+            try:
+                line = next_task.result()
+            except StopAsyncIteration:
+                break
+            yield line
+    finally:
+        if not cancel_task.done():
+            cancel_task.cancel()
+            try:
+                await cancel_task
+            except asyncio.CancelledError:
+                pass
+
+
+class ApiDriver(BaseAiDriver):
+    """Direct API driver supporting OpenAI-compatible, Anthropic Messages, and Gemini REST SSE."""
+
+    driver_id = "api"
+
+    def __init__(
+        self,
+        http_client_factory: Optional[Callable[[], httpx.AsyncClient]] = None,
+    ) -> None:
+        self._http_client_factory = http_client_factory
+
+    def _build_client(self) -> httpx.AsyncClient:
+        if self._http_client_factory is not None:
+            return self._http_client_factory()
+        timeout = httpx.Timeout(connect=20.0, read=180.0, write=30.0, pool=10.0)
+        return httpx.AsyncClient(timeout=timeout, follow_redirects=False)
+
+    async def run_turn(self, ctx: DriverTurnContext) -> str:
+        cfg = ctx.config
+        safe_base_url = assert_safe_llm_base_url(
+            cfg.api_base_url,
+            resolve_dns=(self._http_client_factory is None),
+        )
+        model = (cfg.api_model or "").strip()
+        if not model:
+            raise ValueError("请先在设置中配置有效的模型名称")
+        if ctx.execute_tool is None:
+            raise RuntimeError("工具执行器未初始化")
+
+        protocol = cfg.api_protocol
+        try:
+            if protocol == "anthropic":
+                return await self._run_anthropic(ctx, safe_base_url, model)
+            if protocol == "gemini":
+                return await self._run_gemini(ctx, safe_base_url, model)
+            return await self._run_openai_compat(ctx, safe_base_url, model)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"API 网络请求异常：{redact_api_key(str(exc), cfg.api_key)}") from exc
+
+    def _compose_system_prompt(self, ctx: DriverTurnContext) -> str:
+        parts = [UTATAN_SYSTEM_PROMPT]
+        if ctx.config.read_only_mode:
+            parts.append("【当前处于只读保护模式】：仅允许调用只读查询类工具，禁止修改工程音符、歌词或曲线。")
+        if ctx.context_summary:
+            parts.append(f"【当前活跃工程上下文】\n{ctx.context_summary}")
+        return "\n\n".join(parts)
+
+    async def _run_openai_compat(
+        self,
+        ctx: DriverTurnContext,
+        base_url: str,
+        model: str,
+    ) -> str:
+        cfg = ctx.config
+        if base_url.endswith("/chat/completions"):
+            endpoint = base_url
+        else:
+            endpoint = f"{base_url}/chat/completions"
+
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        }
+        if cfg.api_key:
+            headers["Authorization"] = f"Bearer {cfg.api_key}"
+
+        messages: list[dict[str, Any]] = [{"role": "system", "content": self._compose_system_prompt(ctx)}]
+        for item in ctx.history[-20:]:
+            role = item.get("role", "")
+            content = item.get("content", "")
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": ctx.user_message})
+
+        accumulated_reply: list[str] = []
+
+        async with self._build_client() as client:
+            for round_idx in range(MAX_TOOL_ROUNDS):
+                if ctx.cancel_event.is_set():
+                    raise asyncio.CancelledError("AI 对话已被用户中断")
+
+                body: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "stream": True,
+                    "temperature": cfg.api_temperature,
+                    "max_tokens": cfg.api_max_tokens,
+                }
+                if ctx.tool_schemas_openai:
+                    body["tools"] = ctx.tool_schemas_openai
+                    body["tool_choice"] = "auto"
+
+                round_text_parts: list[str] = []
+                tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+
+                async with client.stream("POST", endpoint, headers=headers, json=body) as resp:
+                    if 300 <= resp.status_code < 400:
+                        raise RuntimeError(_format_http_error(resp.status_code, "", api_key=cfg.api_key))
+                    if resp.status_code >= 400:
+                        raw_err = await resp.aread()
+                        raise RuntimeError(
+                            _format_http_error(
+                                resp.status_code,
+                                raw_err.decode("utf-8", errors="replace"),
+                                api_key=cfg.api_key,
+                            )
+                        )
+
+                    content_type = (resp.headers.get("content-type") or "").lower()
+                    if "application/json" in content_type and "text/event-stream" not in content_type:
+                        raw_json = await resp.aread()
+                        data = json.loads(raw_json.decode("utf-8", errors="replace"))
+                        choice = (data.get("choices") or [{}])[0]
+                        msg = choice.get("message") or {}
+                        reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+                        if isinstance(reasoning, str) and reasoning:
+                            await ctx.emit("thought_delta", {"delta": reasoning})
+                        text = msg.get("content")
+                        if isinstance(text, str) and text:
+                            round_text_parts.append(text)
+                            accumulated_reply.append(text)
+                            await ctx.emit("assistant_delta", {"delta": text})
+                        for idx, tc in enumerate(msg.get("tool_calls") or []):
+                            fn = tc.get("function") or {}
+                            tool_calls_by_idx[idx] = {
+                                "id": tc.get("id") or f"call_{round_idx}_{idx}",
+                                "name": fn.get("name") or "",
+                                "arguments": fn.get("arguments") or "",
+                            }
+                    else:
+                        async for line in _aiter_lines_cancellable(resp, ctx.cancel_event):
+                            stripped = line.strip()
+                            if not stripped or stripped.startswith(":"):
+                                continue
+                            if not stripped.startswith("data:"):
+                                continue
+                            payload_str = stripped[5:].strip()
+                            if payload_str == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(payload_str)
+                            except json.JSONDecodeError:
+                                continue
+                            choices = chunk.get("choices")
+                            if not isinstance(choices, list) or not choices:
+                                continue
+                            delta = choices[0].get("delta") or {}
+                            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                            if isinstance(reasoning, str) and reasoning:
+                                await ctx.emit("thought_delta", {"delta": reasoning})
+                            content_delta = delta.get("content")
+                            if isinstance(content_delta, str) and content_delta:
+                                round_text_parts.append(content_delta)
+                                accumulated_reply.append(content_delta)
+                                await ctx.emit("assistant_delta", {"delta": content_delta})
+                            tc_deltas = delta.get("tool_calls")
+                            if isinstance(tc_deltas, list):
+                                for tc in tc_deltas:
+                                    if not isinstance(tc, dict):
+                                        continue
+                                    idx = int(tc.get("index", 0))
+                                    slot = tool_calls_by_idx.setdefault(
+                                        idx,
+                                        {"id": "", "name": "", "arguments": ""},
+                                    )
+                                    if tc.get("id"):
+                                        slot["id"] = str(tc["id"])
+                                    fn = tc.get("function")
+                                    if isinstance(fn, dict):
+                                        if fn.get("name"):
+                                            slot["name"] += str(fn["name"])
+                                        if fn.get("arguments"):
+                                            slot["arguments"] += str(fn["arguments"])
+
+                ordered_calls = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx.keys()) if tool_calls_by_idx[i]["name"]]
+                if not ordered_calls:
+                    return "".join(accumulated_reply)
+
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": "".join(round_text_parts) or None,
+                    "tool_calls": [
+                        {
+                            "id": tc["id"] or f"call_{round_idx}_{idx}",
+                            "type": "function",
+                            "function": {
+                                "name": tc["name"],
+                                "arguments": tc["arguments"] or "{}",
+                            },
+                        }
+                        for idx, tc in enumerate(ordered_calls)
+                    ],
+                }
+                messages.append(assistant_msg)
+
+                for idx, tc in enumerate(ordered_calls):
+                    if ctx.cancel_event.is_set():
+                        raise asyncio.CancelledError("AI 对话已被用户中断")
+                    call_id = tc["id"] or f"call_{round_idx}_{idx}"
+                    args = _safe_parse_json_args(tc["arguments"])
+                    result = await ctx.execute_tool(tc["name"], args)
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": _truncate_json_result(result),
+                    })
+
+        return "".join(accumulated_reply) + "\n（已达到最大工具调用轮次上限 16 轮，已自动停止。）"
+
+    async def _run_anthropic(
+        self,
+        ctx: DriverTurnContext,
+        base_url: str,
+        model: str,
+    ) -> str:
+        cfg = ctx.config
+        if base_url.endswith("/messages"):
+            endpoint = base_url
+        elif base_url.endswith("/v1"):
+            endpoint = f"{base_url}/messages"
+        else:
+            endpoint = f"{base_url}/v1/messages"
+
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "anthropic-version": "2023-06-01",
+        }
+        if cfg.api_key:
+            headers["x-api-key"] = cfg.api_key
+
+        messages: list[dict[str, Any]] = []
+        for item in ctx.history[-20:]:
+            role = item.get("role", "")
+            content = item.get("content", "")
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": ctx.user_message})
+
+        anthropic_tools = _openai_tools_to_anthropic(ctx.tool_schemas_openai)
+        system_prompt = self._compose_system_prompt(ctx)
+        accumulated_reply: list[str] = []
+
+        async with self._build_client() as client:
+            for round_idx in range(MAX_TOOL_ROUNDS):
+                if ctx.cancel_event.is_set():
+                    raise asyncio.CancelledError("AI 对话已被用户中断")
+
+                body: dict[str, Any] = {
+                    "model": model,
+                    "system": system_prompt,
+                    "messages": messages,
+                    "max_tokens": cfg.api_max_tokens,
+                    "temperature": cfg.api_temperature,
+                    "stream": True,
+                }
+                if anthropic_tools:
+                    body["tools"] = anthropic_tools
+
+                blocks: dict[int, dict[str, Any]] = {}
+                current_event = ""
+
+                async with client.stream("POST", endpoint, headers=headers, json=body) as resp:
+                    if 300 <= resp.status_code < 400:
+                        raise RuntimeError(_format_http_error(resp.status_code, "", api_key=cfg.api_key))
+                    if resp.status_code >= 400:
+                        raw_err = await resp.aread()
+                        raise RuntimeError(
+                            _format_http_error(
+                                resp.status_code,
+                                raw_err.decode("utf-8", errors="replace"),
+                                api_key=cfg.api_key,
+                            )
+                        )
+
+                    async for line in _aiter_lines_cancellable(resp, ctx.cancel_event):
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        if stripped.startswith("event:"):
+                            current_event = stripped[6:].strip()
+                            continue
+                        if not stripped.startswith("data:"):
+                            continue
+                        payload_str = stripped[5:].strip()
+                        try:
+                            event_data = json.loads(payload_str)
+                        except json.JSONDecodeError:
+                            continue
+                        ev_type = event_data.get("type") or current_event
+
+                        if ev_type == "content_block_start":
+                            idx = int(event_data.get("index", len(blocks)))
+                            cb = event_data.get("content_block") or {}
+                            btype = cb.get("type", "text")
+                            blocks[idx] = {
+                                "type": btype,
+                                "id": cb.get("id") or f"toolu_{round_idx}_{idx}",
+                                "name": cb.get("name") or "",
+                                "text": cb.get("text") or "",
+                                "thinking": cb.get("thinking") or "",
+                                "input_json": "",
+                            }
+                        elif ev_type == "content_block_delta":
+                            idx = int(event_data.get("index", 0))
+                            delta = event_data.get("delta") or {}
+                            dtype = delta.get("type", "")
+                            slot = blocks.setdefault(
+                                idx,
+                                {"type": "text", "id": "", "name": "", "text": "", "thinking": "", "input_json": ""},
+                            )
+                            if dtype == "text_delta":
+                                txt = str(delta.get("text") or "")
+                                if txt:
+                                    slot["text"] += txt
+                                    accumulated_reply.append(txt)
+                                    await ctx.emit("assistant_delta", {"delta": txt})
+                            elif dtype == "thinking_delta":
+                                th = str(delta.get("thinking") or "")
+                                if th:
+                                    slot["thinking"] += th
+                                    await ctx.emit("thought_delta", {"delta": th})
+                            elif dtype == "input_json_delta":
+                                slot["input_json"] += str(delta.get("partial_json") or "")
+                        elif ev_type == "error":
+                            err_obj = event_data.get("error") or {}
+                            err_raw = str(err_obj.get("message") or event_data)
+                            raise RuntimeError(
+                                f"Anthropic 流式错误：{redact_api_key(err_raw, cfg.api_key)}"
+                            )
+
+                ordered_blocks = [blocks[i] for i in sorted(blocks.keys())]
+                tool_uses = [b for b in ordered_blocks if b["type"] == "tool_use" and b["name"]]
+                if not tool_uses:
+                    return "".join(accumulated_reply)
+
+                assistant_content: list[dict[str, Any]] = []
+                for b in ordered_blocks:
+                    if b["type"] == "text" and b["text"]:
+                        assistant_content.append({"type": "text", "text": b["text"]})
+                    elif b["type"] == "tool_use" and b["name"]:
+                        assistant_content.append({
+                            "type": "tool_use",
+                            "id": b["id"],
+                            "name": b["name"],
+                            "input": _safe_parse_json_args(b["input_json"]),
+                        })
+                messages.append({"role": "assistant", "content": assistant_content})
+
+                tool_results: list[dict[str, Any]] = []
+                for tu in tool_uses:
+                    if ctx.cancel_event.is_set():
+                        raise asyncio.CancelledError("AI 对话已被用户中断")
+                    args = _safe_parse_json_args(tu["input_json"])
+                    result = await ctx.execute_tool(tu["name"], args)
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": tu["id"],
+                        "content": _truncate_json_result(result),
+                    })
+                messages.append({"role": "user", "content": tool_results})
+
+        return "".join(accumulated_reply) + "\n（已达到最大工具调用轮次上限 16 轮，已自动停止。）"
+
+    async def _run_gemini(
+        self,
+        ctx: DriverTurnContext,
+        base_url: str,
+        model: str,
+    ) -> str:
+        cfg = ctx.config
+        clean_model = model[7:] if model.startswith("models/") else model
+        if not _SAFE_GEMINI_MODEL_RE.fullmatch(clean_model):
+            raise ValueError("Gemini 模型名称包含非法字符或路径片段")
+        if base_url.endswith("/v1beta") or base_url.endswith("/v1"):
+            endpoint = f"{base_url}/models/{clean_model}:streamGenerateContent?alt=sse"
+        else:
+            endpoint = f"{base_url}/v1beta/models/{clean_model}:streamGenerateContent?alt=sse"
+
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        }
+        if cfg.api_key:
+            headers["x-goog-api-key"] = cfg.api_key
+
+        contents: list[dict[str, Any]] = []
+        for item in ctx.history[-20:]:
+            role = item.get("role", "")
+            text = item.get("content", "")
+            if role == "user" and text:
+                contents.append({"role": "user", "parts": [{"text": text}]})
+            elif role == "assistant" and text:
+                contents.append({"role": "model", "parts": [{"text": text}]})
+        contents.append({"role": "user", "parts": [{"text": ctx.user_message}]})
+
+        gemini_tools = _openai_tools_to_gemini(ctx.tool_schemas_openai)
+        system_prompt = self._compose_system_prompt(ctx)
+        accumulated_reply: list[str] = []
+
+        async with self._build_client() as client:
+            for _round_idx in range(MAX_TOOL_ROUNDS):
+                if ctx.cancel_event.is_set():
+                    raise asyncio.CancelledError("AI 对话已被用户中断")
+
+                body: dict[str, Any] = {
+                    "systemInstruction": {"parts": [{"text": system_prompt}]},
+                    "contents": contents,
+                    "generationConfig": {
+                        "temperature": cfg.api_temperature,
+                        "maxOutputTokens": cfg.api_max_tokens,
+                    },
+                }
+                if gemini_tools:
+                    body["tools"] = gemini_tools
+
+                round_model_parts: list[dict[str, Any]] = []
+                function_calls: list[dict[str, Any]] = []
+
+                async with client.stream("POST", endpoint, headers=headers, json=body) as resp:
+                    if 300 <= resp.status_code < 400:
+                        raise RuntimeError(_format_http_error(resp.status_code, "", api_key=cfg.api_key))
+                    if resp.status_code >= 400:
+                        raw_err = await resp.aread()
+                        raise RuntimeError(
+                            _format_http_error(
+                                resp.status_code,
+                                raw_err.decode("utf-8", errors="replace"),
+                                api_key=cfg.api_key,
+                            )
+                        )
+
+                    async for line in _aiter_lines_cancellable(resp, ctx.cancel_event):
+                        stripped = line.strip()
+                        if not stripped or not stripped.startswith("data:"):
+                            continue
+                        payload_str = stripped[5:].strip()
+                        if payload_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(payload_str)
+                        except json.JSONDecodeError:
+                            continue
+                        candidates = chunk.get("candidates")
+                        if not isinstance(candidates, list) or not candidates:
+                            continue
+                        parts = ((candidates[0].get("content") or {}).get("parts")) or []
+                        for part in parts:
+                            if not isinstance(part, dict):
+                                continue
+                            if part.get("thought") is True and isinstance(part.get("text"), str):
+                                await ctx.emit("thought_delta", {"delta": part["text"]})
+                                continue
+                            if isinstance(part.get("text"), str) and part["text"]:
+                                txt = part["text"]
+                                accumulated_reply.append(txt)
+                                round_model_parts.append({"text": txt})
+                                await ctx.emit("assistant_delta", {"delta": txt})
+                            if isinstance(part.get("functionCall"), dict):
+                                fc = part["functionCall"]
+                                fc_part: dict[str, Any] = {"functionCall": fc}
+                                if "thoughtSignature" in part:
+                                    fc_part["thoughtSignature"] = part["thoughtSignature"]
+                                round_model_parts.append(fc_part)
+                                function_calls.append({
+                                    "name": str(fc.get("name") or ""),
+                                    "args": fc.get("args") if isinstance(fc.get("args"), dict) else {},
+                                })
+
+                if not function_calls:
+                    return "".join(accumulated_reply)
+
+                contents.append({"role": "model", "parts": round_model_parts})
+                response_parts: list[dict[str, Any]] = []
+                for fc in function_calls:
+                    if ctx.cancel_event.is_set():
+                        raise asyncio.CancelledError("AI 对话已被用户中断")
+                    result = await ctx.execute_tool(fc["name"], fc["args"])
+                    resp_obj = result if isinstance(result, dict) else {"result": result}
+                    response_parts.append({
+                        "functionResponse": {
+                            "name": fc["name"],
+                            "response": resp_obj,
+                        }
+                    })
+                contents.append({"role": "user", "parts": response_parts})
+
+        return "".join(accumulated_reply) + "\n（已达到最大工具调用轮次上限 16 轮，已自动停止。）"

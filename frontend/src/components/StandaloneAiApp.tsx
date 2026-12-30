@@ -1,0 +1,3070 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  cancelAiTurnApi,
+  createAiSessionApi,
+  deleteAiSessionApi,
+  dispatchAiUiCommandApi,
+  getAiConfigApi,
+  getAiMcpSnippetApi,
+  getAiSessionApi,
+  getAiStatusApi,
+  listAiSessionsApi,
+  listAiTransactionsApi,
+  redoAiTransactionApi,
+  resolveAiApprovalApi,
+  revertAiTransactionApi,
+  sendAiMessageApi,
+  subscribeAiEvents,
+  updateAiConfigApi,
+} from "../aiApi";
+import {
+  applyAiThemeToDocument,
+  openAiSyncChannel,
+  type AiThemeState,
+  type AiWindowSyncMessage,
+  type AiWorkspaceContextHint,
+} from "../aiSync";
+import type {
+  AiApiProtocol,
+  AiChatMessage,
+  AiConfigState,
+  AiDriverId,
+  AiEventEnvelope,
+  AiMcpSnippetsResponse,
+  AiSessionDetail,
+  AiSessionSummary,
+  AiStatusResponse,
+  AiTransactionRecord,
+  PendingApproval,
+  ToolExecutionRecord,
+} from "../aiTypes";
+import { hasNativeWindowDrag, isStandaloneAiShell } from "../api";
+import type { AiWindowPrefs } from "../types";
+import {
+  IconAiStudio,
+  IconAlertCircle,
+  IconCheck,
+  IconCheckpoint,
+  IconChevron,
+  IconClipboard,
+  IconContextLink,
+  IconCornerGrip,
+  IconCpuDriver,
+  IconEye,
+  IconEyeOff,
+  IconFocusTarget,
+  IconGrip,
+  IconHistoryClock,
+  IconKey,
+  IconMcpBridge,
+  IconPin,
+  IconPlay,
+  IconPlus,
+  IconRefresh,
+  IconRollToggle,
+  IconSaveDisk,
+  IconSend,
+  IconShieldGuard,
+  IconSliders,
+  IconStepRestore,
+  IconStepRevert,
+  IconStop,
+  IconThinking,
+  IconToolNode,
+  IconTranslucent,
+  IconTrash,
+  IconWinClose,
+} from "./Icons";
+import { StudioTooltip } from "./StudioTooltip";
+import "./AiChatWindow.css";
+
+export interface StandaloneAiAppProps {
+  embedded?: boolean;
+  floatingPrefs?: AiWindowPrefs | null;
+  onFloatingPrefsChange?: (next: AiWindowPrefs) => void;
+  onCloseEmbedded?: () => void;
+  onRequestSaveFromEmbedded?: () => void;
+  externalContextHint?: AiWorkspaceContextHint | null;
+}
+
+type DrawerTab = "driver" | "mcp" | "history";
+type SnippetTab = "antigravity" | "codex" | "generic";
+type EmbeddedResizeAxis = "e" | "s" | "se";
+
+const ALL_RESIZE_EDGES = [
+  "top",
+  "bottom",
+  "left",
+  "right",
+  "top-left",
+  "top-right",
+  "bottom-left",
+  "bottom-right",
+] as const;
+
+const COLLAPSED_RESIZE_EDGES = ["left", "right"] as const;
+
+const DEFAULT_EXPANDED_HEIGHT = 620;
+const OPACITY_TRANSLUCENT_IDLE = 0.62;
+const OPACITY_TRANSLUCENT_FOCUSED = 0.84;
+const OPACITY_TRANSLUCENT_HOVER = 0.96;
+
+const EMBED_STORAGE_KEY = "utatan_ai_window_v1";
+const EMBED_MIN_W = 330;
+const EMBED_MAX_W = 760;
+const EMBED_MIN_H = 300;
+const EMBED_MAX_H = 880;
+const EMBED_DEFAULT_W = 410;
+const EMBED_DEFAULT_H = 600;
+const EMBED_COLLAPSED_H = 42;
+
+const INITIAL_THEME: AiThemeState = {
+  theme: "obsidian",
+  accent: "#2DD4BF",
+  accent_soft: "rgba(45, 212, 191, 0.14)",
+  accent_glow: "rgba(45, 212, 191, 0.42)",
+  is_light: false,
+  show_tooltips: true,
+};
+
+const INITIAL_CONFIG: AiConfigState = {
+  active_driver: "api",
+  api: {
+    protocol: "openai_compat",
+    base_url: "https://api.openai.com/v1",
+    model: "gpt-4o-mini",
+    has_api_key: false,
+    api_key_masked: "",
+  },
+  antigravity_path: "",
+  codex_path: "",
+  codex_model: "",
+  acp: {
+    command: "",
+    args: [],
+  },
+  external_mcp_enabled: true,
+  read_only_mode: false,
+};
+
+const DRIVER_META: Record<AiDriverId, { short: string; label: string; desc: string }> = {
+  api: { short: "API", label: "直连 API", desc: "OpenAI / Anthropic / Gemini" },
+  antigravity: { short: "AGY", label: "Antigravity", desc: "本机 agy ACP 托管" },
+  codex: { short: "CDX", label: "Codex", desc: "本机 Codex App-Server" },
+  acp: { short: "ACP", label: "自定义 ACP", desc: "通用 ACP stdio 客户端" },
+};
+
+const SOURCE_LABELS: Record<string, string> = {
+  api: "API",
+  antigravity: "AGY",
+  codex: "CDX",
+  acp: "ACP",
+  external_mcp: "MCP",
+};
+
+const QUICK_PROMPTS: ReadonlyArray<{ label: string; prompt: string }> = [
+  { label: "梳理曲式与乐句槽", prompt: "请检查当前活跃音轨的音符分布，自动整理合理的曲式段落与乐句槽位。" },
+  { label: "检查填词拍数对齐", prompt: "请查看当前音轨各乐句槽位的填词与拍数溢出情况，给出优化建议。" },
+  { label: "润色入音与颤音表现", prompt: "请为当前选区或活跃乐句中的长音添加自然柔和的入音滑音与渐强颤音。" },
+];
+
+function clampNum(val: number, min: number, max: number): number {
+  if (max < min) return min;
+  return Math.max(min, Math.min(max, val));
+}
+
+function getViewportSize(): { vw: number; vh: number } {
+  if (typeof window === "undefined") return { vw: 1280, vh: 720 };
+  return {
+    vw: Math.max(360, window.innerWidth || 1280),
+    vh: Math.max(300, window.innerHeight || 720),
+  };
+}
+
+function clampEmbedGeometry(prefs: AiWindowPrefs, vw: number, vh: number): AiWindowPrefs {
+  const maxW = Math.max(EMBED_MIN_W, Math.min(EMBED_MAX_W, vw - 24));
+  const maxH = Math.max(EMBED_MIN_H, Math.min(EMBED_MAX_H, vh - 56));
+  const width = clampNum(Math.round(prefs.width), EMBED_MIN_W, maxW);
+  const height = clampNum(Math.round(prefs.height), EMBED_MIN_H, maxH);
+  const visH = prefs.collapsed ? EMBED_COLLAPSED_H : height;
+  const minX = 12;
+  const maxX = Math.max(minX, vw - width - 12);
+  const minY = Math.min(46, Math.max(12, vh - visH - 12));
+  const maxY = Math.max(minY, vh - visH - 12);
+  return {
+    ...prefs,
+    x: clampNum(Math.round(prefs.x), minX, maxX),
+    y: clampNum(Math.round(prefs.y), minY, maxY),
+    width,
+    height,
+  };
+}
+
+function loadInitialEmbedPrefs(external?: AiWindowPrefs | null): AiWindowPrefs {
+  const { vw, vh } = getViewportSize();
+  const fallback: AiWindowPrefs = {
+    x: vw - EMBED_DEFAULT_W - 22,
+    y: 52,
+    width: EMBED_DEFAULT_W,
+    height: Math.min(EMBED_DEFAULT_H, vh - 76),
+    collapsed: false,
+    translucent: false,
+    onTop: true,
+  };
+  if (external) {
+    return clampEmbedGeometry(
+      {
+        x: Number.isFinite(external.x) ? external.x : fallback.x,
+        y: Number.isFinite(external.y) ? external.y : fallback.y,
+        width: Number.isFinite(external.width) ? external.width : fallback.width,
+        height: Number.isFinite(external.height) ? external.height : fallback.height,
+        collapsed: Boolean(external.collapsed),
+        translucent: Boolean(external.translucent),
+        onTop: external.onTop ?? true,
+      },
+      vw,
+      vh
+    );
+  }
+  try {
+    const raw = window.localStorage.getItem(EMBED_STORAGE_KEY);
+    if (raw) {
+      const p = JSON.parse(raw) as Partial<AiWindowPrefs>;
+      return clampEmbedGeometry(
+        {
+          x: typeof p.x === "number" && Number.isFinite(p.x) ? p.x : fallback.x,
+          y: typeof p.y === "number" && Number.isFinite(p.y) ? p.y : fallback.y,
+          width: typeof p.width === "number" && Number.isFinite(p.width) ? p.width : fallback.width,
+          height:
+            typeof p.height === "number" && Number.isFinite(p.height) ? p.height : fallback.height,
+          collapsed: Boolean(p.collapsed),
+          translucent: Boolean(p.translucent),
+          onTop: p.onTop ?? true,
+        },
+        vw,
+        vh
+      );
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return clampEmbedGeometry(fallback, vw, vh);
+}
+
+function formatTickRangeLabel(range: [number, number] | null | undefined, tpq = 480): string | null {
+  if (!range || range.length < 2) return null;
+  const [s, e] = range;
+  if (!Number.isFinite(s) || !Number.isFinite(e)) return null;
+  const ticksPerBar = tpq * 4;
+  const b1 = Math.floor(Math.max(0, s) / ticksPerBar) + 1;
+  const b2 = Math.floor(Math.max(0, Math.max(s, e - 1)) / ticksPerBar) + 1;
+  return b1 === b2 ? `M${b1}` : `M${b1}-M${b2}`;
+}
+
+function formatShortTime(ts: number | string | undefined): string {
+  if (ts === undefined || ts === null) return "";
+  const ms =
+    typeof ts === "number" ? (ts < 1e12 ? ts * 1000 : ts) : Date.parse(String(ts));
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function isToolOk(status: string): boolean {
+  return status === "completed" || status === "success" || status === "ok";
+}
+
+function isToolError(status: string): boolean {
+  return status === "error" || status === "denied" || status === "failed";
+}
+
+/** Safe minimal Markdown renderer without dangerouslySetInnerHTML. */
+function renderInlineNodes(text: string, keyPrefix: string): React.ReactNode[] {
+  const nodes: React.ReactNode[] = [];
+  const regex = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let idx = 0;
+  while ((match = regex.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      nodes.push(text.slice(lastIdx, match.index));
+    }
+    const token = match[0];
+    if (token.startsWith("`") && token.endsWith("`")) {
+      nodes.push(
+        <code key={`${keyPrefix}_c${idx++}`} className="ai-md-inline-code">
+          {token.slice(1, -1)}
+        </code>
+      );
+    } else if (token.startsWith("**") && token.endsWith("**")) {
+      nodes.push(<strong key={`${keyPrefix}_b${idx++}`}>{token.slice(2, -2)}</strong>);
+    }
+    lastIdx = match.index + token.length;
+  }
+  if (lastIdx < text.length) {
+    nodes.push(text.slice(lastIdx));
+  }
+  return nodes;
+}
+
+const CleanMarkdown: React.FC<{ text: string }> = React.memo(({ text }) => {
+  const blocks = useMemo(() => {
+    const parts: Array<
+      | { kind: "code"; content: string }
+      | { kind: "list"; items: string[] }
+      | { kind: "p"; content: string }
+    > = [];
+    const fenceRe = /```[a-zA-Z0-9_-]*\r?\n([\s\S]*?)```/g;
+    let last = 0;
+    let m: RegExpExecArray | null;
+    const pushProse = (chunk: string) => {
+      const lines = chunk.split(/\r?\n/);
+      let paraBuf: string[] = [];
+      let listBuf: string[] = [];
+      const flushPara = () => {
+        if (paraBuf.length > 0) {
+          parts.push({ kind: "p", content: paraBuf.join("\n") });
+          paraBuf = [];
+        }
+      };
+      const flushList = () => {
+        if (listBuf.length > 0) {
+          parts.push({ kind: "list", items: listBuf });
+          listBuf = [];
+        }
+      };
+      for (const rawLine of lines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) {
+          flushPara();
+          flushList();
+          continue;
+        }
+        const listMatch = /^(?:[-*+]|\d+\.)\s+(.*)$/.exec(trimmed);
+        if (listMatch) {
+          flushPara();
+          listBuf.push(listMatch[1]);
+        } else {
+          flushList();
+          paraBuf.push(trimmed);
+        }
+      }
+      flushPara();
+      flushList();
+    };
+
+    while ((m = fenceRe.exec(text)) !== null) {
+      if (m.index > last) pushProse(text.slice(last, m.index));
+      parts.push({ kind: "code", content: m[1].replace(/\r?\n$/, "") });
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) pushProse(text.slice(last));
+    return parts;
+  }, [text]);
+
+  return (
+    <div className="ai-assistant-body">
+      {blocks.map((blk, i) => {
+        if (blk.kind === "code") {
+          return (
+            <pre key={i} className="ai-md-codeblock">
+              <code>{blk.content}</code>
+            </pre>
+          );
+        }
+        if (blk.kind === "list") {
+          return (
+            <ul key={i} className="ai-md-ul">
+              {blk.items.map((item, j) => (
+                <li key={j}>{renderInlineNodes(item, `l${i}_${j}`)}</li>
+              ))}
+            </ul>
+          );
+        }
+        return (
+          <p key={i} className="ai-md-p">
+            {renderInlineNodes(blk.content, `p${i}`)}
+          </p>
+        );
+      })}
+    </div>
+  );
+});
+
+interface StepCardProps {
+  tx: AiTransactionRecord;
+  busyTxId: string | null;
+  checkpointPromptTxId: string | null;
+  showCheckpointAction?: boolean;
+  onFocus: (tx: AiTransactionRecord) => void;
+  onPlay: (tx: AiTransactionRecord) => void;
+  onRevertSingle: (tx: AiTransactionRecord) => void;
+  onRevertCheckpoint: (tx: AiTransactionRecord) => void;
+  onRedo: (tx: AiTransactionRecord) => void;
+}
+
+const StepTransactionCard: React.FC<StepCardProps> = ({
+  tx,
+  busyTxId,
+  checkpointPromptTxId,
+  showCheckpointAction = false,
+  onFocus,
+  onPlay,
+  onRevertSingle,
+  onRevertCheckpoint,
+  onRedo,
+}) => {
+  const [expanded, setExpanded] = useState(false);
+  const rangeLabel = formatTickRangeLabel(tx.affected_range_ticks);
+  const isBusy = busyTxId === tx.id;
+  const needsCheckpointPrompt = checkpointPromptTxId === tx.id;
+  const hasRange = Boolean(
+    tx.affected_range_ticks && tx.affected_range_ticks[1] >= tx.affected_range_ticks[0]
+  );
+
+  return (
+    <div className={`ai-step-card ${tx.reverted ? "is-reverted" : ""}`}>
+      <div className="ai-step-card-head">
+        <div className="ai-step-card-info">
+          <div className="ai-step-card-title-row">
+            <span className="ai-step-card-title" title={tx.title || tx.summary}>
+              {tx.title || tx.summary || "工程修改步骤"}
+            </span>
+            {tx.reverted && <span className="ai-step-reverted-tag">已撤回</span>}
+          </div>
+          <div className="ai-step-meta-row">
+            <span className="ai-step-pill source">{SOURCE_LABELS[tx.source] ?? tx.source}</span>
+            {tx.affected_track_ids.length > 0 && (
+              <span className="ai-step-pill">
+                {tx.affected_track_ids.length} 轨
+              </span>
+            )}
+            {rangeLabel && <span className="ai-step-pill">{rangeLabel}</span>}
+            <span className="ai-step-pill">{tx.steps.length || 1} 步</span>
+            {tx.created_at && (
+              <span className="ai-step-pill">{formatShortTime(tx.created_at)}</span>
+            )}
+          </div>
+        </div>
+
+        <div className="ai-step-actions">
+          <button
+            type="button"
+            className="ai-icon-btn"
+            aria-label="Focus Range"
+            data-tip="聚焦定位到修改区间"
+            disabled={!hasRange && tx.affected_track_ids.length === 0}
+            onClick={() => onFocus(tx)}
+          >
+            <IconFocusTarget size={13} />
+          </button>
+          <button
+            type="button"
+            className="ai-icon-btn"
+            aria-label="Audition Range"
+            data-tip="试听受影响乐句区间"
+            disabled={!hasRange}
+            onClick={() => onPlay(tx)}
+          >
+            <IconPlay size={12.5} />
+          </button>
+          {tx.reverted ? (
+            <button
+              type="button"
+              className="ai-icon-btn"
+              aria-label="Restore Step"
+              data-tip="恢复此步骤"
+              disabled={isBusy}
+              onClick={() => onRedo(tx)}
+            >
+              <IconStepRestore size={13} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="ai-icon-btn"
+              aria-label="Revert Step"
+              data-tip="撤回此步骤"
+              disabled={isBusy}
+              onClick={() => onRevertSingle(tx)}
+            >
+              <IconStepRevert size={13} />
+            </button>
+          )}
+          {showCheckpointAction && !tx.reverted && (
+            <button
+              type="button"
+              className="ai-icon-btn"
+              aria-label="Rollback To Checkpoint"
+              data-tip="检查点回退（恢复至该步骤之前状态）"
+              disabled={isBusy}
+              onClick={() => onRevertCheckpoint(tx)}
+            >
+              <IconCheckpoint size={13} />
+            </button>
+          )}
+          {tx.steps.length > 0 && (
+            <button
+              type="button"
+              className={`ai-icon-btn ${expanded ? "active" : ""}`}
+              aria-label="Toggle Step Details"
+              data-tip={expanded ? "收起工具调用明细" : "展开工具调用明细"}
+              onClick={() => setExpanded((v) => !v)}
+            >
+              <IconChevron size={12.5} collapsed={!expanded} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {needsCheckpointPrompt && !tx.reverted && (
+        <div className="ai-step-details">
+          <div className="ai-step-detail-item">
+            <div className="ai-step-detail-top">
+              <span style={{ color: "var(--amber)" }}>
+                该步骤与后续修改存在结构关联，无法单独摘除
+              </span>
+              <button
+                type="button"
+                className="ai-mini-btn primary"
+                disabled={isBusy}
+                onClick={() => onRevertCheckpoint(tx)}
+              >
+                <IconCheckpoint size={12} />
+                <span>检查点回退</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {expanded && tx.steps.length > 0 && (
+        <div className="ai-step-details">
+          {tx.steps.map((st) => (
+            <div key={st.id} className="ai-step-detail-item">
+              <div className="ai-step-detail-top">
+                <span className="ai-tool-left">
+                  {st.status === "running" ? (
+                    <span className="ai-tool-spinner" />
+                  ) : isToolError(st.status) ? (
+                    <span className="ai-tool-icon-err">
+                      <IconAlertCircle size={12} />
+                    </span>
+                  ) : (
+                    <span className="ai-tool-icon-ok">
+                      <IconCheck size={12} />
+                    </span>
+                  )}
+                  <span className="ai-tool-name">{st.tool_name}</span>
+                </span>
+                <span className="ai-tool-summary">{st.summary || st.title}</span>
+              </div>
+              {st.args_preview && (
+                <div className="ai-step-detail-args" title={st.args_preview}>
+                  {st.args_preview}
+                </div>
+              )}
+              {st.error && (
+                <div className="ai-step-detail-args" style={{ color: "var(--danger)" }}>
+                  {st.error}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
+  embedded = false,
+  floatingPrefs = null,
+  onFloatingPrefsChange,
+  onCloseEmbedded,
+  onRequestSaveFromEmbedded,
+  externalContextHint = null,
+}) => {
+  const senderIdRef = useRef<string>(
+    `ai_win_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+  );
+  const channelRef = useRef<BroadcastChannel | null>(null);
+  const lastPrefsJsonRef = useRef<string>("");
+
+  // Window chrome state (standalone native OS window vs embedded browser overlay)
+  const [themeState, setThemeState] = useState<AiThemeState>(INITIAL_THEME);
+  const [contextHint, setContextHint] = useState<AiWorkspaceContextHint | null>(
+    externalContextHint
+  );
+  const [onTop, setOnTop] = useState<boolean>(floatingPrefs?.onTop ?? true);
+  const [translucent, setTranslucent] = useState<boolean>(floatingPrefs?.translucent ?? false);
+  const [collapsed, setCollapsed] = useState<boolean>(floatingPrefs?.collapsed ?? false);
+  const [isHovered, setIsHovered] = useState<boolean>(false);
+  const [isFocused, setIsFocused] = useState<boolean>(true);
+  const [nativeShell, setNativeShell] = useState<boolean>(() => !embedded && isStandaloneAiShell());
+  const [nativeDrag, setNativeDrag] = useState<boolean>(() => !embedded && hasNativeWindowDrag());
+
+  // Embedded overlay geometry state
+  const [embedRect, setEmbedRect] = useState<AiWindowPrefs>(() =>
+    loadInitialEmbedPrefs(floatingPrefs)
+  );
+  const embedRectRef = useRef<AiWindowPrefs>(embedRect);
+  embedRectRef.current = embedRect;
+  const [embedInteracting, setEmbedInteracting] = useState<boolean>(false);
+  const embedCleanupRef = useRef<(() => void) | null>(null);
+
+  const expandedHeightRef = useRef<number>(
+    floatingPrefs?.height && floatingPrefs.height >= 260
+      ? Math.round(floatingPrefs.height)
+      : DEFAULT_EXPANDED_HEIGHT
+  );
+  const dragSyncPendingRef = useRef<boolean>(false);
+  const lastTopbarDownRef = useRef<{
+    time: number;
+    clientX: number;
+    clientY: number;
+    screenX: number;
+    screenY: number;
+  } | null>(null);
+
+  const onTopRef = useRef<boolean>(onTop);
+  onTopRef.current = onTop;
+  const translucentRef = useRef<boolean>(translucent);
+  translucentRef.current = translucent;
+  const collapsedRef = useRef<boolean>(collapsed);
+  collapsedRef.current = collapsed;
+
+  // AI backend & conversation state
+  const [status, setStatus] = useState<AiStatusResponse | null>(null);
+  const [config, setConfig] = useState<AiConfigState>(INITIAL_CONFIG);
+  const [snippets, setSnippets] = useState<AiMcpSnippetsResponse | null>(null);
+  const [sessions, setSessions] = useState<AiSessionSummary[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string>("");
+  const activeSessionIdRef = useRef<string>(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
+  const [messages, setMessages] = useState<AiChatMessage[]>([]);
+  const [approvals, setApprovals] = useState<PendingApproval[]>([]);
+  const [transactions, setTransactions] = useState<AiTransactionRecord[]>([]);
+  const [sseConnected, setSseConnected] = useState<boolean>(false);
+  const [isRunning, setIsRunning] = useState<boolean>(false);
+  const [liveStatusLine, setLiveStatusLine] = useState<string>("就绪");
+  const [externalMcpPulse, setExternalMcpPulse] = useState<boolean>(false);
+
+  // Composer & UI state
+  const [draft, setDraft] = useState<string>("");
+  const [attachContext, setAttachContext] = useState<boolean>(true);
+  const [driverMenuOpen, setDriverMenuOpen] = useState<boolean>(false);
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
+  const [drawerTab, setDrawerTab] = useState<DrawerTab>("driver");
+  const [snippetTab, setSnippetTab] = useState<SnippetTab>("antigravity");
+  const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
+  const [busyTxId, setBusyTxId] = useState<string | null>(null);
+  const [checkpointPromptTxId, setCheckpointPromptTxId] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Config form local drafts
+  const [cfgDriver, setCfgDriver] = useState<AiDriverId>("api");
+  const [cfgProtocol, setCfgProtocol] = useState<AiApiProtocol>("openai_compat");
+  const [cfgBaseUrl, setCfgBaseUrl] = useState<string>("https://api.openai.com/v1");
+  const [cfgModel, setCfgModel] = useState<string>("gpt-4o-mini");
+  const [cfgApiKeyInput, setCfgApiKeyInput] = useState<string>("");
+  const [cfgShowApiKey, setCfgShowApiKey] = useState<boolean>(false);
+  const [cfgAntigravityPath, setCfgAntigravityPath] = useState<string>("");
+  const [cfgCodexPath, setCfgCodexPath] = useState<string>("");
+  const [cfgCodexModel, setCfgCodexModel] = useState<string>("");
+  const [cfgAcpCommand, setCfgAcpCommand] = useState<string>("");
+  const [cfgAcpArgs, setCfgAcpArgs] = useState<string>("");
+  const [cfgSaving, setCfgSaving] = useState<boolean>(false);
+  const [cfgFeedback, setCfgFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const driverMenuRef = useRef<HTMLDivElement | null>(null);
+  const streamRef = useRef<HTMLDivElement | null>(null);
+  const pinnedToBottomRef = useRef<boolean>(true);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const mcpPulseTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (externalContextHint) {
+      setContextHint(externalContextHint);
+    }
+  }, [externalContextHint]);
+
+  // Apply theme to document ONLY when running as standalone native subwindow
+  useEffect(() => {
+    if (embedded) return;
+    applyAiThemeToDocument(themeState);
+  }, [embedded, themeState]);
+
+  // Detect pywebview ready in standalone mode
+  useEffect(() => {
+    if (embedded) return;
+    const refreshShell = () => {
+      setNativeShell(isStandaloneAiShell());
+      setNativeDrag(hasNativeWindowDrag());
+    };
+    refreshShell();
+    window.addEventListener("pywebviewready", refreshShell);
+    return () => window.removeEventListener("pywebviewready", refreshShell);
+  }, [embedded]);
+
+  // Native WinForms opacity when translucent mode is active (standalone window)
+  useEffect(() => {
+    if (embedded) return;
+    const api = window.pywebview?.api;
+    if (!api?.set_opacity) return;
+    if (!translucent) {
+      void api.set_opacity(1.0);
+      return;
+    }
+    const target = isHovered
+      ? OPACITY_TRANSLUCENT_HOVER
+      : isFocused
+        ? OPACITY_TRANSLUCENT_FOCUSED
+        : OPACITY_TRANSLUCENT_IDLE;
+    void api.set_opacity(target);
+  }, [embedded, translucent, isHovered, isFocused, nativeShell]);
+
+  // Close driver dropdown on outside click
+  useEffect(() => {
+    if (!driverMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (driverMenuRef.current && !driverMenuRef.current.contains(e.target as Node)) {
+        setDriverMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [driverMenuOpen]);
+
+  // Sync config form state when backend config loads
+  const applyLoadedConfig = useCallback((cfg: AiConfigState) => {
+    setConfig(cfg);
+    setCfgDriver(cfg.active_driver);
+    setCfgProtocol(cfg.api.protocol);
+    setCfgBaseUrl(cfg.api.base_url || "");
+    setCfgModel(cfg.api.model || "");
+    setCfgAntigravityPath(cfg.antigravity_path || "");
+    setCfgCodexPath(cfg.codex_path || "");
+    setCfgCodexModel(cfg.codex_model || "");
+    setCfgAcpCommand(cfg.acp.command || "");
+    setCfgAcpArgs((cfg.acp.args || []).join(" "));
+  }, []);
+
+  const refreshBackendSnapshot = useCallback(async (forceRefreshHarnesses = false) => {
+    const [stRes, cfgRes, txRes] = await Promise.allSettled([
+      getAiStatusApi(forceRefreshHarnesses),
+      getAiConfigApi(),
+      listAiTransactionsApi(),
+    ]);
+    if (stRes.status === "fulfilled") {
+      const st = stRes.value;
+      setStatus(st);
+      if (st.theme && !embedded) {
+        setThemeState(st.theme);
+      }
+    }
+    if (cfgRes.status === "fulfilled") {
+      applyLoadedConfig(cfgRes.value);
+    }
+    if (txRes.status === "fulfilled") {
+      setTransactions(txRes.value);
+    }
+  }, [applyLoadedConfig, embedded]);
+
+  const hydrateSession = useCallback(async (sessionId: string) => {
+    try {
+      const detail: AiSessionDetail = await getAiSessionApi(sessionId);
+      setActiveSessionId(detail.id);
+      setMessages(detail.messages);
+      setApprovals(detail.pending_approvals.filter((a) => !a.resolved));
+      setIsRunning(Boolean(detail.running));
+    } catch {
+      // Ignore transient hydration failures
+    }
+  }, []);
+
+  // Boot: load status, config, transactions, and sessions
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      await refreshBackendSnapshot();
+      if (cancelled) return;
+      try {
+        const list = await listAiSessionsApi();
+        if (cancelled) return;
+        setSessions(list);
+        if (list.length > 0) {
+          await hydrateSession(list[0].id);
+        } else {
+          const created = await createAiSessionApi({ title: "新对话" });
+          if (cancelled) return;
+          setSessions([
+            {
+              id: created.id,
+              title: created.title,
+              driver: created.driver,
+              created_at: created.created_at,
+              updated_at: created.updated_at,
+              message_count: created.messages.length,
+              running: created.running,
+            },
+          ]);
+          setActiveSessionId(created.id);
+          setMessages(created.messages);
+          setApprovals(created.pending_approvals.filter((a) => !a.resolved));
+        }
+      } catch {
+        // Backend AI router unavailable or still booting
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshBackendSnapshot, hydrateSession]);
+
+  // Fetch MCP snippets when MCP drawer tab is opened
+  useEffect(() => {
+    if (!drawerOpen || drawerTab !== "mcp") return;
+    void getAiMcpSnippetApi()
+      .then((sn) => setSnippets(sn))
+      .catch(() => {});
+  }, [drawerOpen, drawerTab]);
+
+  // Emit native window bounds & preferences back to main window
+  const emitPrefsToMain = useCallback(
+    async (override?: Partial<AiWindowPrefs>) => {
+      if (embedded) {
+        const next: AiWindowPrefs = {
+          ...embedRectRef.current,
+          ...override,
+          collapsed: override?.collapsed ?? collapsedRef.current,
+          translucent: override?.translucent ?? translucentRef.current,
+          onTop: override?.onTop ?? onTopRef.current,
+        };
+        embedRectRef.current = next;
+        setEmbedRect(next);
+        try {
+          window.localStorage.setItem(EMBED_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // Ignore quota
+        }
+        onFloatingPrefsChange?.(next);
+        return;
+      }
+
+      let x = override?.x ?? 120;
+      let y = override?.y ?? 120;
+      let width = override?.width ?? Math.max(320, window.innerWidth || 410);
+      let height = override?.height ?? expandedHeightRef.current;
+
+      const getBounds = window.pywebview?.api?.get_bounds;
+      if (typeof getBounds === "function") {
+        try {
+          const b = await getBounds();
+          if (b) {
+            x = b.x;
+            y = b.y;
+            width = b.width;
+            if (b.height >= 260) {
+              expandedHeightRef.current = b.height;
+              height = b.height;
+            }
+          }
+        } catch {
+          // Use cached bounds
+        }
+      } else if (!collapsedRef.current && window.innerHeight >= 260) {
+        expandedHeightRef.current = window.innerHeight;
+        height = window.innerHeight;
+      }
+
+      const nextPrefs: AiWindowPrefs = {
+        x: Math.round(override?.x ?? x),
+        y: Math.round(override?.y ?? y),
+        width: Math.round(override?.width ?? width),
+        height: Math.round(override?.height ?? height),
+        collapsed: override?.collapsed ?? collapsedRef.current,
+        translucent: override?.translucent ?? translucentRef.current,
+        onTop: override?.onTop ?? onTopRef.current,
+      };
+      const json = JSON.stringify(nextPrefs);
+      if (json === lastPrefsJsonRef.current) return;
+      lastPrefsJsonRef.current = json;
+
+      channelRef.current?.postMessage({
+        type: "prefs_update",
+        senderId: senderIdRef.current,
+        prefs: nextPrefs,
+      } satisfies AiWindowSyncMessage);
+    },
+    [embedded, onFloatingPrefsChange]
+  );
+
+  // Open BroadcastChannel for instant dark/light theme & context sync with main window
+  useEffect(() => {
+    const ch = openAiSyncChannel();
+    channelRef.current = ch;
+    if (ch) {
+      ch.onmessage = (ev: MessageEvent<AiWindowSyncMessage>) => {
+        const msg = ev.data;
+        if (!msg || msg.senderId === senderIdRef.current) return;
+        if (msg.type === "theme_push") {
+          if (!embedded && msg.theme) {
+            setThemeState(msg.theme);
+          }
+          if (msg.context) {
+            setContextHint(msg.context);
+          }
+        }
+      };
+      if (!embedded) {
+        ch.postMessage({
+          type: "request_theme",
+          senderId: senderIdRef.current,
+        } satisfies AiWindowSyncMessage);
+      }
+    }
+    return () => {
+      if (ch) ch.close();
+      channelRef.current = null;
+    };
+  }, [embedded]);
+
+  // Focus/blur/resize & periodic status polling fallback in standalone mode
+  useEffect(() => {
+    if (embedded) {
+      const onWinResize = () => {
+        const { vw, vh } = getViewportSize();
+        setEmbedRect((prev) => clampEmbedGeometry(prev, vw, vh));
+      };
+      window.addEventListener("resize", onWinResize);
+      return () => {
+        embedCleanupRef.current?.();
+        window.removeEventListener("resize", onWinResize);
+      };
+    }
+
+    const flushDragBounds = () => {
+      if (!dragSyncPendingRef.current) return;
+      dragSyncPendingRef.current = false;
+      void emitPrefsToMain();
+    };
+    const onFocus = () => {
+      setIsFocused(true);
+      flushDragBounds();
+      channelRef.current?.postMessage({
+        type: "request_theme",
+        senderId: senderIdRef.current,
+      } satisfies AiWindowSyncMessage);
+    };
+    const onBlur = () => {
+      setIsFocused(false);
+      dragSyncPendingRef.current = false;
+      void emitPrefsToMain();
+    };
+    const onResize = () => {
+      if (!collapsedRef.current && window.innerHeight >= 260) {
+        expandedHeightRef.current = window.innerHeight;
+      }
+      void emitPrefsToMain();
+    };
+    const onMouseUp = () => {
+      dragSyncPendingRef.current = false;
+      void emitPrefsToMain();
+    };
+    const onMouseMove = (e: MouseEvent) => {
+      if (dragSyncPendingRef.current && (e.buttons & 1) === 0) {
+        flushDragBounds();
+      }
+    };
+    const onPageHide = () => {
+      dragSyncPendingRef.current = false;
+      void emitPrefsToMain();
+    };
+
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("mouseup", onMouseUp);
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("pagehide", onPageHide);
+
+    const statusPoll = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void emitPrefsToMain();
+        void getAiStatusApi()
+          .then((st) => {
+            setStatus(st);
+            if (st.theme) setThemeState(st.theme);
+          })
+          .catch(() => {});
+      }
+    }, 3500);
+
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("pagehide", onPageHide);
+      window.clearInterval(statusPoll);
+    };
+  }, [embedded, emitPrefsToMain]);
+
+  // Handle incoming SSE real-time events
+  const handleSseEvent = useCallback((ev: AiEventEnvelope) => {
+    const p = ev.payload ?? {};
+    const curSid = activeSessionIdRef.current;
+    const isForActiveSession = !ev.session_id || !curSid || ev.session_id === curSid;
+
+    const ensureAssistantMessage = (
+      prev: AiChatMessage[],
+      turnId: string | null
+    ): AiChatMessage[] => {
+      const targetIdx = turnId
+        ? prev.findIndex((m) => m.role === "assistant" && m.turn_id === turnId)
+        : prev.length > 0 && prev[prev.length - 1].role === "assistant"
+          ? prev.length - 1
+          : -1;
+      if (targetIdx >= 0) return prev;
+      return [
+        ...prev,
+        {
+          id: `msg_${turnId || Date.now().toString(36)}`,
+          role: "assistant",
+          content: "",
+          thinking: "",
+          turn_id: turnId,
+          created_at: Date.now(),
+          status: "streaming",
+          tools: [],
+          transaction_ids: [],
+        },
+      ];
+    };
+
+    const updateTurnAssistant = (
+      updater: (msg: AiChatMessage) => AiChatMessage
+    ) => {
+      setMessages((prev) => {
+        const list = ensureAssistantMessage(prev, ev.turn_id);
+        const idx = ev.turn_id
+          ? list.findIndex((m) => m.role === "assistant" && m.turn_id === ev.turn_id)
+          : list.length - 1;
+        if (idx < 0) return list;
+        return list.map((m, i) => (i === idx ? updater(m) : m));
+      });
+    };
+
+    switch (ev.type) {
+      case "turn_start": {
+        if (!isForActiveSession) return;
+        setIsRunning(true);
+        setErrorBanner(null);
+        setLiveStatusLine("正在分析工程...");
+        updateTurnAssistant((m) => ({ ...m, status: "streaming" }));
+        break;
+      }
+      case "thinking_delta":
+      case "agent_thought_chunk":
+      case "thinking": {
+        if (!isForActiveSession) return;
+        const delta = String(p.delta ?? p.text ?? p.content ?? "");
+        if (!delta) return;
+        setLiveStatusLine("思考中...");
+        updateTurnAssistant((m) => ({
+          ...m,
+          thinking: (m.thinking || "") + delta,
+          status: "streaming",
+        }));
+        break;
+      }
+      case "text_delta":
+      case "message_delta":
+      case "agent_message_chunk":
+      case "delta": {
+        if (!isForActiveSession) return;
+        const delta = String(p.delta ?? p.text ?? p.content ?? "");
+        if (!delta) return;
+        setLiveStatusLine("正在回复...");
+        updateTurnAssistant((m) => ({
+          ...m,
+          content: m.content + delta,
+          status: "streaming",
+        }));
+        break;
+      }
+      case "tool_start":
+      case "tool_call":
+      case "tool_update":
+      case "tool_end":
+      case "tool_result": {
+        const rec = (p.record ?? p.tool ?? p) as Partial<ToolExecutionRecord>;
+        const toolId = String(rec.id ?? p.tool_call_id ?? p.call_id ?? `t_${Date.now()}`);
+        const toolName = String(rec.tool_name ?? p.name ?? "tool");
+        const statusVal =
+          rec.status ??
+          (ev.type === "tool_start" || ev.type === "tool_call" ? "running" : "completed");
+        const built: ToolExecutionRecord = {
+          id: toolId,
+          tool_name: toolName,
+          title: String(rec.title ?? toolName),
+          summary: String(rec.summary ?? ""),
+          category: String(rec.category ?? "project"),
+          status: String(statusVal),
+          args_preview: String(rec.args_preview ?? ""),
+          result_preview: String(rec.result_preview ?? ""),
+          affected_track_ids: Array.isArray(rec.affected_track_ids) ? rec.affected_track_ids : [],
+          affected_range_ticks: Array.isArray(rec.affected_range_ticks)
+            ? (rec.affected_range_ticks as [number, number])
+            : null,
+          started_at: rec.started_at ?? Date.now(),
+          finished_at: rec.finished_at ?? null,
+          error: typeof rec.error === "string" ? rec.error : null,
+        };
+        if (built.status === "running") {
+          setLiveStatusLine(`执行 ${built.title || built.tool_name}`);
+        }
+        if (isForActiveSession) {
+          updateTurnAssistant((m) => {
+            const existing = m.tools ?? [];
+            const hit = existing.findIndex((t) => t.id === built.id);
+            const nextTools =
+              hit >= 0
+                ? existing.map((t, i) => (i === hit ? { ...t, ...built } : t))
+                : [...existing, built];
+            return { ...m, tools: nextTools };
+          });
+        }
+        break;
+      }
+      case "transaction_committed":
+      case "transaction_updated":
+      case "transaction":
+      case "external_mcp_transaction": {
+        const tx = (p.transaction ?? p) as AiTransactionRecord;
+        if (!tx || !tx.id) return;
+        setTransactions((prev) => {
+          const hit = prev.findIndex((item) => item.id === tx.id);
+          if (hit >= 0) {
+            return prev.map((item, i) => (i === hit ? tx : item));
+          }
+          return [...prev, tx];
+        });
+        setLiveStatusLine(tx.title || "已应用步骤");
+        if (tx.source === "external_mcp" || ev.type === "external_mcp_transaction") {
+          setExternalMcpPulse(true);
+          if (mcpPulseTimerRef.current !== null) window.clearTimeout(mcpPulseTimerRef.current);
+          mcpPulseTimerRef.current = window.setTimeout(() => setExternalMcpPulse(false), 2600);
+        } else if (isForActiveSession) {
+          updateTurnAssistant((m) => {
+            const ids = m.transaction_ids ?? [];
+            return ids.includes(tx.id) ? m : { ...m, transaction_ids: [...ids, tx.id] };
+          });
+        }
+        break;
+      }
+      case "transaction_reverted":
+      case "transaction_restored":
+      case "transaction_redone": {
+        const isRevert = ev.type === "transaction_reverted";
+        const txObj = p.transaction as AiTransactionRecord | undefined;
+        const fallbackId = typeof p.tx_id === "string" ? p.tx_id : txObj?.id ?? "";
+        const revertedIds = Array.isArray(p.reverted_tx_ids)
+          ? (p.reverted_tx_ids as string[])
+          : isRevert && fallbackId
+            ? [fallbackId]
+            : [];
+        const restoredIds = Array.isArray(p.restored_tx_ids)
+          ? (p.restored_tx_ids as string[])
+          : !isRevert && fallbackId
+            ? [fallbackId]
+            : [];
+        if (Array.isArray(p.transactions)) {
+          setTransactions(p.transactions as AiTransactionRecord[]);
+        } else {
+          setTransactions((prev) =>
+            prev.map((tx) => {
+              if (revertedIds.includes(tx.id)) return { ...tx, reverted: true };
+              if (restoredIds.includes(tx.id)) return { ...tx, reverted: false };
+              return tx;
+            })
+          );
+        }
+        break;
+      }
+      case "approval_required":
+      case "approval_requested": {
+        const apr = (p.approval ?? p) as PendingApproval;
+        if (!apr || !apr.id) return;
+        setLiveStatusLine("等待审批确认");
+        setApprovals((prev) => (prev.some((a) => a.id === apr.id) ? prev : [...prev, apr]));
+        break;
+      }
+      case "approval_resolved": {
+        const aid = String(p.approval_id ?? (p.approval as PendingApproval | undefined)?.id ?? "");
+        if (aid) {
+          setApprovals((prev) => prev.filter((a) => a.id !== aid));
+        }
+        break;
+      }
+      case "turn_end":
+      case "turn_complete":
+      case "turn_completed":
+      case "turn_cancelled": {
+        if (!isForActiveSession) return;
+        const finalText = typeof p.text === "string" ? p.text : typeof p.content === "string" ? p.content : null;
+        const isCancelled = ev.type === "turn_cancelled" || Boolean(p.cancelled);
+        const errMsg = typeof p.error === "string" && p.error ? p.error : null;
+        setIsRunning(false);
+        setLiveStatusLine(errMsg ? "执行出错" : isCancelled ? "已中断" : "就绪");
+        if (errMsg) setErrorBanner(errMsg);
+        updateTurnAssistant((m) => ({
+          ...m,
+          content: finalText && !m.content ? finalText : m.content,
+          status: errMsg ? "error" : isCancelled ? "cancelled" : "done",
+          error: errMsg ?? m.error,
+        }));
+        void listAiTransactionsApi()
+          .then((list) => setTransactions(list))
+          .catch(() => {});
+        void listAiSessionsApi()
+          .then((list) => setSessions(list))
+          .catch(() => {});
+        break;
+      }
+      case "error":
+      case "turn_error": {
+        if (!isForActiveSession) return;
+        const errMsg = String(p.error ?? p.message ?? "AI 执行发生错误");
+        setIsRunning(false);
+        setLiveStatusLine("执行出错");
+        setErrorBanner(errMsg);
+        updateTurnAssistant((m) => ({ ...m, status: "error", error: errMsg }));
+        break;
+      }
+      case "workspace_status":
+      case "status_update": {
+        void getAiStatusApi()
+          .then((st) => {
+            setStatus(st);
+            if (st.theme && !embedded) setThemeState(st.theme);
+          })
+          .catch(() => {});
+        break;
+      }
+      case "external_mcp_activity": {
+        setExternalMcpPulse(true);
+        if (mcpPulseTimerRef.current !== null) window.clearTimeout(mcpPulseTimerRef.current);
+        mcpPulseTimerRef.current = window.setTimeout(() => setExternalMcpPulse(false), 2600);
+        const extTx = p.transaction as AiTransactionRecord | undefined;
+        if (extTx && extTx.id) {
+          setTransactions((prev) => {
+            const hit = prev.findIndex((item) => item.id === extTx.id);
+            if (hit >= 0) return prev.map((item, i) => (i === hit ? extTx : item));
+            return [...prev, extTx];
+          });
+        }
+        if (typeof p.summary === "string" && p.summary) {
+          setLiveStatusLine(`MCP: ${p.summary}`);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }, [embedded]);
+
+  // Subscribe to backend SSE stream
+  useEffect(() => {
+    const unsub = subscribeAiEvents({
+      onEvent: handleSseEvent,
+      onConnectionChange: setSseConnected,
+    });
+    return () => {
+      unsub();
+      if (mcpPulseTimerRef.current !== null) {
+        window.clearTimeout(mcpPulseTimerRef.current);
+      }
+    };
+  }, [handleSseEvent]);
+
+  // Keep stream scrolled to bottom when user is already at bottom
+  useEffect(() => {
+    const el = streamRef.current;
+    if (!el || !pinnedToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [messages, transactions, approvals]);
+
+  const handleStreamScroll = useCallback(() => {
+    const el = streamRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    pinnedToBottomRef.current = distFromBottom < 42;
+  }, []);
+
+  // Transaction map & unattached external MCP transactions
+  const txById = useMemo(() => {
+    const map = new Map<string, AiTransactionRecord>();
+    for (const tx of transactions) map.set(tx.id, tx);
+    return map;
+  }, [transactions]);
+
+  const attachedTxIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const msg of messages) {
+      if (msg.transaction_ids) {
+        for (const id of msg.transaction_ids) set.add(id);
+      }
+      if (msg.turn_id) {
+        for (const tx of transactions) {
+          if (tx.turn_id && tx.turn_id === msg.turn_id) set.add(tx.id);
+        }
+      }
+    }
+    return set;
+  }, [messages, transactions]);
+
+  const externalTransactions = useMemo(
+    () =>
+      transactions.filter(
+        (tx) => tx.source === "external_mcp" && !attachedTxIds.has(tx.id)
+      ),
+    [transactions, attachedTxIds]
+  );
+
+  // Actions: Send / Cancel / Sessions
+  const handleSend = useCallback(
+    async (overrideText?: string) => {
+      const content = (overrideText ?? draft).trim();
+      if (!content || isRunning) return;
+      setErrorBanner(null);
+
+      let sid = activeSessionIdRef.current;
+      if (!sid) {
+        try {
+          const created = await createAiSessionApi({ title: content.slice(0, 18) });
+          sid = created.id;
+          setActiveSessionId(sid);
+          setSessions((prev) => [
+            {
+              id: created.id,
+              title: created.title,
+              driver: created.driver,
+              created_at: created.created_at,
+              updated_at: created.updated_at,
+              message_count: 0,
+              running: false,
+            },
+            ...prev,
+          ]);
+        } catch (err) {
+          setErrorBanner(err instanceof Error ? err.message : "创建会话失败");
+          return;
+        }
+      }
+
+      const selCount =
+        contextHint?.selected_note_count ?? status?.selection?.selected_note_ids?.length ?? 0;
+      const slotIdx = contextHint?.active_slot_index;
+      const ctxTag =
+        attachContext && (selCount > 0 || slotIdx !== null && slotIdx !== undefined)
+          ? [
+              selCount > 0 ? `选中 ${selCount} 音符` : "",
+              slotIdx !== null && slotIdx !== undefined ? `槽位 #${slotIdx + 1}` : "",
+            ]
+              .filter(Boolean)
+              .join(" · ")
+          : null;
+
+      if (!overrideText) {
+        setDraft("");
+        if (composerRef.current) {
+          composerRef.current.style.height = "22px";
+        }
+      }
+
+      const tempUserMsg: AiChatMessage = {
+        id: `u_${Date.now().toString(36)}`,
+        role: "user",
+        content,
+        created_at: Date.now(),
+        context_hint: ctxTag,
+      };
+      pinnedToBottomRef.current = true;
+      setMessages((prev) => [...prev, tempUserMsg]);
+      setIsRunning(true);
+      setLiveStatusLine("已发送...");
+
+      try {
+        const res = await sendAiMessageApi(sid, {
+          content,
+          driver: config.active_driver,
+          include_selection_context: attachContext,
+          context_note: ctxTag ?? undefined,
+        });
+        if (res.turn_id) {
+          setMessages((prev) => {
+            if (prev.some((m) => m.role === "assistant" && m.turn_id === res.turn_id)) {
+              return prev;
+            }
+            return [
+              ...prev,
+              {
+                id: res.message_id || `a_${res.turn_id}`,
+                role: "assistant",
+                content: "",
+                thinking: "",
+                turn_id: res.turn_id,
+                created_at: Date.now(),
+                status: "streaming",
+                tools: [],
+                transaction_ids: [],
+              },
+            ];
+          });
+        }
+      } catch (err) {
+        setIsRunning(false);
+        setLiveStatusLine("发送失败");
+        setErrorBanner(err instanceof Error ? err.message : "发送消息失败");
+      }
+    },
+    [draft, isRunning, attachContext, contextHint, status?.selection, config.active_driver]
+  );
+
+  const handleCancelTurn = useCallback(async () => {
+    const sid = activeSessionIdRef.current;
+    if (!sid) return;
+    try {
+      await cancelAiTurnApi(sid);
+      setIsRunning(false);
+      setLiveStatusLine("已中断");
+    } catch {
+      // Ignore cancel error
+    }
+  }, []);
+
+  const handleNewSession = useCallback(async () => {
+    try {
+      const created = await createAiSessionApi({ title: `对话 ${sessions.length + 1}` });
+      setSessions((prev) => [
+        {
+          id: created.id,
+          title: created.title,
+          driver: created.driver,
+          created_at: created.created_at,
+          updated_at: created.updated_at,
+          message_count: 0,
+          running: false,
+        },
+        ...prev,
+      ]);
+      setActiveSessionId(created.id);
+      setMessages([]);
+      setApprovals([]);
+      setErrorBanner(null);
+      setIsRunning(false);
+      setDrawerOpen(false);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "新建会话失败");
+    }
+  }, [sessions.length]);
+
+  const handleClearOrDeleteSession = useCallback(async () => {
+    const sid = activeSessionIdRef.current;
+    if (!sid) {
+      setMessages([]);
+      return;
+    }
+    try {
+      await deleteAiSessionApi(sid);
+      const remaining = sessions.filter((s) => s.id !== sid);
+      if (remaining.length > 0) {
+        setSessions(remaining);
+        await hydrateSession(remaining[0].id);
+      } else {
+        const fresh = await createAiSessionApi({ title: "新对话" });
+        setSessions([
+          {
+            id: fresh.id,
+            title: fresh.title,
+            driver: fresh.driver,
+            created_at: fresh.created_at,
+            updated_at: fresh.updated_at,
+            message_count: 0,
+            running: false,
+          },
+        ]);
+        setActiveSessionId(fresh.id);
+        setMessages([]);
+        setApprovals([]);
+      }
+      setErrorBanner(null);
+      setIsRunning(false);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "清空会话失败");
+    }
+  }, [sessions, hydrateSession]);
+
+  // Step Card Actions
+  const handleFocusTx = useCallback((tx: AiTransactionRecord) => {
+    const range = tx.affected_range_ticks;
+    void dispatchAiUiCommandApi({
+      command: "focus_range",
+      track_id: tx.affected_track_ids[0] ?? null,
+      start_tick: range ? range[0] : 0,
+      end_tick: range ? range[1] : null,
+      highlight: true,
+    }).catch(() => {});
+  }, []);
+
+  const handlePlayTx = useCallback((tx: AiTransactionRecord) => {
+    const range = tx.affected_range_ticks;
+    if (!range) return;
+    void dispatchAiUiCommandApi({
+      command: "play_range",
+      start_tick: range[0],
+      end_tick: Math.max(range[1], range[0] + 480),
+      loop: true,
+    }).catch(() => {});
+  }, []);
+
+  const handleRevertTx = useCallback(
+    async (tx: AiTransactionRecord, mode: "single" | "checkpoint") => {
+      setBusyTxId(tx.id);
+      setCheckpointPromptTxId(null);
+      setErrorBanner(null);
+      try {
+        const res = await revertAiTransactionApi(tx.id, mode);
+        if (res.requires_checkpoint) {
+          setCheckpointPromptTxId(tx.id);
+          return;
+        }
+        if (Array.isArray(res.transactions)) {
+          setTransactions(res.transactions);
+        } else {
+          const updated = await listAiTransactionsApi();
+          setTransactions(updated);
+        }
+        setLiveStatusLine(`已撤回：${tx.title || "步骤"}`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "撤回步骤失败";
+        if (mode === "single" && (msg.includes("checkpoint") || msg.includes("冲突") || msg.includes("后续"))) {
+          setCheckpointPromptTxId(tx.id);
+        } else {
+          setErrorBanner(msg);
+        }
+      } finally {
+        setBusyTxId(null);
+      }
+    },
+    []
+  );
+
+  const handleRedoTx = useCallback(async (tx: AiTransactionRecord) => {
+    setBusyTxId(tx.id);
+    setCheckpointPromptTxId(null);
+    setErrorBanner(null);
+    try {
+      const res = await redoAiTransactionApi(tx.id);
+      if (Array.isArray(res.transactions)) {
+        setTransactions(res.transactions);
+      } else {
+        const updated = await listAiTransactionsApi();
+        setTransactions(updated);
+      }
+      setLiveStatusLine(`已恢复：${tx.title || "步骤"}`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "恢复步骤失败");
+    } finally {
+      setBusyTxId(null);
+    }
+  }, []);
+
+  const handleResolveApproval = useCallback(
+    async (apr: PendingApproval, approved: boolean) => {
+      const sid = apr.session_id || activeSessionIdRef.current;
+      try {
+        await resolveAiApprovalApi(sid, apr.id, approved);
+        setApprovals((prev) => prev.filter((a) => a.id !== apr.id));
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : "提交审批失败");
+      }
+    },
+    []
+  );
+
+  const handleRequestMainWindowSave = useCallback(() => {
+    if (embedded && onRequestSaveFromEmbedded) {
+      onRequestSaveFromEmbedded();
+      return;
+    }
+    channelRef.current?.postMessage({
+      type: "request_save",
+      senderId: senderIdRef.current,
+    } satisfies AiWindowSyncMessage);
+  }, [embedded, onRequestSaveFromEmbedded]);
+
+  // Config Actions
+  const handleQuickDriverSwitch = useCallback(
+    async (driver: AiDriverId) => {
+      setDriverMenuOpen(false);
+      setCfgDriver(driver);
+      try {
+        const next = await updateAiConfigApi({ active_driver: driver });
+        applyLoadedConfig(next);
+        setStatus((prev) => (prev ? { ...prev, active_driver: driver } : prev));
+        setLiveStatusLine(`已切换 ${DRIVER_META[driver].label}`);
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : "切换驱动失败");
+      }
+    },
+    [applyLoadedConfig]
+  );
+
+  const handleSaveConfig = useCallback(async () => {
+    setCfgSaving(true);
+    setCfgFeedback(null);
+    try {
+      const parsedArgs = cfgAcpArgs
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+      const next = await updateAiConfigApi({
+        active_driver: cfgDriver,
+        api: {
+          protocol: cfgProtocol,
+          base_url: cfgBaseUrl.trim(),
+          model: cfgModel.trim(),
+          ...(cfgApiKeyInput.trim() ? { api_key: cfgApiKeyInput.trim() } : {}),
+        },
+        antigravity_path: cfgAntigravityPath.trim(),
+        codex_path: cfgCodexPath.trim(),
+        codex_model: cfgCodexModel.trim(),
+        acp: {
+          command: cfgAcpCommand.trim(),
+          args: parsedArgs,
+        },
+      });
+      applyLoadedConfig(next);
+      setCfgApiKeyInput("");
+      setCfgFeedback({ ok: true, text: "已保存配置" });
+      void refreshBackendSnapshot();
+    } catch (err) {
+      setCfgFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : "保存失败",
+      });
+    } finally {
+      setCfgSaving(false);
+    }
+  }, [
+    cfgDriver,
+    cfgProtocol,
+    cfgBaseUrl,
+    cfgModel,
+    cfgApiKeyInput,
+    cfgAntigravityPath,
+    cfgCodexPath,
+    cfgCodexModel,
+    cfgAcpCommand,
+    cfgAcpArgs,
+    applyLoadedConfig,
+    refreshBackendSnapshot,
+  ]);
+
+  const handleClearApiKey = useCallback(async () => {
+    setCfgSaving(true);
+    setCfgFeedback(null);
+    try {
+      const next = await updateAiConfigApi({
+        api: { clear_api_key: true },
+      });
+      applyLoadedConfig(next);
+      setCfgApiKeyInput("");
+      setCfgFeedback({ ok: true, text: "已清除加密密钥" });
+    } catch (err) {
+      setCfgFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : "清除失败",
+      });
+    } finally {
+      setCfgSaving(false);
+    }
+  }, [applyLoadedConfig]);
+
+  const handleToggleMcpFlag = useCallback(
+    async (field: "external_mcp_enabled" | "read_only_mode") => {
+      const nextVal = !config[field];
+      try {
+        const next = await updateAiConfigApi({ [field]: nextVal });
+        applyLoadedConfig(next);
+        setStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                external_mcp_enabled: next.external_mcp_enabled,
+                read_only_mode: next.read_only_mode,
+              }
+            : prev
+        );
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : "更新 MCP 设置失败");
+      }
+    },
+    [config, applyLoadedConfig]
+  );
+
+  const handleCopyText = useCallback(async (key: string, text: string) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => {
+        setCopiedKey((cur) => (cur === key ? null : cur));
+      }, 1200);
+    } catch {
+      // Clipboard unavailable
+    }
+  }, []);
+
+  // Window chrome controls
+  const handleToggleOnTop = useCallback(() => {
+    const next = !onTopRef.current;
+    setOnTop(next);
+    if (!embedded) {
+      void window.pywebview?.api?.set_on_top?.(next);
+    }
+    void emitPrefsToMain({ onTop: next });
+  }, [embedded, emitPrefsToMain]);
+
+  const handleToggleTranslucent = useCallback(() => {
+    const next = !translucentRef.current;
+    setTranslucent(next);
+    void emitPrefsToMain({ translucent: next });
+  }, [emitPrefsToMain]);
+
+  const handleToggleCollapsed = useCallback(() => {
+    const next = !collapsedRef.current;
+    if (!embedded && next && window.innerHeight >= 260) {
+      expandedHeightRef.current = window.innerHeight;
+    }
+    setCollapsed(next);
+    if (!embedded) {
+      void window.pywebview?.api?.set_collapsed?.(next, expandedHeightRef.current);
+    }
+    void emitPrefsToMain({ collapsed: next, height: expandedHeightRef.current });
+  }, [embedded, emitPrefsToMain]);
+
+  const handleClose = useCallback(() => {
+    void emitPrefsToMain();
+    if (embedded) {
+      onCloseEmbedded?.();
+      return;
+    }
+    channelRef.current?.postMessage({
+      type: "visibility",
+      senderId: senderIdRef.current,
+      open: false,
+    } satisfies AiWindowSyncMessage);
+    if (window.pywebview?.api?.close_window) {
+      void window.pywebview.api.close_window();
+    } else {
+      window.close();
+    }
+  }, [embedded, emitPrefsToMain, onCloseEmbedded]);
+
+  // Native OS drag (standalone) vs Pointer drag (embedded browser fallback)
+  const handleNativeDragMouseDown = useCallback(
+    (e: React.MouseEvent<HTMLElement>, allowDoubleClickCollapse: boolean) => {
+      if (embedded || e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("button, input, textarea, select, [data-no-drag='true']")) {
+        return;
+      }
+      const startDrag = window.pywebview?.api?.start_drag;
+      if (typeof startDrag !== "function") return;
+
+      const now = performance.now();
+      const prev = lastTopbarDownRef.current;
+      const isSecondClick =
+        e.detail >= 2 ||
+        (allowDoubleClickCollapse &&
+          prev !== null &&
+          now - prev.time <= 420 &&
+          Math.hypot(e.clientX - prev.clientX, e.clientY - prev.clientY) <= 6 &&
+          Math.hypot(e.screenX - prev.screenX, e.screenY - prev.screenY) <= 6);
+
+      if (isSecondClick) {
+        lastTopbarDownRef.current = null;
+        e.preventDefault();
+        if (allowDoubleClickCollapse) handleToggleCollapsed();
+        return;
+      }
+
+      lastTopbarDownRef.current = allowDoubleClickCollapse
+        ? {
+            time: now,
+            clientX: e.clientX,
+            clientY: e.clientY,
+            screenX: e.screenX,
+            screenY: e.screenY,
+          }
+        : null;
+
+      e.preventDefault();
+      dragSyncPendingRef.current = true;
+      void startDrag()
+        .then((started) => {
+          if (!started) dragSyncPendingRef.current = false;
+        })
+        .catch(() => {
+          dragSyncPendingRef.current = false;
+        });
+    },
+    [embedded, handleToggleCollapsed]
+  );
+
+  const handleEmbedDragPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!embedded || e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("button, input, textarea, select, [data-no-drag='true']")) return;
+
+      embedCleanupRef.current?.();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const originX = embedRectRef.current.x;
+      const originY = embedRectRef.current.y;
+      setEmbedInteracting(true);
+
+      const onMove = (ev: PointerEvent) => {
+        const { vw, vh } = getViewportSize();
+        const next = clampEmbedGeometry(
+          {
+            ...embedRectRef.current,
+            x: originX + (ev.clientX - startX),
+            y: originY + (ev.clientY - startY),
+          },
+          vw,
+          vh
+        );
+        embedRectRef.current = next;
+        setEmbedRect(next);
+      };
+      const cleanup = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", cleanup);
+        window.removeEventListener("pointercancel", cleanup);
+        embedCleanupRef.current = null;
+        setEmbedInteracting(false);
+        void emitPrefsToMain(embedRectRef.current);
+      };
+      embedCleanupRef.current = cleanup;
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", cleanup);
+      window.addEventListener("pointercancel", cleanup);
+    },
+    [embedded, emitPrefsToMain]
+  );
+
+  const startEmbedResize = useCallback(
+    (axis: EmbeddedResizeAxis) => (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!embedded || e.button !== 0) return;
+      e.stopPropagation();
+      embedCleanupRef.current?.();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const originW = embedRectRef.current.width;
+      const originH = embedRectRef.current.height;
+      setEmbedInteracting(true);
+
+      const onMove = (ev: PointerEvent) => {
+        const { vw, vh } = getViewportSize();
+        const prev = embedRectRef.current;
+        const maxW = Math.min(EMBED_MAX_W, Math.max(EMBED_MIN_W, vw - 12 - prev.x));
+        const maxH = Math.min(EMBED_MAX_H, Math.max(EMBED_MIN_H, vh - 12 - prev.y));
+        const nextW =
+          axis === "e" || axis === "se"
+            ? clampNum(Math.round(originW + (ev.clientX - startX)), EMBED_MIN_W, maxW)
+            : prev.width;
+        const nextH =
+          axis === "s" || axis === "se"
+            ? clampNum(Math.round(originH + (ev.clientY - startY)), EMBED_MIN_H, maxH)
+            : prev.height;
+        const next = { ...prev, width: nextW, height: nextH };
+        embedRectRef.current = next;
+        setEmbedRect(next);
+      };
+      const cleanup = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", cleanup);
+        window.removeEventListener("pointercancel", cleanup);
+        embedCleanupRef.current = null;
+        setEmbedInteracting(false);
+        void emitPrefsToMain(embedRectRef.current);
+      };
+      embedCleanupRef.current = cleanup;
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", cleanup);
+      window.addEventListener("pointercancel", cleanup);
+    },
+    [embedded, emitPrefsToMain]
+  );
+
+  // Driver readiness helper
+  const getDriverReadyState = useCallback(
+    (driver: AiDriverId): { ready: boolean; detail: string } => {
+      if (driver === "api") {
+        const hasBase = Boolean(config.api.base_url.trim());
+        const hasModel = Boolean(config.api.model.trim());
+        const isLocal =
+          config.api.base_url.includes("127.0.0.1") || config.api.base_url.includes("localhost");
+        const ready = hasBase && hasModel && (config.api.has_api_key || isLocal);
+        return {
+          ready,
+          detail: ready ? config.api.model || "API 就绪" : "待配置 API Key",
+        };
+      }
+      if (driver === "antigravity") {
+        const info = status?.harnesses?.antigravity ?? status?.harnesses?.agy;
+        return {
+          ready: Boolean(info?.available),
+          detail: info?.available ? `v${info.version || "ready"}` : "未检测到 agy",
+        };
+      }
+      if (driver === "codex") {
+        const info = status?.harnesses?.codex;
+        return {
+          ready: Boolean(info?.available),
+          detail: info?.available ? `v${info.version || "ready"}` : "未检测到 codex",
+        };
+      }
+      return {
+        ready: Boolean(config.acp.command.trim()),
+        detail: config.acp.command.trim() || "未配置 ACP 命令",
+      };
+    },
+    [config, status?.harnesses]
+  );
+
+  const activeDriverReady = getDriverReadyState(config.active_driver);
+  const projectLabel = contextHint?.project_name || status?.project_name || "未连接工程";
+  const trackLabel = contextHint?.active_track_name || status?.active_track_name || "";
+  const isWorkspaceLive = Boolean(embedded || status?.ws_connected || contextHint?.project_id);
+  const selCount =
+    contextHint?.selected_note_count ?? status?.selection?.selected_note_ids?.length ?? 0;
+
+  const resizeEdges = collapsed ? COLLAPSED_RESIZE_EDGES : ALL_RESIZE_EDGES;
+  const legacyDragClass = !embedded && nativeShell && !nativeDrag ? " pywebview-drag-region" : "";
+
+  const shellClasses = [
+    "ai-chat-shell",
+    embedded ? "is-embedded" : "",
+    collapsed ? "is-collapsed" : "",
+    translucent && embedded ? "is-translucent" : "",
+    translucent && !embedded && !nativeShell ? "is-translucent-web" : "",
+    embedInteracting ? "is-interacting" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const embeddedStyle: React.CSSProperties | undefined = embedded
+    ? {
+        left: `${embedRect.x}px`,
+        top: `${embedRect.y}px`,
+        width: `${embedRect.width}px`,
+        height: collapsed ? undefined : `${embedRect.height}px`,
+      }
+    : undefined;
+
+  const activeSnippetText =
+    snippets?.snippets?.[snippetTab] ??
+    "正在加载 MCP 配置片段...";
+
+  return (
+    <div
+      className={shellClasses}
+      style={embeddedStyle}
+      aria-label="Utatan AI Assistant"
+      onMouseEnter={() => setIsHovered(true)}
+      onMouseLeave={() => setIsHovered(false)}
+    >
+      <div
+        className={`ai-ribbon${legacyDragClass}`}
+        aria-hidden="true"
+        onMouseDown={(e) => handleNativeDragMouseDown(e, true)}
+      />
+
+      {/* Frameless Draggable Topbar */}
+      <div
+        className={`ai-topbar${legacyDragClass}`}
+        onMouseDown={(e) => handleNativeDragMouseDown(e, true)}
+        onPointerDown={embedded ? handleEmbedDragPointerDown : undefined}
+        onDoubleClick={(e) => {
+          if (!embedded && hasNativeWindowDrag()) return;
+          if (
+            (e.target as HTMLElement).closest(
+              "button, input, textarea, select, [data-no-drag='true']"
+            )
+          ) {
+            return;
+          }
+          handleToggleCollapsed();
+        }}
+      >
+        <div
+          className={`ai-drag-zone${legacyDragClass}`}
+          data-tip="拖动移动 AI 悬浮窗（双击卷起/展开）"
+        >
+          <span className="ai-grip" aria-hidden="true">
+            <IconGrip size={11} />
+          </span>
+          <span
+            className={`ai-brand-badge ${isRunning ? "is-running" : ""}`}
+            aria-hidden="true"
+          >
+            <IconAiStudio size={13} />
+          </span>
+          <div className="ai-collapsed-status">
+            <span
+              className={`ai-status-dot ${
+                isRunning ? "busy" : isWorkspaceLive ? "ready" : "offline"
+              }`}
+            />
+            <span className="ai-collapsed-text">
+              {collapsed ? liveStatusLine : "Utatan AI"}
+            </span>
+          </div>
+        </div>
+
+        <div className="ai-topbar-actions" data-no-drag="true">
+          {/* Driver Quick Switcher */}
+          <div className="ai-driver-anchor" ref={driverMenuRef}>
+            <button
+              type="button"
+              className={`ai-driver-pill ${driverMenuOpen ? "open" : ""}`}
+              aria-label="Switch AI Driver"
+              data-tip={`当前驱动：${DRIVER_META[config.active_driver].label}（${activeDriverReady.detail}）`}
+              onClick={() => setDriverMenuOpen((v) => !v)}
+            >
+              <span
+                className={`ai-status-dot ${
+                  isRunning ? "busy" : activeDriverReady.ready ? "ready" : "warn"
+                }`}
+              />
+              <span>{DRIVER_META[config.active_driver].short}</span>
+            </button>
+
+            {driverMenuOpen && (
+              <div className="ai-driver-menu">
+                {(["api", "antigravity", "codex", "acp"] as AiDriverId[]).map((drv) => {
+                  const st = getDriverReadyState(drv);
+                  return (
+                    <button
+                      key={drv}
+                      type="button"
+                      className={`ai-driver-option ${config.active_driver === drv ? "active" : ""}`}
+                      onClick={() => void handleQuickDriverSwitch(drv)}
+                    >
+                      <span className="ai-driver-option-left">
+                        <span className={`ai-status-dot ${st.ready ? "ready" : "warn"}`} />
+                        <span>{DRIVER_META[drv].label}</span>
+                      </span>
+                      <span className="ai-driver-option-ver">{st.detail}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className={`ai-icon-btn ${drawerOpen ? "active" : ""}`}
+            aria-label="AI Configuration Drawer"
+            data-tip={drawerOpen ? "返回对话视图" : "驱动配置 / MCP 桥接 / 操作历史"}
+            onClick={() => setDrawerOpen((v) => !v)}
+          >
+            <IconSliders size={13.5} />
+          </button>
+
+          <span className="ai-sep" aria-hidden="true" />
+
+          {!embedded && (
+            <button
+              type="button"
+              className={`ai-icon-btn ${onTop ? "active" : ""}`}
+              aria-label={onTop ? "Unpin Window" : "Pin Window Always On Top"}
+              aria-pressed={onTop}
+              data-tip={onTop ? "取消窗口置顶" : "窗口始终置顶于桌面最前"}
+              onClick={handleToggleOnTop}
+            >
+              <IconPin size={13.5} active={onTop} />
+            </button>
+          )}
+
+          <button
+            type="button"
+            className={`ai-icon-btn ${translucent ? "active" : ""}`}
+            aria-label="Toggle Translucent Mode"
+            aria-pressed={translucent}
+            data-tip={
+              translucent
+                ? "关闭失焦半透明模式"
+                : "开启失焦半透明模式（鼠标移入自动提亮）"
+            }
+            onClick={handleToggleTranslucent}
+          >
+            <IconTranslucent size={13.5} active={translucent} />
+          </button>
+
+          <button
+            type="button"
+            className={`ai-icon-btn ${collapsed ? "active" : ""}`}
+            aria-label={collapsed ? "Expand AI Window" : "Collapse AI Window"}
+            aria-pressed={collapsed}
+            data-tip={collapsed ? "展开 AI 悬浮窗" : "卷起为紧凑状态条"}
+            onClick={handleToggleCollapsed}
+          >
+            <IconRollToggle size={13.5} collapsed={collapsed} />
+          </button>
+
+          <button
+            type="button"
+            className="ai-icon-btn close"
+            aria-label="Close AI Window"
+            data-tip="隐藏 AI 悬浮窗"
+            onClick={handleClose}
+          >
+            <IconWinClose size={12.5} />
+          </button>
+        </div>
+      </div>
+
+      {!collapsed && (
+        <>
+          {/* Session & Workspace Status Strip */}
+          <div className="ai-session-strip">
+            <div className="ai-conn-group">
+              <div
+                className="ai-conn-pill"
+                data-tip={
+                  isWorkspaceLive
+                    ? `主工作台实时同步已连接${sseConnected ? " · 事件流在线" : ""}`
+                    : "等待主工作台连接..."
+                }
+              >
+                <span className={`ai-status-dot ${isWorkspaceLive ? "ready" : "offline"}`} />
+                <span className="ai-conn-label">{projectLabel}</span>
+                {trackLabel && <span className="ai-conn-track">/ {trackLabel}</span>}
+              </div>
+
+              <button
+                type="button"
+                className={`ai-mcp-badge ${
+                  config.read_only_mode
+                    ? "readonly"
+                    : config.external_mcp_enabled
+                      ? "active"
+                      : ""
+                }`}
+                data-tip={
+                  config.read_only_mode
+                    ? "只读保护已开启（点击调整 MCP 桥接设置）"
+                    : config.external_mcp_enabled
+                      ? "外部 MCP 桥接就绪（点击查看配置片段）"
+                      : "外部 MCP 桥接已关闭（点击开启）"
+                }
+                onClick={() => {
+                  setDrawerTab("mcp");
+                  setDrawerOpen(true);
+                }}
+              >
+                <span
+                  className={`ai-status-dot ${
+                    externalMcpPulse
+                      ? "busy"
+                      : config.read_only_mode
+                        ? "warn"
+                        : config.external_mcp_enabled
+                          ? "ready"
+                          : ""
+                  }`}
+                />
+                <span>{config.read_only_mode ? "RO" : "MCP"}</span>
+              </button>
+            </div>
+
+            <div className="ai-session-controls">
+              {sessions.length > 1 && (
+                <select
+                  className="ai-session-select"
+                  aria-label="Select Session"
+                  value={activeSessionId}
+                  onChange={(e) => {
+                    setDrawerOpen(false);
+                    void hydrateSession(e.target.value);
+                  }}
+                >
+                  {sessions.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.title || "对话"}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <button
+                type="button"
+                className="ai-icon-btn"
+                aria-label="New Session"
+                data-tip="新建对话"
+                onClick={() => void handleNewSession()}
+              >
+                <IconPlus size={13} />
+              </button>
+              <button
+                type="button"
+                className={`ai-icon-btn ${drawerOpen && drawerTab === "history" ? "active" : ""}`}
+                aria-label="Transaction History"
+                data-tip={`操作历史时间线（${transactions.length} 步）`}
+                onClick={() => {
+                  if (drawerOpen && drawerTab === "history") {
+                    setDrawerOpen(false);
+                  } else {
+                    setDrawerTab("history");
+                    setDrawerOpen(true);
+                  }
+                }}
+              >
+                <IconHistoryClock size={13} />
+              </button>
+              <button
+                type="button"
+                className="ai-icon-btn danger"
+                aria-label="Clear Session"
+                data-tip={sessions.length > 1 ? "删除当前对话" : "清空当前对话"}
+                onClick={() => void handleClearOrDeleteSession()}
+              >
+                <IconTrash size={12.5} />
+              </button>
+            </div>
+          </div>
+
+          <div className="ai-body">
+            {drawerOpen ? (
+              /* Inline 3-Tab Config / MCP / History Drawer */
+              <div className="ai-drawer">
+                <div className="ai-drawer-tabs" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={drawerTab === "driver"}
+                    className={`ai-drawer-tab ${drawerTab === "driver" ? "active" : ""}`}
+                    onClick={() => setDrawerTab("driver")}
+                  >
+                    <IconCpuDriver size={12.5} />
+                    <span>驱动接入</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={drawerTab === "mcp"}
+                    className={`ai-drawer-tab ${drawerTab === "mcp" ? "active" : ""}`}
+                    onClick={() => setDrawerTab("mcp")}
+                  >
+                    <IconMcpBridge size={12.5} />
+                    <span>外部 MCP</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={drawerTab === "history"}
+                    className={`ai-drawer-tab ${drawerTab === "history" ? "active" : ""}`}
+                    onClick={() => setDrawerTab("history")}
+                  >
+                    <IconHistoryClock size={12.5} />
+                    <span>操作历史 ({transactions.length})</span>
+                  </button>
+                </div>
+
+                <div className="ai-drawer-scroll">
+                  {drawerTab === "driver" && (
+                    <>
+                      <div className="ai-cfg-section">
+                        <div className="ai-cfg-head">
+                          <span className="ai-cfg-title">执行驱动源</span>
+                          <button
+                            type="button"
+                            className="ai-icon-btn"
+                            aria-label="Redetect Local Harnesses"
+                            data-tip="重新探测本机 Antigravity / Codex CLI"
+                            onClick={() => void refreshBackendSnapshot(true)}
+                          >
+                            <IconRefresh size={12.5} />
+                          </button>
+                        </div>
+
+                        <div className="ai-driver-grid">
+                          {(["api", "antigravity", "codex", "acp"] as AiDriverId[]).map((drv) => {
+                            const readyInfo = getDriverReadyState(drv);
+                            return (
+                              <button
+                                key={drv}
+                                type="button"
+                                className={`ai-driver-card ${cfgDriver === drv ? "active" : ""}`}
+                                onClick={() => setCfgDriver(drv)}
+                              >
+                                <div className="ai-driver-card-top">
+                                  <span>{DRIVER_META[drv].label}</span>
+                                  <span
+                                    className={`ai-status-dot ${
+                                      readyInfo.ready ? "ready" : "warn"
+                                    }`}
+                                  />
+                                </div>
+                                <span className="ai-driver-card-sub">{readyInfo.detail}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {cfgDriver === "api" && (
+                        <div className="ai-cfg-section">
+                          <div className="ai-cfg-title">直连模型 API</div>
+
+                          <div className="ai-field">
+                            <span className="ai-field-label">协议类型</span>
+                            <div className="ai-seg-row">
+                              {(
+                                [
+                                  { id: "openai_compat", label: "OpenAI 兼容" },
+                                  { id: "anthropic", label: "Anthropic" },
+                                  { id: "gemini", label: "Gemini" },
+                                ] as Array<{ id: AiApiProtocol; label: string }>
+                              ).map((opt) => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  className={`ai-seg-btn ${cfgProtocol === opt.id ? "active" : ""}`}
+                                  onClick={() => setCfgProtocol(opt.id)}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <label className="ai-field">
+                            <span className="ai-field-label">Base URL</span>
+                            <input
+                              type="text"
+                              className="ai-input"
+                              placeholder="https://api.openai.com/v1"
+                              value={cfgBaseUrl}
+                              onChange={(e) => setCfgBaseUrl(e.target.value)}
+                            />
+                          </label>
+
+                          <label className="ai-field">
+                            <span className="ai-field-label">Model</span>
+                            <input
+                              type="text"
+                              className="ai-input"
+                              placeholder="gpt-4o / claude-sonnet-4-5 / gemini-2.5-pro"
+                              value={cfgModel}
+                              onChange={(e) => setCfgModel(e.target.value)}
+                            />
+                          </label>
+
+                          <div className="ai-field">
+                            <span className="ai-field-label">
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                <IconKey size={11} />
+                                <span>API Key（本机 DPAPI 加密）</span>
+                              </span>
+                              {config.api.has_api_key && (
+                                <span style={{ color: "var(--success)" }}>
+                                  {config.api.api_key_masked || "已保存"}
+                                </span>
+                              )}
+                            </span>
+                            <div className="ai-input-row">
+                              <input
+                                type={cfgShowApiKey ? "text" : "password"}
+                                className="ai-input"
+                                placeholder={
+                                  config.api.has_api_key
+                                    ? "留空保持已保存密钥，输入则覆盖"
+                                    : "输入 API Key..."
+                                }
+                                value={cfgApiKeyInput}
+                                onChange={(e) => setCfgApiKeyInput(e.target.value)}
+                              />
+                              <button
+                                type="button"
+                                className="ai-icon-btn"
+                                aria-label="Toggle Key Visibility"
+                                data-tip={cfgShowApiKey ? "隐藏输入" : "显示输入"}
+                                onClick={() => setCfgShowApiKey((v) => !v)}
+                              >
+                                {cfgShowApiKey ? <IconEyeOff size={13} /> : <IconEye size={13} />}
+                              </button>
+                              {config.api.has_api_key && (
+                                <button
+                                  type="button"
+                                  className="ai-icon-btn danger"
+                                  aria-label="Clear Saved API Key"
+                                  data-tip="清除已保存的 API Key"
+                                  onClick={() => void handleClearApiKey()}
+                                >
+                                  <IconTrash size={12.5} />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {cfgDriver === "antigravity" && (
+                        <div className="ai-cfg-section">
+                          <div className="ai-cfg-title">Antigravity ACP（agy）</div>
+                          <div className="ai-toggle-sub">
+                            自动探测路径：
+                            {status?.harnesses?.antigravity?.path ||
+                              status?.harnesses?.agy?.path ||
+                              "未在系统路径中发现 agy.exe"}
+                          </div>
+                          <label className="ai-field">
+                            <span className="ai-field-label">自定义可执行文件路径（可选）</span>
+                            <input
+                              type="text"
+                              className="ai-input"
+                              placeholder="留空自动使用本机探测的 agy"
+                              value={cfgAntigravityPath}
+                              onChange={(e) => setCfgAntigravityPath(e.target.value)}
+                            />
+                          </label>
+                        </div>
+                      )}
+
+                      {cfgDriver === "codex" && (
+                        <div className="ai-cfg-section">
+                          <div className="ai-cfg-title">Codex App-Server</div>
+                          <div className="ai-toggle-sub">
+                            自动探测路径：
+                            {status?.harnesses?.codex?.path || "未在系统路径中发现 codex.exe"}
+                          </div>
+                          <label className="ai-field">
+                            <span className="ai-field-label">自定义可执行文件路径（可选）</span>
+                            <input
+                              type="text"
+                              className="ai-input"
+                              placeholder="留空自动使用本机探测的 codex"
+                              value={cfgCodexPath}
+                              onChange={(e) => setCfgCodexPath(e.target.value)}
+                            />
+                          </label>
+                          <label className="ai-field">
+                            <span className="ai-field-label">指定模型覆盖（可选）</span>
+                            <input
+                              type="text"
+                              className="ai-input"
+                              placeholder="留空使用 Codex 默认模型"
+                              value={cfgCodexModel}
+                              onChange={(e) => setCfgCodexModel(e.target.value)}
+                            />
+                          </label>
+                        </div>
+                      )}
+
+                      {cfgDriver === "acp" && (
+                        <div className="ai-cfg-section">
+                          <div className="ai-cfg-title">自定义 ACP 兼容命令行</div>
+                          <label className="ai-field">
+                            <span className="ai-field-label">可执行命令</span>
+                            <input
+                              type="text"
+                              className="ai-input"
+                              placeholder="例如 codex-acp / claude-code-acp"
+                              value={cfgAcpCommand}
+                              onChange={(e) => setCfgAcpCommand(e.target.value)}
+                            />
+                          </label>
+                          <label className="ai-field">
+                            <span className="ai-field-label">启动参数（空格分隔）</span>
+                            <input
+                              type="text"
+                              className="ai-input"
+                              placeholder="--stdio"
+                              value={cfgAcpArgs}
+                              onChange={(e) => setCfgAcpArgs(e.target.value)}
+                            />
+                          </label>
+                        </div>
+                      )}
+
+                      <div className="ai-cfg-footer">
+                        <span
+                          className={`ai-save-feedback ${cfgFeedback && !cfgFeedback.ok ? "err" : ""}`}
+                        >
+                          {cfgFeedback?.text || ""}
+                        </span>
+                        <button
+                          type="button"
+                          className="ai-mini-btn primary"
+                          disabled={cfgSaving}
+                          onClick={() => void handleSaveConfig()}
+                        >
+                          <IconCheck size={12} />
+                          <span>{cfgSaving ? "保存中..." : "应用配置"}</span>
+                        </button>
+                      </div>
+                    </>
+                  )}
+
+                  {drawerTab === "mcp" && (
+                    <>
+                      <div className="ai-cfg-section">
+                        <div className="ai-toggle-row">
+                          <div className="ai-toggle-text">
+                            <span className="ai-toggle-title">外部 MCP 桥接</span>
+                            <span className="ai-toggle-sub">
+                              允许本机外部 Antigravity / Codex 等客户端直接接入 Utatan 工程
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={config.external_mcp_enabled}
+                            className={`ai-switch ${config.external_mcp_enabled ? "on" : ""}`}
+                            onClick={() => void handleToggleMcpFlag("external_mcp_enabled")}
+                          >
+                            <span className="ai-switch-knob" />
+                          </button>
+                        </div>
+
+                        <div className="ai-toggle-row">
+                          <div className="ai-toggle-text">
+                            <span className="ai-toggle-title">只读保护模式</span>
+                            <span className="ai-toggle-sub">
+                              仅允许查询工程、音符与曲线，拒绝一切写入修改工具
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={config.read_only_mode}
+                            className={`ai-switch ${config.read_only_mode ? "on" : ""}`}
+                            onClick={() => void handleToggleMcpFlag("read_only_mode")}
+                          >
+                            <span className="ai-switch-knob" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="ai-cfg-section">
+                        <div className="ai-cfg-head">
+                          <span className="ai-cfg-title">本地 Streamable HTTP 端点</span>
+                          <button
+                            type="button"
+                            className={`ai-icon-btn ${copiedKey === "url" ? "flash-ok" : ""}`}
+                            aria-label="Copy MCP URL"
+                            data-tip="复制本地 MCP 端点 URL"
+                            onClick={() =>
+                              void handleCopyText(
+                                "url",
+                                snippets?.mcp_url || status?.mcp_url || ""
+                              )
+                            }
+                          >
+                            {copiedKey === "url" ? (
+                              <IconCheck size={12.5} />
+                            ) : (
+                              <IconClipboard size={12.5} />
+                            )}
+                          </button>
+                        </div>
+                        <div className="ai-snippet-box" style={{ maxHeight: 46 }}>
+                          {snippets?.mcp_url || status?.mcp_url || "http://127.0.0.1:<port>/api/ai/mcp"}
+                        </div>
+                      </div>
+
+                      <div className="ai-cfg-section">
+                        <div className="ai-cfg-head">
+                          <span className="ai-cfg-title">客户端一键配置片段</span>
+                          <button
+                            type="button"
+                            className={`ai-icon-btn ${copiedKey === "snippet" ? "flash-ok" : ""}`}
+                            aria-label="Copy MCP Config Snippet"
+                            data-tip="复制当前客户端 MCP 配置片段"
+                            onClick={() => void handleCopyText("snippet", activeSnippetText)}
+                          >
+                            {copiedKey === "snippet" ? (
+                              <IconCheck size={12.5} />
+                            ) : (
+                              <IconClipboard size={12.5} />
+                            )}
+                          </button>
+                        </div>
+
+                        <div className="ai-seg-row">
+                          {(
+                            [
+                              { id: "antigravity", label: "Antigravity" },
+                              { id: "codex", label: "Codex" },
+                              { id: "generic", label: "通用 MCP" },
+                            ] as Array<{ id: SnippetTab; label: string }>
+                          ).map((tab) => (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              className={`ai-seg-btn ${snippetTab === tab.id ? "active" : ""}`}
+                              onClick={() => setSnippetTab(tab.id)}
+                            >
+                              {tab.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <pre className="ai-snippet-box">{activeSnippetText}</pre>
+                      </div>
+                    </>
+                  )}
+
+                  {drawerTab === "history" && (
+                    <>
+                      {transactions.length === 0 ? (
+                        <div className="ai-history-empty">
+                          当前工程尚无 AI 事务步骤记录
+                        </div>
+                      ) : (
+                        [...transactions].reverse().map((tx) => (
+                          <StepTransactionCard
+                            key={tx.id}
+                            tx={tx}
+                            busyTxId={busyTxId}
+                            checkpointPromptTxId={checkpointPromptTxId}
+                            showCheckpointAction
+                            onFocus={handleFocusTx}
+                            onPlay={handlePlayTx}
+                            onRevertSingle={(t) => void handleRevertTx(t, "single")}
+                            onRevertCheckpoint={(t) => void handleRevertTx(t, "checkpoint")}
+                            onRedo={(t) => void handleRedoTx(t)}
+                          />
+                        ))
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            ) : (
+              /* Main Chat Stream + Composer */
+              <>
+                <div
+                  ref={streamRef}
+                  className="ai-stream"
+                  onScroll={handleStreamScroll}
+                >
+                  {messages.length === 0 && externalTransactions.length === 0 && (
+                    <div className="ai-empty-state">
+                      <div className="ai-empty-orb">
+                        <IconAiStudio size={20} />
+                      </div>
+                      <div className="ai-empty-meta">
+                        <span
+                          className={`ai-status-dot ${
+                            activeDriverReady.ready ? "ready" : "warn"
+                          }`}
+                        />
+                        <span>
+                          {DRIVER_META[config.active_driver].label} · {activeDriverReady.detail}
+                        </span>
+                      </div>
+                      <div className="ai-quick-prompts">
+                        {QUICK_PROMPTS.map((q) => (
+                          <button
+                            key={q.label}
+                            type="button"
+                            className="ai-quick-chip"
+                            onClick={() => void handleSend(q.prompt)}
+                          >
+                            {q.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {messages.map((msg) => {
+                    if (msg.role === "user") {
+                      return (
+                        <div key={msg.id} className="ai-msg-row role-user">
+                          <div className="ai-user-bubble">
+                            {msg.context_hint && (
+                              <div className="ai-user-ctx-tag">
+                                <IconContextLink size={10} />
+                                <span>{msg.context_hint}</span>
+                              </div>
+                            )}
+                            <div>{msg.content}</div>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    const turnTxList: AiTransactionRecord[] = [];
+                    const seenTx = new Set<string>();
+                    if (msg.transaction_ids) {
+                      for (const tid of msg.transaction_ids) {
+                        const hit = txById.get(tid);
+                        if (hit && !seenTx.has(hit.id)) {
+                          seenTx.add(hit.id);
+                          turnTxList.push(hit);
+                        }
+                      }
+                    }
+                    if (msg.turn_id) {
+                      for (const tx of transactions) {
+                        if (tx.turn_id === msg.turn_id && !seenTx.has(tx.id)) {
+                          seenTx.add(tx.id);
+                          turnTxList.push(tx);
+                        }
+                      }
+                    }
+
+                    const isThinkingOpen = Boolean(expandedThinking[msg.id]);
+                    const hasTools = Boolean(msg.tools && msg.tools.length > 0);
+                    const activeTools = hasTools
+                      ? msg.tools!.filter(
+                          (t) =>
+                            t.status === "running" ||
+                            isToolError(t.status) ||
+                            turnTxList.length === 0
+                        )
+                      : [];
+
+                    return (
+                      <div key={msg.id} className="ai-msg-row role-assistant">
+                        {msg.thinking && (
+                          <div className="ai-thinking-box">
+                            <button
+                              type="button"
+                              className="ai-thinking-toggle"
+                              onClick={() =>
+                                setExpandedThinking((prev) => ({
+                                  ...prev,
+                                  [msg.id]: !prev[msg.id],
+                                }))
+                              }
+                            >
+                              <span className="ai-thinking-left">
+                                <IconThinking size={12} />
+                                <span>
+                                  {msg.status === "streaming" && !msg.content
+                                    ? "正在思考..."
+                                    : "思考过程"}
+                                </span>
+                              </span>
+                              <IconChevron size={11.5} collapsed={!isThinkingOpen} />
+                            </button>
+                            {isThinkingOpen && (
+                              <div className="ai-thinking-content">{msg.thinking}</div>
+                            )}
+                          </div>
+                        )}
+
+                        {activeTools.length > 0 && (
+                          <div className="ai-tool-list">
+                            {activeTools.map((t) => (
+                              <div
+                                key={t.id}
+                                className={`ai-tool-row ${
+                                  isToolError(t.status) ? "status-error" : ""
+                                }`}
+                              >
+                                <span className="ai-tool-left">
+                                  {t.status === "running" ? (
+                                    <span className="ai-tool-spinner" />
+                                  ) : isToolError(t.status) ? (
+                                    <span className="ai-tool-icon-err">
+                                      <IconAlertCircle size={12} />
+                                    </span>
+                                  ) : isToolOk(t.status) ? (
+                                    <span className="ai-tool-icon-ok">
+                                      <IconCheck size={12} />
+                                    </span>
+                                  ) : (
+                                    <IconToolNode size={12} />
+                                  )}
+                                  <span className="ai-tool-name">{t.tool_name}</span>
+                                  <span className="ai-tool-summary">
+                                    {t.error || t.summary || t.args_preview || t.title}
+                                  </span>
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {turnTxList.map((tx) => (
+                          <StepTransactionCard
+                            key={tx.id}
+                            tx={tx}
+                            busyTxId={busyTxId}
+                            checkpointPromptTxId={checkpointPromptTxId}
+                            onFocus={handleFocusTx}
+                            onPlay={handlePlayTx}
+                            onRevertSingle={(t) => void handleRevertTx(t, "single")}
+                            onRevertCheckpoint={(t) => void handleRevertTx(t, "checkpoint")}
+                            onRedo={(t) => void handleRedoTx(t)}
+                          />
+                        ))}
+
+                        {msg.content && <CleanMarkdown text={msg.content} />}
+
+                        {msg.error && (
+                          <div className="ai-error-banner">
+                            <IconAlertCircle size={13} />
+                            <span>{msg.error}</span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {/* External MCP Live Transaction Cards */}
+                  {externalTransactions.map((tx) => (
+                    <StepTransactionCard
+                      key={tx.id}
+                      tx={tx}
+                      busyTxId={busyTxId}
+                      checkpointPromptTxId={checkpointPromptTxId}
+                      onFocus={handleFocusTx}
+                      onPlay={handlePlayTx}
+                      onRevertSingle={(t) => void handleRevertTx(t, "single")}
+                      onRevertCheckpoint={(t) => void handleRevertTx(t, "checkpoint")}
+                      onRedo={(t) => void handleRedoTx(t)}
+                    />
+                  ))}
+
+                  {/* Pending Approvals / Save Confirmations */}
+                  {approvals.map((apr) => {
+                    const isSaveRequest =
+                      apr.tool_name === "request_user_save" ||
+                      apr.tool_name === "request_save_confirmation";
+                    return (
+                      <div key={apr.id} className="ai-approval-card">
+                        <div className="ai-approval-head">
+                          <span className="ai-approval-icon">
+                            <IconShieldGuard size={14} />
+                          </span>
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div className="ai-approval-title">
+                              {isSaveRequest ? "请求确认保存工程" : `权限确认：${apr.tool_name}`}
+                            </div>
+                            {apr.reason && <div className="ai-approval-reason">{apr.reason}</div>}
+                          </div>
+                        </div>
+                        {apr.args_preview && (
+                          <div className="ai-approval-args" title={apr.args_preview}>
+                            {apr.args_preview}
+                          </div>
+                        )}
+                        <div className="ai-approval-btns">
+                          {isSaveRequest ? (
+                            <>
+                              <button
+                                type="button"
+                                className="ai-mini-btn"
+                                onClick={() => void handleResolveApproval(apr, false)}
+                              >
+                                稍后
+                              </button>
+                              <button
+                                type="button"
+                                className="ai-mini-btn primary"
+                                onClick={() => {
+                                  handleRequestMainWindowSave();
+                                  void handleResolveApproval(apr, true);
+                                }}
+                              >
+                                <IconSaveDisk size={12} />
+                                <span>在主窗保存</span>
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="ai-mini-btn danger"
+                                onClick={() => void handleResolveApproval(apr, false)}
+                              >
+                                拒绝
+                              </button>
+                              <button
+                                type="button"
+                                className="ai-mini-btn primary"
+                                onClick={() => void handleResolveApproval(apr, true)}
+                              >
+                                允许一次
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {errorBanner && (
+                    <div className="ai-error-banner">
+                      <IconAlertCircle size={13} />
+                      <span style={{ flex: 1 }}>{errorBanner}</span>
+                      <button
+                        type="button"
+                        className="ai-icon-btn"
+                        aria-label="Dismiss Error"
+                        onClick={() => setErrorBanner(null)}
+                      >
+                        <IconWinClose size={11} />
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Bottom Multi-line Composer */}
+                <div className="ai-composer-wrap">
+                  <div className="ai-composer-box">
+                    <textarea
+                      ref={composerRef}
+                      className="ai-composer-input"
+                      rows={1}
+                      placeholder="输入填词、旋律或曲线调音指令..."
+                      value={draft}
+                      onChange={(e) => {
+                        setDraft(e.target.value);
+                        e.target.style.height = "22px";
+                        e.target.style.height = `${Math.min(112, e.target.scrollHeight)}px`;
+                      }}
+                      onKeyDown={(e) => {
+                        e.stopPropagation();
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          void handleSend();
+                        }
+                      }}
+                    />
+
+                    {isRunning ? (
+                      <button
+                        type="button"
+                        className="ai-send-btn is-stop"
+                        aria-label="Stop Generation"
+                        data-tip="中断当前生成"
+                        onClick={() => void handleCancelTurn()}
+                      >
+                        <IconStop size={12} />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="ai-send-btn"
+                        aria-label="Send Message"
+                        data-tip="发送指令（Enter 发送 / Shift+Enter 换行）"
+                        disabled={!draft.trim()}
+                        onClick={() => void handleSend()}
+                      >
+                        <IconSend size={13.5} />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="ai-composer-foot">
+                    <button
+                      type="button"
+                      className={`ai-ctx-pill ${attachContext ? "active" : ""}`}
+                      aria-pressed={attachContext}
+                      data-tip={
+                        attachContext
+                          ? "已开启：发送时附带当前选中音符与乐句槽位上下文"
+                          : "已关闭：点击开启附带当前选区与乐句槽位上下文"
+                      }
+                      onClick={() => setAttachContext((v) => !v)}
+                    >
+                      <IconContextLink size={11} />
+                      <span>
+                        {selCount > 0
+                          ? `选区 (${selCount})`
+                          : contextHint?.active_slot_index !== null &&
+                              contextHint?.active_slot_index !== undefined
+                            ? `槽位 #${contextHint.active_slot_index + 1}`
+                            : "选区上下文"}
+                      </span>
+                    </button>
+
+                    <span className="ai-hint-mono">
+                      {isRunning ? liveStatusLine : "Enter 发送"}
+                    </span>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Resize grips */}
+          {embedded ? (
+            <>
+              <div className="ai-resize-e" onPointerDown={startEmbedResize("e")} />
+              <div className="ai-resize-s" onPointerDown={startEmbedResize("s")} />
+              <div
+                className="ai-resize-se"
+                aria-label="Resize AI Window"
+                data-tip="拖动调整窗口大小"
+                onPointerDown={startEmbedResize("se")}
+              >
+                <IconCornerGrip />
+              </div>
+            </>
+          ) : (
+            <div
+              className="ai-resize-se"
+              aria-label="Resize AI Window"
+              data-tip="拖动调整窗口大小"
+              onMouseDown={(e) => {
+                if (e.button !== 0) return;
+                e.preventDefault();
+                void window.pywebview?.api?.start_resize?.("bottom-right");
+              }}
+            >
+              <IconCornerGrip />
+            </div>
+          )}
+        </>
+      )}
+
+      {/* Native 8-way resize edges (standalone mode) */}
+      {!embedded &&
+        resizeEdges.map((edge) => (
+          <div
+            key={edge}
+            className={`win-resize-edge win-resize-${edge}`}
+            data-resize-edge={edge}
+            aria-hidden="true"
+            onMouseDown={(e) => {
+              if (e.button !== 0) return;
+              e.preventDefault();
+              void window.pywebview?.api?.start_resize?.(edge);
+            }}
+          />
+        ))}
+
+      {!embedded && <StudioTooltip enabled={themeState.show_tooltips !== false} />}
+    </div>
+  );
+};

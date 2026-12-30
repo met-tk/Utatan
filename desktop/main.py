@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
+import importlib
+import inspect
 import json
 import math
 import os
@@ -17,13 +20,43 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
-import uvicorn
-
 if not getattr(sys, "frozen", False):
     ROOT_DIR = Path(__file__).resolve().parents[1]
     BACKEND_DIR = ROOT_DIR / "backend"
     if str(BACKEND_DIR) not in sys.path:
         sys.path.insert(0, str(BACKEND_DIR))
+
+
+def _run_mcp_stdio_cli() -> int:
+    """Run the standalone JSON-RPC MCP stdio bridge without loading GUI or polluting stdout."""
+    try:
+        mod = importlib.import_module("app.ai.mcp_stdio_bridge")
+        run_fn = getattr(mod, "run_stdio_bridge", None)
+        if not callable(run_fn):
+            raise RuntimeError("app.ai.mcp_stdio_bridge.run_stdio_bridge is unavailable")
+        result = run_fn()
+        if inspect.iscoroutine(result):
+            result = asyncio.run(result)
+        if isinstance(result, int) and not isinstance(result, bool):
+            return int(result)
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            return 0
+        return int(code) if isinstance(code, int) and not isinstance(code, bool) else 1
+    except BaseException:
+        if sys.stderr is not None:
+            print(traceback.format_exc(), file=sys.stderr, flush=True)
+        return 1
+
+
+if __name__ == "__main__" and "--mcp-stdio" in sys.argv:
+    sys.exit(_run_mcp_stdio_cli())
+
+import uvicorn  # noqa: E402
 
 from app.adapters.format_hub import IN_PLACE_PATCHABLE_EXTS, get_allowed_open_exts  # noqa: E402
 from app.core.runtime_paths import (  # noqa: E402
@@ -134,10 +167,21 @@ NOTEPAD_DEFAULT_HEIGHT = 420
 NOTEPAD_COLLAPSED_HEIGHT = 40
 NOTEPAD_MIN_OPACITY = 0.35
 NOTEPAD_MAX_OPACITY = 1.0
+AI_WINDOW_MIN_WIDTH = 320
+AI_WINDOW_MAX_WIDTH = 960
+AI_WINDOW_MIN_HEIGHT = 260
+AI_WINDOW_MAX_HEIGHT = 1100
+AI_WINDOW_DEFAULT_WIDTH = 410
+AI_WINDOW_DEFAULT_HEIGHT = 620
+AI_WINDOW_COLLAPSED_HEIGHT = 44
+AI_WINDOW_MIN_OPACITY = 0.35
+AI_WINDOW_MAX_OPACITY = 1.0
 _HEX_BG_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _LOOPBACK_BASE_URL_RE = re.compile(r"^http://127\.0\.0\.1:\d{1,5}$")
 _NOTEPAD_CLOSE_HANDLERS_LOCK = threading.Lock()
 _NOTEPAD_CLOSE_HANDLERS: dict[str, Callable[[], bool]] = {}
+_AI_CLOSE_HANDLERS_LOCK = threading.Lock()
+_AI_CLOSE_HANDLERS: dict[str, Callable[[], bool]] = {}
 
 
 class _POINT(ctypes.Structure):
@@ -1135,6 +1179,111 @@ def clamp_notepad_bounds(
     }
 
 
+def clamp_ai_window_bounds(
+    x: Optional[int],
+    y: Optional[int],
+    width: Optional[int],
+    height: Optional[int],
+    work_areas: Sequence[tuple[int, int, int, int]],
+    *,
+    collapsed: bool = False,
+    anchor_rect: Optional[tuple[int, int, int, int]] = None,
+) -> dict[str, int]:
+    """Clamp standalone AI window bounds into visible desktop monitor work areas (logical px)."""
+    areas = [a for a in work_areas if len(a) == 4 and a[2] > a[0] and a[3] > a[1]]
+    if not areas:
+        areas = [(0, 0, 1920, 1040)]
+
+    primary = areas[0]
+    p_left, p_top, p_right, p_bottom = primary
+
+    host = primary
+    if x is None or y is None:
+        if anchor_rect is not None and len(anchor_rect) == 4:
+            ax, ay, aw, ah = anchor_rect
+            cx = ax + aw // 2
+            cy = ay + ah // 2
+            for area in areas:
+                if area[0] <= cx < area[2] and area[1] <= cy < area[3]:
+                    host = area
+                    break
+    else:
+        raw_x, raw_y = int(x), int(y)
+        for area in areas:
+            if area[0] <= raw_x < area[2] and area[1] <= raw_y < area[3]:
+                host = area
+                break
+
+    h_left, h_top, h_right, h_bottom = host
+    h_w = max(AI_WINDOW_MIN_WIDTH, h_right - h_left)
+    h_h = max(AI_WINDOW_MIN_HEIGHT, h_bottom - h_top)
+
+    max_w = max(AI_WINDOW_MIN_WIDTH, min(AI_WINDOW_MAX_WIDTH, h_w - 24))
+    max_h = max(AI_WINDOW_MIN_HEIGHT, min(AI_WINDOW_MAX_HEIGHT, h_h - 24))
+
+    raw_w = AI_WINDOW_DEFAULT_WIDTH if width is None else int(width)
+    raw_h = AI_WINDOW_DEFAULT_HEIGHT if height is None else int(height)
+    clamped_w = max(AI_WINDOW_MIN_WIDTH, min(max_w, raw_w))
+    clamped_h = max(AI_WINDOW_MIN_HEIGHT, min(max_h, raw_h))
+    visible_h = AI_WINDOW_COLLAPSED_HEIGHT if collapsed else clamped_h
+
+    if x is None or y is None:
+        if anchor_rect is not None and len(anchor_rect) == 4:
+            ax, ay, aw, ah = anchor_rect
+            right_outer_x = ax + aw + 12
+            if right_outer_x + clamped_w <= h_right - 12:
+                cand_x = right_outer_x
+            else:
+                cand_x = ax + aw - clamped_w - 20
+            cand_y = ay + 56
+            hi_x = max(h_left, h_right - clamped_w - 12)
+            lo_x = min(h_left + 12, hi_x)
+            hi_y = max(h_top, h_bottom - visible_h - 12)
+            lo_y = min(h_top + 12, hi_y)
+            out_x = max(lo_x, min(hi_x, cand_x))
+            out_y = max(lo_y, min(hi_y, cand_y))
+        else:
+            hi_x = max(p_left, p_right - clamped_w - 12)
+            lo_x = min(p_left + 12, hi_x)
+            hi_y = max(p_top, p_bottom - visible_h - 12)
+            lo_y = min(p_top + 12, hi_y)
+            out_x = max(lo_x, min(hi_x, p_right - clamped_w - 28))
+            out_y = max(lo_y, min(hi_y, p_top + 72))
+    else:
+        out_x = int(x)
+        out_y = int(y)
+        grab_h = min(AI_WINDOW_COLLAPSED_HEIGHT, visible_h)
+        reachable = False
+        for a_left, a_top, a_right, a_bottom in areas:
+            inter_w = min(out_x + clamped_w, a_right) - max(out_x, a_left)
+            inter_h = min(out_y + grab_h, a_bottom) - max(out_y, a_top)
+            if inter_w >= 80 and inter_h >= 24:
+                reachable = True
+                break
+        if not reachable:
+            p_w = max(AI_WINDOW_MIN_WIDTH, p_right - p_left)
+            p_h = max(AI_WINDOW_MIN_HEIGHT, p_bottom - p_top)
+            p_max_w = max(AI_WINDOW_MIN_WIDTH, min(AI_WINDOW_MAX_WIDTH, p_w - 24))
+            p_max_h = max(AI_WINDOW_MIN_HEIGHT, min(AI_WINDOW_MAX_HEIGHT, p_h - 24))
+            clamped_w = max(AI_WINDOW_MIN_WIDTH, min(p_max_w, clamped_w))
+            clamped_h = max(AI_WINDOW_MIN_HEIGHT, min(p_max_h, clamped_h))
+            visible_h = AI_WINDOW_COLLAPSED_HEIGHT if collapsed else clamped_h
+            hi_x = max(p_left, p_right - clamped_w - 12)
+            lo_x = min(p_left + 12, hi_x)
+            hi_y = max(p_top, p_bottom - visible_h - 12)
+            lo_y = min(p_top + 12, hi_y)
+            out_x = max(lo_x, min(hi_x, out_x))
+            out_y = max(lo_y, min(hi_y, out_y))
+
+    return {
+        "x": int(out_x),
+        "y": int(out_y),
+        "width": int(clamped_w),
+        "height": int(clamped_h),
+        "visible_height": int(visible_h),
+    }
+
+
 def _get_logical_work_areas(dpi_scale: float = 1.0) -> list[tuple[int, int, int, int]]:
     """Query all connected monitor working areas converted to pywebview logical pixels."""
     if os.name != "nt":
@@ -1203,7 +1352,12 @@ def _sanitize_int_opt(val: Any) -> Optional[int]:
     return None
 
 
-def _sanitize_opacity(val: Any) -> Optional[float]:
+def _sanitize_opacity(
+    val: Any,
+    *,
+    min_opacity: float = NOTEPAD_MIN_OPACITY,
+    max_opacity: float = NOTEPAD_MAX_OPACITY,
+) -> Optional[float]:
     if isinstance(val, bool):
         return None
     try:
@@ -1212,7 +1366,7 @@ def _sanitize_opacity(val: Any) -> Optional[float]:
         return None
     if not math.isfinite(num):
         return None
-    return max(NOTEPAD_MIN_OPACITY, min(NOTEPAD_MAX_OPACITY, num))
+    return max(min_opacity, min(max_opacity, num))
 
 
 def _register_notepad_close_handler(callback: Callable[[], bool]) -> str:
@@ -1239,8 +1393,42 @@ def _invoke_notepad_close_handler(token: Optional[str]) -> bool:
     return bool(cb())
 
 
-class NotepadWindowBridge:
-    """Isolated JS <-> Python bridge for the standalone native OS floating Notepad window."""
+def _register_ai_close_handler(callback: Callable[[], bool]) -> str:
+    token = secrets.token_hex(16)
+    with _AI_CLOSE_HANDLERS_LOCK:
+        _AI_CLOSE_HANDLERS[token] = callback
+    return token
+
+
+def _unregister_ai_close_handler(token: Optional[str]) -> None:
+    if not token:
+        return
+    with _AI_CLOSE_HANDLERS_LOCK:
+        _AI_CLOSE_HANDLERS.pop(token, None)
+
+
+def _invoke_ai_close_handler(token: Optional[str]) -> bool:
+    if not token:
+        return False
+    with _AI_CLOSE_HANDLERS_LOCK:
+        cb = _AI_CLOSE_HANDLERS.get(token)
+    if cb is None:
+        return False
+    return bool(cb())
+
+
+class _FloatingToolWindowBridge:
+    """Shared isolated JS <-> Python bridge base for standalone floating tool windows."""
+
+    _MIN_WIDTH: int = NOTEPAD_MIN_WIDTH
+    _MAX_WIDTH: int = NOTEPAD_MAX_WIDTH
+    _MIN_HEIGHT: int = NOTEPAD_MIN_HEIGHT
+    _MAX_HEIGHT: int = NOTEPAD_MAX_HEIGHT
+    _DEFAULT_WIDTH: int = NOTEPAD_DEFAULT_WIDTH
+    _DEFAULT_HEIGHT: int = NOTEPAD_DEFAULT_HEIGHT
+    _COLLAPSED_HEIGHT: int = NOTEPAD_COLLAPSED_HEIGHT
+    _MIN_OPACITY: float = NOTEPAD_MIN_OPACITY
+    _MAX_OPACITY: float = NOTEPAD_MAX_OPACITY
 
     def __init__(self, close_handler_id: Optional[str] = None) -> None:
         self._window = None
@@ -1249,13 +1437,17 @@ class NotepadWindowBridge:
         self._on_top: bool = True
         self._collapsed: bool = False
         self._opacity: float = 1.0
-        self._expanded_height: int = NOTEPAD_DEFAULT_HEIGHT
+        self._expanded_height: int = self._DEFAULT_HEIGHT
         self._bounds: dict[str, int] = {
             "x": 120,
             "y": 120,
-            "width": NOTEPAD_DEFAULT_WIDTH,
-            "height": NOTEPAD_DEFAULT_HEIGHT,
+            "width": self._DEFAULT_WIDTH,
+            "height": self._DEFAULT_HEIGHT,
         }
+
+    @classmethod
+    def _invoke_close_token(cls, token: Optional[str]) -> bool:
+        return False
 
     def attach(
         self,
@@ -1264,18 +1456,19 @@ class NotepadWindowBridge:
         initial_bounds: Optional[dict[str, int]] = None,
         on_top: bool = True,
         collapsed: bool = False,
-        expanded_height: int = NOTEPAD_DEFAULT_HEIGHT,
+        expanded_height: Optional[int] = None,
     ) -> None:
         if window is None or not hasattr(window, "events"):
             raise RuntimeError("Invalid pywebview window instance")
+        eff_expanded = self._DEFAULT_HEIGHT if expanded_height is None else int(expanded_height)
         with self._lock:
             if self._window is not None:
-                raise RuntimeError("NotepadWindowBridge is already attached")
+                raise RuntimeError(f"{type(self).__name__} is already attached")
             self._window = window
             self._on_top = bool(on_top)
             self._collapsed = bool(collapsed)
             self._expanded_height = max(
-                NOTEPAD_MIN_HEIGHT, min(NOTEPAD_MAX_HEIGHT, int(expanded_height))
+                self._MIN_HEIGHT, min(self._MAX_HEIGHT, eff_expanded)
             )
             if initial_bounds:
                 self._bounds = {
@@ -1312,18 +1505,18 @@ class NotepadWindowBridge:
         except Exception:
             return
         with self._lock:
-            if iw >= NOTEPAD_MIN_WIDTH:
+            if iw >= self._MIN_WIDTH:
                 self._bounds["width"] = iw
             if ih > 0:
                 self._bounds["height"] = ih
-                if not self._collapsed and ih >= NOTEPAD_MIN_HEIGHT:
-                    self._expanded_height = min(NOTEPAD_MAX_HEIGHT, ih)
+                if not self._collapsed and ih >= self._MIN_HEIGHT:
+                    self._expanded_height = min(self._MAX_HEIGHT, ih)
 
     def get_session_token(self) -> str:
         return SESSION_TOKEN
 
     def start_drag(self) -> bool:
-        """Start an OS-level Win32 native caption drag on the standalone Notepad window."""
+        """Start an OS-level Win32 native caption drag on this standalone tool window."""
         with self._lock:
             win = self._window
         if win is None:
@@ -1369,7 +1562,7 @@ class NotepadWindowBridge:
             return False
 
     def start_resize(self, edge: str) -> bool:
-        """Start an OS-level Win32 edge/corner resize on the standalone Notepad window."""
+        """Start an OS-level Win32 edge/corner resize on this standalone tool window."""
         if not isinstance(edge, str) or edge not in RESIZE_EDGE_TO_HT:
             return False
         with self._lock:
@@ -1411,7 +1604,7 @@ class NotepadWindowBridge:
             return False
 
     def set_on_top(self, enabled: bool) -> bool:
-        """Toggle native OS always-on-top (TopMost) for the standalone Notepad window."""
+        """Toggle native OS always-on-top (TopMost) for this standalone tool window."""
         flag = bool(enabled)
         with self._lock:
             self._on_top = flag
@@ -1432,8 +1625,12 @@ class NotepadWindowBridge:
             return False
 
     def set_opacity(self, opacity: float) -> bool:
-        """Set native OS window alpha opacity in [0.35, 1.0] for true desktop translucency."""
-        clamped = _sanitize_opacity(opacity)
+        """Set native OS window alpha opacity in [min_opacity, max_opacity] for true translucency."""
+        clamped = _sanitize_opacity(
+            opacity,
+            min_opacity=self._MIN_OPACITY,
+            max_opacity=self._MAX_OPACITY,
+        )
         if clamped is None:
             return False
         with self._lock:
@@ -1452,17 +1649,17 @@ class NotepadWindowBridge:
         return _invoke_on_native_ui(native, _apply, sync=False)
 
     def set_collapsed(self, collapsed: bool, expanded_height: Optional[int] = None) -> bool:
-        """Roll the native OS Notepad window up to its 38px header bar or restore expanded height."""
+        """Roll this native OS tool window up to its header bar or restore expanded height."""
         flag = bool(collapsed)
         explicit_h = _sanitize_int_opt(expanded_height)
         with self._lock:
             if explicit_h is not None:
-                self._expanded_height = max(NOTEPAD_MIN_HEIGHT, min(NOTEPAD_MAX_HEIGHT, explicit_h))
-            elif flag and not self._collapsed and self._bounds["height"] >= NOTEPAD_MIN_HEIGHT:
-                self._expanded_height = min(NOTEPAD_MAX_HEIGHT, self._bounds["height"])
+                self._expanded_height = max(self._MIN_HEIGHT, min(self._MAX_HEIGHT, explicit_h))
+            elif flag and not self._collapsed and self._bounds["height"] >= self._MIN_HEIGHT:
+                self._expanded_height = min(self._MAX_HEIGHT, self._bounds["height"])
             self._collapsed = flag
-            target_h = NOTEPAD_COLLAPSED_HEIGHT if flag else self._expanded_height
-            min_h = NOTEPAD_COLLAPSED_HEIGHT if flag else NOTEPAD_MIN_HEIGHT
+            target_h = self._COLLAPSED_HEIGHT if flag else self._expanded_height
+            min_h = self._COLLAPSED_HEIGHT if flag else self._MIN_HEIGHT
             self._bounds["height"] = target_h
             win = self._window
 
@@ -1472,11 +1669,13 @@ class NotepadWindowBridge:
         if native is None:
             return True
 
+        min_w = self._MIN_WIDTH
+
         def _apply() -> None:
             if getattr(native, "IsDisposed", False):
                 return
             scale = float(getattr(native, "_scale", 1.0) or 1.0)
-            phys_min_w = int(round(NOTEPAD_MIN_WIDTH * scale))
+            phys_min_w = int(round(min_w * scale))
             phys_min_h = int(round(min_h * scale))
             phys_h = int(round(target_h * scale))
             try:
@@ -1492,7 +1691,7 @@ class NotepadWindowBridge:
         return _invoke_on_native_ui(native, _apply, sync=False)
 
     def get_bounds(self) -> dict[str, Any]:
-        """Return current logical screen bounds & state of the standalone Notepad window."""
+        """Return current logical screen bounds & state of this standalone tool window."""
         with self._lock:
             win = self._window
             snap = dict(self._bounds)
@@ -1521,8 +1720,8 @@ class NotepadWindowBridge:
                 snap.update(live)
                 with self._lock:
                     self._bounds.update(live)
-                    if not self._collapsed and live.get("height", 0) >= NOTEPAD_MIN_HEIGHT:
-                        self._expanded_height = min(NOTEPAD_MAX_HEIGHT, live["height"])
+                    if not self._collapsed and live.get("height", 0) >= self._MIN_HEIGHT:
+                        self._expanded_height = min(self._MAX_HEIGHT, live["height"])
                         expanded_h = self._expanded_height
 
         return {
@@ -1536,12 +1735,48 @@ class NotepadWindowBridge:
         }
 
     def close_window(self) -> bool:
-        """Hide the standalone Notepad window without terminating the main Utatan workbench."""
-        return _invoke_notepad_close_handler(self._close_handler_id)
+        """Hide this standalone tool window without terminating the main Utatan workbench."""
+        return self._invoke_close_token(self._close_handler_id)
+
+
+class NotepadWindowBridge(_FloatingToolWindowBridge):
+    """Isolated JS <-> Python bridge for the standalone native OS floating Notepad window."""
+
+    _MIN_WIDTH = NOTEPAD_MIN_WIDTH
+    _MAX_WIDTH = NOTEPAD_MAX_WIDTH
+    _MIN_HEIGHT = NOTEPAD_MIN_HEIGHT
+    _MAX_HEIGHT = NOTEPAD_MAX_HEIGHT
+    _DEFAULT_WIDTH = NOTEPAD_DEFAULT_WIDTH
+    _DEFAULT_HEIGHT = NOTEPAD_DEFAULT_HEIGHT
+    _COLLAPSED_HEIGHT = NOTEPAD_COLLAPSED_HEIGHT
+    _MIN_OPACITY = NOTEPAD_MIN_OPACITY
+    _MAX_OPACITY = NOTEPAD_MAX_OPACITY
+
+    @classmethod
+    def _invoke_close_token(cls, token: Optional[str]) -> bool:
+        return _invoke_notepad_close_handler(token)
+
+
+class AiWindowBridge(_FloatingToolWindowBridge):
+    """Isolated JS <-> Python bridge for the standalone native OS floating AI chat window."""
+
+    _MIN_WIDTH = AI_WINDOW_MIN_WIDTH
+    _MAX_WIDTH = AI_WINDOW_MAX_WIDTH
+    _MIN_HEIGHT = AI_WINDOW_MIN_HEIGHT
+    _MAX_HEIGHT = AI_WINDOW_MAX_HEIGHT
+    _DEFAULT_WIDTH = AI_WINDOW_DEFAULT_WIDTH
+    _DEFAULT_HEIGHT = AI_WINDOW_DEFAULT_HEIGHT
+    _COLLAPSED_HEIGHT = AI_WINDOW_COLLAPSED_HEIGHT
+    _MIN_OPACITY = AI_WINDOW_MIN_OPACITY
+    _MAX_OPACITY = AI_WINDOW_MAX_OPACITY
+
+    @classmethod
+    def _invoke_close_token(cls, token: Optional[str]) -> bool:
+        return _invoke_ai_close_handler(token)
 
 
 class DesktopBridge:
-    """JS <-> Python native file dialog, frameless window & standalone Notepad window control bridge."""
+    """JS <-> Python native file dialog, frameless window & standalone tool window control bridge."""
 
     def __init__(self, *, window_factory: Optional[Callable[..., Any]] = None) -> None:
         self._window = None
@@ -1556,6 +1791,12 @@ class DesktopBridge:
         self._notepad_close_handler_id: Optional[str] = None
         self._notepad_visible = False
         self._notepad_creating = False
+        self._ai_lock = threading.Lock()
+        self._ai_window = None
+        self._ai_bridge: Optional[AiWindowBridge] = None
+        self._ai_close_handler_id: Optional[str] = None
+        self._ai_visible = False
+        self._ai_creating = False
         self._shutting_down = False
         self._window_factory = window_factory
 
@@ -1615,9 +1856,11 @@ class DesktopBridge:
 
     def _on_main_closing(self, *_args) -> None:
         self._destroy_notepad_for_shutdown()
+        self._destroy_ai_for_shutdown()
 
     def _on_closed(self, *_args) -> None:
         self._destroy_notepad_for_shutdown()
+        self._destroy_ai_for_shutdown()
         with self._hook_lock:
             hook = self._native_hook
             self._native_hook = None
@@ -1707,15 +1950,15 @@ class DesktopBridge:
         _unregister_notepad_close_handler(close_handler_id)
         self._notify_main_notepad_visibility(False)
 
-    def _hide_notepad_native(self, np_win: Any) -> bool:
-        native = getattr(np_win, "native", None)
+    def _hide_tool_window_native(self, tool_win: Any) -> bool:
+        native = getattr(tool_win, "native", None)
         if native is not None:
             def _do_hide() -> None:
                 if not getattr(native, "IsDisposed", False):
                     native.Hide()
 
             return _invoke_on_native_ui(native, _do_hide, sync=False)
-        hide_fn = getattr(np_win, "hide", None)
+        hide_fn = getattr(tool_win, "hide", None)
         if callable(hide_fn):
             try:
                 hide_fn()
@@ -1724,14 +1967,17 @@ class DesktopBridge:
                 return False
         return False
 
-    def _show_notepad_native(
+    def _hide_notepad_native(self, np_win: Any) -> bool:
+        return self._hide_tool_window_native(np_win)
+
+    def _show_tool_window_native(
         self,
-        np_win: Any,
+        tool_win: Any,
         *,
         on_top: Optional[bool] = None,
         opacity: Optional[float] = None,
     ) -> bool:
-        native = getattr(np_win, "native", None)
+        native = getattr(tool_win, "native", None)
         if native is not None:
             def _do_show() -> None:
                 if getattr(native, "IsDisposed", False):
@@ -1757,7 +2003,7 @@ class DesktopBridge:
                     native.Activate()
 
             return _invoke_on_native_ui(native, _do_show, sync=False)
-        show_fn = getattr(np_win, "show", None)
+        show_fn = getattr(tool_win, "show", None)
         if callable(show_fn):
             try:
                 show_fn()
@@ -1765,6 +2011,15 @@ class DesktopBridge:
             except Exception:
                 return False
         return False
+
+    def _show_notepad_native(
+        self,
+        np_win: Any,
+        *,
+        on_top: Optional[bool] = None,
+        opacity: Optional[float] = None,
+    ) -> bool:
+        return self._show_tool_window_native(np_win, on_top=on_top, opacity=opacity)
 
     def _read_main_anchor_and_scale(self) -> tuple[Optional[tuple[int, int, int, int]], float]:
         win = self._window
@@ -1988,6 +2243,300 @@ class DesktopBridge:
             return False
         return self.open_notepad_window(opts)
 
+    def _destroy_ai_for_shutdown(self) -> None:
+        with self._ai_lock:
+            self._shutting_down = True
+            self._ai_visible = False
+            ai_win = self._ai_window
+            close_handler_id = self._ai_close_handler_id
+            self._ai_window = None
+            self._ai_bridge = None
+            self._ai_close_handler_id = None
+        _unregister_ai_close_handler(close_handler_id)
+        if ai_win is None:
+            return
+        native = getattr(ai_win, "native", None)
+        if native is not None and not getattr(native, "IsDisposed", False):
+            def _close_native() -> None:
+                try:
+                    if not getattr(native, "IsDisposed", False):
+                        native.Close()
+                except Exception:
+                    pass
+
+            if _invoke_on_native_ui(native, _close_native, sync=False):
+                return
+        try:
+            ai_win.destroy()
+        except Exception:
+            pass
+
+    def _notify_main_ai_visibility(self, is_open: bool) -> None:
+        win = self._window
+        if win is None or self._shutting_down:
+            return
+        eval_js = getattr(win, "evaluate_js", None)
+        if not callable(eval_js):
+            return
+        flag_js = "true" if is_open else "false"
+        script = (
+            f"window.dispatchEvent(new CustomEvent('utatan-ai-window-visibility', {{ detail: {flag_js} }}));"
+        )
+
+        def _dispatch() -> None:
+            try:
+                eval_js(script)
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_dispatch, daemon=True)
+        t.start()
+
+    def _on_ai_closing(self, *_args) -> bool:
+        with self._ai_lock:
+            if self._shutting_down:
+                return True
+            self._ai_visible = False
+            ai_win = self._ai_window
+        if ai_win is not None:
+            self._hide_tool_window_native(ai_win)
+        self._notify_main_ai_visibility(False)
+        # Returning False cancels WinForms FormClosing so closing hides the standalone AI window cleanly
+        return False
+
+    def _on_ai_closed(self, *_args) -> None:
+        with self._ai_lock:
+            close_handler_id = self._ai_close_handler_id
+            self._ai_window = None
+            self._ai_bridge = None
+            self._ai_close_handler_id = None
+            self._ai_visible = False
+        _unregister_ai_close_handler(close_handler_id)
+        self._notify_main_ai_visibility(False)
+
+    def is_ai_open(self) -> bool:
+        """Return whether the standalone native OS AI chat window is currently visible."""
+        with self._ai_lock:
+            ai_win = self._ai_window
+            visible = self._ai_visible
+        if ai_win is None or not visible:
+            return False
+        native = getattr(ai_win, "native", None)
+        if native is not None and getattr(native, "IsDisposed", False):
+            stale_handler_id: Optional[str] = None
+            with self._ai_lock:
+                if self._ai_window is ai_win:
+                    stale_handler_id = self._ai_close_handler_id
+                    self._ai_window = None
+                    self._ai_bridge = None
+                    self._ai_close_handler_id = None
+                    self._ai_visible = False
+            _unregister_ai_close_handler(stale_handler_id)
+            return False
+        return True
+
+    def open_ai_window(self, opts: Optional[dict[str, Any]] = None) -> bool:
+        """Open (or reveal & focus) the independent native OS floating AI chat window."""
+        safe_opts = opts if isinstance(opts, dict) else {}
+        has_on_top = "on_top" in safe_opts or "onTop" in safe_opts
+        has_translucent = "translucent" in safe_opts
+        has_collapsed = "collapsed" in safe_opts
+        explicit_opacity = _sanitize_opacity(
+            safe_opts.get("opacity"),
+            min_opacity=AI_WINDOW_MIN_OPACITY,
+            max_opacity=AI_WINDOW_MAX_OPACITY,
+        )
+        on_top = bool(safe_opts.get("on_top", safe_opts.get("onTop", True)))
+        collapsed = bool(safe_opts.get("collapsed", False))
+        translucent = bool(safe_opts.get("translucent", False))
+        if explicit_opacity is not None:
+            initial_opacity = explicit_opacity
+        else:
+            initial_opacity = 0.68 if translucent else 1.0
+        has_opacity = explicit_opacity is not None or has_translucent
+        raw_bg = safe_opts.get("background_color", safe_opts.get("backgroundColor", "#0d0e11"))
+        bg_color = (
+            str(raw_bg).strip()
+            if isinstance(raw_bg, str) and _HEX_BG_RE.match(raw_bg.strip())
+            else "#0d0e11"
+        )
+
+        with self._ai_lock:
+            if self._shutting_down:
+                return False
+            existing = self._ai_window
+            existing_bridge = self._ai_bridge
+            if existing is None:
+                if self._ai_creating:
+                    return True
+                self._ai_creating = True
+
+        if existing is not None:
+            native = getattr(existing, "native", None)
+            if native is None or not getattr(native, "IsDisposed", False):
+                eff_on_top = on_top if has_on_top else None
+                eff_opacity = initial_opacity if has_opacity else None
+                if existing_bridge is not None:
+                    if eff_on_top is not None:
+                        existing_bridge.set_on_top(eff_on_top)
+                    if eff_opacity is not None:
+                        existing_bridge.set_opacity(eff_opacity)
+                    if has_collapsed:
+                        existing_bridge.set_collapsed(collapsed)
+                shown = self._show_tool_window_native(
+                    existing, on_top=eff_on_top, opacity=eff_opacity
+                )
+                if shown:
+                    with self._ai_lock:
+                        self._ai_visible = True
+                    self._notify_main_ai_visibility(True)
+                    return True
+                return False
+
+            stale_handler_id: Optional[str] = None
+            with self._ai_lock:
+                if self._ai_window is existing:
+                    stale_handler_id = self._ai_close_handler_id
+                    self._ai_window = None
+                    self._ai_bridge = None
+                    self._ai_close_handler_id = None
+                    self._ai_visible = False
+                if self._ai_creating:
+                    should_return = True
+                else:
+                    should_return = False
+                    self._ai_creating = True
+            _unregister_ai_close_handler(stale_handler_id)
+            if should_return:
+                return True
+
+        try:
+            if not self._base_url and self._window_factory is None:
+                return False
+            if self._base_url and not _LOOPBACK_BASE_URL_RE.match(self._base_url):
+                return False
+
+            anchor_rect, dpi_scale = self._read_main_anchor_and_scale()
+            work_areas = _get_logical_work_areas(dpi_scale)
+            bounds = clamp_ai_window_bounds(
+                _sanitize_int_opt(safe_opts.get("x")),
+                _sanitize_int_opt(safe_opts.get("y")),
+                _sanitize_int_opt(safe_opts.get("width")),
+                _sanitize_int_opt(safe_opts.get("height")),
+                work_areas,
+                collapsed=collapsed,
+                anchor_rect=anchor_rect,
+            )
+
+            close_handler_id = _register_ai_close_handler(self.close_ai_window)
+            ai_bridge = AiWindowBridge(close_handler_id=close_handler_id)
+            ai_url = (
+                f"{self._base_url}/?window=ai"
+                if self._base_url
+                else "http://127.0.0.1/?window=ai"
+            )
+            min_h = AI_WINDOW_COLLAPSED_HEIGHT if collapsed else AI_WINDOW_MIN_HEIGHT
+
+            if self._window_factory is not None:
+                factory = self._window_factory
+            else:
+                import webview
+
+                factory = webview.create_window
+
+            try:
+                ai_win = factory(
+                    title="Utatan AI",
+                    url=ai_url,
+                    width=bounds["width"],
+                    height=bounds["visible_height"],
+                    x=bounds["x"],
+                    y=bounds["y"],
+                    min_size=(AI_WINDOW_MIN_WIDTH, min_h),
+                    background_color=bg_color,
+                    frameless=True,
+                    easy_drag=False,
+                    resizable=True,
+                    shadow=True,
+                    on_top=on_top,
+                    focus=True,
+                    js_api=ai_bridge,
+                )
+            except Exception:
+                _unregister_ai_close_handler(close_handler_id)
+                return False
+
+            if ai_win is None:
+                _unregister_ai_close_handler(close_handler_id)
+                return False
+
+            ai_bridge.attach(
+                ai_win,
+                initial_bounds=bounds,
+                on_top=on_top,
+                collapsed=collapsed,
+                expanded_height=bounds["height"],
+            )
+
+            events = getattr(ai_win, "events", None)
+            if events is not None:
+                for ev_name, handler in (
+                    ("closing", self._on_ai_closing),
+                    ("closed", self._on_ai_closed),
+                ):
+                    ev = getattr(events, ev_name, None)
+                    if ev is not None:
+                        try:
+                            ev += handler
+                        except Exception:
+                            pass
+
+            if translucent or (explicit_opacity is not None and initial_opacity < AI_WINDOW_MAX_OPACITY):
+                ai_bridge.set_opacity(initial_opacity)
+
+            old_handler_id: Optional[str] = None
+            with self._ai_lock:
+                if self._shutting_down:
+                    should_discard = True
+                else:
+                    should_discard = False
+                    old_handler_id = self._ai_close_handler_id
+                    self._ai_window = ai_win
+                    self._ai_bridge = ai_bridge
+                    self._ai_close_handler_id = close_handler_id
+                    self._ai_visible = True
+            if should_discard:
+                _unregister_ai_close_handler(close_handler_id)
+                try:
+                    ai_win.destroy()
+                except Exception:
+                    pass
+                return False
+            if old_handler_id and old_handler_id != close_handler_id:
+                _unregister_ai_close_handler(old_handler_id)
+            self._notify_main_ai_visibility(True)
+            return True
+        finally:
+            with self._ai_lock:
+                self._ai_creating = False
+
+    def close_ai_window(self) -> bool:
+        """Hide the standalone native OS AI chat window without closing the main window."""
+        with self._ai_lock:
+            ai_win = self._ai_window
+            self._ai_visible = False
+        if ai_win is not None:
+            self._hide_tool_window_native(ai_win)
+        self._notify_main_ai_visibility(False)
+        return True
+
+    def toggle_ai_window(self, opts: Optional[dict[str, Any]] = None) -> bool:
+        """Toggle standalone AI chat window visibility; returns True when now open, False when hidden."""
+        if self.is_ai_open():
+            self.close_ai_window()
+            return False
+        return self.open_ai_window(opts)
+
     def _ensure_native_workarea_hook(self) -> bool:
         """Attach the Win32 comctl32 WM_GETMINMAXINFO hook and taskbar styles on the UI thread."""
         if os.name != "nt" or self._window is None:
@@ -2164,6 +2713,7 @@ class DesktopBridge:
 
     def close_window(self) -> None:
         self._destroy_notepad_for_shutdown()
+        self._destroy_ai_for_shutdown()
         if self._window is not None:
             self._window.destroy()
 
@@ -2266,7 +2816,55 @@ class DesktopBridge:
         return None
 
 
+def _notify_ai_backend_port(port: int) -> bool:
+    """Safely publish the bound loopback HTTP port to app.ai.schemas if available."""
+    try:
+        schemas_mod = importlib.import_module("app.ai.schemas")
+        set_port_fn = getattr(schemas_mod, "set_server_port", None)
+        if callable(set_port_fn):
+            set_port_fn(int(port))
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _cleanup_ai_runtime() -> None:
+    """Safely terminate managed AI harness subprocesses and remove MCP discovery metadata."""
+    try:
+        guard_mod = importlib.import_module("app.ai.process_guard")
+        terminate_fn = getattr(guard_mod, "terminate_all_managed_processes", None)
+        if callable(terminate_fn):
+            terminate_fn()
+    except Exception:
+        pass
+    try:
+        bridge_mod = importlib.import_module("app.ai.mcp_stdio_bridge")
+        remove_fn = getattr(bridge_mod, "remove_bridge_discovery_file", None)
+        if callable(remove_fn):
+            try:
+                sig = inspect.signature(remove_fn)
+                accepts_pid = "only_if_pid" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_pid = True
+            if accepts_pid:
+                remove_fn(only_if_pid=os.getpid())
+            else:
+                remove_fn()
+    except Exception:
+        pass
+
+
 def main() -> None:
+    # Support standalone JSON-RPC MCP stdio bridge before importing pywebview or starting GUI
+    if "--mcp-stdio" in sys.argv:
+        rc = _run_mcp_stdio_cli()
+        if rc != 0:
+            raise SystemExit(rc)
+        return
+
     # Support clean CLI self-check smoke test for packaged builds: Utatan.exe --self-check
     if "--self-check" in sys.argv:
         out_path: Optional[Path] = None
@@ -2446,6 +3044,8 @@ def main() -> None:
         sock.close()
         raise RuntimeError("Utatan local backend failed identity verification during startup")
 
+    _notify_ai_backend_port(port)
+
     # Only direct clicks on .pywebview-drag-region blank header elements initiate window drag
     webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True
 
@@ -2470,6 +3070,7 @@ def main() -> None:
         watchdog.daemon = True
         watchdog.start()
         server.should_exit = True
+        _cleanup_ai_runtime()
         try:
             bridge.close_window()
         except Exception:
@@ -2484,6 +3085,7 @@ def main() -> None:
             icon=icon_path,
         )
     finally:
+        _cleanup_ai_runtime()
         server.should_exit = True
         try:
             sock.close()

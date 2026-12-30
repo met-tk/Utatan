@@ -24,7 +24,7 @@ LibreSVIP format plugins (listed below).
    - License: Apache License 2.0
    - Project: https://github.com/WorksApplications/sudachi.rs
 
-3. FastAPI / Starlette / Pydantic / Uvicorn
+3. FastAPI / Starlette / Pydantic / Uvicorn / httpx / websockets
    - License: MIT / BSD-3-Clause
 
 4. lxml / mido

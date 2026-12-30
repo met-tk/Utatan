@@ -183,6 +183,14 @@ def _run_pyinstaller(version: str) -> Path:
         "onnxruntime",
         "--collect-all",
         "numpy",
+        "--collect-all",
+        "httpx",
+        "--collect-all",
+        "httpcore",
+        "--collect-all",
+        "certifi",
+        "--collect-all",
+        "websockets",
         *collect_extra_args,
         "--hidden-import",
         "uvicorn.logging",
@@ -193,11 +201,23 @@ def _run_pyinstaller(version: str) -> Path:
         "--hidden-import",
         "uvicorn.protocols.websockets.auto",
         "--hidden-import",
+        "uvicorn.protocols.websockets.websockets_impl",
+        "--hidden-import",
         "uvicorn.lifespan.on",
         "--hidden-import",
         "app.main",
         "--hidden-import",
         "app.api.routes",
+        "--hidden-import",
+        "app.api.ai_routes",
+        "--hidden-import",
+        "app.ai.mcp_stdio_bridge",
+        "--hidden-import",
+        "app.ai.drivers.api_driver",
+        "--hidden-import",
+        "app.ai.drivers.acp_driver",
+        "--hidden-import",
+        "app.ai.drivers.codex_driver",
         "--exclude-module",
         "PySide6",
         "--exclude-module",
@@ -339,8 +359,9 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     notes = (
         f"Utatan {version} 正式发行版\n\n"
-        "- DirectML GPU 渲染稳定性彻底修复：新增单线程 GPU 托管工作线程（GpuWorker）串行化所有 DirectML 会话的创建、推理与析构；引入纯内存 65 字节 Identity ONNX 哨兵会话彻底规避 onnxruntime-directml 1.24.4 多会话逆序析构触发的 0xc0000005 崩溃；声库与声码器加载增加按 key 双重检查并发去重；推理遇 DML 算子兼容异常（如中文 Windows 下的 80070057 / UnicodeDecodeError）自动安全回退 CPU 重试\n"
-        "- 声库中心大幅扩充至 39 名 DiffSinger 虚拟歌姬：新增 Team-BRAPA 6 名三语歌姬（Atena、Evelyn、Reo、Umidaji、Yohji、Yoko）、试作音デモ（Shisakune Demo v4.5.1）、LIEE 理詠（Immortal Idol MM2.8）及 LUNAI Project 20 名多语歌姬（含歌幡メイジ、赤星河、雨星サイファ等），并补齐 LUNAI configs/ 嵌套目录结构与本地声码器安全相对路径解析"
+        "- 全功能 AI 接入与 10 大能力域语义操控：新增 29 个强校验 AI 领域工具与 9 项确定性声乐技法曲线宏（入音滑音 scoop、尾音下坠 fall、音间连滑 portamento、渐强颤音、气声渐弱、高音张力推进及 13 通道曲线绘制/平滑/擦除），完整覆盖多轨混音、音符批处理、曲式槽位、日/中/英分拍校验填词、歌词本、DiffSinger AI 重抽与走带/视图协同\n"
+        "- 四路统一 AI 驱动体系：原生支持直连 API（OpenAI 兼容 / Anthropic / Gemini + Windows DPAPI 加密存储）、Antigravity 原生 ACP（`agy acp` 动态会话级 MCP 注入）、Codex 原生 App Server（`codex app-server`）以及通用 ACP / 独立外部 MCP Server（`Utatan.exe --mcp-stdio`），内外 MCP 令牌物理隔离、严格 Fail-Closed 审批、绝不绕过路径授权表\n"
+        "- 独立置顶悬浮 AI 对话窗（`Alt+A`）：原生无边框副窗支持置顶、失焦半透明、双击卷起折叠、8 套暗/亮工作室主题实时同步、流式思考与工具过程展示、概括性步骤卡片（聚焦高亮画布、局部乐句试听、检查点/正交单步一键撤回与恢复并与主工程 `Ctrl+Z / Ctrl+Y` 统一）"
     )
     manifest = {
         "tag_name": tag,

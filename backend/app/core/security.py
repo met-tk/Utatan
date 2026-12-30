@@ -42,15 +42,21 @@ _WINDOWS_RESERVED_NAMES = {
 
 
 def reject_network_or_device_path(raw_path: str) -> None:
-    r"""Block Windows UNC paths (\\server\share), // paths, and device paths (\\.\, \\?\)."""
-    if not raw_path or not raw_path.strip():
+    r"""Block Windows UNC paths (\\server\share), // paths, quoted UNC paths, and device paths (\\.\, \\?\)."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
         raise ValueError("Empty path")
+    # Strip surrounding whitespace and quotes repeatedly to block quoted UNC bypasses like '"\\host\share\a.exe"'
     stripped = raw_path.strip()
+    while len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ('"', "'"):
+        stripped = stripped[1:-1].strip()
+    stripped = stripped.strip('"').strip("'").strip()
+    if not stripped:
+        raise ValueError("Empty path")
+    # Reject embedded NUL bytes
+    if "\x00" in raw_path or "\x00" in stripped:
+        raise ValueError("Invalid NUL byte in path")
     if stripped.replace("\\", "/").startswith("//"):
         raise ValueError("Network/UNC and device paths are not permitted")
-    # Also reject embedded NUL bytes
-    if "\x00" in stripped:
-        raise ValueError("Invalid NUL byte in path")
 
 
 def authorize_open_path(raw_path: str, allow_in_place_save: bool = False) -> Path:
@@ -214,6 +220,153 @@ def assert_loopback_http_url(raw_url: str) -> str:
     if parsed.port is not None and not (1 <= parsed.port <= 65535):
         raise ValueError("Invalid port")
     return f"http://{parsed.hostname}:{parsed.port or 50021}"
+
+
+_OBFUSCATED_IP_HOST_RE = re.compile(r"^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$", re.IGNORECASE)
+_FORBIDDEN_METADATA_HOSTS: frozenset[str] = frozenset({
+    "metadata",
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+    "instance-data.ec2.internal",
+    "169.254.169.254",
+    "100.100.100.200",
+    "fd00:ec2::254",
+})
+_FORBIDDEN_REBIND_HOST_SUFFIXES: tuple[str, ...] = (
+    ".internal",
+    ".nip.io",
+    ".sslip.io",
+    ".localtest.me",
+    ".localhost.localdomain",
+    ".lvh.me",
+    ".vcap.me",
+)
+_FORBIDDEN_REBIND_EXACT_HOSTS: frozenset[str] = frozenset({
+    "nip.io",
+    "sslip.io",
+    "localtest.me",
+    "localhost.localdomain",
+    "lvh.me",
+    "vcap.me",
+})
+
+
+def _is_forbidden_ip_address(ip_str: str, *, allow_loopback: bool) -> bool:
+    import ipaddress
+
+    cleaned_ip = ip_str.split("%", 1)[0].strip()
+    try:
+        ip = ipaddress.ip_address(cleaned_ip)
+    except ValueError:
+        return False
+
+    # Unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:169.254.169.254)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+        cleaned_ip = str(ip)
+
+    if allow_loopback and cleaned_ip in ("127.0.0.1", "::1"):
+        return False
+    if ip.is_loopback:
+        return not allow_loopback
+    if (
+        ip.is_private
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_unspecified
+        or ip.is_reserved
+    ):
+        return True
+    # Carrier-grade NAT 100.64.0.0/10 (includes Alibaba metadata 100.100.100.200)
+    if isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10"):
+        return True
+    return False
+
+
+def assert_safe_llm_base_url(raw_url: str, *, resolve_dns: bool = False) -> str:
+    """Validate an outbound LLM API base URL against SSRF, DNS rebinding, and unsafe schemes.
+
+    Allows:
+    - https:// URLs pointing to public hosts (blocks private/link-local/metadata/rebind domains & IPs)
+    - http:// or https:// strictly on loopback (127.0.0.1, localhost, ::1) for local Ollama/LM Studio
+    When resolve_dns=True (used before real outbound requests), resolves DNS via socket.getaddrinfo
+    and rejects any host resolving to loopback/private/link-local/metadata/reserved IP ranges.
+    """
+    import socket
+    from urllib.parse import urlparse
+
+    if not isinstance(raw_url, str):
+        raise ValueError("LLM Base URL 必须是字符串")
+    cleaned = raw_url.strip()
+    if not cleaned:
+        raise ValueError("LLM Base URL 不能为空")
+    if len(cleaned) > 2048:
+        raise ValueError("LLM Base URL 长度超出限制")
+    if any(ch in cleaned for ch in ("\x00", "\r", "\n", "\t", " ")):
+        raise ValueError("LLM Base URL 包含非法空白或控制字符")
+
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("LLM Base URL 仅允许 https:// 协议，或本地回环 http://127.0.0.1 / http://localhost")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("LLM Base URL 不允许内嵌认证信息")
+    if parsed.query or parsed.fragment:
+        raise ValueError("LLM Base URL 不应包含查询参数或片段标识")
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("LLM Base URL 缺少有效主机名")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("LLM Base URL 端口无效") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("LLM Base URL 端口超出合法范围")
+
+    if (
+        host in _FORBIDDEN_METADATA_HOSTS
+        or host in _FORBIDDEN_REBIND_EXACT_HOSTS
+        or any(host.endswith(suffix) for suffix in _FORBIDDEN_REBIND_HOST_SUFFIXES)
+    ):
+        raise ValueError("禁止访问云元数据、内网保留或回环映射域名")
+
+    is_explicit_loopback = host in ("127.0.0.1", "localhost", "::1")
+    if scheme == "http" and not is_explicit_loopback:
+        raise ValueError("非加密 http:// 仅允许访问本地回环地址（127.0.0.1 / localhost），远程地址请使用 https://")
+
+    # Reject IP literals in forbidden ranges (private, link-local, metadata, unspecified, etc.)
+    if _is_forbidden_ip_address(host, allow_loopback=is_explicit_loopback):
+        raise ValueError("禁止访问私网、链路本地或元数据 IP 地址")
+
+    # Reject obfuscated numeric/octal/hex IP representations (e.g. 2852039166, 0x7f000001, 0251.0376.0251.0376)
+    if not is_explicit_loopback and _OBFUSCATED_IP_HOST_RE.match(host):
+        import ipaddress
+
+        try:
+            ipaddress.ip_address(host)
+        except ValueError as exc:
+            raise ValueError("禁止使用非标准数字或进制混淆 IP 地址") from exc
+
+    if resolve_dns and not is_explicit_loopback:
+        target_port = port or (443 if scheme == "https" else 80)
+        try:
+            addr_infos = socket.getaddrinfo(host, target_port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(f"无法安全解析目标主机 DNS：{host}") from exc
+        if not addr_infos:
+            raise ValueError(f"目标主机未返回有效 DNS 地址：{host}")
+        for entry in addr_infos:
+            sockaddr = entry[4]
+            if not sockaddr:
+                continue
+            resolved_ip = str(sockaddr[0])
+            if _is_forbidden_ip_address(resolved_ip, allow_loopback=False):
+                raise ValueError("禁止访问解析至内网、回环或元数据 IP 的远程主机")
+
+    return cleaned.rstrip("/")
 
 
 def clear_authorized_paths() -> None:

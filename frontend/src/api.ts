@@ -45,6 +45,9 @@ export interface NotepadWindowBounds {
   collapsed: boolean;
 }
 
+export type AiWindowOpenOpts = NotepadWindowOpenOpts;
+export type AiWindowBounds = NotepadWindowBounds;
+
 export interface NotepadSyncState {
   project_id: string;
   project_name: string;
@@ -80,6 +83,10 @@ declare global {
         close_notepad_window?: () => Promise<boolean>;
         toggle_notepad_window?: (opts?: NotepadWindowOpenOpts) => Promise<boolean>;
         is_notepad_open?: () => Promise<boolean>;
+        open_ai_window?: (opts?: AiWindowOpenOpts) => Promise<boolean>;
+        close_ai_window?: () => Promise<boolean>;
+        toggle_ai_window?: (opts?: AiWindowOpenOpts) => Promise<boolean>;
+        is_ai_open?: () => Promise<boolean>;
         set_on_top?: (enabled: boolean) => Promise<boolean>;
         set_opacity?: (opacity: number) => Promise<boolean>;
         set_collapsed?: (collapsed: boolean, expandedHeight?: number) => Promise<boolean>;
@@ -91,7 +98,7 @@ declare global {
 
 let cachedToken: string | null = null;
 
-async function getSessionToken(): Promise<string> {
+export async function getSessionToken(): Promise<string> {
   if (cachedToken) return cachedToken;
   if (window.pywebview?.api?.get_session_token) {
     try {
@@ -113,7 +120,7 @@ async function getSessionToken(): Promise<string> {
   return "";
 }
 
-async function authHeaders(extra?: Record<string, string>): Promise<Record<string, string>> {
+export async function authHeaders(extra?: Record<string, string>): Promise<Record<string, string>> {
   const token = await getSessionToken();
   return {
     ...(token ? { "X-Utatan-Token": token } : {}),
@@ -129,7 +136,15 @@ export function hasNativeNotepadWindow(): boolean {
   return Boolean(window.pywebview?.api?.toggle_notepad_window);
 }
 
+export function hasNativeAiWindow(): boolean {
+  return Boolean(window.pywebview?.api?.toggle_ai_window);
+}
+
 export function isStandaloneNotepadShell(): boolean {
+  return Boolean(window.pywebview?.api?.set_on_top);
+}
+
+export function isStandaloneAiShell(): boolean {
   return Boolean(window.pywebview?.api?.set_on_top);
 }
 

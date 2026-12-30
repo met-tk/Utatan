@@ -14,6 +14,10 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from app.ai.process_guard import terminate_all_managed_processes
+from app.ai.schemas import INTERNAL_MCP_TOKEN, MCP_SESSION_TOKEN, get_server_port
+from app.ai.session_manager import ai_session_manager
+from app.api.ai_routes import ai_router
 from app.api.routes import load_saved_preferences_dict, router
 from app.audio.compute_config import apply_preferences_compute_config
 from app.audio.embedded_singer import embedded_singer
@@ -39,6 +43,25 @@ def _is_allowed_origin(origin: str) -> bool:
     return True
 
 
+def _write_bridge_discovery_safe() -> None:
+    try:
+        from app.ai.mcp_stdio_bridge import write_bridge_discovery_file
+
+        if ai_session_manager.is_external_mcp_enabled():
+            write_bridge_discovery_file(port=get_server_port(), token=MCP_SESSION_TOKEN)
+    except Exception:
+        pass
+
+
+def _remove_bridge_discovery_safe() -> None:
+    try:
+        from app.ai.mcp_stdio_bridge import remove_bridge_discovery_file
+
+        remove_bridge_discovery_file(only_if_pid=os.getpid())
+    except Exception:
+        pass
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     if is_frozen():
@@ -46,7 +69,16 @@ async def _lifespan(_app: FastAPI):
     apply_preferences_compute_config(load_saved_preferences_dict())
     if os.environ.get("UTATAN_SKIP_SINGER_WARMUP", "").strip() != "1":
         embedded_singer.warmup_async()
-    yield
+    _write_bridge_discovery_safe()
+    try:
+        yield
+    finally:
+        try:
+            await ai_session_manager.shutdown()
+        except Exception:
+            pass
+        terminate_all_managed_processes()
+        _remove_bridge_discovery_safe()
 
 
 def create_app() -> FastAPI:
@@ -67,7 +99,7 @@ def create_app() -> FastAPI:
             allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
             allow_credentials=False,
             allow_methods=["GET", "POST", "DELETE"],
-            allow_headers=["Content-Type", "X-Utatan-Token"],
+            allow_headers=["Content-Type", "X-Utatan-Token", "Authorization"],
             expose_headers=["X-Utatan-Lead-In-Sec", "X-Utatan-Filename"],
         )
 
@@ -84,9 +116,21 @@ def create_app() -> FastAPI:
             if sec_fetch_site and sec_fetch_site not in ("same-origin", "same-site", "none"):
                 return JSONResponse(status_code=403, content={"detail": "Cross-site request blocked"})
 
-            provided = request.headers.get("x-utatan-token", "")
-            if not provided or not secrets.compare_digest(provided, SESSION_TOKEN):
-                return JSONResponse(status_code=403, content={"detail": "Missing or invalid session token"})
+            if path == "/api/ai/mcp":
+                auth = request.headers.get("authorization", "")
+                bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+                is_internal = bool(bearer) and secrets.compare_digest(bearer, INTERNAL_MCP_TOKEN)
+                is_external = bool(bearer) and secrets.compare_digest(bearer, MCP_SESSION_TOKEN)
+                if not (is_internal or is_external):
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "Missing or invalid MCP bearer token"},
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+            elif path != "/api/ai/ws":
+                provided = request.headers.get("x-utatan-token", "")
+                if not provided or not secrets.compare_digest(provided, SESSION_TOKEN):
+                    return JSONResponse(status_code=403, content={"detail": "Missing or invalid session token"})
 
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -94,6 +138,7 @@ def create_app() -> FastAPI:
         return response
 
     app.include_router(router)
+    app.include_router(ai_router)
 
     if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():
         # Serve index.html dynamically with per-session token injected (non-cacheable)

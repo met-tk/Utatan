@@ -671,3 +671,199 @@ export const IconLoopRange: React.FC<IconProps> = ({ size = 14, className }) => 
     <polygon points="10 8.2 15.8 12 10 15.8 10 8.2" fill="currentColor" stroke="none" />
   </svg>
 );
+
+export const IconAiStudio: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M12 3.2 14 9l5.8 2-5.8 2-2 5.8-2-5.8L4.2 11 10 9l2-5.8Z" />
+    <path d="M18.2 4.2v2.6M16.9 5.5h2.6" />
+    <circle cx="5.8" cy="18.2" r="1.15" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export const IconSend: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M12 19V5.5" />
+    <path d="m6.5 11 5.5-5.5L17.5 11" />
+  </svg>
+);
+
+export const IconFocusTarget: React.FC<IconProps> = ({ size = 13.5, className }) => (
+  <svg {...base(size)} className={className}>
+    <circle cx="12" cy="12" r="5.5" />
+    <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+    <path d="M12 3v3M12 18v3M3 12h3M18 12h3" />
+  </svg>
+);
+
+export const IconStepRevert: React.FC<IconProps> = ({ size = 13.5, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M8.5 7.5H4.5v4" />
+    <path d="M4.8 11.5a7.5 7.5 0 1 1 2.1 5.3" />
+  </svg>
+);
+
+export const IconStepRestore: React.FC<IconProps> = ({ size = 13.5, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M15.5 7.5h4v4" />
+    <path d="M19.2 11.5a7.5 7.5 0 1 0-2.1 5.3" />
+  </svg>
+);
+
+export const IconCheckpoint: React.FC<IconProps> = ({ size = 13.5, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M5 4.5v15" />
+    <path d="M5 5.5h10.5l-2.4 4 2.4 4H5" />
+  </svg>
+);
+
+export const IconThinking: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M12 4.5a6.5 6.5 0 0 1 5.5 10c-.7 1.1-1.3 2-1.5 3.2H8c-.2-1.2-.8-2.1-1.5-3.2A6.5 6.5 0 0 1 12 4.5Z" />
+    <path d="M9.5 20h5" />
+    <path d="M10 11.2c.6-.8 1.3-1.2 2-1.2s1.4.4 2 1.2" />
+  </svg>
+);
+
+export const IconToolNode: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="m14.8 6.4 2.8 2.8-8.2 8.2-3.4.6.6-3.4 8.2-8.2Z" />
+    <path d="m12.8 8.4 2.8 2.8" />
+    <path d="M16.5 4.7a2 2 0 0 1 2.8 2.8l-1.7 1.7-2.8-2.8 1.7-1.7Z" />
+  </svg>
+);
+
+export const IconShieldGuard: React.FC<IconProps> = ({ size = 13.5, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M12 3.2 5.2 6v5.7c0 4.3 2.9 7.6 6.8 9.1 3.9-1.5 6.8-4.8 6.8-9.1V6L12 3.2Z" />
+    <path d="M12 8.5v3.8" />
+    <circle cx="12" cy="15.3" r="0.9" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export const IconAlertCircle: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...base(size)} className={className}>
+    <circle cx="12" cy="12" r="8.5" />
+    <path d="M12 8v4.5" />
+    <circle cx="12" cy="15.8" r="0.9" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export const IconCpuDriver: React.FC<IconProps> = ({ size = 13.5, className }) => (
+  <svg {...base(size)} className={className}>
+    <rect x="6.5" y="6.5" width="11" height="11" rx="2" />
+    <rect x="9.5" y="9.5" width="5" height="5" rx="0.8" />
+    <path d="M9.5 3.5v3M14.5 3.5v3M9.5 17.5v3M14.5 17.5v3M3.5 9.5h3M3.5 14.5h3M17.5 9.5h3M17.5 14.5h3" />
+  </svg>
+);
+
+export const IconMcpBridge: React.FC<IconProps> = ({ size = 13.5, className }) => (
+  <svg {...base(size)} className={className}>
+    <circle cx="6.2" cy="12" r="2.6" />
+    <circle cx="17.8" cy="6.8" r="2.4" />
+    <circle cx="17.8" cy="17.2" r="2.4" />
+    <path d="M8.6 10.9 15.5 7.8" />
+    <path d="M8.6 13.1 15.5 16.2" />
+  </svg>
+);
+
+export const IconHistoryClock: React.FC<IconProps> = ({ size = 13.5, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M4.5 12a7.5 7.5 0 1 1 2.2 5.3" />
+    <path d="M4.5 7.5v4.5H9" />
+    <path d="M12 8.2v4.2l2.8 1.8" />
+  </svg>
+);
+
+export const IconContextLink: React.FC<IconProps> = ({ size = 13.5, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M10.2 13.8 13.8 10.2" />
+    <path d="M9 15.2 7.2 17a3.2 3.2 0 0 1-4.5-4.5L4.5 10.7a3.2 3.2 0 0 1 4.5 0" />
+    <path d="M15 8.8 16.8 7a3.2 3.2 0 0 1 4.5 4.5l-1.8 1.8a3.2 3.2 0 0 1-4.5 0" />
+  </svg>
+);
+
+export const IconPin: React.FC<IconProps & { active?: boolean }> = ({
+  size = 13.5,
+  active = false,
+  className,
+}) => (
+  <svg
+    {...base(size)}
+    className={className}
+    fill={active ? "currentColor" : "none"}
+    fillOpacity={active ? 0.2 : 0}
+  >
+    <path d="M9.5 4.5h5l-1 5.5 3 2.5v1.5h-9v-1.5l3-2.5-1-5.5Z" />
+    <path d="M12 14v6" />
+  </svg>
+);
+
+export const IconTranslucent: React.FC<IconProps & { active?: boolean }> = ({
+  size = 13.5,
+  active = false,
+  className,
+}) => (
+  <svg {...base(size)} className={className}>
+    <rect
+      x="3.8"
+      y="3.8"
+      width="11.2"
+      height="11.2"
+      rx="2.2"
+      strokeDasharray={active ? undefined : "2.4 2.2"}
+      opacity={active ? 0.52 : 0.72}
+    />
+    <rect
+      x="9"
+      y="9"
+      width="11.2"
+      height="11.2"
+      rx="2.2"
+      fill={active ? "currentColor" : "none"}
+      fillOpacity={active ? 0.22 : 0}
+    />
+  </svg>
+);
+
+export const IconRollToggle: React.FC<IconProps & { collapsed?: boolean }> = ({
+  size = 13.5,
+  collapsed = false,
+  className,
+}) => (
+  <svg {...base(size)} className={className}>
+    <path d="M5 6.5h14" />
+    <path
+      d="m8 16 4-4.2L16 16"
+      style={{
+        transformOrigin: "12px 14px",
+        transform: collapsed ? "rotate(180deg)" : "rotate(0deg)",
+        transition: "transform 160ms ease",
+      }}
+    />
+  </svg>
+);
+
+export const IconKey: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...base(size)} className={className}>
+    <circle cx="8.2" cy="14.2" r="3.6" />
+    <path d="m11 11.4 7.8-7.8" />
+    <path d="m15.6 6.8 2.4 2.4" />
+    <path d="m17.8 4.6 2 2" />
+  </svg>
+);
+
+export const IconCornerGrip: React.FC<IconProps> = ({ size = 10, className }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 10 10"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={1.35}
+    strokeLinecap="round"
+    className={className}
+  >
+    <path d="M8.8 3.2 3.2 8.8" />
+    <path d="M8.8 6.8 6.8 8.8" />
+  </svg>
+);

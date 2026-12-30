@@ -49,6 +49,7 @@ export type ShortcutActionId =
   | "view.toggleTrackDock"
   | "view.toggleDeck"
   | "view.toggleNotepad"
+  | "view.toggleAiChat"
   | "view.toggleVelocity"
   | "view.togglePitchOverlay"
   | "view.toggleSpotlight"
@@ -132,6 +133,7 @@ export const SHORTCUT_ACTIONS: readonly ShortcutActionDef[] = [
   { id: "view.toggleTrackDock", category: "view", label: "展开 / 收起多轨轨道台", defaultKey: "T" },
   { id: "view.toggleDeck", category: "view", label: "展开 / 收起乐句槽位栏", defaultKey: "B" },
   { id: "view.toggleNotepad", category: "view", label: "展开 / 收起歌词本 / 笔记本", defaultKey: "N" },
+  { id: "view.toggleAiChat", category: "view", label: "打开 / 隐藏 AI 助手悬浮窗", defaultKey: "Alt+A" },
   { id: "view.toggleVelocity", category: "view", label: "展开 / 收起表现力曲线面板", defaultKey: "V" },
   { id: "view.togglePitchOverlay", category: "view", label: "显示 / 隐藏音高曲线叠层", defaultKey: "G" },
   { id: "view.toggleSpotlight", category: "view", label: "当前乐句聚光灯开关", defaultKey: "F" },

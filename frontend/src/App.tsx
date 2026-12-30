@@ -20,6 +20,7 @@ import {
   getPreferencesApi,
   getUpdateStatusApi,
   getVoicebankCatalogApi,
+  hasNativeAiWindow,
   hasNativeNotepadWindow,
   importLocalDiffSingerApi,
   importProjectFile,
@@ -46,6 +47,20 @@ import {
   type NotepadSyncState,
 } from "./api";
 import { openNotepadSyncChannel, type NotepadSyncMessage } from "./notepadSync";
+import { buildAiWsUrl, redoAiTransactionApi, revertAiTransactionApi } from "./aiApi";
+import {
+  openAiSyncChannel,
+  type AiThemeState,
+  type AiWindowSyncMessage,
+  type AiWorkspaceContextHint,
+} from "./aiSync";
+import type {
+  AiUiCommand,
+  AiWsApplyTransactionMsg,
+  AiWsRevertTransactionMsg,
+  AiWsServerMessage,
+  WorkspaceSelection,
+} from "./aiTypes";
 import {
   TempoTimeline,
   audioEngine,
@@ -87,6 +102,7 @@ import {
 } from "./components/Icons";
 import { MicroHeader, type FlashKey } from "./components/MicroHeader";
 import { NotepadDeck } from "./components/NotepadDeck";
+import { StandaloneAiApp } from "./components/StandaloneAiApp";
 import { SettingsModal } from "./components/SettingsModal";
 import { SlotDeck } from "./components/SlotDeck";
 import { StudioTooltip } from "./components/StudioTooltip";
@@ -119,6 +135,7 @@ import {
   normalizeLanguageCode,
   resolveEffectiveNoteLanguage,
   type AiRetakeRegion,
+  type AiWindowPrefs,
   type AudioComputeStatus,
   type AuditionMode,
   type BuiltinSingerStatus,
@@ -199,7 +216,14 @@ const WINDOW_RESIZE_EDGES = [
 
 type HistoryEntry =
   | { kind: "track"; trackId: string; snapshot: TrackItem; paramsOnly?: boolean }
-  | { kind: "backing_offset"; prevMs: number; nextMs: number };
+  | { kind: "backing_offset"; prevMs: number; nextMs: number }
+  | {
+      kind: "ai_transaction";
+      txId: string;
+      title: string;
+      beforeProject: KanaProject;
+      afterProject: KanaProject;
+    };
 
 function sanitizeCurveLanes(raw: unknown): ExpressionLaneKey[] {
   if (!Array.isArray(raw)) return ["pitch_dev"];
@@ -746,6 +770,7 @@ function normalizeStudioSettings(raw: unknown): StudioSettings {
         : null,
     shortcutOverrides,
     stickyNote: normalizeStickyNotePrefs(parsed.stickyNote),
+    aiWindow: normalizeStickyNotePrefs(parsed.aiWindow),
   };
 }
 
@@ -813,6 +838,10 @@ function cloneTrack(t: TrackItem): TrackItem {
   return JSON.parse(JSON.stringify(t)) as TrackItem;
 }
 
+function cloneProject(p: KanaProject): KanaProject {
+  return JSON.parse(JSON.stringify(p)) as KanaProject;
+}
+
 function isExternalLocalProject(proj: KanaProject | null): boolean {
   if (!proj?.source_path) return false;
   const lower = proj.source_path.toLowerCase();
@@ -860,6 +889,7 @@ export const App: React.FC = () => {
   const [spotlight, setSpotlight] = useState<boolean>(false);
   const [deckOpen, setDeckOpen] = useState<boolean>(true);
   const [notepadOpen, setNotepadOpen] = useState<boolean>(false);
+  const [aiChatOpen, setAiChatOpen] = useState<boolean>(false);
   const [activeNotepadPageId, setActiveNotepadPageId] = useState<string>("np_1");
   const [notepadLoadEpoch, setNotepadLoadEpoch] = useState<number>(0);
   const [trackDockOpen, setTrackDockOpen] = useState<boolean>(false);
@@ -916,6 +946,8 @@ export const App: React.FC = () => {
   const [windowMaximized, setWindowMaximized] = useState<boolean>(false);
   const [desktopShellReady, setDesktopShellReady] = useState<boolean>(() => isDesktopShell());
   const [nativeNotepadReady, setNativeNotepadReady] = useState<boolean>(() => hasNativeNotepadWindow());
+  const [nativeAiReady, setNativeAiReady] = useState<boolean>(() => hasNativeAiWindow());
+  const [aiHighlightNoteIds, setAiHighlightNoteIds] = useState<Set<string>>(new Set());
 
   const [undoStack, setUndoStack] = useState<HistoryEntry[]>([]);
   const [redoStack, setRedoStack] = useState<HistoryEntry[]>([]);
@@ -959,6 +991,20 @@ export const App: React.FC = () => {
   const notepadStateRef = useRef<NotepadSyncState | null>(null);
   const notepadSaveActionRef = useRef<() => void>(() => {});
   const notepadToggleInFlightRef = useRef<boolean>(false);
+  const aiSenderIdRef = useRef<string>(
+    `main_ai_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+  );
+  const aiChannelRef = useRef<BroadcastChannel | null>(null);
+  const aiToggleInFlightRef = useRef<boolean>(false);
+  const aiWsRef = useRef<WebSocket | null>(null);
+  const aiSyncEpochRef = useRef<number>(Date.now());
+  const aiSyncRevisionRef = useRef<number>(1);
+  const aiLastSyncedProjectRef = useRef<KanaProject | null>(null);
+  const aiLastRemoteProjectRef = useRef<KanaProject | null>(null);
+  const aiLocalRevertInFlightRef = useRef<Set<string>>(new Set());
+  const aiHighlightTimerRef = useRef<number | null>(null);
+  const aiThemeRef = useRef<AiThemeState | null>(null);
+  const aiContextHintRef = useRef<AiWorkspaceContextHint | null>(null);
   const companionSaveTimerRef = useRef<number | null>(null);
   const lastSavedCompanionKeyRef = useRef<string>("");
   const projectRef = useRef<KanaProject | null>(project);
@@ -1204,14 +1250,24 @@ export const App: React.FC = () => {
     const syncWindowState = async () => {
       const desktopNow = isDesktopShell();
       const nativeNpNow = hasNativeNotepadWindow();
+      const nativeAiNow = hasNativeAiWindow();
       if (!cancelled) {
         setDesktopShellReady(desktopNow);
         setNativeNotepadReady(nativeNpNow);
+        setNativeAiReady(nativeAiNow);
       }
       if (nativeNpNow && typeof window.pywebview?.api?.is_notepad_open === "function") {
         try {
           const npOpen = await window.pywebview.api.is_notepad_open();
           if (!cancelled) setNotepadOpen(Boolean(npOpen));
+        } catch {
+          // Ignore transient query errors
+        }
+      }
+      if (nativeAiNow && typeof window.pywebview?.api?.is_ai_open === "function") {
+        try {
+          const aiOpen = await window.pywebview.api.is_ai_open();
+          if (!cancelled) setAiChatOpen(Boolean(aiOpen));
         } catch {
           // Ignore transient query errors
         }
@@ -1470,6 +1526,10 @@ export const App: React.FC = () => {
       const nextEpoch = Math.max(notepadLoadEpochRef.current + 1, Date.now());
       notepadLoadEpochRef.current = nextEpoch;
       notepadRevisionRef.current = 1;
+      aiSyncEpochRef.current = Math.max(aiSyncEpochRef.current + 1, nextEpoch);
+      aiSyncRevisionRef.current = 1;
+      aiLastSyncedProjectRef.current = null;
+      aiLastRemoteProjectRef.current = null;
 
       const curSettings = settingsRef.current;
       const nextPalette = THEME_PALETTES[curSettings.theme] ?? THEME_PALETTES.obsidian;
@@ -3440,7 +3500,7 @@ export const App: React.FC = () => {
     [mutateTrack]
   );
 
-  // Undo / Redo (supports both note/slot track snapshots and backing timeline offsets)
+  // Undo / Redo (supports note/slot track snapshots, backing timeline offsets, and unified AI transactions)
   const handleUndo = useCallback(() => {
     if (undoStack.length === 0) return;
     const entry = undoStack[undoStack.length - 1];
@@ -3450,6 +3510,35 @@ export const App: React.FC = () => {
       backingOffsetMsRef.current = entry.prevMs;
       setBackingOffsetMs(entry.prevMs);
       audioEngine.updateBackingOffset(entry.prevMs);
+      return;
+    }
+    if (entry.kind === "ai_transaction") {
+      setUndoStack((s) => s.slice(0, -1));
+      setRedoStack((s) => [...s.slice(-(MAX_HISTORY - 1)), entry]);
+      setLivePreviewParams(null);
+      const restored = cloneProject(entry.beforeProject);
+      aiSyncRevisionRef.current += 1;
+      projectRef.current = restored;
+      setProject(restored);
+      for (const trk of restored.tracks) {
+        audioEngine.refreshTrackParams(trk.id, trk.params ?? null);
+      }
+      audioEngine.updateTrackMix(restored.tracks);
+      const actIdx = Math.max(
+        0,
+        Math.min(restored.active_track_index ?? 0, Math.max(0, restored.tracks.length - 1))
+      );
+      const actTrk = restored.tracks[actIdx];
+      if (actTrk && (actTrk.notes.length > 0 || actTrk.slots.length > 0)) {
+        bumpTrackAlignSeq(actTrk.id);
+        void runSlotAlignment(actTrk, restored.rules, actIdx, restored.project_id);
+      }
+      aiLocalRevertInFlightRef.current.add(entry.txId);
+      window.setTimeout(() => aiLocalRevertInFlightRef.current.delete(entry.txId), 2500);
+      void revertAiTransactionApi(entry.txId, "single")
+        .catch(() => revertAiTransactionApi(entry.txId, "checkpoint"))
+        .catch(() => {});
+      showToast(`已撤销 AI 步骤：${entry.title || "工程修改"}`, "info");
       return;
     }
     if (!project || !activeTrack) return;
@@ -3475,7 +3564,7 @@ export const App: React.FC = () => {
       bumpTrackAlignSeq(entry.snapshot.id);
       void runSlotAlignment(entry.snapshot, project.rules, trackIdx, project.project_id);
     }
-  }, [project, activeTrack, undoStack, bumpTrackAlignSeq, runSlotAlignment]);
+  }, [project, activeTrack, undoStack, bumpTrackAlignSeq, runSlotAlignment, showToast]);
 
   const handleRedo = useCallback(() => {
     if (redoStack.length === 0) return;
@@ -3486,6 +3575,33 @@ export const App: React.FC = () => {
       backingOffsetMsRef.current = entry.nextMs;
       setBackingOffsetMs(entry.nextMs);
       audioEngine.updateBackingOffset(entry.nextMs);
+      return;
+    }
+    if (entry.kind === "ai_transaction") {
+      setRedoStack((s) => s.slice(0, -1));
+      setUndoStack((s) => [...s.slice(-(MAX_HISTORY - 1)), entry]);
+      setLivePreviewParams(null);
+      const restored = cloneProject(entry.afterProject);
+      aiSyncRevisionRef.current += 1;
+      projectRef.current = restored;
+      setProject(restored);
+      for (const trk of restored.tracks) {
+        audioEngine.refreshTrackParams(trk.id, trk.params ?? null);
+      }
+      audioEngine.updateTrackMix(restored.tracks);
+      const actIdx = Math.max(
+        0,
+        Math.min(restored.active_track_index ?? 0, Math.max(0, restored.tracks.length - 1))
+      );
+      const actTrk = restored.tracks[actIdx];
+      if (actTrk && (actTrk.notes.length > 0 || actTrk.slots.length > 0)) {
+        bumpTrackAlignSeq(actTrk.id);
+        void runSlotAlignment(actTrk, restored.rules, actIdx, restored.project_id);
+      }
+      aiLocalRevertInFlightRef.current.add(entry.txId);
+      window.setTimeout(() => aiLocalRevertInFlightRef.current.delete(entry.txId), 2500);
+      void redoAiTransactionApi(entry.txId).catch(() => {});
+      showToast(`已重做 AI 步骤：${entry.title || "工程修改"}`, "info");
       return;
     }
     if (!project || !activeTrack) return;
@@ -3511,7 +3627,7 @@ export const App: React.FC = () => {
       bumpTrackAlignSeq(entry.snapshot.id);
       void runSlotAlignment(entry.snapshot, project.rules, trackIdx, project.project_id);
     }
-  }, [project, activeTrack, redoStack, bumpTrackAlignSeq, runSlotAlignment]);
+  }, [project, activeTrack, redoStack, bumpTrackAlignSeq, runSlotAlignment, showToast]);
 
   // Target engine switching
   const handleEngineChange = useCallback(
@@ -6001,6 +6117,756 @@ export const App: React.FC = () => {
     [startAudition]
   );
 
+  const handleAiWindowPrefsChange = useCallback((next: AiWindowPrefs) => {
+    setSettings((prev) => {
+      const cur = prev.aiWindow;
+      if (
+        cur &&
+        cur.x === next.x &&
+        cur.y === next.y &&
+        cur.width === next.width &&
+        cur.height === next.height &&
+        cur.collapsed === next.collapsed &&
+        cur.translucent === next.translucent &&
+        (cur.onTop ?? true) === (next.onTop ?? true)
+      ) {
+        return prev;
+      }
+      return { ...prev, aiWindow: next };
+    });
+  }, []);
+
+  const currentAiTheme = useMemo<AiThemeState>(
+    () => ({
+      theme: settings.theme,
+      accent: engineMeta.accent,
+      accent_soft: engineMeta.accentSoft,
+      accent_glow: engineMeta.glow,
+      is_light: themePalette.isLight,
+      show_tooltips: settings.showTooltips,
+    }),
+    [
+      settings.theme,
+      settings.showTooltips,
+      engineMeta.accent,
+      engineMeta.accentSoft,
+      engineMeta.glow,
+      themePalette.isLight,
+    ]
+  );
+  aiThemeRef.current = currentAiTheme;
+
+  const currentAiContextHint = useMemo<AiWorkspaceContextHint>(() => {
+    const slotIndex =
+      activeSlotId && activeTrack
+        ? activeTrack.slots.findIndex((s) => s.id === activeSlotId)
+        : -1;
+    return {
+      project_id: project?.project_id ?? "",
+      project_name: project?.name ?? "",
+      active_track_id: activeTrack?.id ?? "",
+      active_track_name: activeTrack?.name ?? "",
+      selected_note_count: selectedNoteIds.size,
+      active_slot_id: activeSlotId,
+      active_slot_index: slotIndex >= 0 ? slotIndex : null,
+      playhead_tick: Math.round(playheadTick),
+    };
+  }, [
+    project?.project_id,
+    project?.name,
+    activeTrack,
+    selectedNoteIds.size,
+    activeSlotId,
+    playheadTick,
+  ]);
+  aiContextHintRef.current = currentAiContextHint;
+
+  // Sync theme, context hints, prefs, and visibility with the standalone AI floating window
+  useEffect(() => {
+    const ch = openAiSyncChannel();
+    aiChannelRef.current = ch;
+    if (ch) {
+      ch.onmessage = (ev: MessageEvent<AiWindowSyncMessage>) => {
+        const msg = ev.data;
+        if (!msg || msg.senderId === aiSenderIdRef.current) return;
+        if (msg.type === "request_theme") {
+          if (aiThemeRef.current) {
+            ch.postMessage({
+              type: "theme_push",
+              senderId: aiSenderIdRef.current,
+              theme: aiThemeRef.current,
+              context: aiContextHintRef.current ?? undefined,
+            } satisfies AiWindowSyncMessage);
+          }
+        } else if (msg.type === "prefs_update" && msg.prefs) {
+          const normalized = normalizeStickyNotePrefs(msg.prefs);
+          if (normalized) {
+            handleAiWindowPrefsChange(normalized);
+          }
+        } else if (msg.type === "visibility") {
+          setAiChatOpen(Boolean(msg.open));
+        } else if (msg.type === "request_save") {
+          notepadSaveActionRef.current();
+        }
+      };
+    }
+
+    const onNativeAiVis = (ev: Event) => {
+      const detail = (ev as CustomEvent<boolean>).detail;
+      if (typeof detail === "boolean") {
+        setAiChatOpen(detail);
+      }
+    };
+    window.addEventListener("utatan-ai-window-visibility", onNativeAiVis);
+    return () => {
+      window.removeEventListener("utatan-ai-window-visibility", onNativeAiVis);
+      if (ch) ch.close();
+      aiChannelRef.current = null;
+    };
+  }, [handleAiWindowPrefsChange]);
+
+  useEffect(() => {
+    aiChannelRef.current?.postMessage({
+      type: "theme_push",
+      senderId: aiSenderIdRef.current,
+      theme: currentAiTheme,
+      context: currentAiContextHint,
+    } satisfies AiWindowSyncMessage);
+  }, [currentAiTheme, currentAiContextHint]);
+
+  const handleToggleAiChat = useCallback(() => {
+    const toggleNative = window.pywebview?.api?.toggle_ai_window;
+    if (typeof toggleNative === "function" && nativeAiReady) {
+      if (aiToggleInFlightRef.current) return;
+      aiToggleInFlightRef.current = true;
+      void (async () => {
+        try {
+          const savedAi = settingsRef.current.aiWindow;
+          const isNowOpen = await toggleNative({
+            ...(savedAi
+              ? {
+                  x: savedAi.x,
+                  y: savedAi.y,
+                  width: savedAi.width,
+                  height: savedAi.height,
+                  collapsed: savedAi.collapsed,
+                  translucent: savedAi.translucent,
+                  onTop: savedAi.onTop ?? true,
+                }
+              : { onTop: true }),
+            backgroundColor: themePalette.deckBg,
+          });
+          setAiChatOpen(Boolean(isNowOpen));
+          if (isNowOpen && aiThemeRef.current) {
+            aiChannelRef.current?.postMessage({
+              type: "theme_push",
+              senderId: aiSenderIdRef.current,
+              theme: aiThemeRef.current,
+              context: aiContextHintRef.current ?? undefined,
+            } satisfies AiWindowSyncMessage);
+          }
+        } catch {
+          // Graceful fallback to embedded browser overlay if native window fails
+          setNativeAiReady(false);
+          setAiChatOpen((v) => !v);
+        } finally {
+          aiToggleInFlightRef.current = false;
+        }
+      })();
+      return;
+    }
+    setAiChatOpen((v) => !v);
+  }, [nativeAiReady, themePalette.deckBg]);
+
+  // Apply remote AI project mutation/rollback safely (audio refresh + alignment + zero echo loop)
+  const applyRemoteAiProject = useCallback(
+    (incoming: KanaProject, affectedTrackIds?: string[]) => {
+      if (!incoming || !Array.isArray(incoming.tracks)) return;
+      const safeIdx =
+        incoming.tracks.length > 0
+          ? Math.max(0, Math.min(incoming.active_track_index ?? 0, incoming.tracks.length - 1))
+          : 0;
+      const normalizedTracks = incoming.tracks.map((t, i) => ({
+        ...t,
+        index: i,
+        volume: typeof t.volume === "number" ? t.volume : 1.0,
+        color: t.color || TRACK_COLORS[i % TRACK_COLORS.length],
+        show_ghost: t.show_ghost !== false,
+      }));
+      const normalizedProj: KanaProject = {
+        ...incoming,
+        tracks: normalizedTracks,
+        active_track_index: safeIdx,
+      };
+
+      aiLastRemoteProjectRef.current = normalizedProj;
+      aiLastSyncedProjectRef.current = normalizedProj;
+      projectRef.current = normalizedProj;
+      setLivePreviewParams(null);
+      setProject(normalizedProj);
+
+      const affectedSet =
+        Array.isArray(affectedTrackIds) && affectedTrackIds.length > 0
+          ? new Set(affectedTrackIds)
+          : null;
+      for (const trk of normalizedTracks) {
+        if (!affectedSet || affectedSet.has(trk.id)) {
+          audioEngine.refreshTrackParams(trk.id, trk.params ?? null);
+        }
+      }
+      audioEngine.updateTrackMix(normalizedTracks);
+
+      const actTrk = normalizedTracks[safeIdx];
+      if (actTrk) {
+        if (hasActiveTrackParams(actTrk.params)) {
+          setShowPitchOverlay(true);
+        }
+        if (actTrk.slots.length > 0 && !actTrk.slots.some((s) => s.id === activeSlotId)) {
+          setActiveSlotId(actTrk.slots[0]?.id ?? null);
+        }
+        if (actTrk.notes.length > 0 || actTrk.slots.length > 0) {
+          bumpTrackAlignSeq(actTrk.id);
+          void runSlotAlignment(actTrk, normalizedProj.rules, safeIdx, normalizedProj.project_id);
+        } else {
+          setReport(null);
+        }
+      }
+    },
+    [activeSlotId, bumpTrackAlignSeq, runSlotAlignment]
+  );
+
+  // Build current WorkspaceSelection snapshot for AI WS sync
+  const buildWorkspaceSelection = useCallback((): WorkspaceSelection => {
+    const start = activePlayRange ? activePlayRange.start : (customRange?.start ?? 0);
+    const end = activePlayRange ? activePlayRange.end : (customRange?.end ?? 0);
+    return {
+      selected_note_ids: Array.from(selectedNoteIds),
+      active_slot_id: activeSlotId,
+      playhead_tick: Math.max(0, Math.round(playheadTick)),
+      play_range_enabled: rangeEnabled,
+      play_range_start: Math.max(0, Math.round(start)),
+      play_range_end: Math.max(0, Math.round(end)),
+      loop_enabled: loopEnabled,
+      metronome_enabled: metronome,
+      backing_muted: backingMuted,
+      backing_offset_ms: Math.round(backingOffsetMs),
+    };
+  }, [
+    selectedNoteIds,
+    activeSlotId,
+    playheadTick,
+    rangeEnabled,
+    activePlayRange,
+    customRange,
+    loopEnabled,
+    metronome,
+    backingMuted,
+    backingOffsetMs,
+  ]);
+
+  const sendAiSyncState = useCallback(
+    (forceProject = false) => {
+      const ws = aiWsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const curProj = projectRef.current;
+      if (!curProj) return;
+      const projectChangedLocally =
+        forceProject ||
+        (curProj !== aiLastSyncedProjectRef.current && curProj !== aiLastRemoteProjectRef.current);
+      if (projectChangedLocally && curProj !== aiLastRemoteProjectRef.current) {
+        aiSyncRevisionRef.current += 1;
+      }
+      aiLastSyncedProjectRef.current = curProj;
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "sync_state",
+            project: curProj,
+            selection: buildWorkspaceSelection(),
+            theme: aiThemeRef.current,
+            load_epoch: aiSyncEpochRef.current,
+            revision: aiSyncRevisionRef.current,
+          })
+        );
+      } catch {
+        // Ignore transient WS send errors
+      }
+    },
+    [buildWorkspaceSelection]
+  );
+
+  const sendAiSyncStateRef = useRef(sendAiSyncState);
+  sendAiSyncStateRef.current = sendAiSyncState;
+
+  // Handle incoming UI commands from AI tools or AI floating window step cards
+  const handleAiUiCommand = useCallback(
+    (rawCmd: AiUiCommand | Record<string, unknown>) => {
+      const cmd = String(rawCmd.command ?? "");
+      const data = rawCmd as Record<string, unknown>;
+      if (cmd === "focus_range") {
+        const targetTrackId = typeof data.track_id === "string" ? data.track_id : null;
+        const curProj = projectRef.current;
+        let targetTrack: TrackItem | undefined =
+          curProj?.tracks[curProj.active_track_index];
+        if (targetTrackId && curProj) {
+          const foundIdx = curProj.tracks.findIndex((t) => t.id === targetTrackId);
+          if (foundIdx >= 0) {
+            targetTrack = curProj.tracks[foundIdx];
+            if (foundIdx !== curProj.active_track_index) {
+              handleSelectTrack(foundIdx);
+            }
+          }
+        }
+        const startTick = Math.max(0, Math.round(Number(data.start_tick ?? 0) || 0));
+        const endTick =
+          typeof data.end_tick === "number" && Number.isFinite(data.end_tick)
+            ? Math.max(startTick, Math.round(data.end_tick))
+            : startTick + 960;
+
+        let avgPitch: number | undefined;
+        const highlightIds = new Set<string>();
+        if (Array.isArray(data.note_ids)) {
+          for (const nid of data.note_ids) {
+            if (typeof nid === "string") highlightIds.add(nid);
+          }
+        }
+        if (targetTrack && targetTrack.notes.length > 0) {
+          const inRange = targetTrack.notes.filter(
+            (n) =>
+              highlightIds.has(n.id) ||
+              (n.start_pos + n.length > startTick && n.start_pos < endTick)
+          );
+          if (inRange.length > 0) {
+            avgPitch = inRange.reduce((sum, n) => sum + n.key_number, 0) / inRange.length;
+            if (highlightIds.size === 0 && data.highlight !== false) {
+              for (const n of inRange) highlightIds.add(n.id);
+            }
+          }
+        }
+        setFocusTickTrigger((prev) => ({
+          tick: startTick,
+          pitch: avgPitch,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+        if (highlightIds.size > 0) {
+          setAiHighlightNoteIds(highlightIds);
+          if (aiHighlightTimerRef.current !== null) {
+            window.clearTimeout(aiHighlightTimerRef.current);
+          }
+          aiHighlightTimerRef.current = window.setTimeout(() => {
+            setAiHighlightNoteIds(new Set());
+          }, 1800);
+        }
+      } else if (cmd === "play_range") {
+        const startTick = Math.max(0, Math.round(Number(data.start_tick ?? 0) || 0));
+        const endTick = Math.max(
+          startTick + 240,
+          Math.round(Number(data.end_tick ?? startTick + 1920) || startTick + 1920)
+        );
+        const loop = typeof data.loop === "boolean" ? data.loop : true;
+        const range = { start: startTick, end: endTick };
+        setCustomRange(range);
+        setRangeEnabled(true);
+        setLoopEnabled(loop);
+        setPlayheadTick(startTick);
+        audioEngine.setCurrentTick(startTick);
+        void startAudition(startTick, range, loop);
+      } else if (cmd === "toggle_play") {
+        if (typeof data.playhead_tick === "number" && Number.isFinite(data.playhead_tick)) {
+          const tick = Math.max(0, Math.round(data.playhead_tick));
+          setPlayheadTick(tick);
+          audioEngine.setCurrentTick(tick);
+        }
+        const mode = typeof data.mode === "string" ? data.mode : null;
+        const explicitPlaying =
+          mode === "play"
+            ? true
+            : mode === "pause"
+              ? false
+              : typeof data.playing === "boolean"
+                ? data.playing
+                : null;
+        if (explicitPlaying === null) {
+          handleTogglePlay();
+        } else if (explicitPlaying && !isPlaying) {
+          handleTogglePlay();
+        } else if (!explicitPlaying && isPlaying) {
+          handleTogglePlay();
+        }
+      } else if (cmd === "set_transport") {
+        const subAction = typeof data.sub_action === "string" ? data.sub_action : "";
+        if (typeof data.playhead_tick === "number" && Number.isFinite(data.playhead_tick)) {
+          const tick = Math.max(0, Math.round(data.playhead_tick));
+          setPlayheadTick(tick);
+          audioEngine.setCurrentTick(tick);
+        }
+        if (subAction === "set_loop" && typeof data.enabled === "boolean") {
+          setLoopEnabled(data.enabled);
+        } else if (typeof data.loop_enabled === "boolean") {
+          setLoopEnabled(data.loop_enabled);
+        }
+        if (subAction === "set_metronome" && typeof data.enabled === "boolean") {
+          setMetronome(data.enabled);
+        } else if (typeof data.metronome_enabled === "boolean") {
+          setMetronome(data.metronome_enabled);
+        }
+        if (typeof data.backing_muted === "boolean") setBackingMuted(data.backing_muted);
+        if (
+          typeof data.backing_offset_ms === "number" &&
+          Number.isFinite(data.backing_offset_ms)
+        ) {
+          handleChangeBackingOffsetMs(data.backing_offset_ms);
+        }
+        const rangeStart =
+          typeof data.play_range_start === "number"
+            ? data.play_range_start
+            : typeof data.start_tick === "number"
+              ? data.start_tick
+              : null;
+        const rangeEnd =
+          typeof data.play_range_end === "number"
+            ? data.play_range_end
+            : typeof data.end_tick === "number"
+              ? data.end_tick
+              : null;
+        if (rangeStart !== null && rangeEnd !== null && rangeEnd > rangeStart) {
+          setCustomRange({
+            start: Math.max(0, Math.round(rangeStart)),
+            end: Math.max(0, Math.round(rangeEnd)),
+          });
+        }
+        if (subAction === "set_range" && typeof data.enabled === "boolean") {
+          setRangeEnabled(data.enabled);
+        } else if (typeof data.play_range_enabled === "boolean") {
+          setRangeEnabled(data.play_range_enabled);
+        } else if (subAction === "set_range" && rangeStart !== null && rangeEnd !== null && rangeEnd > rangeStart) {
+          setRangeEnabled(true);
+        }
+      } else if (cmd === "set_view") {
+        const showCurves =
+          typeof data.show_curves === "boolean"
+            ? data.show_curves
+            : typeof data.show_velocity === "boolean"
+              ? data.show_velocity
+              : null;
+        if (showCurves !== null) setShowVelocity(showCurves);
+        if (typeof data.show_pitch_overlay === "boolean") {
+          setShowPitchOverlay(data.show_pitch_overlay);
+        }
+        if (typeof data.show_phonemes === "boolean") setShowPhonemes(data.show_phonemes);
+        const showTracks =
+          typeof data.show_tracks === "boolean"
+            ? data.show_tracks
+            : typeof data.track_dock_open === "boolean"
+              ? data.track_dock_open
+              : null;
+        if (showTracks !== null) setTrackDockOpen(showTracks);
+        const showSlots =
+          typeof data.show_slots === "boolean"
+            ? data.show_slots
+            : typeof data.deck_open === "boolean"
+              ? data.deck_open
+              : null;
+        if (showSlots !== null) setDeckOpen(showSlots);
+        if (typeof data.spotlight === "boolean") setSpotlight(data.spotlight);
+
+        const rawChannels = Array.isArray(data.visible_curve_channels)
+          ? (data.visible_curve_channels as ExpressionLaneKey[])
+          : Array.isArray(data.active_curve_lanes)
+            ? (data.active_curve_lanes as ExpressionLaneKey[])
+            : [];
+        const singleChan =
+          typeof data.active_curve_channel === "string"
+            ? (data.active_curve_channel as ExpressionLaneKey)
+            : null;
+        if (singleChan || rawChannels.length > 0) {
+          const ordered: ExpressionLaneKey[] = [];
+          if (singleChan) ordered.push(singleChan);
+          for (const ch of rawChannels) {
+            if (!ordered.includes(ch)) ordered.push(ch);
+          }
+          handleActiveCurveLanesChange(ordered);
+          if (showCurves === null) setShowVelocity(true);
+        }
+      } else if (cmd === "request_save_confirmation") {
+        const reason =
+          typeof data.reason === "string" && data.reason.trim()
+            ? data.reason.trim()
+            : "AI 助手建议保存当前工程修改";
+        const saveKind = String(data.save_kind ?? data.suggested_action ?? "utatan");
+        const suggestedEngineRaw = String(data.suggested_engine ?? data.target_engine ?? "");
+        const suggestedEngine =
+          suggestedEngineRaw && suggestedEngineRaw in ENGINE_META
+            ? (suggestedEngineRaw as EngineType)
+            : null;
+        const curProj = projectRef.current;
+        const canPatch = Boolean(curProj?.can_in_place_patch);
+
+        if (saveKind === "export" && suggestedEngine) {
+          const meta = ENGINE_META[suggestedEngine];
+          showToast(reason, "info", {
+            label: `确认导出 ${meta.badge}`,
+            onClick: () => void handleExportEngine(suggestedEngine),
+          });
+        } else if (saveKind === "in_place" && canPatch) {
+          showToast(reason, "info", {
+            label: "确认原位回写",
+            onClick: () => void handleSaveInPlace(),
+          });
+        } else {
+          showToast(reason, "info", {
+            label: canPatch && saveKind !== "utatan" ? "确认原位回写" : "保存 .utatan",
+            onClick: () => {
+              if (canPatch && saveKind !== "utatan") void handleSaveInPlace();
+              else void handleSaveKroll();
+            },
+          });
+        }
+      }
+    },
+    [
+      handleSelectTrack,
+      startAudition,
+      handleTogglePlay,
+      isPlaying,
+      handleChangeBackingOffsetMs,
+      handleActiveCurveLanesChange,
+      showToast,
+      handleExportEngine,
+      handleSaveInPlace,
+      handleSaveKroll,
+    ]
+  );
+
+  const handleAiWsMessageRef = useRef<(msg: AiWsServerMessage) => void>(() => {});
+  handleAiWsMessageRef.current = (msg: AiWsServerMessage) => {
+    const ws = aiWsRef.current;
+    const ack = (extra?: Record<string, unknown>) => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "command_ack",
+            ok: true,
+            revision: aiSyncRevisionRef.current,
+            ...(extra ?? {}),
+          })
+        );
+      } catch {
+        // Ignore ack error
+      }
+    };
+
+    const raw = msg as Record<string, unknown>;
+    if (typeof raw.load_epoch === "number" && Number.isFinite(raw.load_epoch)) {
+      aiSyncEpochRef.current = Math.max(aiSyncEpochRef.current, raw.load_epoch);
+    }
+    if (typeof raw.revision === "number" && Number.isFinite(raw.revision)) {
+      aiSyncRevisionRef.current = Math.max(aiSyncRevisionRef.current, raw.revision);
+    }
+
+    if (raw.type === "workspace_preview" && raw.project) {
+      applyRemoteAiProject(
+        raw.project as KanaProject,
+        Array.isArray(raw.affected_track_ids) ? (raw.affected_track_ids as string[]) : undefined
+      );
+      return;
+    }
+
+    if (msg.type === "apply_transaction") {
+      const txMsg = msg as AiWsApplyTransactionMsg & {
+        is_redo?: boolean;
+        before_project?: KanaProject;
+        after_project?: KanaProject;
+      };
+      const txId = txMsg.tx_id;
+      const afterProj = txMsg.after_project ?? txMsg.project;
+      const beforeProj =
+        txMsg.before_project ??
+        (projectRef.current ? cloneProject(projectRef.current) : afterProj);
+
+      if (aiLocalRevertInFlightRef.current.has(txId)) {
+        aiLocalRevertInFlightRef.current.delete(txId);
+        ack({ request_id: txMsg.request_id, tx_id: txId });
+        return;
+      }
+
+      const histEntry: HistoryEntry = {
+        kind: "ai_transaction",
+        txId,
+        title: txMsg.title || "AI 修改步骤",
+        beforeProject: cloneProject(beforeProj),
+        afterProject: cloneProject(afterProj),
+      };
+
+      if (txMsg.is_redo) {
+        setRedoStack((prev) => prev.filter((e) => !(e.kind === "ai_transaction" && e.txId === txId)));
+        setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), histEntry]);
+      } else {
+        setUndoStack((prev) => [
+          ...prev.filter((e) => !(e.kind === "ai_transaction" && e.txId === txId)).slice(-(MAX_HISTORY - 1)),
+          histEntry,
+        ]);
+        setRedoStack([]);
+      }
+
+      applyRemoteAiProject(afterProj, txMsg.affected_track_ids);
+      ack({ request_id: txMsg.request_id, tx_id: txId });
+      return;
+    }
+
+    if (msg.type === "revert_transaction") {
+      const revMsg = msg as AiWsRevertTransactionMsg;
+      const txId = revMsg.tx_id;
+      const revertedIds = new Set<string>(
+        Array.isArray(revMsg.reverted_tx_ids) && revMsg.reverted_tx_ids.length > 0
+          ? revMsg.reverted_tx_ids
+          : [txId]
+      );
+
+      if (aiLocalRevertInFlightRef.current.has(txId)) {
+        aiLocalRevertInFlightRef.current.delete(txId);
+        ack({ request_id: revMsg.request_id, tx_id: txId });
+        return;
+      }
+
+      if (revMsg.project) {
+        applyRemoteAiProject(revMsg.project, revMsg.affected_track_ids);
+      }
+
+      setUndoStack((prev) => {
+        const movedToRedo: HistoryEntry[] = [];
+        const kept: HistoryEntry[] = [];
+        for (const item of prev) {
+          if (item.kind === "ai_transaction" && revertedIds.has(item.txId)) {
+            movedToRedo.push(item);
+          } else {
+            kept.push(item);
+          }
+        }
+        if (movedToRedo.length > 0) {
+          setRedoStack((rPrev) => [...rPrev, ...movedToRedo.reverse()].slice(-MAX_HISTORY));
+        }
+        return kept;
+      });
+
+      ack({ request_id: revMsg.request_id, tx_id: txId });
+      return;
+    }
+
+    if (msg.type === "ui_command") {
+      const payloadObj =
+        msg.payload && typeof msg.payload === "object"
+          ? (msg.payload as Record<string, unknown>)
+          : {};
+      const mergedCmd: Record<string, unknown> = {
+        ...payloadObj,
+        command: String(msg.command ?? payloadObj.command ?? ""),
+      };
+      handleAiUiCommand(mergedCmd);
+      ack({ request_id: msg.request_id, command: mergedCmd.command });
+    }
+  };
+
+  // Auto-reconnecting WebSocket to /api/ai/ws?token=<SESSION_TOKEN>
+  useEffect(() => {
+    let disposed = false;
+    let reconnectTimer: number | null = null;
+    let backoffMs = 600;
+
+    const connect = async () => {
+      if (disposed) return;
+      try {
+        const url = await buildAiWsUrl();
+        if (disposed) return;
+        const ws = new WebSocket(url);
+        aiWsRef.current = ws;
+
+        ws.onopen = () => {
+          backoffMs = 600;
+          sendAiSyncStateRef.current(true);
+        };
+        ws.onmessage = (ev) => {
+          try {
+            const parsed = JSON.parse(String(ev.data)) as AiWsServerMessage;
+            handleAiWsMessageRef.current(parsed);
+          } catch {
+            // Ignore malformed frame
+          }
+        };
+        ws.onclose = () => {
+          if (aiWsRef.current === ws) aiWsRef.current = null;
+          if (!disposed) {
+            const delay = backoffMs;
+            backoffMs = Math.min(5000, Math.round(backoffMs * 1.6));
+            reconnectTimer = window.setTimeout(() => {
+              reconnectTimer = null;
+              void connect();
+            }, delay);
+          }
+        };
+        ws.onerror = () => {
+          try {
+            ws.close();
+          } catch {
+            // Ignore close failure
+          }
+        };
+      } catch {
+        if (!disposed) {
+          const delay = backoffMs;
+          backoffMs = Math.min(5000, Math.round(backoffMs * 1.6));
+          reconnectTimer = window.setTimeout(() => {
+            reconnectTimer = null;
+            void connect();
+          }, delay);
+        }
+      }
+    };
+
+    void connect();
+
+    return () => {
+      disposed = true;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      if (aiHighlightTimerRef.current !== null) {
+        window.clearTimeout(aiHighlightTimerRef.current);
+      }
+      if (aiWsRef.current) {
+        try {
+          aiWsRef.current.close();
+        } catch {
+          // Ignore
+        }
+        aiWsRef.current = null;
+      }
+    };
+  }, []);
+
+  // Debounced (~120ms) live workspace state push over AI WebSocket
+  useEffect(() => {
+    if (!project) return;
+    const timer = window.setTimeout(() => {
+      sendAiSyncState(false);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [
+    project,
+    selectedNoteIds,
+    activeSlotId,
+    playheadTick,
+    rangeEnabled,
+    customRange,
+    loopEnabled,
+    metronome,
+    backingMuted,
+    backingOffsetMs,
+    currentAiTheme,
+    sendAiSyncState,
+  ]);
+
   const keymap = useMemo(
     () => resolveKeymap(settings.shortcutOverrides),
     [settings.shortcutOverrides]
@@ -6041,6 +6907,7 @@ export const App: React.FC = () => {
       "view.toggleTrackDock": () => setTrackDockOpen((v) => !v),
       "view.toggleDeck": () => setDeckOpen((v) => !v),
       "view.toggleNotepad": () => handleToggleNotepad(),
+      "view.toggleAiChat": () => handleToggleAiChat(),
       "view.toggleVelocity": () => setShowVelocity((v) => !v),
       "view.togglePitchOverlay": () => setShowPitchOverlay((v) => !v),
       "view.toggleSpotlight": () => setSpotlight((v) => !v),
@@ -6161,6 +7028,7 @@ export const App: React.FC = () => {
     handleTogglePlay,
     handleToggleRange,
     handleToggleNotepad,
+    handleToggleAiChat,
     selectTool,
     handleShortcutAiRetake,
     handleSelectAllNotes,
@@ -6176,7 +7044,7 @@ export const App: React.FC = () => {
     mutateTrack,
   ]);
 
-  // Bidirectional roll <-> slot mora highlight set
+  // Bidirectional roll <-> slot mora highlight set (merged with brief AI focus_range highlight)
   const hoveredNoteIds = useMemo(() => {
     const set = new Set<string>();
     if (hoveredMoraId && report) {
@@ -6187,8 +7055,11 @@ export const App: React.FC = () => {
         }
       }
     }
+    if (aiHighlightNoteIds.size > 0) {
+      for (const nid of aiHighlightNoteIds) set.add(nid);
+    }
     return set;
-  }, [hoveredMoraId, report]);
+  }, [hoveredMoraId, report, aiHighlightNoteIds]);
 
   // Translucent ghost notes for all other visible tracks in multi-track projects (preserving exact trackIndex)
   const ghostTracks = useMemo(() => {
@@ -6311,6 +7182,7 @@ export const App: React.FC = () => {
         showPhonemes={showPhonemes}
         deckOpen={deckOpen}
         notepadOpen={notepadOpen}
+        aiChatOpen={aiChatOpen}
         auditionMode={settings.auditionMode}
         aiSingerId={settings.aiSingerId}
         diffsingerBankId={settings.diffsingerBankId}
@@ -6368,6 +7240,7 @@ export const App: React.FC = () => {
         onTogglePhonemes={() => setShowPhonemes((v) => !v)}
         onToggleDeck={() => setDeckOpen((v) => !v)}
         onToggleNotepad={handleToggleNotepad}
+        onToggleAiChat={handleToggleAiChat}
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
@@ -6828,6 +7701,17 @@ export const App: React.FC = () => {
           onChangeContent={handleUpdateNotepadContent}
           onDeleteOrClearPage={handleDeleteOrClearNotepadPage}
           onClose={() => setNotepadOpen(false)}
+        />
+      )}
+
+      {aiChatOpen && !nativeAiReady && (
+        <StandaloneAiApp
+          embedded
+          floatingPrefs={settings.aiWindow ?? null}
+          onFloatingPrefsChange={handleAiWindowPrefsChange}
+          onCloseEmbedded={() => setAiChatOpen(false)}
+          onRequestSaveFromEmbedded={() => notepadSaveActionRef.current()}
+          externalContextHint={currentAiContextHint}
         />
       )}
 

@@ -437,8 +437,16 @@ def test_curated_catalog_entries_and_voicevox_language_tags():
     expected_ids = [
         "qixuan", "alemon", "chiaki", "yining", "ria",
         "nishiren", "tiger", "canary", "pururu", "kyoumishii", "apollo",
+        "atena", "evelyn", "reo", "umidaji", "yohji", "yoko",
+        "shisakune_demo", "liee",
+        "gahata_meiji", "aka_subaru", "amaboshi_cipher", "karasu_yuutsukoe",
+        "kuro_bousuku", "natsume_juli", "ohne_kuno", "albus_korde",
+        "allen_crow", "denka_shaa", "katyusha", "keiro_revenant",
+        "liam_thorne", "llane_crow", "m1nt0", "memoka_ater",
+        "monone", "nero", "nessie", "saifa",
     ]
     assert [entry["id"] for entry in BUILTIN_SINGER_CATALOG] == expected_ids
+    assert len(BUILTIN_SINGER_CATALOG) == 39
 
     required_keys = {
         "id", "name", "author", "languages", "primary_language",
@@ -457,21 +465,25 @@ def test_curated_catalog_entries_and_voicevox_language_tags():
     assert by_id["chiaki"]["mirror_kind"] == "huggingface"
     assert by_id["qixuan"]["languages"] == ["zh", "ja", "en"]
     assert by_id["qixuan"]["size_bytes"] == 420707627
-    for ext_voc_id in ("qixuan", "yining", "ria"):
-        assert by_id[ext_voc_id]["requires_vocoder"] is True
+    ext_voc_ids = {"qixuan", "yining", "ria", "liee"}
+    for entry in BUILTIN_SINGER_CATALOG:
+        if entry["id"] in ext_voc_ids:
+            assert entry["requires_vocoder"] is True
+        else:
+            assert entry["requires_vocoder"] is False
+            assert entry["vocoder_id"] is None
     assert by_id["apollo"]["languages"] == ["en", "ja", "zh"]
-    for bundled_id in ("alemon", "chiaki", "nishiren", "tiger", "canary", "pururu", "kyoumishii", "apollo"):
-        assert by_id[bundled_id]["requires_vocoder"] is False
-        assert by_id[bundled_id]["vocoder_id"] is None
 
     voc_ids = [v["id"] for v in VOCODER_CATALOG]
     assert "pc_nsf_hifigan" in voc_ids
     assert "chiaki_vocoder" in voc_ids
 
-    # VOICEVOX built-in singers must expose languages: ["ja"]
+    # VOICEVOX built-in singers (VVM 0.17.1: s0.vvm) must expose languages: ["ja"] and >= 82 styles
     status = embedded_singer.get_status(block_if_unloaded=True)
     assert status["ready"] is True
-    assert len(status["singers"]) >= 30
+    assert len(status["singers"]) >= 82
+    singer_ids = {s["id"] for s in status["singers"]}
+    assert 6000 in singer_ids and 3046 in singer_ids
     assert all(s.get("languages") == ["ja"] for s in status["singers"])
 
 
@@ -755,7 +767,7 @@ def test_nested_pack_zip_import_queue_cancel_and_uninstall_security(
     monkeypatch.setattr("app.audio.diffsinger_catalog._open_public_https", _failing_open)
     refreshed = mgr.refresh_remote_catalog(use_mirrors=False)
     assert refreshed["refreshed"] is False
-    assert len(refreshed["catalog"]) == 11
+    assert len(refreshed["catalog"]) == len(BUILTIN_SINGER_CATALOG)
 
 
 # ---------------------------------------------------------------------------
@@ -1149,7 +1161,7 @@ def test_remote_catalog_canonical_origin_whitelist_and_mirror_consensus(
     monkeypatch.setattr("app.audio.diffsinger_catalog._open_public_https", _one_mirror_only)
     st_no_consensus = mgr1.refresh_remote_catalog(use_mirrors=True)
     assert st_no_consensus["refreshed"] is False
-    assert len(st_no_consensus["catalog"]) == 11
+    assert len(st_no_consensus["catalog"]) == len(BUILTIN_SINGER_CATALOG)
 
     # Two distinct apex-domain mirrors agree on identical canonical payload -> accepted
     mgr2 = VoicebankManager()
@@ -3539,6 +3551,94 @@ def test_diffsinger_uppercase_arpabet_english_vocab_preserves_s_z_m_n(tmp_path: 
         ["AY", "Z"],
         ["N", "OW"],
     ]
+
+
+def test_lunai_configs_layout_discovery_and_vocoder_security(tmp_path: Path):
+    from app.audio.diffsinger_catalog import (
+        _has_local_vocoder,
+        _locate_voicebank_root,
+        inspect_voicebank_dir,
+    )
+
+    bank = tmp_path / "lunai_bank"
+    files_dir = bank / "files"
+    voc_bin_dir = bank / "tgm_hifigan"
+    cfg_dir = bank / "configs"
+    dur_dir = cfg_dir / "dsdur"
+    emb_dir = cfg_dir / "embeds"
+    dsvoc_dir = cfg_dir / "dsvocoder"
+    for d in (files_dir, voc_bin_dir, cfg_dir, dur_dir, emb_dir, dsvoc_dir):
+        d.mkdir(parents=True)
+
+    (files_dir / "acoustic.onnx").write_bytes(b"fake-acoustic")
+    (files_dir / "dur.onnx").write_bytes(b"fake-dur")
+    (files_dir / "phonemes.json").write_text(json.dumps({"SP": 0, "ja/a": 1, "ja/k": 2}), encoding="utf-8")
+    (files_dir / "languages.json").write_text(json.dumps({"ja": 0}), encoding="utf-8")
+    (voc_bin_dir / "tgm_hifigan_v110.onnx").write_bytes(b"fake-vocoder")
+    (cfg_dir / "character.yaml").write_text(
+        "name: Test Lunai v170\nauthor: LUNAI Project\n",
+        encoding="utf-8",
+    )
+    (cfg_dir / "dsconfig.yaml").write_text(
+        "acoustic: ../files/acoustic.onnx\n"
+        "phonemes: ../files/phonemes.json\n"
+        "languages: ../files/languages.json\n"
+        "vocoder: dsvocoder\n"
+        "sample_rate: 44100\n"
+        "hop_size: 512\n"
+        "speakers:\n"
+        "  - embeds/standard\n",
+        encoding="utf-8",
+    )
+    (dur_dir / "dsconfig.yaml").write_text(
+        "dur: ../../files/dur.onnx\n"
+        "phonemes: ../../files/phonemes.json\n",
+        encoding="utf-8",
+    )
+    (dur_dir / "dsdict-ja.yaml").write_text(
+        "entries:\n"
+        "  - grapheme: a\n"
+        "    phonemes: [ja/a]\n",
+        encoding="utf-8",
+    )
+    (emb_dir / "standard.emb").write_bytes(b"\x00" * 16)
+    (dsvoc_dir / "vocoder.yaml").write_text(
+        "name: tgm_hifigan_v110\n"
+        "model: ../../tgm_hifigan/tgm_hifigan_v110.onnx\n"
+        "sample_rate: 44100\n"
+        "hop_size: 512\n"
+        "num_mel_bins: 128\n",
+        encoding="utf-8",
+    )
+
+    assert _locate_voicebank_root(bank) == bank
+    meta = inspect_voicebank_dir(bank, "test_lunai")
+    assert meta["name"] == "Test Lunai v170"
+    assert meta["has_local_vocoder"] is True
+    assert meta["requires_vocoder"] is False
+    assert "standard" in meta["speakers"]
+    assert "ja" in meta["languages"]
+
+    cfg = parse_bank_config(bank, "test_lunai")
+    assert cfg.acoustic_path == (files_dir / "acoustic.onnx").resolve()
+    assert cfg.dur_path == (files_dir / "dur.onnx").resolve()
+    assert cfg.local_vocoder_dir == dsvoc_dir.resolve()
+    assert "a" in cfg.dsdicts["ja"]
+
+    # Security check: path traversal escaping bank root must be strictly blocked
+    outside = tmp_path / "outside.onnx"
+    outside.write_bytes(b"evil")
+    (dsvoc_dir / "vocoder.yaml").write_text(
+        "name: escape\n"
+        "model: ../../../outside.onnx\n"
+        "sample_rate: 44100\n"
+        "hop_size: 512\n"
+        "num_mel_bins: 128\n",
+        encoding="utf-8",
+    )
+    assert _has_local_vocoder(bank) is False
+    cfg_evil = parse_bank_config(bank, "test_lunai")
+    assert cfg_evil.local_vocoder_dir is None
 
 
 

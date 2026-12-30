@@ -313,6 +313,458 @@ BUILTIN_SINGER_CATALOG: tuple[dict[str, Any], ...] = (
         "requires_vocoder": False,
         "vocoder_id": None,
     },
+    # --- Team-BRAPA Iteration 04 (6 additional trilingual banks, bundled tgm_hifigan) ---
+    {
+        "id": "atena",
+        "name": "Atena (Team BRAPA)",
+        "author": "Team-BRAPA",
+        "languages": ["en", "ja", "zh"],
+        "primary_language": "en",
+        "voice_style": "清亮灵动英日中三语女声（含常规与细腻双音色）",
+        "size_bytes": 365410373,
+        "version": "v100",
+        "license_summary": "Team BRAPA 开源声库，使用请署名并遵循各声库 tou.txt 条款",
+        "homepage": "https://github.com/Team-BRAPA/diffsinger-models",
+        "download_url": "https://github.com/Team-BRAPA/diffsinger-models/releases/download/i4/Atena_DS_v100.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "evelyn",
+        "name": "Evelyn (Team BRAPA)",
+        "author": "Team-BRAPA",
+        "languages": ["en", "ja", "zh"],
+        "primary_language": "en",
+        "voice_style": "柔美清澈英日中三语流行女声",
+        "size_bytes": 288192276,
+        "version": "v110",
+        "license_summary": "Team BRAPA 开源声库，使用请署名并遵循各声库 tou.txt 条款",
+        "homepage": "https://github.com/Team-BRAPA/diffsinger-models",
+        "download_url": "https://github.com/Team-BRAPA/diffsinger-models/releases/download/i4/Evelyn_DS_v110.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "reo",
+        "name": "Reo (Team BRAPA)",
+        "author": "Team-BRAPA",
+        "languages": ["en", "ja", "zh"],
+        "primary_language": "en",
+        "voice_style": "多音色摇滚/视觉系英日中三语男声（Normal/Vkei/Heavy/Shoegaze）",
+        "size_bytes": 328108469,
+        "version": "v120",
+        "license_summary": "Team BRAPA 开源声库，使用请署名并遵循各声库 tou.txt 条款",
+        "homepage": "https://github.com/Team-BRAPA/diffsinger-models",
+        "download_url": "https://github.com/Team-BRAPA/diffsinger-models/releases/download/i4/Reo_DS_v120.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "umidaji",
+        "name": "Umidaji (Team BRAPA)",
+        "author": "Team-BRAPA",
+        "languages": ["en", "ja", "zh"],
+        "primary_language": "en",
+        "voice_style": "多音色抒情英日中三语声线（Rainbow/Sun/Moon/Cloud）",
+        "size_bytes": 363342409,
+        "version": "v120",
+        "license_summary": "Team BRAPA 开源声库，使用请署名并遵循各声库 tou.txt 条款",
+        "homepage": "https://github.com/Team-BRAPA/diffsinger-models",
+        "download_url": "https://github.com/Team-BRAPA/diffsinger-models/releases/download/i4/Umidaji_DS_v120.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "yohji",
+        "name": "Yohji (Team BRAPA)",
+        "author": "Team-BRAPA",
+        "languages": ["en", "ja", "zh"],
+        "primary_language": "en",
+        "voice_style": "干脆利落英日中三语青年男声",
+        "size_bytes": 289830260,
+        "version": "v110",
+        "license_summary": "Team BRAPA 开源声库，使用请署名并遵循各声库 tou.txt 条款",
+        "homepage": "https://github.com/Team-BRAPA/diffsinger-models",
+        "download_url": "https://github.com/Team-BRAPA/diffsinger-models/releases/download/i4/Yohji_DS_v110.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "yoko",
+        "name": "Yoko / NIT070 (Team BRAPA)",
+        "author": "Team-BRAPA",
+        "languages": ["en", "ja", "zh"],
+        "primary_language": "en",
+        "voice_style": "通透明亮英日中三语流行女声",
+        "size_bytes": 361266385,
+        "version": "v100",
+        "license_summary": "Team BRAPA 开源声库，使用请署名并遵循各声库 tou.txt 条款",
+        "homepage": "https://github.com/Team-BRAPA/diffsinger-models",
+        "download_url": "https://github.com/Team-BRAPA/diffsinger-models/releases/download/i4/Yoko_DS_v100.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    # --- Shisakune Demo (bundled nsf_hifigan) ---
+    {
+        "id": "shisakune_demo",
+        "name": "试作音デモ (Shisakune Demo v4.5.1)",
+        "author": "tuskinekinase",
+        "languages": ["zh", "en", "ja"],
+        "primary_language": "zh",
+        "voice_style": "中英日三语全能声库，支持 Smooth/Solid/Symphonic 三音色与内置微调声码器",
+        "size_bytes": 526448701,
+        "version": "4.5.1",
+        "license_summary": "开源声库，请遵循发布页署名与使用协议",
+        "homepage": "https://github.com/tuskinekinase/shisakunedemo_ds",
+        "download_url": "https://github.com/tuskinekinase/shisakunedemo_ds/releases/download/v4.5.1/Shisakune-Demo_CN.EN.JP_v4.5.1.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    # --- LIEE Immortal Idol (requires shared pc_nsf_hifigan) ---
+    {
+        "id": "liee",
+        "name": "LIEE 理詠 (Immortal Idol MM2.8)",
+        "author": "julieraptor",
+        "languages": ["en", "ja", "zh"],
+        "primary_language": "en",
+        "voice_style": "低音微哑富磁性、高音柔美通透的宽音域中性流行声线（支持多语种）",
+        "size_bytes": 609269753,
+        "version": "MM2.8",
+        "license_summary": "开源声库，使用请署名 julieraptor 并遵循压缩包内 Terms of Use",
+        "homepage": "https://github.com/julieraptor/DIFFSINGER-LIEE-Immortal-Idol",
+        "download_url": "https://github.com/julieraptor/DIFFSINGER-LIEE-Immortal-Idol/releases/download/MM2.8/Diffsinger.LIEE.Immortal.Idol.MM.2.8.JubiLIEE.2025.1.1.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": True,
+        "vocoder_id": DEFAULT_VOCODER_ID,
+    },
+    # --- LUNAI Project (20 multilingual banks, bundled tgm_hifigan under configs/dsvocoder) ---
+    {
+        "id": "gahata_meiji",
+        "name": "歌幡メイジ (Gahata Meiji v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "高人气力量感哥特女声，支持 standard/hunter/lilith/phantom 音色，多语通用",
+        "size_bytes": 432066177,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Gahata_Meiji_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "aka_subaru",
+        "name": "赤星河 (Aka Subaru v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "清朗饱满多语声线，支持 standard/soft/powerful 三音色",
+        "size_bytes": 431982708,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Aka_Subaru_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "amaboshi_cipher",
+        "name": "雨星サイファ (Amaboshi Cipher v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "张力与气声兼备的多语声线，支持 standard/strong/whisper/growl 音色",
+        "size_bytes": 432141825,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Amaboshi_Cipher_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "karasu_yuutsukoe",
+        "name": "湯鬱声からす (Karasu Yuutsukoe v160)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "沉郁冷峻暗黑系多语声线，支持 standard/core/defiant/grim 音色",
+        "size_bytes": 330176421,
+        "version": "v160",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Karasu_Yuutsukoe_v160.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "kuro_bousuku",
+        "name": "黒昴宿 (Kuro Bousuku v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "深邃温润多语声线，支持 standard/soft/dark/warm 四音色",
+        "size_bytes": 432560634,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Kuro_Bousuku_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "natsume_juli",
+        "name": "夏目悠李 (Natsume Juli v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "清冷细腻多语声线，支持 standard/dark 双音色",
+        "size_bytes": 431854496,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Natsume_Juli_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "ohne_kuno",
+        "name": "大音クノ (Ohne Kuno v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "通透富有爆发力的多语声线，支持 standard/power/soft 三音色",
+        "size_bytes": 433735298,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Ohne_Kuno_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "albus_korde",
+        "name": "Albus Korde (LUNAI v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "戏剧张力多语声线，支持 standard/flos/acerbitas/ignis/growl 五音色",
+        "size_bytes": 433184300,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Albus_Korde_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "allen_crow",
+        "name": "Allen Crow (LUNAI v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "厚重与耳语兼具的多语声线，支持 standard/heavy/open/gentle/whisper 五音色",
+        "size_bytes": 432198367,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Allen_Crow_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "denka_shaa",
+        "name": "Denka Shaa (LUNAI v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "明亮清澈多语声线，支持 standard/soft 双音色",
+        "size_bytes": 431983534,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Denka_Shaa_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "katyusha",
+        "name": "Katyusha (LUNAI v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "柔和与力量兼具的多语女声，支持 standard/strong/delicate/lullaby 四音色",
+        "size_bytes": 432332893,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Katyusha_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "keiro_revenant",
+        "name": "Keiro Revenant (LUNAI v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "冷冽细腻多语声线，支持 standard/native/cold/fragile/mellow 五音色",
+        "size_bytes": 433349930,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Keiro_Revenant_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "liam_thorne",
+        "name": "Liam Thorne (LUNAI v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "深沉抒情多语男声，支持 standard/gentle/tired/deep/powerful 五音色",
+        "size_bytes": 432479818,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Liam_Thorne_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "llane_crow",
+        "name": "Llane Crow (LUNAI v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "优雅鲜明多语女声，支持 standard/lady/graceful/vivid/nasal 五音色",
+        "size_bytes": 432220867,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Llane_Crow_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "m1nt0",
+        "name": "M1NT0 (LUNAI v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "甜美与嘶吼反差多语声线，支持 standard/power/sweet/tired/growl 五音色",
+        "size_bytes": 432791406,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/M1NT0_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "memoka_ater",
+        "name": "Memoka Ater (LUNAI v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "深邃饱满多语声线，支持 standard/deep/powerful/tender/nasal 五音色",
+        "size_bytes": 432614648,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Memoka_Ater_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "monone",
+        "name": "Monone (LUNAI v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "假声与低沉兼具的多语中性声线，支持 standard/falsetto/locked/masculine/growl 五音色",
+        "size_bytes": 432663846,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Monone_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "nero",
+        "name": "Nero (LUNAI v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "气声抒情与扎实流行多语声线，支持 standard/airy/calm/ballad/solid 五音色",
+        "size_bytes": 433235661,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Nero_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "nessie",
+        "name": "Nessie (LUNAI v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "轻甜可爱多语声线，支持 standard/soft/cute 三音色",
+        "size_bytes": 431973591,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/Nessie_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
+    {
+        "id": "saifa",
+        "name": "SAiFA (LUNAI v170)",
+        "author": "LUNAI Project",
+        "languages": ["ja", "en", "zh"],
+        "primary_language": "ja",
+        "voice_style": "青春灵动多语声线，支持 standard/strong/youthful/cursive/soft 五音色",
+        "size_bytes": 433991368,
+        "version": "v170",
+        "license_summary": "LUNAI Project 声库：非商用署名免费，商用需联系 lunaiproject@gmail.com 取得书面许可",
+        "homepage": "https://github.com/lunaiproject/lunai_singers",
+        "download_url": "https://github.com/lunaiproject/lunai_singers/releases/download/170/SAiFA_v170.zip",
+        "mirror_kind": "github",
+        "requires_vocoder": False,
+        "vocoder_id": None,
+    },
 )
 
 
@@ -601,7 +1053,11 @@ def _dir_has_onnx(directory: Path, max_depth: int = 2) -> bool:
 def _is_singer_root(directory: Path) -> bool:
     if not directory.is_dir() or _is_reparse_or_symlink(directory):
         return False
-    has_dsconfig = (directory / "dsconfig.yaml").is_file() or (directory / "dsmain" / "dsconfig.yaml").is_file()
+    has_dsconfig = (
+        (directory / "dsconfig.yaml").is_file()
+        or (directory / "dsmain" / "dsconfig.yaml").is_file()
+        or (directory / "configs" / "dsconfig.yaml").is_file()
+    )
     has_character = (directory / "character.yaml").is_file() or (directory / "character.txt").is_file()
     has_acoustic = (
         (directory / "acoustic.onnx").is_file()
@@ -765,18 +1221,25 @@ def _read_character_meta(bank_dir: Path) -> tuple[Optional[str], Optional[str], 
     name: Optional[str] = None
     author: Optional[str] = None
     phonemizer: Optional[str] = None
+    bank_resolved = bank_dir.resolve()
 
-    cy = _read_yaml_safe(bank_dir / "character.yaml")
-    if isinstance(cy, dict):
-        if isinstance(cy.get("name"), str) and cy["name"].strip():
-            name = cy["name"].strip()
-        if isinstance(cy.get("author"), str) and cy["author"].strip():
-            author = cy["author"].strip()
-        if isinstance(cy.get("default_phonemizer"), str) and cy["default_phonemizer"].strip():
-            phonemizer = cy["default_phonemizer"].strip()
+    for rel_cy in ("character.yaml", "configs/character.yaml"):
+        cy_path = _resolve_safe_file_inside(bank_resolved, rel_cy, bank_resolved)
+        if cy_path is None:
+            continue
+        cy = _read_yaml_safe(cy_path)
+        if isinstance(cy, dict):
+            if not name and isinstance(cy.get("name"), str) and cy["name"].strip():
+                name = cy["name"].strip()
+            if not author and isinstance(cy.get("author"), str) and cy["author"].strip():
+                author = cy["author"].strip()
+            if not phonemizer and isinstance(cy.get("default_phonemizer"), str) and cy["default_phonemizer"].strip():
+                phonemizer = cy["default_phonemizer"].strip()
 
-    ct_path = bank_dir / "character.txt"
-    if ct_path.is_file() and not _is_reparse_or_symlink(ct_path):
+    for rel_ct in ("character.txt", "configs/character.txt"):
+        ct_path = _resolve_safe_file_inside(bank_resolved, rel_ct, bank_resolved)
+        if ct_path is None:
+            continue
         raw = ct_path.read_bytes()[:65536]
         text = None
         for enc in ("utf-8-sig", "utf-8", "cp932", "gbk"):
@@ -926,8 +1389,25 @@ def _discover_bank_languages(bank_dir: Path, phonemizer: Optional[str] = None) -
             out.append(sub_res)
         return out
 
-    safe_std_dirs = _safe_subdirs((bank_dir, bank_dir / "dsmain", bank_dir / "dsdur"))
-    safe_dict_dirs = _safe_subdirs((bank_dir / "dsdur", bank_dir, bank_dir / "dsmain"))
+    safe_std_dirs = _safe_subdirs(
+        (
+            bank_dir,
+            bank_dir / "dsmain",
+            bank_dir / "dsdur",
+            bank_dir / "configs",
+            bank_dir / "configs" / "dsdur",
+            bank_dir / "files",
+        )
+    )
+    safe_dict_dirs = _safe_subdirs(
+        (
+            bank_dir / "dsdur",
+            bank_dir,
+            bank_dir / "dsmain",
+            bank_dir / "configs" / "dsdur",
+            bank_dir / "configs",
+        )
+    )
 
     # 1. Inspect languages.json anywhere in root or safe module subdirs (bounded <= 2 MiB)
     for sub in safe_std_dirs:
@@ -1054,7 +1534,18 @@ def _discover_bank_speakers(bank_dir: Path) -> list[str]:
         if clean and clean not in speakers:
             speakers.append(clean)
 
-    for cfg_path in (bank_dir / "dsconfig.yaml", bank_dir / "dsmain" / "dsconfig.yaml"):
+    bank_resolved = bank_dir.resolve()
+    for cfg_path in (
+        bank_dir / "dsconfig.yaml",
+        bank_dir / "dsmain" / "dsconfig.yaml",
+        bank_dir / "configs" / "dsconfig.yaml",
+    ):
+        if not cfg_path.is_file() or _is_reparse_or_symlink(cfg_path):
+            continue
+        try:
+            cfg_path.resolve().relative_to(bank_resolved)
+        except ValueError:
+            continue
         cfg = _read_yaml_safe(cfg_path)
         if not isinstance(cfg, dict):
             continue
@@ -1066,8 +1557,18 @@ def _discover_bank_speakers(bank_dir: Path) -> list[str]:
                 elif isinstance(item, dict) and isinstance(item.get("name"), str):
                     _add(item["name"])
 
-    for sub in (bank_dir, bank_dir / "dsmain", bank_dir / "dsdur", bank_dir / "dsvariance"):
+    for sub in (
+        bank_dir,
+        bank_dir / "dsmain",
+        bank_dir / "dsdur",
+        bank_dir / "dsvariance",
+        bank_dir / "configs" / "embeds",
+    ):
         if not sub.is_dir() or _is_reparse_or_symlink(sub):
+            continue
+        try:
+            sub.resolve().relative_to(bank_resolved)
+        except ValueError:
             continue
         for emb in sorted(sub.glob("*.emb")):
             if emb.is_file() and not _is_reparse_or_symlink(emb):
@@ -1152,12 +1653,29 @@ def _is_compatible_shared_dsvocoder(dsvoc_dir: Path, bank_root: Path) -> bool:
 
 
 def _has_local_vocoder(bank_dir: Path) -> bool:
-    for sub in (bank_dir / "dsvocoder", bank_dir):
+    bank_resolved = bank_dir.resolve()
+    for sub in (bank_dir / "dsvocoder", bank_dir / "configs" / "dsvocoder", bank_dir):
         if not sub.is_dir() or _is_reparse_or_symlink(sub):
             continue
-        if (sub / "vocoder.yaml").is_file() and _dir_has_onnx(sub, max_depth=1):
-            return True
-        for f in sub.glob("*.onnx"):
+        try:
+            sub_resolved = sub.resolve()
+            sub_resolved.relative_to(bank_resolved)
+        except ValueError:
+            continue
+        voc_yaml = sub_resolved / "vocoder.yaml"
+        if voc_yaml.is_file() and not _is_reparse_or_symlink(voc_yaml):
+            if _dir_has_onnx(sub_resolved, max_depth=1):
+                return True
+            try:
+                voc_cfg = _read_yaml_safe(voc_yaml)
+            except (_YamlAliasError, ValueError, OSError):
+                voc_cfg = None
+            if isinstance(voc_cfg, dict) and isinstance(voc_cfg.get("model"), str):
+                if _resolve_safe_onnx_inside(sub_resolved, voc_cfg["model"], bank_resolved) is not None:
+                    return True
+        for f in sub_resolved.glob("*.onnx"):
+            if _is_reparse_or_symlink(f):
+                continue
             low = f.name.lower()
             if "hifigan" in low or "vocoder" in low:
                 return True

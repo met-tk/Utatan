@@ -339,9 +339,8 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     notes = (
         f"Utatan {version} 正式发行版\n\n"
-        "- 上下文感知纯图标右键菜单体系：支持框选音符右键保留多选并批量操作（新建歌词块并自动聚焦输入、智能清除所选范围歌词防串位、一键设滑音、上下八度/半音移调、网格量化、Legato 连音衔接、批量锁定/切分/合并/复制/连贴/删除、选区循环试听、AI 重抽与批量颤音），同步补齐空白画布与顶部乐句槽位泳道右键菜单\n"
-        "- GPU 声音渲染加速（DirectML）与设备自由切换：DiffSinger 与内置 VOICEVOX Core 均切换至 DirectML 加速运行库（兼容 NVIDIA / AMD / Intel DX12 显卡，不可用时自动回退 CPU），设置页「声音」新增「自动优先 GPU / 仅 GPU / 仅 CPU」热切换与 CPU 线程数滑块，实时显示双引擎生效后端\n"
-        "- 钢琴卷帘精细编辑体验升级：拖动音符、拖拽左右边缘调整时值及绘制音符时按住 Ctrl 无视网格量化自由精调（拖动中松按实时切换）；鼠标在下方表现力参数栏悬停或绘制曲线时，同步呈现 60fps 向上贯穿对齐标尺并高亮对应音符交线"
+        "- DirectML GPU 渲染稳定性彻底修复：新增单线程 GPU 托管工作线程（GpuWorker）串行化所有 DirectML 会话的创建、推理与析构；引入纯内存 65 字节 Identity ONNX 哨兵会话彻底规避 onnxruntime-directml 1.24.4 多会话逆序析构触发的 0xc0000005 崩溃；声库与声码器加载增加按 key 双重检查并发去重；推理遇 DML 算子兼容异常（如中文 Windows 下的 80070057 / UnicodeDecodeError）自动安全回退 CPU 重试\n"
+        "- 声库中心大幅扩充至 39 名 DiffSinger 虚拟歌姬：新增 Team-BRAPA 6 名三语歌姬（Atena、Evelyn、Reo、Umidaji、Yohji、Yoko）、试作音デモ（Shisakune Demo v4.5.1）、LIEE 理詠（Immortal Idol MM2.8）及 LUNAI Project 20 名多语歌姬（含歌幡メイジ、赤星河、雨星サイファ等），并补齐 LUNAI configs/ 嵌套目录结构与本地声码器安全相对路径解析"
     )
     manifest = {
         "tag_name": tag,

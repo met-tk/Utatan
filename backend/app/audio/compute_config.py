@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import logging
 import os
+import queue
 import threading
-from typing import Any, Literal
+from typing import Any, Callable, Literal, Optional, TypeVar
+
+logger = logging.getLogger("utatan.compute_config")
+T = TypeVar("T")
 
 RenderDeviceMode = Literal["auto", "gpu", "cpu"]
 
@@ -80,3 +86,73 @@ def apply_preferences_compute_config(prefs: dict[str, Any] | None) -> bool:
         cpu_threads=prefs.get("renderCpuThreads") if has_threads else None,
     )
     return changed
+
+
+class GpuWorker:
+    """Dedicated single OS thread serializing all DirectML/GPU lifecycle, inference, and cleanup.
+
+    DirectML/DXGI command queues and ONNX Runtime GPU session destructors are not safe when
+    called or garbage-collected concurrently across arbitrary thread-pool threads. Routing
+    every create/run/destroy operation through one lazily-started daemon thread prevents
+    driver-level access violations (0xc0000005 in onnxruntime_pybind11_state.pyd / nvwgf2umx.dll)
+    and DXGI_ERROR_DEVICE_REMOVED faults.
+    """
+
+    def __init__(self, thread_name: str = "utatan-gpu-worker") -> None:
+        self._thread_name = thread_name
+        self._start_lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._queue: queue.Queue[
+            tuple[Callable[[], Any], Optional[concurrent.futures.Future[Any]]]
+        ] = queue.Queue()
+
+    def _ensure_started(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        with self._start_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            t = threading.Thread(target=self._loop, name=self._thread_name, daemon=True)
+            t.start()
+            self._thread = t
+
+    def _loop(self) -> None:
+        while True:
+            fn, fut = self._queue.get()
+            try:
+                res = fn()
+                if fut is not None and not fut.cancelled():
+                    fut.set_result(res)
+            except BaseException as exc:
+                if fut is not None:
+                    if not fut.cancelled():
+                        fut.set_exception(exc)
+                else:
+                    logger.debug("Ignoring background GPU worker cleanup error: %s", exc)
+
+    @property
+    def worker_thread_ident(self) -> Optional[int]:
+        t = self._thread
+        return t.ident if t is not None and t.is_alive() else None
+
+    def submit(self, fn: Callable[[], T]) -> T:
+        if threading.current_thread() is self._thread:
+            return fn()
+        self._ensure_started()
+        fut: concurrent.futures.Future[T] = concurrent.futures.Future()
+        self._queue.put((fn, fut))
+        return fut.result()
+
+    def submit_nowait(self, fn: Callable[[], Any]) -> None:
+        if threading.current_thread() is self._thread:
+            try:
+                fn()
+            except Exception as exc:
+                logger.debug("Ignoring inline GPU worker cleanup error: %s", exc)
+            return
+        if self._thread is None or not self._thread.is_alive():
+            return
+        self._queue.put((fn, None))
+
+
+gpu_worker = GpuWorker()

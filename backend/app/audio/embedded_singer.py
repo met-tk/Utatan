@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from app.audio.compute_config import get_compute_config
+from app.audio.compute_config import get_compute_config, gpu_worker
 from app.audio.expression_curves import (
     CURVE_CHANNEL_SPECS,
     apply_vocal_expression_dsp,
@@ -228,6 +228,7 @@ class EmbeddedVoicevoxEngine:
         self._applied_cpu_threads: int = 0
         self._singers: list[EmbeddedSingerInfo] = []
         self._valid_singer_ids: set[int] = set()
+        self._sing_style_ids: set[int] = set()
         self._teacher_style_id: int = 6000
         self._default_singer_id: int = 6000
         self._loaded: bool = False
@@ -303,30 +304,27 @@ class EmbeddedVoicevoxEngine:
 
         vv_mode = {"auto": "AUTO", "gpu": "GPU", "cpu": "CPU"}.get(mode, "AUTO")
         threads = max(0, int(cpu_threads or 0))
-        synth: Any = None
-        if vv_mode != "CPU":
-            try:
-                synth = Synthesizer(
-                    ort,
-                    ojt,
-                    acceleration_mode=vv_mode,
-                    cpu_num_threads=threads,
-                )
-            except Exception as exc:
-                logger.warning("VOICEVOX %s init failed, falling back to CPU: %s", vv_mode, exc)
-        if synth is None:
-            synth = Synthesizer(
+
+        def _construct(target_mode: str) -> tuple[Any, bool]:
+            s = Synthesizer(
                 ort,
                 ojt,
-                acceleration_mode="CPU",
+                acceleration_mode=target_mode,
                 cpu_num_threads=threads,
             )
-        for vvm in vvm_files:
-            with VoiceModelFile.open(str(vvm)) as model:
-                synth.load_voice_model(model)
-        raw_gpu = getattr(synth, "is_gpu_mode", False)
-        is_gpu = bool(raw_gpu() if callable(raw_gpu) else raw_gpu)
-        return synth, is_gpu
+            for vvm in vvm_files:
+                with VoiceModelFile.open(str(vvm)) as model:
+                    s.load_voice_model(model)
+            raw_gpu = getattr(s, "is_gpu_mode", False)
+            return s, bool(raw_gpu() if callable(raw_gpu) else raw_gpu)
+
+        if vv_mode != "CPU":
+            try:
+                # Serialize VOICEVOX DirectML initialization on the shared GPU worker thread
+                return gpu_worker.submit(lambda: _construct(vv_mode))
+            except Exception as exc:
+                logger.warning("VOICEVOX %s init failed, falling back to CPU: %s", vv_mode, exc)
+        return _construct("CPU")
 
     def ensure_loaded(self) -> bool:
         if self._loaded and self._synthesizer is not None:
@@ -343,7 +341,7 @@ class EmbeddedVoicevoxEngine:
                 dll_path, dic_dir, vvm_files = self._find_runtime_assets()
                 ort = Onnxruntime.get()
                 if ort is None:
-                    ort = Onnxruntime.load_once(filename=str(dll_path))
+                    ort = gpu_worker.submit(lambda: Onnxruntime.load_once(filename=str(dll_path)))
                 dev_info = ort.supported_devices()
                 self._supported_devices = {
                     "cpu": bool(getattr(dev_info, "cpu", True)),
@@ -403,6 +401,7 @@ class EmbeddedVoicevoxEngine:
                 self._applied_cpu_threads = vv_threads
                 self._singers = combined
                 self._valid_singer_ids = {s.id for s in combined}
+                self._sing_style_ids = {s.id for s in sing_entries}
                 self._teacher_style_id = sing_entries[0].id if sing_entries else combined[0].id
                 self._default_singer_id = combined[0].id
                 self._load_error = None
@@ -444,13 +443,17 @@ class EmbeddedVoicevoxEngine:
 
             with self._synth_lock:
                 old_synth = self._synthesizer
+                was_gpu = self._is_gpu_mode
                 self._synthesizer = new_synth
                 self._is_gpu_mode = is_gpu
                 self._applied_mode = mode
                 self._applied_cpu_threads = vv_threads
             if old_synth is not None and hasattr(old_synth, "close"):
                 try:
-                    old_synth.close()
+                    if was_gpu:
+                        gpu_worker.submit(old_synth.close)
+                    else:
+                        old_synth.close()
                 except Exception:
                     pass
             logger.info(
@@ -805,13 +808,31 @@ class EmbeddedVoicevoxEngine:
 
         import numpy as np
 
-        _ = singer_id  # teacher model generates frame query across all VOICEVOX singers
+        chosen_singer = (
+            int(singer_id)
+            if singer_id is not None and int(singer_id) in self._valid_singer_ids
+            else self._default_singer_id
+        )
+        query_teacher_id = (
+            chosen_singer
+            if chosen_singer in self._sing_style_ids
+            else self._teacher_style_id
+        )
         timeline = self._build_score_and_timeline(notes, tempos, ticks_per_beat=ticks_per_beat)
         with self._synth_lock:
+            synth = self._synthesizer
+            use_gpu_worker = self._is_gpu_mode
             try:
-                query = self._synthesizer.create_sing_frame_audio_query(
-                    timeline["score"], self._teacher_style_id
-                )
+                if use_gpu_worker:
+                    query = gpu_worker.submit(
+                        lambda: synth.create_sing_frame_audio_query(
+                            timeline["score"], query_teacher_id
+                        )
+                    )
+                else:
+                    query = synth.create_sing_frame_audio_query(
+                        timeline["score"], query_teacher_id
+                    )
             except Exception as exc:
                 logger.exception("Embedded VOICEVOX curve query failed")
                 raise RuntimeError("Embedded AI curve prediction failed") from exc
@@ -893,6 +914,11 @@ class EmbeddedVoicevoxEngine:
             if singer_id is not None and int(singer_id) in self._valid_singer_ids
             else self._default_singer_id
         )
+        query_teacher_id = (
+            chosen_singer
+            if chosen_singer in self._sing_style_ids
+            else self._teacher_style_id
+        )
 
         # Check bounded LRU cache first (cache key unchanged when params is None or neutral)
         expr_sig = compute_params_signature(
@@ -903,7 +929,7 @@ class EmbeddedVoicevoxEngine:
         )
         cache_obj: dict[str, Any] = {
             "s": chosen_singer,
-            "t": self._teacher_style_id,
+            "t": query_teacher_id,
             "n": timeline["cache_sig_items"],
         }
         if expr_sig:
@@ -918,12 +944,26 @@ class EmbeddedVoicevoxEngine:
                 return cached
 
         with self._synth_lock:
+            synth = self._synthesizer
+            use_gpu_worker = self._is_gpu_mode
             try:
-                query = self._synthesizer.create_sing_frame_audio_query(
-                    timeline["score"], self._teacher_style_id
-                )
+                if use_gpu_worker:
+                    query = gpu_worker.submit(
+                        lambda: synth.create_sing_frame_audio_query(
+                            timeline["score"], query_teacher_id
+                        )
+                    )
+                else:
+                    query = synth.create_sing_frame_audio_query(
+                        timeline["score"], query_teacher_id
+                    )
                 applied = self._apply_expression_to_query(query, params, timeline)
-                wav_bytes = bytes(self._synthesizer.frame_synthesis(query, chosen_singer))
+                if use_gpu_worker:
+                    wav_bytes = bytes(
+                        gpu_worker.submit(lambda: synth.frame_synthesis(query, chosen_singer))
+                    )
+                else:
+                    wav_bytes = bytes(synth.frame_synthesis(query, chosen_singer))
             except Exception as exc:
                 logger.exception("Embedded VOICEVOX singing synthesis failed")
                 raise RuntimeError("Embedded AI singing synthesis failed") from exc

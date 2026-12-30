@@ -130,3 +130,187 @@ def test_audio_compute_api_rejects_invalid_payload() -> None:
         json={"cpu_threads": 999},
     )
     assert r_bad_threads.status_code == 422
+
+
+def test_gpu_worker_single_thread_and_reentrancy() -> None:
+    import concurrent.futures
+    import threading
+
+    from app.audio.compute_config import gpu_worker
+
+    def probe() -> tuple[int, int]:
+        outer_id = threading.get_ident()
+        inner_id = gpu_worker.submit(threading.get_ident)
+        return outer_id, inner_id
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(lambda _: gpu_worker.submit(probe), range(12)))
+
+    worker_id = gpu_worker.worker_thread_ident
+    assert worker_id is not None
+    assert all(outer == worker_id and inner == worker_id for outer, inner in results)
+
+
+def test_remote_gpu_session_runtime_fallback_to_cpu(monkeypatch, tmp_path) -> None:
+    from app.audio import diffsinger_engine as ds_mod
+    from app.audio.compute_config import gpu_worker
+
+    fake_model = tmp_path / "broken_dml.onnx"
+    fake_model.write_bytes(b"fake")
+    resolved_key = str(fake_model.resolve())
+
+    class _FailingGpuSess:
+        def run(self, out_names, feed, run_options=None):
+            raise UnicodeDecodeError("utf-8", b"\xb2", 0, 1, "invalid start byte")
+
+    class _GoodCpuSess:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def run(self, out_names, feed, run_options=None):
+            self.calls += 1
+            return ["ok_cpu"]
+
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+    cpu_sess = _GoodCpuSess()
+    created_cpu: list[tuple[str, int]] = []
+
+    def _fake_create_cpu(path, threads):
+        created_cpu.append((str(path), int(threads)))
+        return cpu_sess
+
+    hid = 999991
+    monkeypatch.setattr(ds_mod, "_create_cpu_ort_session", _fake_create_cpu)
+    gpu_worker.submit(lambda: ds_mod._GPU_SESSIONS.__setitem__(hid, _FailingGpuSess()))
+
+    try:
+        proxy = ds_mod._RemoteGpuOrtSession(
+            hid=hid,
+            providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+            inputs=[],
+            outputs=[],
+            model_path=fake_model,
+            cpu_threads=4,
+        )
+        assert proxy.run(["out"], {}) == ["ok_cpu"]
+        assert proxy.run(["out"], {}) == ["ok_cpu"]
+        assert cpu_sess.calls == 2
+        assert len(created_cpu) == 1
+        assert proxy.get_providers() == ["CPUExecutionProvider"]
+        with ds_mod._GPU_FALLBACK_LOCK:
+            assert resolved_key in ds_mod._GPU_FALLBACK_PATHS
+        assert gpu_worker.submit(lambda: hid in ds_mod._GPU_SESSIONS) is False
+    finally:
+        gpu_worker.submit(lambda: ds_mod._GPU_SESSIONS.pop(hid, None))
+        with ds_mod._GPU_FALLBACK_LOCK:
+            ds_mod._GPU_FALLBACK_PATHS.discard(resolved_key)
+
+
+def test_dml_sentinel_onnx_valid_and_multi_session_teardown_no_crash(tmp_path) -> None:
+    import gc
+
+    import numpy as np
+    import onnxruntime as ort
+
+    from app.audio import diffsinger_engine as ds_mod
+    from app.audio.compute_config import gpu_worker
+
+    # 1. Pure-memory 65-byte Identity ONNX model loads and runs cleanly
+    assert len(ds_mod._DML_SENTINEL_ONNX_BYTES) == 65
+    cpu_sentinel = ort.InferenceSession(
+        ds_mod._DML_SENTINEL_ONNX_BYTES,
+        providers=["CPUExecutionProvider"],
+    )
+    out = cpu_sentinel.run(None, {"x": np.array([1.5], dtype=np.float32)})
+    np.testing.assert_allclose(out[0], np.array([1.5], dtype=np.float32))
+    del cpu_sentinel
+
+    if "DmlExecutionProvider" not in ort.get_available_providers():
+        return
+
+    # 2. Destroying the most recently created DML session must not crash older live sessions
+    m1 = tmp_path / "m1.onnx"
+    m2 = tmp_path / "m2.onnx"
+    m1.write_bytes(ds_mod._DML_SENTINEL_ONNX_BYTES)
+    m2.write_bytes(ds_mod._DML_SENTINEL_ONNX_BYTES)
+
+    diffsinger_engine.clear_caches()
+    gc.collect()
+
+    s1 = ds_mod._create_ort_session(m1)
+    s2 = ds_mod._create_ort_session(m2)
+    try:
+        feed = {"x": np.array([2.25], dtype=np.float32)}
+        assert np.allclose(s1.run(None, feed)[0], np.array([2.25], dtype=np.float32))
+        assert np.allclose(s2.run(None, feed)[0], np.array([2.25], dtype=np.float32))
+
+        # Destroy the newest session s2 and force GC, then keep running older s1
+        s2_fin = s2._finalizer
+        del s2
+        if s2_fin.alive:
+            s2_fin()
+        gc.collect()
+        gpu_worker.submit(lambda: None)
+
+        for _ in range(3):
+            res = s1.run(None, feed)
+            np.testing.assert_allclose(res[0], np.array([2.25], dtype=np.float32))
+    finally:
+        s1_fin = s1._finalizer
+        del s1
+        if s1_fin.alive:
+            s1_fin()
+        gc.collect()
+        gpu_worker.submit(lambda: None)
+
+    assert gpu_worker.submit(lambda: len(ds_mod._GPU_SESSIONS)) == 0
+    assert gpu_worker.submit(lambda: ds_mod._DML_SENTINEL_SESSION is None) is True
+
+
+def test_diffsinger_concurrent_bank_load_deduplication(monkeypatch, tmp_path) -> None:
+    import concurrent.futures
+    import threading
+    import time
+
+    from app.audio import diffsinger_engine as ds_mod
+
+    bank_dir = tmp_path / "dedup_bank"
+    bank_dir.mkdir()
+    acoustic = bank_dir / "acoustic.onnx"
+    acoustic.write_bytes(ds_mod._DML_SENTINEL_ONNX_BYTES)
+
+    cfg = ds_mod.DiffSingerBankConfig(
+        bank_id="dedup_bank",
+        root_dir=bank_dir,
+        acoustic_path=acoustic,
+        mtime_sig=("1",),
+    )
+
+    monkeypatch.setattr(
+        ds_mod.voicebank_manager,
+        "get_installed_bank_dir",
+        lambda bid: bank_dir if bid == "dedup_bank" else None,
+    )
+    monkeypatch.setattr(ds_mod, "parse_bank_config", lambda d, bid: cfg)
+    monkeypatch.setattr(ds_mod, "_is_cached_bank_fresh", lambda c, d: True)
+
+    call_count = 0
+    count_lock = threading.Lock()
+
+    def _slow_create(path):
+        nonlocal call_count
+        time.sleep(0.05)
+        with count_lock:
+            call_count += 1
+        return object()
+
+    monkeypatch.setattr(ds_mod, "_create_ort_session", _slow_create)
+    eng = ds_mod.DiffSingerEngine()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        results = list(ex.map(lambda _: eng._get_or_load_bank("dedup_bank"), range(6)))
+
+    assert call_count == 1
+    assert len({id(loaded) for loaded, _ in results}) == 1

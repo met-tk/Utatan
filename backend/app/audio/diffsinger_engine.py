@@ -11,6 +11,7 @@ import os
 import re
 import threading
 import wave
+import weakref
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,7 +19,7 @@ from typing import Any, Literal, Optional
 
 import yaml
 
-from app.audio.compute_config import get_compute_config
+from app.audio.compute_config import get_compute_config, gpu_worker
 from app.audio.diffsinger_catalog import (
     DEFAULT_VOCODER_ID,
     normalize_lang_code,
@@ -320,28 +321,219 @@ def _parse_max_depth(raw_val: Any, use_continuous_acceleration: bool) -> float:
     return max(0.01, min(1.0, scaled))
 
 
-class _LockedOrtSession:
-    """Thread-safe proxy serializing inference runs on DirectML/GPU ONNX Runtime sessions."""
+# Dedicated GPU session registry strictly owned (created/executed/destroyed) on gpu_worker
+_GPU_SESSIONS: dict[int, Any] = {}
+_GPU_SESSION_NEXT_ID: int = 1
+_GPU_FALLBACK_LOCK = threading.Lock()
+_GPU_FALLBACK_PATHS: set[str] = set()
 
-    def __init__(self, session: Any) -> None:
-        self._session = session
-        self._lock = threading.Lock()
+
+def _build_dml_sentinel_onnx() -> bytes:
+    """Build a minimal 65-byte valid ONNX Identity model (IR v8, opset 15) in memory."""
+    def _vi(n: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    def _fld_i(num: int, v: int) -> bytes:
+        return _vi((num << 3) | 0) + _vi(v)
+
+    def _fld_b(num: int, b: bytes) -> bytes:
+        return _vi((num << 3) | 2) + _vi(len(b)) + b
+
+    dim1 = _fld_i(1, 1)
+    shape1 = _fld_b(1, dim1)
+    tensor_t = _fld_i(1, 1) + _fld_b(2, shape1)
+    type_p = _fld_b(1, tensor_t)
+    vi_x = _fld_b(1, b"x") + _fld_b(2, type_p)
+    vi_y = _fld_b(1, b"y") + _fld_b(2, type_p)
+    node = _fld_b(1, b"x") + _fld_b(2, b"y") + _fld_b(4, b"Identity")
+    graph = _fld_b(1, node) + _fld_b(2, b"s") + _fld_b(11, vi_x) + _fld_b(12, vi_y)
+    opset = _fld_b(1, b"") + _fld_i(2, 15)
+    return _fld_i(1, 8) + _fld_b(7, graph) + _fld_b(8, opset)
+
+
+_DML_SENTINEL_ONNX_BYTES: bytes = _build_dml_sentinel_onnx()
+_DML_SENTINEL_SESSION: Any = None
+
+
+def _refresh_dml_sentinel_on_worker() -> None:
+    """Keep a tiny DML sentinel newer than all live sessions to avoid ORT-DML 1.24.4 teardown UAF.
+
+    Destroying the most recently created DmlExecutionProvider session triggers a 0xc0000005
+    access violation on subsequent runs of older live sessions in onnxruntime-directml 1.24.4.
+    """
+    global _DML_SENTINEL_SESSION
+    try:
+        import onnxruntime as ort
+
+        if not str(getattr(ort.InferenceSession, "__module__", "")).startswith("onnxruntime"):
+            return
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        opts.enable_mem_pattern = False
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        opts.log_severity_level = 3
+        new_sentinel = ort.InferenceSession(
+            _DML_SENTINEL_ONNX_BYTES,
+            sess_options=opts,
+            providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+        )
+        old_sentinel = _DML_SENTINEL_SESSION
+        _DML_SENTINEL_SESSION = new_sentinel
+        del old_sentinel
+    except Exception as exc:
+        logger.debug("DML sentinel refresh skipped: %s", exc)
+
+
+class _DmlSessionClosedError(RuntimeError):
+    """Internal sentinel raised when a remote GPU session handle has already been released."""
+
+
+def _create_remote_gpu_session_on_worker(
+    model_path_str: str,
+    gpu_provider: str,
+) -> tuple[int, list[str], list[Any], list[Any]]:
+    global _GPU_SESSION_NEXT_ID
+    import onnxruntime as ort
+
+    gpu_opts = ort.SessionOptions()
+    # Keep internal ORT threads at 1 on GPU worker to avoid competing DXGI command submissions.
+    gpu_opts.intra_op_num_threads = 1
+    gpu_opts.inter_op_num_threads = 1
+    gpu_opts.log_severity_level = 3
+    if gpu_provider == "DmlExecutionProvider":
+        # Required for DirectML stability on dynamic-shape DiffSinger graphs;
+        # ORT_ENABLE_BASIC avoids aggressive Conv/layout fusions that trigger 80070057 / driver faults.
+        gpu_opts.enable_mem_pattern = False
+        gpu_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        gpu_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    try:
+        sess = ort.InferenceSession(
+            model_path_str,
+            sess_options=gpu_opts,
+            providers=[gpu_provider, "CPUExecutionProvider"],
+        )
+        hid = _GPU_SESSION_NEXT_ID
+        _GPU_SESSION_NEXT_ID += 1
+        _GPU_SESSIONS[hid] = sess
+        return hid, list(sess.get_providers()), list(sess.get_inputs()), list(sess.get_outputs())
+    finally:
+        if gpu_provider == "DmlExecutionProvider" and _GPU_SESSIONS:
+            _refresh_dml_sentinel_on_worker()
+
+
+def _run_remote_gpu_session_on_worker(
+    hid: int,
+    output_names: Any,
+    input_feed: Any,
+    run_options: Any = None,
+) -> Any:
+    sess = _GPU_SESSIONS.get(hid)
+    if sess is None:
+        raise _DmlSessionClosedError("GPU session handle closed")
+    return sess.run(output_names, input_feed, run_options)
+
+
+def _destroy_remote_gpu_session_on_worker(hid: int) -> None:
+    global _DML_SENTINEL_SESSION
+    sess = _GPU_SESSIONS.pop(hid, None)
+    del sess
+    if not _GPU_SESSIONS and _DML_SENTINEL_SESSION is not None:
+        _DML_SENTINEL_SESSION = None
+
+
+def _create_cpu_ort_session(model_path: Path, cpu_threads: int) -> Any:
+    import onnxruntime as ort
+
+    cpu_opts = ort.SessionOptions()
+    cpu_opts.intra_op_num_threads = max(1, int(cpu_threads))
+    cpu_opts.inter_op_num_threads = 1
+    cpu_opts.log_severity_level = 3
+    return ort.InferenceSession(
+        str(model_path),
+        sess_options=cpu_opts,
+        providers=["CPUExecutionProvider"],
+    )
+
+
+class _RemoteGpuOrtSession:
+    """Thread-safe proxy binding a GPU ONNX session to gpu_worker with automatic CPU fallback."""
+
+    def __init__(
+        self,
+        hid: int,
+        providers: list[str],
+        inputs: list[Any],
+        outputs: list[Any],
+        model_path: Path,
+        cpu_threads: int,
+    ) -> None:
+        self._hid = hid
+        self._providers = list(providers)
+        self._inputs = list(inputs)
+        self._outputs = list(outputs)
+        self._model_path = model_path
+        self._cpu_threads = max(1, int(cpu_threads))
+        self._cpu_session: Any = None
+        self._fallback_lock = threading.Lock()
+        self._finalizer = weakref.finalize(
+            self,
+            gpu_worker.submit_nowait,
+            lambda h=hid: _destroy_remote_gpu_session_on_worker(h),
+        )
+
+    def _ensure_cpu_fallback(self) -> Any:
+        with self._fallback_lock:
+            if self._cpu_session is None:
+                resolved = str(self._model_path.resolve())
+                with _GPU_FALLBACK_LOCK:
+                    _GPU_FALLBACK_PATHS.add(resolved)
+                if self._finalizer.alive:
+                    self._finalizer()
+                self._cpu_session = _create_cpu_ort_session(self._model_path, self._cpu_threads)
+            return self._cpu_session
 
     def run(self, output_names: Any, input_feed: Any, run_options: Any = None) -> Any:
-        with self._lock:
-            return self._session.run(output_names, input_feed, run_options)
+        cpu_sess = self._cpu_session
+        if cpu_sess is not None:
+            return cpu_sess.run(output_names, input_feed, run_options)
+        try:
+            return gpu_worker.submit(
+                lambda: _run_remote_gpu_session_on_worker(
+                    self._hid, output_names, input_feed, run_options
+                )
+            )
+        except _DmlSessionClosedError:
+            return self._ensure_cpu_fallback().run(output_names, input_feed, run_options)
+        except Exception as exc:
+            # Note: ONNX Runtime DML on localized Windows may even raise UnicodeDecodeError on HRESULT messages.
+            logger.warning(
+                "GPU inference failed for %s (%s); automatically falling back to CPU",
+                self._model_path.name,
+                type(exc).__name__,
+            )
+            return self._ensure_cpu_fallback().run(output_names, input_feed, run_options)
 
-    def get_inputs(self) -> Any:
-        return self._session.get_inputs()
+    def get_inputs(self) -> list[Any]:
+        return self._inputs
 
-    def get_outputs(self) -> Any:
-        return self._session.get_outputs()
+    def get_outputs(self) -> list[Any]:
+        return self._outputs
 
-    def get_providers(self) -> Any:
-        return self._session.get_providers()
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._session, name)
+    def get_providers(self) -> list[str]:
+        cpu_sess = self._cpu_session
+        if cpu_sess is not None:
+            return list(cpu_sess.get_providers())
+        return list(self._providers)
 
 
 def _select_gpu_provider(avail: list[str]) -> Optional[str]:
@@ -414,37 +606,22 @@ def _create_ort_session(model_path: Path) -> Any:
     avail = [p for p in raw_avail if p not in _EXCLUDED_ORT_PROVIDERS]
     gpu_provider = _select_gpu_provider(avail)
 
-    if mode != "cpu" and gpu_provider is not None:
-        gpu_opts = ort.SessionOptions()
-        gpu_opts.intra_op_num_threads = threads
-        gpu_opts.inter_op_num_threads = 1
-        gpu_opts.log_severity_level = 3
-        if gpu_provider == "DmlExecutionProvider":
-            # Mandatory for DirectML stability on dynamic-shape vocal models
-            gpu_opts.enable_mem_pattern = False
-            gpu_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    resolved_key = str(model_path.resolve())
+    with _GPU_FALLBACK_LOCK:
+        is_blacklisted = resolved_key in _GPU_FALLBACK_PATHS
+
+    if mode != "cpu" and gpu_provider is not None and not is_blacklisted:
         try:
-            sess = ort.InferenceSession(
-                str(model_path),
-                sess_options=gpu_opts,
-                providers=[gpu_provider, "CPUExecutionProvider"],
+            hid, active_provs, ins, outs = gpu_worker.submit(
+                lambda: _create_remote_gpu_session_on_worker(str(model_path), gpu_provider)
             )
-            active = list(sess.get_providers())
-            if active and active[0] == gpu_provider:
-                return _LockedOrtSession(sess)
-            return sess
+            if active_provs and active_provs[0] == gpu_provider:
+                return _RemoteGpuOrtSession(hid, active_provs, ins, outs, model_path, threads)
+            gpu_worker.submit_nowait(lambda h=hid: _destroy_remote_gpu_session_on_worker(h))
         except Exception as exc:
             logger.info("%s session init fell back to CPU for %s: %s", gpu_provider, model_path.name, exc)
 
-    cpu_opts = ort.SessionOptions()
-    cpu_opts.intra_op_num_threads = threads
-    cpu_opts.inter_op_num_threads = 1
-    cpu_opts.log_severity_level = 3
-    return ort.InferenceSession(
-        str(model_path),
-        sess_options=cpu_opts,
-        providers=["CPUExecutionProvider"],
-    )
+    return _create_cpu_ort_session(model_path, threads)
 
 
 def _safe_resolve_inside(base_dir: Path, rel_path: str, bank_root: Path) -> Optional[Path]:
@@ -2731,6 +2908,23 @@ def _collect_dsdict_files_by_priority(root: Path) -> list[tuple[Path, bool]]:
         _add_lang_dicts(sub)
         _add_default_dict(sub)
 
+    configs = root / "configs"
+    if configs.is_dir() and not _is_reparse_or_symlink(configs):
+        try:
+            configs.resolve().relative_to(root_resolved)
+        except ValueError:
+            pass
+        else:
+            c_dur = configs / "dsdur"
+            _add_lang_dicts(c_dur)
+            _add_lang_dicts(configs)
+            _add_default_dict(c_dur)
+            _add_default_dict(configs)
+            for mod_name in ("dspitch", "dsvariance"):
+                sub = configs / mod_name
+                _add_lang_dicts(sub)
+                _add_default_dict(sub)
+
     return ordered
 
 
@@ -2785,28 +2979,46 @@ def parse_bank_config(bank_dir: Path, bank_id: str) -> DiffSingerBankConfig:
         except ValueError:
             has_dsmain_dir = False
     dsmain_cfg_path = dsmain_dir / "dsconfig.yaml"
+    configs_dir = root / "configs"
+    has_configs_dir = configs_dir.is_dir() and not _is_reparse_or_symlink(configs_dir)
+    if has_configs_dir:
+        try:
+            configs_dir.resolve().relative_to(root)
+        except ValueError:
+            has_configs_dir = False
+    configs_cfg_path = configs_dir / "dsconfig.yaml"
 
     has_root_cfg = _is_safe_config_file(root_cfg_path, root)
     has_dsmain_cfg = has_dsmain_dir and _is_safe_config_file(dsmain_cfg_path, root)
+    has_configs_cfg = has_configs_dir and _is_safe_config_file(configs_cfg_path, root)
 
+    cfg_base = root
     if has_root_cfg:
         main_dir = root
         main_cfg = _read_yaml(root_cfg_path)
         if not main_cfg and has_dsmain_cfg:
             main_dir = dsmain_dir
             main_cfg = _read_yaml(dsmain_cfg_path)
+        elif not main_cfg and has_configs_cfg:
+            main_dir = configs_dir
+            main_cfg = _read_yaml(configs_cfg_path)
+            cfg_base = configs_dir
     elif has_dsmain_cfg:
         main_dir = dsmain_dir
         main_cfg = _read_yaml(dsmain_cfg_path)
+    elif has_configs_cfg:
+        main_dir = configs_dir
+        main_cfg = _read_yaml(configs_cfg_path)
+        cfg_base = configs_dir
     else:
         main_dir = root
         main_cfg = {}
 
-    has_dur_dir = (root / "dsdur").is_dir() and not _is_reparse_or_symlink(root / "dsdur")
-    has_pitch_dir = (root / "dspitch").is_dir() and not _is_reparse_or_symlink(root / "dspitch")
-    has_var_dir = (root / "dsvariance").is_dir() and not _is_reparse_or_symlink(root / "dsvariance")
+    has_dur_dir = (cfg_base / "dsdur").is_dir() and not _is_reparse_or_symlink(cfg_base / "dsdur")
+    has_pitch_dir = (cfg_base / "dspitch").is_dir() and not _is_reparse_or_symlink(cfg_base / "dspitch")
+    has_var_dir = (cfg_base / "dsvariance").is_dir() and not _is_reparse_or_symlink(cfg_base / "dsvariance")
 
-    dur_dir = (root / "dsdur") if has_dur_dir else main_dir
+    dur_dir = (cfg_base / "dsdur") if has_dur_dir else main_dir
     dur_cfg_path = dur_dir / "dsconfig.yaml"
     dur_cfg_raw = (
         (_read_yaml(dur_cfg_path) if _is_safe_config_file(dur_cfg_path, root) else {})
@@ -2814,7 +3026,7 @@ def parse_bank_config(bank_dir: Path, bank_id: str) -> DiffSingerBankConfig:
         else main_cfg
     )
 
-    pitch_dir = (root / "dspitch") if has_pitch_dir else main_dir
+    pitch_dir = (cfg_base / "dspitch") if has_pitch_dir else main_dir
     pitch_cfg_path = pitch_dir / "dsconfig.yaml"
     pitch_cfg_raw = (
         (_read_yaml(pitch_cfg_path) if _is_safe_config_file(pitch_cfg_path, root) else {})
@@ -2822,7 +3034,7 @@ def parse_bank_config(bank_dir: Path, bank_id: str) -> DiffSingerBankConfig:
         else main_cfg
     )
 
-    var_dir = (root / "dsvariance") if has_var_dir else main_dir
+    var_dir = (cfg_base / "dsvariance") if has_var_dir else main_dir
     var_cfg_path = var_dir / "dsconfig.yaml"
     var_cfg_raw = (
         (_read_yaml(var_cfg_path) if _is_safe_config_file(var_cfg_path, root) else {})
@@ -2899,7 +3111,7 @@ def parse_bank_config(bank_dir: Path, bank_id: str) -> DiffSingerBankConfig:
     if main_dir != root:
         main_extra_vocab.append(root)
     if has_dur_dir:
-        main_extra_vocab.append(root / "dsdur")
+        main_extra_vocab.append(cfg_base / "dsdur")
 
     main_mod = _parse_module_config(
         name="main",
@@ -3036,7 +3248,11 @@ def parse_bank_config(bank_dir: Path, bank_id: str) -> DiffSingerBankConfig:
 
     # Local bundled vocoder check (strictly non-reparse and inside root)
     local_voc_dir: Optional[Path] = None
-    for cand_dir in (root / "dsvocoder", root):
+    voc_candidates: list[Path] = []
+    for raw_cand in (root / "dsvocoder", cfg_base / "dsvocoder", root):
+        if raw_cand not in voc_candidates:
+            voc_candidates.append(raw_cand)
+    for cand_dir in voc_candidates:
         if not cand_dir.is_dir() or _is_reparse_or_symlink(cand_dir):
             continue
         try:
@@ -3050,9 +3266,15 @@ def parse_bank_config(bank_dir: Path, bank_id: str) -> DiffSingerBankConfig:
             for fn in cand_resolved.glob("*.onnx")
             if fn.is_file() and not _is_reparse_or_symlink(fn)
         ]
-        if voc_yaml.is_file() and not _is_reparse_or_symlink(voc_yaml) and safe_onnx:
-            local_voc_dir = cand_resolved
-            break
+        if voc_yaml.is_file() and not _is_reparse_or_symlink(voc_yaml):
+            if safe_onnx:
+                local_voc_dir = cand_resolved
+                break
+            voc_cfg = _read_yaml(voc_yaml)
+            if isinstance(voc_cfg.get("model"), str):
+                if _safe_resolve_inside(cand_resolved, voc_cfg["model"], root) is not None:
+                    local_voc_dir = cand_resolved
+                    break
         for fn in safe_onnx:
             if "hifigan" in fn.name.lower() or "vocoder" in fn.name.lower():
                 local_voc_dir = cand_resolved
@@ -4693,6 +4915,8 @@ class DiffSingerEngine:
     def __init__(self) -> None:
         self._session_lock = threading.Lock()
         self._cache_lock = threading.Lock()
+        self._bank_load_locks: dict[str, threading.Lock] = {}
+        self._vocoder_load_locks: dict[str, threading.Lock] = {}
         self._tls = threading.local()
         self._bank_cache: OrderedDict[str, LoadedDiffSingerBank] = OrderedDict()
         self._vocoder_cache: OrderedDict[str, LoadedVocoder] = OrderedDict()
@@ -4835,11 +5059,26 @@ class DiffSingerEngine:
                 self._retake_cache.clear()
                 self._bank_retake_keys.clear()
 
+    def _get_bank_load_lock(self, bank_id: str) -> threading.Lock:
+        with self._session_lock:
+            lock = self._bank_load_locks.get(bank_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._bank_load_locks[bank_id] = lock
+            return lock
+
+    def _get_vocoder_load_lock(self, voc_key: str) -> threading.Lock:
+        with self._session_lock:
+            lock = self._vocoder_load_locks.get(voc_key)
+            if lock is None:
+                lock = threading.Lock()
+                self._vocoder_load_locks[voc_key] = lock
+            return lock
+
     def _get_or_load_bank(self, bank_id: str) -> tuple[LoadedDiffSingerBank, int]:
         validate_bank_id(bank_id)
         with self._session_lock:
             gen_before = self._bank_gen.get(bank_id, 0)
-            epoch_before = self._compute_epoch
 
         bank_dir = voicebank_manager.get_installed_bank_dir(bank_id)
         if bank_dir is None:
@@ -4852,63 +5091,74 @@ class DiffSingerEngine:
                     self._bank_cache.move_to_end(bank_id)
                     return cached, gen_before
 
-        config = parse_bank_config(bank_dir, bank_id)
-        if config.acoustic_path is None:
-            raise RuntimeError(f"声库 {bank_id} 缺少声学模型 (acoustic.onnx / model.onnx)")
-
-        with self._session_lock:
-            if self._bank_gen.get(bank_id, 0) == gen_before:
+        # Lock order: bank_load_lock -> _session_lock -> _cache_lock (never reversed)
+        bank_lock = self._get_bank_load_lock(bank_id)
+        with bank_lock:
+            with self._session_lock:
+                gen_before = self._bank_gen.get(bank_id, 0)
+                epoch_before = self._compute_epoch
                 cached = self._bank_cache.get(bank_id)
-                if cached is not None and cached.config.mtime_sig == config.mtime_sig:
+                if cached is not None and _is_cached_bank_fresh(cached.config, bank_dir):
                     self._bank_cache.move_to_end(bank_id)
                     return cached, gen_before
 
-        # Build ONNX sessions outside _session_lock so other banks are not stalled during load
-        acoustic_sess = _create_ort_session(config.acoustic_path)
-        ling_sess = _create_ort_session(config.linguistic_path) if config.linguistic_path else None
-        dur_sess = _create_ort_session(config.dur_path) if config.dur_path else None
-        pitch_sess = _create_ort_session(config.pitch_path) if config.pitch_path else None
-        pitch_ling_sess = (
-            ling_sess
-            if config.pitch_linguistic_path == config.linguistic_path
-            else (_create_ort_session(config.pitch_linguistic_path) if config.pitch_linguistic_path else None)
-        )
-        var_sess = _create_ort_session(config.variance_path) if config.variance_path else None
-        var_ling_sess = (
-            ling_sess
-            if config.variance_linguistic_path == config.linguistic_path
-            else (_create_ort_session(config.variance_linguistic_path) if config.variance_linguistic_path else None)
-        )
+            config = parse_bank_config(bank_dir, bank_id)
+            if config.acoustic_path is None:
+                raise RuntimeError(f"声库 {bank_id} 缺少声学模型 (acoustic.onnx / model.onnx)")
 
-        # Auto-detect dur mode from dur.onnx input names when available
-        if dur_sess is not None:
-            dur_inputs = {inp.name for inp in dur_sess.get_inputs()}
-            if "word_div" in dur_inputs or "word_dur" in dur_inputs:
-                config.dur_mode = "rel"
-            else:
-                config.dur_mode = "abs"
-            if config.dur_config is not None:
-                config.dur_config.dur_type = config.dur_mode
+            with self._session_lock:
+                if self._bank_gen.get(bank_id, 0) == gen_before:
+                    cached = self._bank_cache.get(bank_id)
+                    if cached is not None and cached.config.mtime_sig == config.mtime_sig:
+                        self._bank_cache.move_to_end(bank_id)
+                        return cached, gen_before
 
-        loaded = LoadedDiffSingerBank(
-            config=config,
-            acoustic_session=acoustic_sess,
-            linguistic_session=ling_sess,
-            dur_session=dur_sess,
-            pitch_session=pitch_sess,
-            pitch_linguistic_session=pitch_ling_sess,
-            variance_session=var_sess,
-            variance_linguistic_session=var_ling_sess,
-        )
+            # Build ONNX sessions outside _session_lock so other banks are not stalled during load
+            acoustic_sess = _create_ort_session(config.acoustic_path)
+            ling_sess = _create_ort_session(config.linguistic_path) if config.linguistic_path else None
+            dur_sess = _create_ort_session(config.dur_path) if config.dur_path else None
+            pitch_sess = _create_ort_session(config.pitch_path) if config.pitch_path else None
+            pitch_ling_sess = (
+                ling_sess
+                if config.pitch_linguistic_path == config.linguistic_path
+                else (_create_ort_session(config.pitch_linguistic_path) if config.pitch_linguistic_path else None)
+            )
+            var_sess = _create_ort_session(config.variance_path) if config.variance_path else None
+            var_ling_sess = (
+                ling_sess
+                if config.variance_linguistic_path == config.linguistic_path
+                else (_create_ort_session(config.variance_linguistic_path) if config.variance_linguistic_path else None)
+            )
 
-        with self._session_lock:
-            if self._bank_gen.get(bank_id, 0) == gen_before and self._compute_epoch == epoch_before:
-                self._bank_cache[bank_id] = loaded
-                self._bank_cache.move_to_end(bank_id)
-                while len(self._bank_cache) > _MAX_SESSION_BANKS:
-                    self._bank_cache.popitem(last=False)
+            # Auto-detect dur mode from dur.onnx input names when available
+            if dur_sess is not None:
+                dur_inputs = {inp.name for inp in dur_sess.get_inputs()}
+                if "word_div" in dur_inputs or "word_dur" in dur_inputs:
+                    config.dur_mode = "rel"
+                else:
+                    config.dur_mode = "abs"
+                if config.dur_config is not None:
+                    config.dur_config.dur_type = config.dur_mode
 
-        return loaded, gen_before
+            loaded = LoadedDiffSingerBank(
+                config=config,
+                acoustic_session=acoustic_sess,
+                linguistic_session=ling_sess,
+                dur_session=dur_sess,
+                pitch_session=pitch_sess,
+                pitch_linguistic_session=pitch_ling_sess,
+                variance_session=var_sess,
+                variance_linguistic_session=var_ling_sess,
+            )
+
+            with self._session_lock:
+                if self._bank_gen.get(bank_id, 0) == gen_before and self._compute_epoch == epoch_before:
+                    self._bank_cache[bank_id] = loaded
+                    self._bank_cache.move_to_end(bank_id)
+                    while len(self._bank_cache) > _MAX_SESSION_BANKS:
+                        self._bank_cache.popitem(last=False)
+
+            return loaded, gen_before
 
     def _get_or_load_vocoder(self, config: DiffSingerBankConfig) -> tuple[LoadedVocoder, int]:
         voc_dir = config.local_vocoder_dir
@@ -4921,57 +5171,68 @@ class DiffSingerEngine:
 
         with self._session_lock:
             voc_gen_before = self._vocoder_gen.get(voc_key, 0)
-            epoch_before = self._compute_epoch
             cached = self._vocoder_cache.get(voc_key)
             if cached is not None and cached.root_dir == voc_dir.resolve():
                 self._vocoder_cache.move_to_end(voc_key)
                 return cached, voc_gen_before
 
-        voc_cfg = _read_yaml(voc_dir / "vocoder.yaml") or _read_yaml(voc_dir / "config.yaml")
-        model_path: Optional[Path] = None
-        if isinstance(voc_cfg.get("model"), str):
-            model_path = _safe_resolve_inside(voc_dir, voc_cfg["model"], voc_dir)
-        if model_path is None:
-            for cand_name in ("model.onnx", "pc_nsf_hifigan.onnx", "nsf_hifigan.onnx", "vocoder.onnx"):
-                p = voc_dir / cand_name
-                if p.is_file() and not _is_reparse_or_symlink(p):
-                    model_path = p.resolve()
-                    break
-        if model_path is None:
-            onnx_files = sorted(
-                p.resolve()
-                for p in voc_dir.glob("*.onnx")
-                if p.is_file() and not _is_reparse_or_symlink(p)
+        # Lock order: vocoder_load_lock -> _session_lock -> _cache_lock (never reversed)
+        voc_lock = self._get_vocoder_load_lock(voc_key)
+        with voc_lock:
+            with self._session_lock:
+                voc_gen_before = self._vocoder_gen.get(voc_key, 0)
+                epoch_before = self._compute_epoch
+                cached = self._vocoder_cache.get(voc_key)
+                if cached is not None and cached.root_dir == voc_dir.resolve():
+                    self._vocoder_cache.move_to_end(voc_key)
+                    return cached, voc_gen_before
+
+            voc_cfg = _read_yaml(voc_dir / "vocoder.yaml") or _read_yaml(voc_dir / "config.yaml")
+            voc_boundary = config.root_dir if config.local_vocoder_dir is not None else voc_dir
+            model_path: Optional[Path] = None
+            if isinstance(voc_cfg.get("model"), str):
+                model_path = _safe_resolve_inside(voc_dir, voc_cfg["model"], voc_boundary)
+            if model_path is None:
+                for cand_name in ("model.onnx", "pc_nsf_hifigan.onnx", "nsf_hifigan.onnx", "vocoder.onnx"):
+                    p = voc_dir / cand_name
+                    if p.is_file() and not _is_reparse_or_symlink(p):
+                        model_path = p.resolve()
+                        break
+            if model_path is None:
+                onnx_files = sorted(
+                    p.resolve()
+                    for p in voc_dir.glob("*.onnx")
+                    if p.is_file() and not _is_reparse_or_symlink(p)
+                )
+                if onnx_files:
+                    model_path = onnx_files[0]
+            if model_path is None:
+                raise RuntimeError("声码器目录缺少有效 ONNX 模型")
+
+            sess = _create_ort_session(model_path)
+            sr = _safe_int(voc_cfg.get("sample_rate"), config.sample_rate or 44100, 8000, 96000)
+            hop = _safe_int(voc_cfg.get("hop_size"), config.hop_size or 512, 32, 4096)
+            mels = _safe_int(voc_cfg.get("num_mel_bins"), config.num_mel_bins or 128, 16, 512)
+            mbase = _parse_mel_base(voc_cfg.get("mel_base"))
+
+            loaded = LoadedVocoder(
+                vocoder_id=voc_key,
+                root_dir=voc_dir.resolve(),
+                session=sess,
+                sample_rate=sr,
+                hop_size=hop,
+                num_mel_bins=mels,
+                mel_base=mbase,
             )
-            if onnx_files:
-                model_path = onnx_files[0]
-        if model_path is None:
-            raise RuntimeError("声码器目录缺少有效 ONNX 模型")
 
-        sess = _create_ort_session(model_path)
-        sr = _safe_int(voc_cfg.get("sample_rate"), config.sample_rate or 44100, 8000, 96000)
-        hop = _safe_int(voc_cfg.get("hop_size"), config.hop_size or 512, 32, 4096)
-        mels = _safe_int(voc_cfg.get("num_mel_bins"), config.num_mel_bins or 128, 16, 512)
-        mbase = _parse_mel_base(voc_cfg.get("mel_base"))
+            with self._session_lock:
+                if self._vocoder_gen.get(voc_key, 0) == voc_gen_before and self._compute_epoch == epoch_before:
+                    self._vocoder_cache[voc_key] = loaded
+                    self._vocoder_cache.move_to_end(voc_key)
+                    while len(self._vocoder_cache) > _MAX_SESSION_VOCODERS:
+                        self._vocoder_cache.popitem(last=False)
 
-        loaded = LoadedVocoder(
-            vocoder_id=voc_key,
-            root_dir=voc_dir.resolve(),
-            session=sess,
-            sample_rate=sr,
-            hop_size=hop,
-            num_mel_bins=mels,
-            mel_base=mbase,
-        )
-
-        with self._session_lock:
-            if self._vocoder_gen.get(voc_key, 0) == voc_gen_before and self._compute_epoch == epoch_before:
-                self._vocoder_cache[voc_key] = loaded
-                self._vocoder_cache.move_to_end(voc_key)
-                while len(self._vocoder_cache) > _MAX_SESSION_VOCODERS:
-                    self._vocoder_cache.popitem(last=False)
-
-        return loaded, voc_gen_before
+            return loaded, voc_gen_before
 
     def resolve_bank_g2p(
         self,

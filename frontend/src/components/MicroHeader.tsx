@@ -701,15 +701,46 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
           <button
             className={`icon-btn ${rangeEnabled ? "active" : ""}`}
             aria-label="Playback Range"
+            aria-pressed={rangeEnabled}
             data-tip={
               rangeEnabled
-                ? "区间播放已开启（可拖动标尺左右定位标 L/R 自由调区，点击关闭限制）"
+                ? `区间播放已锁定（点击、按 ${keymap["transport.toggleRange"] ? formatShortcutLabel(keymap["transport.toggleRange"]) : "P"} 或点标尺 × 解除限制）`
                 : "当前整曲自由播放（点击开启可自由拖拽的区间播放限制）"
             }
             data-kbd={keymap["transport.toggleRange"] ? formatShortcutLabel(keymap["transport.toggleRange"]) : undefined}
             onClick={onToggleRange}
+            style={
+              rangeEnabled
+                ? {
+                    position: "relative",
+                    borderRadius: 999,
+                    padding: "0 7px",
+                    background: "color-mix(in srgb, var(--accent) 20%, transparent)",
+                    borderColor: "color-mix(in srgb, var(--accent) 72%, transparent)",
+                    boxShadow:
+                      "0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent), 0 0 10px -2px var(--accent-glow)",
+                  }
+                : { position: "relative" }
+            }
           >
             <IconRangeLock />
+            {rangeEnabled && (
+              <span
+                aria-hidden="true"
+                style={{
+                  position: "absolute",
+                  top: 2,
+                  right: 2,
+                  width: 5.5,
+                  height: 5.5,
+                  borderRadius: 999,
+                  background: "var(--accent)",
+                  boxShadow: "0 0 6px var(--accent-glow)",
+                  animation: "synth-pulse 1.8s ease-in-out infinite",
+                  pointerEvents: "none",
+                }}
+              />
+            )}
           </button>
 
           <button

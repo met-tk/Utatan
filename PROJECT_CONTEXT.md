@@ -1,7 +1,8 @@
 # PROJECT_CONTEXT — Utatan 跨引擎虚拟歌姬日语填词工作台
 
 ## 1. 核心定位与技术底线
-- **产品定位**：面向商业分发的跨引擎虚拟歌姬日语填词与旋律微调无边框桌面工作台（`v1.4.0`），首次启动进入干净空白工程（已移除示例工程），核心工作流为“全格式虚拟乐器工程导入 -> 多轨混音与曲式槽位编排 -> 日语分拍填词与音素微调 -> 实时流式多轨离线 AI 歌声试听 -> 多引擎导出 / 原位无损回写 / `.utatan` 断点续编”。
+- **产品定位**：面向商业分发的跨引擎虚拟歌姬日语填词与旋律微调无边框桌面工作台（`v1.4.1`），首次启动进入干净空白工程（已移除示例工程），核心工作流为“全格式虚拟乐器工程导入 -> 多轨混音与曲式槽位编排 -> 日语分拍填词与音素微调 -> 实时流式多轨离线 AI 歌声试听 -> 多引擎导出 / 原位无损回写 / `.utatan` 断点续编”。
+- **发版交付红线**：每次功能或缺陷迭代推送时，必须同步递增 `VERSION` 版本号、更新 `tools/package_release.py` 发行说明并打包构建全套产物、清理 `.cache`/`.tools`/`build` 临时缓存、提交并打 `v<version>` 标签推送至 `origin/main`，同时发布对应 GitHub Release 上传 4 个正式产物。
 - **合规与便携红线**：零 GPL/AGPL 及 PySide6/PyQt 运行时依赖（如实声明 LibreSVIP 插件引入的 MIT/Apache-2.0/BSD/MPL-2.0/LGPL-3.0 辅助组件于 `THIRD_PARTY_LICENSES.txt`）；打包依赖与便携编译器严格隔离于工作区并在构建验收后自动清除临时缓存。
 - **交互审美红线**：无边框暗/亮双模态 8 套工作室主题（4 暗 4 亮）+ 强调色自定义、纯线性 SVG 图标、零 emoji、真实 7 白 5 黑钢琴键盘对齐、中键画布平移、独立播放区间/循环控制、点击音符与琴键直接演唱 AI 歌声（琴键默认日语元音 `あ`）及大幅扩展的双轴缩放（横向 `0.10–12.0`、纵向 `8–72px`）。
 - **安全与数据底线**：本地服务强制 Host 白名单 + 进程级 `X-Utatan-Token` + 原生对话框路径授权表 + SSRF / 符号链接 / 重解析点 / XML / ZIP 防护；自动更新强制 SHA-256、PE 版本资源与两独立主域镜像共识校验（`code-auditor` 复审 `[PASS]`）。
@@ -15,7 +16,7 @@
 - **可扩展快捷键注册表**：`frontend/src/shortcuts.ts` 采用声明式动作表 + 物理键码归一化（免疫中日输入法状态）+ 稀疏用户覆写持久化，支持设置页直录、冲突检测、DAW 预设及全套音符编辑快捷键。
 - **视觉品牌资产**：桌面图标、安装向导、标题栏徽标与网页 favicon 统一采用纯矢量无纹理透明镂空开放圆弧歌姬徽标（`installer/icon.svg` + `tools/make_icon.py` 多分辨率生成）。
 - **DirectML 双引擎加速与精细交互（v1.3.1）**：DiffSinger（`onnxruntime-directml` + `GpuWorker` 单线程托管 + 65 字节 `Identity` 哨兵会话规避 1.24.4 逆序析构 UAF + 按 key 并发加载去重 + DML 异常回退 CPU）与内置 VOICEVOX Core（DirectML DLL + VVM `0.17.1` + `GpuWorker` 托管，`auto`/`gpu`/`cpu` 热切换）共用 `compute_config`；声库中心内置 39 名 DiffSinger 歌姬（含 LUNAI `configs/` 嵌套布局与安全本地声码器路径解析）；卷帘提供纯图标上下文右键菜单、按住 `Ctrl` 无量化自由编辑及 60fps 参数对齐标尺。
-- **全功能 AI 接入与独立悬浮对话窗**：构建统一 `LiveWorkspaceStore`（WebSocket 双向同步 + 事务化 `ai_transaction` 统一撤销栈与检查点回滚）、10 大能力域 29 个强校验语义工具与 9 项确定性声乐技法曲线宏；四路统一驱动（直连 API [OpenAI 兼容/Anthropic/Gemini + Windows DPAPI 密钥加密]、Antigravity 原生 `agy acp`、Codex 原生 `codex app-server` 及外部 MCP `--mcp-stdio`），内外 MCP 令牌物理隔离且严格 Fail-Closed 审批、绝不绕过路径授权表；原生无边框置顶悬浮 AI 副窗（`/?window=ai`）提供流式过程、步骤卡片、画布定位、区段试听与一键撤回（`code-auditor` 二轮复审 `[PASS]`）。
+- **全功能 AI 接入与独立悬浮对话窗（v1.4.1）**：构建统一 `LiveWorkspaceStore`（WebSocket 双向同步 + 事务化 `ai_transaction` 统一撤销栈与检查点回滚）、10 大能力域 31 个强校验语义工具（含 `analyze_musical_context` 全局调性/音域/起承转合分析、`ornament_notes` 调内花腔/换气）与 14 项确定性自适应步长声乐技法曲线宏；四路统一驱动（直连 API / Antigravity `agy acp` / Codex `codex app-server` / 外部 MCP `--mcp-stdio`）均支持动态模型拉取（`GET /api/ai/models`）与不丢上下文热切模型，内外 MCP 令牌物理隔离且严格 Fail-Closed；原生置顶悬浮 AI 副窗（`/?window=ai`）提供流式过程、重试收敛、步骤卡片与一键撤回；卷帘标尺播放区间内嵌纯线性 `×` 关闭热区、双击/右键秒退及单次不锁死试听（`code-auditor` 复审 `[PASS]`）。
 
 ## 3. 需求承接与待办（TODO）
 - [ ] 实机验证安装版/便携版试装、洁净卸载与跨版本自动更新体验。

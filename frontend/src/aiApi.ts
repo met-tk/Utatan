@@ -5,6 +5,8 @@ import type {
   AiDriverId,
   AiEventEnvelope,
   AiMcpSnippetsResponse,
+  AiModelCatalogResponse,
+  AiModelOption,
   AiSessionDetail,
   AiSessionSummary,
   AiStatusResponse,
@@ -139,6 +141,7 @@ function normalizeConfig(raw: Record<string, unknown>): AiConfigState {
         typeof apiObj.max_tokens === "number" ? apiObj.max_tokens : undefined,
     },
     antigravity_path: String(raw.antigravity_path ?? ""),
+    antigravity_model: String(raw.antigravity_model ?? ""),
     codex_path: String(raw.codex_path ?? ""),
     codex_model: String(raw.codex_model ?? ""),
     acp: {
@@ -149,8 +152,58 @@ function normalizeConfig(raw: Record<string, unknown>): AiConfigState {
           ? (raw.acp_args as unknown[]).map((a) => String(a))
           : [],
     },
+    acp_model: String(raw.acp_model ?? acpObj.model ?? ""),
     external_mcp_enabled: Boolean(raw.external_mcp_enabled ?? raw.mcp_enabled ?? true),
     read_only_mode: Boolean(raw.read_only_mode ?? raw.mcp_read_only ?? false),
+  };
+}
+
+export async function getAiModelsApi(
+  driver?: AiDriverId,
+  refresh = false
+): Promise<AiModelCatalogResponse> {
+  const params = new URLSearchParams();
+  if (driver) params.set("driver", driver);
+  if (refresh) params.set("refresh", "true");
+  const qs = params.toString();
+  const res = await fetch(`/api/ai/models${qs ? `?${qs}` : ""}`, {
+    method: "GET",
+    headers: await authHeaders(),
+  });
+  const raw = await handleAiJson<Record<string, unknown>>(res);
+  const rawModels = Array.isArray(raw.models) ? raw.models : [];
+  const seen = new Set<string>();
+  const models: AiModelOption[] = [];
+  for (const item of rawModels) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const id = String(rec.id ?? rec.model_id ?? rec.model ?? "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const name = String(rec.name ?? rec.display_name ?? id).trim() || id;
+    const description =
+      typeof rec.description === "string" && rec.description.trim()
+        ? rec.description.trim()
+        : undefined;
+    models.push({
+      id,
+      name,
+      description,
+      is_default: Boolean(rec.is_default),
+    });
+  }
+  const srcRaw = raw.source;
+  const source: AiModelCatalogResponse["source"] =
+    srcRaw === "live" || srcRaw === "config" || srcRaw === "fallback"
+      ? srcRaw
+      : "fallback";
+  return {
+    driver: normalizeDriverId(raw.driver ?? driver),
+    current_model: String(raw.current_model ?? "").trim(),
+    default_model: String(raw.default_model ?? "").trim(),
+    models,
+    source,
+    error: typeof raw.error === "string" && raw.error.trim() ? raw.error.trim() : null,
   };
 }
 

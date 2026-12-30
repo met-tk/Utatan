@@ -113,10 +113,16 @@ def _isolate_ai_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     live_workspace.reset()
     ai_session_manager.reset_for_tests()
     ai_session_manager.set_driver_instance("api", ApiDriver())
+    ai_session_manager.set_driver_instance("antigravity", AcpDriver(mode="antigravity"))
+    ai_session_manager.set_driver_instance("acp", AcpDriver(mode="acp"))
+    ai_session_manager.set_driver_instance("codex", CodexDriver())
     yield sandbox_root
     live_workspace.reset()
     ai_session_manager.reset_for_tests()
     ai_session_manager.set_driver_instance("api", ApiDriver())
+    ai_session_manager.set_driver_instance("antigravity", AcpDriver(mode="antigravity"))
+    ai_session_manager.set_driver_instance("acp", AcpDriver(mode="acp"))
+    ai_session_manager.set_driver_instance("codex", CodexDriver())
     set_server_port(orig_port)
 
 
@@ -140,7 +146,9 @@ def test_schema_exporters_complete_and_zero_unresolved_refs():
         # Domain 3
         "query_notes",
         "batch_edit_notes",
+        "ornament_notes",
         # Domain 4
+        "analyze_musical_context",
         "get_structure",
         "auto_detect_structure",
         "manage_sections",
@@ -172,7 +180,7 @@ def test_schema_exporters_complete_and_zero_unresolved_refs():
         "revert_ai_transaction",
     }
     assert set(TOOL_REGISTRY.keys()) == expected_tools
-    assert len(TOOL_REGISTRY) == 29
+    assert len(TOOL_REGISTRY) == 31
 
     for label, schemas in (
         ("openai", get_openai_tools_schema()),
@@ -180,7 +188,7 @@ def test_schema_exporters_complete_and_zero_unresolved_refs():
         ("gemini", get_gemini_tools_schema()),
         ("mcp", get_mcp_tools_schema()),
     ):
-        assert len(schemas) == 29, f"{label} schema count mismatch"
+        assert len(schemas) == 31, f"{label} schema count mismatch"
         dumped = json.dumps(schemas, ensure_ascii=False)
         assert '"$ref"' not in dumped, f"{label} schema contains unresolved $ref"
         assert '"$defs"' not in dumped, f"{label} schema contains leftover $defs"
@@ -967,7 +975,7 @@ def test_mcp_streamable_http_protocol_auth_resources_and_bridge_discovery(
     r_tools = client.post("/api/ai/mcp", headers=mcp_hdrs, json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
     assert r_tools.status_code == 200
     tools_list = r_tools.json()["result"]["tools"]
-    assert len(tools_list) == 29
+    assert len(tools_list) == 31
 
     # tools/call read & mutate + unknown tool rejection
     r_call = client.post(
@@ -1794,6 +1802,7 @@ def test_zero_emoji_across_all_ai_files():
         repo_root / "frontend" / "src" / "shortcuts.ts",
         repo_root / "frontend" / "src" / "components" / "Icons.tsx",
         repo_root / "frontend" / "src" / "components" / "MicroHeader.tsx",
+        repo_root / "frontend" / "src" / "canvas" / "PianoRoll.tsx",
     ]
     assert len(target_files) >= 30
 
@@ -2120,3 +2129,1385 @@ def test_audit_regression_ssrf_dns_rebind_gemini_model_3xx_and_key_redaction(
         assert "[REDACTED]" in err_text
 
     _run(_run_api_security_checks())
+
+
+# ======================================================================
+# 10. Musical Context Analysis, 5 Artistic Vocal Macros & Ornament Notes
+# ======================================================================
+
+
+def test_musical_context_a_minor_c_major_and_empty_slot_lyric_reconstruction():
+    # --- A. A minor project with slots having empty lyric_text (lyrics only on NoteItem) ---
+    proj = create_empty_project()
+    proj.name = "A_Minor_Ballad"
+    # Phrase 1 (low verse in A minor): A4(69), C5(72), E5(76), D5(74), C5(72), A4(69)
+    # Rest gap = 960 ticks (1000 ms @ 120 BPM, 480 tpb)
+    # Phrase 2 (high chorus in A minor with a 2-beat long note >= 1.5 beats):
+    # E5(76), G5(79), A5(81, len=960), G5(79), E5(76), A5(81, len=960)
+    a_minor_melody = [
+        ("a1", 480, 480, 69, "よ"),
+        ("a2", 960, 240, 72, "る"),
+        ("a3", 1200, 240, 76, "の"),
+        ("a4", 1440, 240, 74, "そ"),
+        ("a5", 1680, 240, 72, "ら"),
+        ("a6", 1920, 480, 69, "へ"),
+        # 960-tick breath gap from 2400 -> 3360
+        ("a7", 3360, 240, 76, "ひ"),
+        ("a8", 3600, 240, 79, "か"),
+        ("a9", 3840, 960, 81, "り"),  # 2.0 beats long note
+        ("a10", 4800, 240, 79, "と"),
+        ("a11", 5040, 240, 76, "ぶ"),
+        ("a12", 5280, 960, 81, "よ"),  # 2.0 beats long note
+    ]
+    notes = [
+        NoteItem(
+            id=nid,
+            start_pos=pos,
+            length=dur,
+            original_length=dur,
+            key_number=pitch,
+            velocity=88,
+            lyric=lyr,
+            custom_lyric=lyr,
+        )
+        for nid, pos, dur, pitch, lyr in a_minor_melody
+    ]
+    sections, slots = auto_detect_structure(
+        notes, phrase_gap_ticks=480, section_gap_ticks=2400, preserve_lyrics=False
+    )
+    assert len(slots) == 2
+    # Simulate external VSQX/UST import where slot lyric_text is empty, lyrics live only on notes
+    for sl in slots:
+        sl.lyric_text = ""
+    for n in notes:
+        n.slot_id = slots[0].id if n.start_pos < 3000 else slots[1].id
+    proj.tracks[0].notes = notes
+    proj.tracks[0].sections = sections
+    proj.tracks[0].slots = slots
+    live_workspace.set_project(proj)
+
+    r_am = _run(execute_tool("analyze_musical_context", {}))
+    assert r_am["ok"] is True
+    data = r_am["data"]
+    assert data["estimated_key"]["key"] == "A minor"
+    assert set(data["estimated_key"]["scale_pitch_classes"]) == {9, 11, 0, 2, 4, 5, 7}
+    assert data["estimated_key"]["confidence"] > 0.5
+    assert data["pitch_range"]["low_midi"] == 69
+    assert data["pitch_range"]["high_midi"] == 81
+    assert data["pitch_range"]["low_pitch"] == "A4"
+    assert data["pitch_range"]["high_pitch"] == "A5"
+    assert data["pitch_range"]["span_semitones"] == 12
+    assert data["tempo_summary"]["primary_bpm"] == pytest.approx(120.0)
+    assert data["is_auto_segmented"] is False
+    assert len(data["phrases"]) == 2
+
+    p1, p2 = data["phrases"]
+    assert p1["lyrics_text"] == "よるのそらへ"
+    assert p2["lyrics_text"] == "ひかりとぶよ"
+    assert 0.0 <= p1["relative_height"] < p2["relative_height"] <= 1.0
+    assert p1["long_notes"] == []
+    assert [ln["id"] for ln in p2["long_notes"]] == ["a9", "a12"]
+    assert p2["long_notes"][0]["beats"] == pytest.approx(2.0)
+    assert p2["breath_gap_before_ms"] == pytest.approx(1000.0, abs=1.0)
+    assert p1["has_existing_tuning"] is False and p2["has_existing_tuning"] is False
+
+    # Adding expression in phrase 2 flips has_existing_tuning only for phrase 2
+    assert _run(execute_tool("apply_vocal_gesture", {"gesture": "growl_accent", "note_ids": ["a9"]}))["ok"]
+    r_am2 = _run(execute_tool("analyze_musical_context", {}))
+    assert r_am2["data"]["phrases"][0]["has_existing_tuning"] is False
+    assert r_am2["data"]["phrases"][1]["has_existing_tuning"] is True
+
+    # --- B. C major project with NO persisted slots (read-only temporary auto-segmentation) ---
+    proj_c = create_empty_project()
+    proj_c.name = "C_Major_Bright"
+    c_major_melody = [
+        ("c1", 480, 480, 60, "さ"),
+        ("c2", 960, 240, 64, "く"),
+        ("c3", 1200, 240, 67, "ら"),
+        ("c4", 1440, 960, 72, "あ"),  # 2.0 beats
+        # Rest gap = 960 ticks
+        ("c5", 3360, 240, 67, "は"),
+        ("c6", 3600, 240, 65, "る"),
+        ("c7", 3840, 240, 64, "か"),
+        ("c8", 4080, 720, 60, "ぜ"),  # 1.5 beats
+    ]
+    proj_c.tracks[0].notes = [
+        NoteItem(
+            id=nid,
+            start_pos=pos,
+            length=dur,
+            original_length=dur,
+            key_number=pitch,
+            velocity=85,
+            lyric=lyr,
+        )
+        for nid, pos, dur, pitch, lyr in c_major_melody
+    ]
+    proj_c.tracks[0].slots = []
+    proj_c.tracks[0].sections = []
+    live_workspace.set_project(proj_c)
+
+    r_cm = _run(execute_tool("analyze_musical_context", {}))
+    assert r_cm["ok"] is True
+    cm_data = r_cm["data"]
+    assert cm_data["estimated_key"]["key"] == "C major"
+    assert set(cm_data["estimated_key"]["scale_pitch_classes"]) == {0, 2, 4, 5, 7, 9, 11}
+    assert cm_data["is_auto_segmented"] is True
+    assert len(cm_data["phrases"]) == 2
+    assert cm_data["phrases"][0]["lyrics_text"] == "さくらあ"
+    assert cm_data["phrases"][1]["lyrics_text"] == "はるかぜ"
+    assert cm_data["phrases"][0]["contour"] == "ascending"
+    assert cm_data["phrases"][1]["contour"] == "descending"
+    assert [ln["id"] for ln in cm_data["phrases"][0]["long_notes"]] == ["c4"]
+    assert [ln["id"] for ln in cm_data["phrases"][1]["long_notes"]] == ["c8"]
+    # Read-only guarantee: project slots remain empty
+    assert live_workspace.get_project_copy().tracks[0].slots == []
+
+
+def test_five_new_artistic_vocal_macros_bounds_and_zero_outside_pollution():
+    proj = _make_test_project("Artistic_Macros_Song")
+    # Seed far-outside anchors across channels & pitch_points that MUST NOT be polluted
+    far_anchors: dict[str, float] = {
+        "breathiness": 0.33,
+        "tension": -0.25,
+        "dynamics": 2.2,
+        "growl": 0.44,
+        "expr": 1.25,
+        "vibrato_depth": 65.0,
+        "pitch_dev": 75.0,
+    }
+    seed_curves: dict[str, list[CurvePoint]] = {
+        ch: [CurvePoint(tick=9000, value=val), CurvePoint(tick=9600, value=val)]
+        for ch, val in far_anchors.items()
+    }
+    # Pre-seed active vibrato_depth, pitch_dev, and pitch_points on n5..n6 so straight_contrast visibly flattens them
+    seed_curves["vibrato_depth"].extend(
+        [CurvePoint(tick=2400, value=85.0), CurvePoint(tick=2880, value=85.0)]
+    )
+    seed_curves["pitch_dev"].extend(
+        [CurvePoint(tick=2400, value=120.0), CurvePoint(tick=2880, value=-110.0)]
+    )
+    for ch in seed_curves:
+        seed_curves[ch].sort(key=lambda p: p.tick)
+
+    proj.tracks[0].params = TrackParams(
+        pitch_mode="offset",
+        pitch_points=[
+            PitchControlPoint(id="pp_in_n5", tick=2520, value=160.0, interp="pchip"),
+            PitchControlPoint(id="pp_far", tick=9200, value=210.0, interp="pchip"),
+        ],
+        curves=seed_curves,
+    )
+    live_workspace.set_project(proj)
+
+    # 1. falsetto_flip on n4 (1200..1680)
+    r_ff = _run(
+        execute_tool(
+            "apply_vocal_gesture",
+            {
+                "gesture": "falsetto_flip",
+                "note_ids": ["n4"],
+                "breathiness_peak": 0.95,
+                "tension_drop": -0.8,
+                "dynamics_drop_db": -6.0,
+                "pitch_drift_cents": 45.0,
+            },
+        )
+    )
+    assert r_ff["ok"] is True
+    assert r_ff["data"]["applied_notes"] == 1
+    assert r_ff["data"]["added_pitch_points"] >= 3
+
+    # 2. sob_break on n2 (720..960)
+    r_sb = _run(
+        execute_tool(
+            "apply_vocal_gesture",
+            {
+                "gesture": "sob_break",
+                "note_ids": ["n2"],
+                "dip_cents": -240.0,
+                "dynamics_dip_db": -10.0,
+                "breathiness_pulse": 0.7,
+            },
+        )
+    )
+    assert r_sb["ok"] is True
+    assert r_sb["data"]["applied_notes"] == 1
+    assert r_sb["data"]["added_pitch_points"] >= 3
+
+    # 3. growl_accent on n7 (2880..3120)
+    r_ga = _run(
+        execute_tool(
+            "apply_vocal_gesture",
+            {
+                "gesture": "growl_accent",
+                "note_ids": ["n7"],
+                "growl_peak": 0.85,
+                "tension_peak": 0.75,
+                "dynamics_boost_db": 4.5,
+            },
+        )
+    )
+    assert r_ga["ok"] is True
+    assert r_ga["data"]["applied_notes"] == 1
+
+    # 4. straight_contrast on n5, n6 (2400..2880)
+    r_sc = _run(
+        execute_tool(
+            "apply_vocal_gesture",
+            {
+                "gesture": "straight_contrast",
+                "note_ids": ["n5", "n6"],
+                "expr_level": 0.75,
+                "pitch_flatten_strength": 0.85,
+            },
+        )
+    )
+    assert r_sc["ok"] is True
+    assert r_sc["data"]["applied_spans"] == 1
+    assert r_sc["data"]["flattened_pitch_points"] >= 1
+
+    # Verify straight_contrast flattened vibrato_depth to 0 and attenuated inside pitch anchor
+    cur_sc = live_workspace.get_project_copy()
+    assert cur_sc is not None and cur_sc.tracks[0].params is not None
+    vd_in = [p.value for p in cur_sc.tracks[0].params.curves["vibrato_depth"] if 2400 <= p.tick <= 2880]
+    assert vd_in and all(abs(v) < 1e-6 for v in vd_in)
+    pp_2520 = next(p for p in cur_sc.tracks[0].params.pitch_points if p.tick == 2520)
+    assert abs(pp_2520.value) < 40.0  # attenuated from 160.0 toward 0.0
+
+    # 5. phrase_arch on n1..n4 (480..1680)
+    r_pa = _run(
+        execute_tool(
+            "apply_vocal_gesture",
+            {
+                "gesture": "phrase_arch",
+                "note_ids": ["n1", "n2", "n3", "n4"],
+                "peak_ratio": 0.65,
+                "dynamics_peak_db": 5.0,
+                "dynamics_edge_db": -4.0,
+                "tension_peak": 0.55,
+                "expr_peak": 1.4,
+            },
+        )
+    )
+    assert r_pa["ok"] is True
+    assert r_pa["data"]["applied_notes"] == 4
+
+    # Strict CURVE_CHANNEL_SPECS boundary check & zero outside pollution across ALL channels + pitch_points
+    final_proj = live_workspace.get_project_copy()
+    assert final_proj is not None and final_proj.tracks[0].params is not None
+    params = final_proj.tracks[0].params
+
+    for ch, pts in params.curves.items():
+        spec = CURVE_CHANNEL_SPECS[ch]
+        assert pts, f"curve channel {ch} unexpectedly empty"
+        for pt in pts:
+            assert spec["min"] - 1e-6 <= pt.value <= spec["max"] + 1e-6, (
+                f"channel {ch} value {pt.value} out of [{spec['min']}, {spec['max']}]"
+            )
+
+    for ch, expected_far_val in far_anchors.items():
+        far_pt = next((p for p in params.curves[ch] if p.tick == 9600), None)
+        assert far_pt is not None, f"far anchor missing on channel {ch}"
+        assert far_pt.value == pytest.approx(expected_far_val, abs=1e-4), (
+            f"outside pollution detected on {ch}: expected {expected_far_val}, got {far_pt.value}"
+        )
+
+    far_pp = next((p for p in params.pitch_points if p.id == "pp_far"), None)
+    assert far_pp is not None and far_pp.tick == 9200 and far_pp.value == pytest.approx(210.0)
+
+
+def test_ornament_notes_in_scale_non_overlapping_and_checkpoint_revert():
+    proj = create_empty_project()
+    proj.name = "Ornament_Scale_Song"
+    # Pure C major melody with:
+    # - n1 at 480 (leading gap = 480 ticks)
+    # - n2 immediately adjacent to n1 at 960 (0 gap -> forces carving from n2 head without overlapping n1)
+    # - n3 long note at 1440 (length=960 -> full mordent_turn)
+    # - n4 at 3360 (leading gap = 960 ticks -> ideal for breath_note)
+    melody = [
+        ("n1", 480, 480, 60, "さ"),
+        ("n2", 960, 480, 64, "く"),
+        ("n3", 1440, 960, 67, "ら"),
+        ("n4", 3360, 480, 72, "か"),
+    ]
+    proj.tracks[0].notes = [
+        NoteItem(
+            id=nid,
+            start_pos=pos,
+            length=dur,
+            original_length=dur,
+            key_number=pitch,
+            velocity=85,
+            lyric=lyr,
+            custom_lyric=lyr,
+        )
+        for nid, pos, dur, pitch, lyr in melody
+    ]
+    live_workspace.set_project(proj)
+    before_snap = live_workspace.get_project_copy().model_dump()
+    c_major_pcs = {0, 2, 4, 5, 7, 9, 11}
+
+    def _assert_no_note_overlaps(notes_list: list[NoteItem]) -> None:
+        ordered = sorted(notes_list, key=lambda n: (n.start_pos, n.key_number))
+        for prev_n, cur_n in zip(ordered, ordered[1:]):
+            assert prev_n.start_pos + prev_n.length <= cur_n.start_pos, (
+                f"overlap between {prev_n.id}[{prev_n.start_pos}..{prev_n.start_pos + prev_n.length}] "
+                f"and {cur_n.id}[{cur_n.start_pos}..{cur_n.start_pos + cur_n.length}]"
+            )
+
+    # 1. grace_note on n1 (has gap) & n2 (contiguous with n1 -> must carve without overlapping n1)
+    r_grace = _run(
+        execute_tool(
+            "ornament_notes",
+            {"style": "grace_note", "note_ids": ["n1", "n2"], "direction": "up", "grace_ticks": 60},
+        )
+    )
+    assert r_grace["ok"] is True
+    assert r_grace["data"]["inserted_count"] == 2
+    first_tx_id = r_grace["tx_id"]
+    assert first_tx_id
+
+    cur1 = live_workspace.get_project_copy()
+    assert cur1 is not None
+    _assert_no_note_overlaps(cur1.tracks[0].notes)
+    for gid in r_grace["data"]["inserted_ids"]:
+        gn = next(n for n in cur1.tracks[0].notes if n.id == gid)
+        assert (gn.key_number % 12) in c_major_pcs, f"grace note {gn.key_number} out of C major scale"
+
+    # 2. mordent_turn on long note n3
+    r_mord = _run(
+        execute_tool(
+            "ornament_notes",
+            {"style": "mordent_turn", "note_ids": ["n3"], "direction": "up", "grace_ticks": 60},
+        )
+    )
+    assert r_mord["ok"] is True
+    assert r_mord["data"]["inserted_count"] >= 2
+    cur2 = live_workspace.get_project_copy()
+    assert cur2 is not None
+    _assert_no_note_overlaps(cur2.tracks[0].notes)
+    for mid in r_mord["data"]["inserted_ids"]:
+        mn = next(n for n in cur2.tracks[0].notes if n.id == mid)
+        assert (mn.key_number % 12) in c_major_pcs, f"mordent note {mn.key_number} out of C major scale"
+        assert mn.is_slur is True
+
+    # 3. breath_note before n4 (960-tick gap available)
+    r_br = _run(
+        execute_tool(
+            "ornament_notes",
+            {"style": "breath_note", "note_ids": ["n4"], "breath_ticks": 120},
+        )
+    )
+    assert r_br["ok"] is True
+    assert r_br["data"]["inserted_count"] == 1
+    cur3 = live_workspace.get_project_copy()
+    assert cur3 is not None
+    _assert_no_note_overlaps(cur3.tracks[0].notes)
+    br_id = r_br["data"]["inserted_ids"][0]
+    br_note = next(n for n in cur3.tracks[0].notes if n.id == br_id)
+    assert br_note.lyric == "br"
+    assert br_note.start_pos + br_note.length == 3360
+
+    # 4. Checkpoint rollback to before first ornament transaction restores exact original project!
+    r_rev = _run(execute_tool("revert_ai_transaction", {"tx_id": first_tx_id, "mode": "checkpoint"}))
+    assert r_rev["ok"] is True
+    assert live_workspace.get_project_copy().model_dump() == before_snap
+
+
+# ======================================================================
+# 11. Parameter Tolerance, Validation Error Propagation & Harness Dedup
+# ======================================================================
+
+
+def test_param_tolerance_validation_error_events_and_acp_codex_error_propagation():
+    proj = _make_test_project("Tolerance_And_Errors")
+    live_workspace.set_project(proj)
+
+    # --- A. set_pitch_control_points tolerance (float tick, id="", interp aliases, points/mode/range aliases) ---
+    r_pp = _run(
+        execute_tool(
+            "set_pitch_control_points",
+            {
+                "mode": "offset",
+                "range_start": 400.4,
+                "range_end": 1200.6,
+                "points": [
+                    {"id": "", "tick": 480.6, "value": 80.5, "interp": "smooth"},
+                    {"id": "   ", "tick": "720.4", "value": -45.0, "interp": "CUBIC"},
+                    {"id": "pp_explicit", "tick": 960.2, "value": 20.0, "interp": "Spline"},
+                ],
+            },
+        )
+    )
+    assert r_pp["ok"] is True
+    assert r_pp["data"]["upserted_count"] == 3
+    cur = live_workspace.get_project_copy()
+    assert cur is not None and cur.tracks[0].params is not None
+    pts = cur.tracks[0].params.pitch_points
+    assert [p.tick for p in pts] == [481, 720, 960]
+    assert all(p.interp == "pchip" for p in pts)
+    assert all(bool(p.id and p.id.strip()) for p in pts)
+    assert pts[2].id == "pp_explicit"
+
+    # Reject NaN / Inf / bool strictly
+    for bad_payload in (
+        {"points": [{"tick": float("nan"), "value": 10.0}]},
+        {"points": [{"tick": 480, "value": float("inf")}]},
+        {"points": [{"tick": True, "value": 10.0}]},
+    ):
+        assert _run(execute_tool("set_pitch_control_points", bad_payload))["ok"] is False
+
+    # --- B. batch_edit_notes tolerance (float start_pos/length, notes/start/duration/key/note_id aliases) ---
+    r_add = _run(
+        execute_tool(
+            "batch_edit_notes",
+            {
+                "action": "add",
+                "notes": [
+                    {"id": "", "start": 4000.6, "duration": 240.4, "key": 65, "lyric": "あ"},
+                ],
+            },
+        )
+    )
+    assert r_add["ok"] is True
+    new_nid = r_add["data"]["created_ids"][0]
+    assert new_nid
+
+    r_upd = _run(
+        execute_tool(
+            "batch_edit_notes",
+            {
+                "action": "update",
+                "notes": [
+                    {"note_id": new_nid, "start_pos": 4020.4, "length": 360.6, "lyric": "い"},
+                ],
+            },
+        )
+    )
+    assert r_upd["ok"] is True
+    cur2 = live_workspace.get_project_copy()
+    added_n = next(n for n in cur2.tracks[0].notes if n.id == new_nid)
+    assert added_n.start_pos == 4020 and added_n.length == 361 and added_n.key_number == 65
+
+    assert _run(
+        execute_tool(
+            "batch_edit_notes",
+            {"action": "add", "notes": [{"start_pos": float("inf"), "length": 240, "key_number": 60}]},
+        )
+    )["ok"] is False
+
+    # --- C. ValidationError emits tool_call_finished with detailed error (zero silent errors) ---
+    activity_events: list[dict[str, Any]] = []
+    live_workspace.add_activity_listener(lambda ev: activity_events.append(ev.model_dump()))
+
+    ctx_val = ToolExecutionContext(session_id="s_val", turn_id="t_val", source="antigravity")
+    r_bad = _run(
+        execute_tool(
+            "set_pitch_control_points",
+            {"upsert_points": [{"tick": -50, "value": 99999.0}]},
+            ctx_val,
+        )
+    )
+    assert r_bad["ok"] is False
+    assert "工具参数校验失败" in r_bad["error"]
+
+    finished_evs = [
+        e for e in activity_events
+        if e["type"] == "tool_call_finished" and e["session_id"] == "s_val" and e["turn_id"] == "t_val"
+    ]
+    assert len(finished_evs) == 1
+    step_rec = finished_evs[0]["payload"]["step"]
+    assert step_rec["status"] == "error"
+    assert step_rec["tool_name"] == "set_pitch_control_points"
+    assert "工具参数校验失败" in step_rec["error"]
+    assert step_rec["summary"]
+
+    # --- D. AcpDriver tool_call_update(status="failed") cleans tool_name & extracts rawOutput/error ---
+    async def _verify_acp_codex_and_session_merge():
+        acp = AcpDriver(mode="antigravity")
+        emitted_acp: list[tuple[str, dict[str, Any]]] = []
+
+        async def _emit_acp(ev: str, data: dict[str, Any]):
+            emitted_acp.append((ev, data))
+
+        dummy_ctx = DriverTurnContext(
+            session_id="s_acp_err",
+            turn_id="t_acp_err",
+            user_message="调音",
+            history=[],
+            context_summary="",
+            config=DriverConfig(driver="antigravity"),
+            emit=_emit_acp,
+            request_approval=lambda *a: asyncio.sleep(0, result=False),
+            cancel_event=asyncio.Event(),
+        )
+        handle = _AcpSessionHandle(
+            session_key="s_acp_err",
+            signature=(),
+            managed=process_guard.ManagedSubprocess(["dummy"]),
+            active_ctx=dummy_ctx,
+        )
+
+        # 1. Start notification with redundant "MCP Tool ..." title
+        await acp._handle_notification(
+            handle,
+            "session/update",
+            {
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_1",
+                    "title": "MCP Tool set_pitch_control_points",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": {
+                        "ServerName": "utatan",
+                        "ToolName": "set_pitch_control_points",
+                        "Arguments": {"points": [{"tick": -10, "value": 0}]},
+                    },
+                }
+            },
+        )
+        # 2. Failed update with MCP JSON inside rawOutput
+        await acp._handle_notification(
+            handle,
+            "session/update",
+            {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_1",
+                    "status": "failed",
+                    "rawOutput": {
+                        "isError": True,
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps(
+                                    {"ok": False, "error": "工具参数校验失败：upsert_points.0.tick: >= 0"},
+                                    ensure_ascii=False,
+                                ),
+                            }
+                        ],
+                    },
+                }
+            },
+        )
+        # 3. Direct error object on tool_call_update
+        await acp._handle_notification(
+            handle,
+            "session/update",
+            {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_2",
+                    "toolName": "mcp__utatan__batch_edit_notes",
+                    "status": "failed",
+                    "error": {"message": "目标音符均处于锁定状态"},
+                }
+            },
+        )
+
+        assert len(emitted_acp) == 3
+        ev0_name, ev0 = emitted_acp[0]
+        ev1_name, ev1 = emitted_acp[1]
+        ev2_name, ev2 = emitted_acp[2]
+        assert ev0_name == "harness_tool_update"
+        assert ev0["tool_name"] == "set_pitch_control_points"
+        assert "MCP Tool" not in ev0["title"]
+        assert ev0["status"] == "running"
+
+        assert ev1_name == "harness_tool_update"
+        assert ev1["tool_name"] == "set_pitch_control_points"
+        assert ev1["status"] == "error"
+        assert "upsert_points.0.tick" in (ev1["error"] or "")
+
+        assert ev2_name == "harness_tool_update"
+        assert ev2["tool_name"] == "batch_edit_notes"
+        assert ev2["status"] == "error"
+        assert "锁定状态" in (ev2["error"] or "")
+
+        # Codex mcpToolCall error propagation check
+        codex = CodexDriver()
+        emitted_codex: list[tuple[str, dict[str, Any]]] = []
+        c_ctx = DriverTurnContext(
+            session_id="s_cdx_err",
+            turn_id="t_cdx_err",
+            user_message="调音",
+            history=[],
+            context_summary="",
+            config=DriverConfig(driver="codex"),
+            emit=lambda ev, d: asyncio.sleep(0, result=emitted_codex.append((ev, d))),
+            request_approval=lambda *a: asyncio.sleep(0, result=False),
+            cancel_event=asyncio.Event(),
+        )
+        c_handle = _CodexSessionHandle(
+            session_key="s_cdx_err",
+            signature=(),
+            managed=process_guard.ManagedSubprocess(["dummy"]),
+            active_ctx=c_ctx,
+        )
+        await codex._handle_notification(
+            c_handle,
+            "item/completed",
+            {
+                "item": {
+                    "type": "mcpToolCall",
+                    "id": "call_cdx_1",
+                    "server": "utatan",
+                    "tool": "mcp__utatan__set_pitch_control_points",
+                    "status": "failed",
+                    "result": {
+                        "isError": True,
+                        "content": [{"type": "text", "text": '{"ok":false,"error":"Codex校验失败详情"}'}],
+                    },
+                }
+            },
+        )
+        assert len(emitted_codex) == 1
+        assert emitted_codex[0][1]["tool_name"] == "set_pitch_control_points"
+        assert emitted_codex[0][1]["status"] == "error"
+        assert "Codex校验失败详情" in (emitted_codex[0][1]["error"] or "")
+
+        # End-to-end session_manager dedup & error preservation:
+        # Harness emits running -> Backend execute_tool emits ValidationError -> Sparse harness failed update arrives
+        class _FakeErrorMergingDriver:
+            driver_id = "antigravity"
+
+            async def run_turn(self, turn_ctx: DriverTurnContext) -> str:
+                await turn_ctx.emit(
+                    "harness_tool_update",
+                    {
+                        "tool_call_id": "acp_call_99",
+                        "tool_name": "MCP Tool set_pitch_control_points",
+                        "title": "MCP Tool set_pitch_control_points",
+                        "status": "in_progress",
+                        "kind": "mcp",
+                    },
+                )
+                # Real backend execute_tool validation failure on same turn
+                await execute_tool(
+                    "set_pitch_control_points",
+                    {"upsert_points": [{"tick": -99, "value": 0.0}]},
+                    ToolExecutionContext(
+                        session_id=turn_ctx.session_id,
+                        turn_id=turn_ctx.turn_id,
+                        source="antigravity",
+                    ),
+                )
+                # Sparse trailing harness failed notification without error payload must NOT wipe real error
+                await turn_ctx.emit(
+                    "harness_tool_update",
+                    {
+                        "tool_call_id": "acp_call_99",
+                        "tool_name": "MCP Tool set_pitch_control_points",
+                        "title": "MCP Tool set_pitch_control_points",
+                        "status": "failed",
+                        "kind": "mcp",
+                        "error": None,
+                    },
+                )
+                return "已处理参数错误。"
+
+            async def cancel_session(self, session_id: str) -> None:
+                return None
+
+            async def close_session(self, session_id: str) -> None:
+                return None
+
+            async def close_all(self) -> None:
+                return None
+
+        ai_session_manager.set_driver_instance("antigravity", _FakeErrorMergingDriver())  # type: ignore[arg-type]
+        sess = ai_session_manager.create_session(title="MergeErr", driver="antigravity")
+        sid = sess["id"]
+        sub_id, queue = ai_session_manager.register_event_stream(session_id=sid)
+        try:
+            await ai_session_manager.send_message(sid, "测试合并报错", driver="antigravity")
+            sse_events: list[dict[str, Any]] = []
+            for _ in range(30):
+                ev = await asyncio.wait_for(queue.get(), timeout=3.0)
+                sse_events.append(ev)
+                if ev["type"] in ("turn_completed", "turn_error", "turn_cancelled"):
+                    break
+            detail = ai_session_manager.get_session(sid)
+            assert detail is not None
+            tools_in_msg = detail["messages"][-1]["tools"]
+            # Must merge into ONE single record (zero duplicate red banners) with real error text preserved
+            assert len(tools_in_msg) == 1
+            rec = tools_in_msg[0]
+            assert rec["tool_name"] == "set_pitch_control_points"
+            assert rec["status"] == "error"
+            assert "工具参数校验失败" in (rec["error"] or "")
+            assert any(
+                ev["type"] == "tool_end"
+                and "工具参数校验失败" in str((ev["payload"].get("record") or {}).get("error") or "")
+                for ev in sse_events
+            )
+        finally:
+            ai_session_manager.unregister_event_stream(sub_id)
+
+    _run(_verify_acp_codex_and_session_merge())
+
+
+# ======================================================================
+# 12. Full-Driver Dynamic Model Catalog, Hot Switching & Config Persistence
+# ======================================================================
+
+
+def test_all_drivers_dynamic_models_hot_switch_and_config_persistence(
+    _isolate_ai_runtime: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    sandbox_root = _isolate_ai_runtime
+
+    # --- A. PUT / POST /api/ai/config persistence for all 4 driver models ---
+    r_put = client.put(
+        "/api/ai/config",
+        headers=AUTH_HEADERS,
+        json={
+            "active_driver": "api",
+            "antigravity_model": "gemini-4-neon-high",
+            "codex_model": "gpt-6.3-astra",
+            "acp_model": "claude-acp-custom",
+            "api": {
+                "protocol": "openai_compat",
+                "base_url": "https://api.openai.com/v1",
+                "model": "gpt-4o",
+                "api_key": "sk-models-persist-9988",
+            },
+        },
+    )
+    assert r_put.status_code == 200
+    put_body = r_put.json()
+    assert put_body["antigravity_model"] == "gemini-4-neon-high"
+    assert put_body["codex_model"] == "gpt-6.3-astra"
+    assert put_body["acp_model"] == "claude-acp-custom"
+    assert put_body["api"]["model"] == "gpt-4o"
+    assert put_body["api"]["has_api_key"] is True
+
+    # Partial POST update of one model must preserve all other models & DPAPI key
+    r_post = client.post(
+        "/api/ai/config",
+        headers=AUTH_HEADERS,
+        json={"acp": {"model": "acp-alias-v2"}, "antigravity_model": "gemini-4-neon-xhigh"},
+    )
+    assert r_post.status_code == 200
+    post_body = r_post.json()
+    assert post_body["antigravity_model"] == "gemini-4-neon-xhigh"
+    assert post_body["acp_model"] == "acp-alias-v2"
+    assert post_body["codex_model"] == "gpt-6.3-astra"
+    assert post_body["api"]["model"] == "gpt-4o"
+    assert post_body["api"]["has_api_key"] is True
+
+    # Disk persistence & reload verification
+    cfg_disk = json.loads((sandbox_root / "ai_config.json").read_text(encoding="utf-8"))
+    assert cfg_disk["antigravity_model"] == "gemini-4-neon-xhigh"
+    assert cfg_disk["codex_model"] == "gpt-6.3-astra"
+    assert cfg_disk["acp_model"] == "acp-alias-v2"
+    assert cfg_disk["api"]["model"] == "gpt-4o"
+    ai_session_manager._config = session_manager._default_config_dict()
+    ai_session_manager._load_config_from_disk()
+    r_get_cfg = client.get("/api/ai/config", headers=AUTH_HEADERS)
+    assert r_get_cfg.status_code == 200
+    reloaded = r_get_cfg.json()
+    assert reloaded["antigravity_model"] == "gemini-4-neon-xhigh"
+    assert reloaded["codex_model"] == "gpt-6.3-astra"
+    assert reloaded["acp_model"] == "acp-alias-v2"
+    assert reloaded["api"]["model"] == "gpt-4o"
+
+    # --- B. GET /api/ai/models for API driver (OpenAI / Anthropic / Gemini + SSRF + Failure Fallback) ---
+    seen_model_reqs: list[httpx.Request] = []
+
+    def _models_http_handler(request: httpx.Request) -> httpx.Response:
+        seen_model_reqs.append(request)
+        url_str = str(request.url)
+        if "api.openai.com" in url_str:
+            assert request.headers.get("authorization") == "Bearer sk-models-persist-9988"
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "gpt-4o", "owned_by": "openai"},
+                        {"id": "gpt-4.1-mini", "owned_by": "openai"},
+                    ]
+                },
+            )
+        if "api.anthropic.com" in url_str:
+            assert request.headers.get("x-api-key") == "sk-ant-models-1122"
+            assert request.headers.get("anthropic-version") == "2023-06-01"
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "claude-sonnet-4-20250514", "display_name": "Claude Sonnet 4"},
+                        {"id": "claude-haiku-3-5", "display_name": "Claude 3.5 Haiku"},
+                    ]
+                },
+            )
+        if "generativelanguage.googleapis.com" in url_str:
+            assert request.headers.get("x-goog-api-key") == "gm-models-3344"
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "name": "models/gemini-2.5-pro",
+                            "displayName": "Gemini 2.5 Pro",
+                            "supportedGenerationMethods": ["generateContent"],
+                        },
+                        {
+                            "name": "models/text-embedding-004",
+                            "displayName": "Embedding 004",
+                            "supportedGenerationMethods": ["embedContent"],
+                        },
+                    ]
+                },
+            )
+        if "fail-auth.example" in url_str:
+            return httpx.Response(401, text="Bad key sk-models-persist-9988 rejected")
+        return httpx.Response(500, text="unexpected")
+
+    mock_api_drv = ApiDriver(
+        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(_models_http_handler))
+    )
+    ai_session_manager.set_driver_instance("api", mock_api_drv)
+
+    # B1. OpenAI-compatible
+    r_m_oai = client.get("/api/ai/models?driver=api&refresh=true", headers=AUTH_HEADERS)
+    assert r_m_oai.status_code == 200
+    m_oai = r_m_oai.json()
+    assert m_oai["driver"] == "api" and m_oai["source"] == "live" and m_oai["error"] is None
+    assert [m["id"] for m in m_oai["models"]] == ["gpt-4o", "gpt-4.1-mini"]
+    assert m_oai["current_model"] == "gpt-4o"
+
+    # B2. Anthropic
+    client.post(
+        "/api/ai/config",
+        headers=AUTH_HEADERS,
+        json={
+            "api": {
+                "protocol": "anthropic",
+                "base_url": "https://api.anthropic.com",
+                "model": "claude-sonnet-4-20250514",
+                "api_key": "sk-ant-models-1122",
+            }
+        },
+    )
+    r_m_ant = client.get("/api/ai/models?driver=api&refresh=true", headers=AUTH_HEADERS)
+    assert r_m_ant.status_code == 200
+    m_ant = r_m_ant.json()
+    assert m_ant["source"] == "live"
+    assert [m["id"] for m in m_ant["models"]] == ["claude-sonnet-4-20250514", "claude-haiku-3-5"]
+
+    # B3. Gemini (strips "models/" prefix and skips non-generateContent)
+    client.post(
+        "/api/ai/config",
+        headers=AUTH_HEADERS,
+        json={
+            "api": {
+                "protocol": "gemini",
+                "base_url": "https://generativelanguage.googleapis.com",
+                "model": "models/gemini-2.5-pro",
+                "api_key": "gm-models-3344",
+            }
+        },
+    )
+    r_m_gem = client.get("/api/ai/models?driver=api&refresh=true", headers=AUTH_HEADERS)
+    assert r_m_gem.status_code == 200
+    m_gem = r_m_gem.json()
+    assert m_gem["source"] == "live"
+    assert [m["id"] for m in m_gem["models"]] == ["gemini-2.5-pro"]
+    assert m_gem["current_model"] == "gemini-2.5-pro"
+
+    # B4. API SSRF blocking (zero outbound requests made) & failure fallback + secret redaction
+    before_req_count = len(seen_model_reqs)
+    ssrf_res = _run(
+        mock_api_drv.list_models(
+            DriverConfig(
+                driver="api",
+                api_protocol="openai_compat",
+                api_base_url="http://169.254.169.254/latest/meta-data",
+                api_model="fallback-safe-model",
+                api_key="sk-secret-ssrf-0000",
+            ),
+            force_refresh=True,
+        )
+    )
+    assert len(seen_model_reqs) == before_req_count
+    assert ssrf_res["source"] == "fallback"
+    assert ssrf_res["models"][0]["id"] == "fallback-safe-model"
+    assert ssrf_res["error"]
+
+    client.post(
+        "/api/ai/config",
+        headers=AUTH_HEADERS,
+        json={
+            "api": {
+                "protocol": "openai_compat",
+                "base_url": "https://fail-auth.example/v1",
+                "model": "gpt-4o",
+                "api_key": "sk-models-persist-9988",
+            }
+        },
+    )
+    r_m_fail = client.get("/api/ai/models?driver=api&refresh=true", headers=AUTH_HEADERS)
+    assert r_m_fail.status_code == 200
+    m_fail = r_m_fail.json()
+    assert m_fail["source"] == "fallback"
+    assert [m["id"] for m in m_fail["models"]] == ["gpt-4o"]
+    assert "sk-models-persist-9988" not in (m_fail["error"] or "")
+    assert "[REDACTED]" in (m_fail["error"] or "")
+
+    # --- C. ACP driver: GET /api/ai/models (models + configOptions) & same-session hot-switch ---
+    async def _verify_acp_models_and_hot_switch():
+        # C1. Antigravity mode returning `models.availableModels` + `currentModelId`
+        agy_drv = AcpDriver(mode="antigravity")
+        monkeypatch.setattr(
+            agy_drv,
+            "_resolve_command_from_config",
+            lambda _cfg: ["mock_agy", "acp", "--stdio"],
+        )
+        agy_sess_res = {
+            "sessionId": "acp_sess_agy_1",
+            "models": {
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [
+                    {"modelId": "gemini-4-neon-high", "name": "Gemini Neon High"},
+                    {"modelId": "gemini-4-neon-xhigh", "name": "Gemini Neon XHigh"},
+                ],
+            },
+        }
+        fake_proc_alive = SimpleNamespace(returncode=None)
+        fake_managed = process_guard.ManagedSubprocess(["mock_agy", "acp", "--stdio"])
+        fake_managed.process = fake_proc_alive  # type: ignore[assignment]
+        cmd_key = ("mock_agy", "acp", "--stdio")
+        base_sig = ("antigravity", cmd_key, "http://127.0.0.1:8000/api/ai/mcp", INTERNAL_MCP_TOKEN)
+        agy_handle = _AcpSessionHandle(
+            session_key="s_hot_agy",
+            signature=(*base_sig, "gemini-4-neon-high"),
+            managed=fake_managed,
+            acp_session_id="acp_sess_agy_1",
+            initialized=True,
+        )
+        agy_drv._record_session_models(agy_handle, cmd_key, agy_sess_res)
+        agy_drv._sessions["s_hot_agy"] = agy_handle
+
+        ai_session_manager.set_driver_instance("antigravity", agy_drv)
+        r_agy_models = client.get("/api/ai/models?driver=antigravity", headers=AUTH_HEADERS)
+        assert r_agy_models.status_code == 200
+        am = r_agy_models.json()
+        assert am["driver"] == "antigravity" and am["source"] == "live"
+        assert am["default_model"] == "gemini-4-neon-high"
+        assert [m["id"] for m in am["models"]] == ["gemini-4-neon-high", "gemini-4-neon-xhigh"]
+
+        # Hot-switch model on existing active session -> sends session/set_model, keeps acp_session_id!
+        acp_rpc_calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def _fake_acp_rpc(_h, method: str, params: dict[str, Any], **_kw):
+            acp_rpc_calls.append((method, params))
+            return {}
+
+        agy_drv._rpc_call = _fake_acp_rpc  # type: ignore[method-assign]
+        hot_ctx = DriverTurnContext(
+            session_id="s_hot_agy",
+            turn_id="t_hot_1",
+            user_message="hi",
+            history=[],
+            context_summary="",
+            config=DriverConfig(
+                driver="antigravity",
+                antigravity_model="gemini-4-neon-xhigh",
+                mcp_http_url="http://127.0.0.1:8000/api/ai/mcp",
+                mcp_token=INTERNAL_MCP_TOKEN,
+            ),
+            emit=lambda *a: asyncio.sleep(0),
+            request_approval=lambda *a: asyncio.sleep(0, result=False),
+            cancel_event=asyncio.Event(),
+        )
+        reused = await agy_drv._ensure_session(hot_ctx)
+        assert reused is agy_handle
+        assert reused.acp_session_id == "acp_sess_agy_1"
+        assert reused.current_model_id == "gemini-4-neon-xhigh"
+        assert acp_rpc_calls == [
+            ("session/set_model", {"sessionId": "acp_sess_agy_1", "modelId": "gemini-4-neon-xhigh"})
+        ]
+
+        # C2. Generic ACP mode returning `configOptions` + hot-switch via session/set_config_option
+        acp_drv = AcpDriver(mode="acp")
+        monkeypatch.setattr(acp_drv, "_resolve_command_from_config", lambda _cfg: ["mock_acp", "--stdio"])
+        acp_sess_res = {
+            "sessionId": "acp_sess_gen_1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "acp-m1",
+                    "options": [
+                        {"value": "acp-m1", "name": "ACP Model 1"},
+                        {"value": "acp-m2", "name": "ACP Model 2"},
+                    ],
+                }
+            ],
+        }
+        fake_managed2 = process_guard.ManagedSubprocess(["mock_acp", "--stdio"])
+        fake_managed2.process = fake_proc_alive  # type: ignore[assignment]
+        cmd_key2 = ("mock_acp", "--stdio")
+        acp_handle = _AcpSessionHandle(
+            session_key="s_hot_acp",
+            signature=("acp", cmd_key2, "http://127.0.0.1:8000/api/ai/mcp", INTERNAL_MCP_TOKEN, "acp-m1"),
+            managed=fake_managed2,
+            acp_session_id="acp_sess_gen_1",
+            initialized=True,
+        )
+        acp_drv._record_session_models(acp_handle, cmd_key2, acp_sess_res)
+        acp_drv._sessions["s_hot_acp"] = acp_handle
+
+        ai_session_manager.set_driver_instance("acp", acp_drv)
+        r_acp_models = client.get("/api/ai/models?driver=acp", headers=AUTH_HEADERS)
+        assert r_acp_models.status_code == 200
+        gm = r_acp_models.json()
+        assert gm["driver"] == "acp" and gm["source"] == "live"
+        assert gm["default_model"] == "acp-m1"
+        assert [m["id"] for m in gm["models"]] == ["acp-m1", "acp-m2"]
+
+        gen_rpc_calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def _fake_gen_rpc(_h, method: str, params: dict[str, Any], **_kw):
+            gen_rpc_calls.append((method, params))
+            return {}
+
+        acp_drv._rpc_call = _fake_gen_rpc  # type: ignore[method-assign]
+        hot_ctx2 = DriverTurnContext(
+            session_id="s_hot_acp",
+            turn_id="t_hot_2",
+            user_message="hi",
+            history=[],
+            context_summary="",
+            config=DriverConfig(
+                driver="acp",
+                acp_model="acp-m2",
+                mcp_http_url="http://127.0.0.1:8000/api/ai/mcp",
+                mcp_token=INTERNAL_MCP_TOKEN,
+            ),
+            emit=lambda *a: asyncio.sleep(0),
+            request_approval=lambda *a: asyncio.sleep(0, result=False),
+            cancel_event=asyncio.Event(),
+        )
+        reused2 = await acp_drv._ensure_session(hot_ctx2)
+        assert reused2 is acp_handle
+        assert reused2.acp_session_id == "acp_sess_gen_1"
+        assert reused2.current_model_id == "acp-m2"
+        assert gen_rpc_calls == [
+            (
+                "session/set_config_option",
+                {"sessionId": "acp_sess_gen_1", "configId": "model", "value": "acp-m2"},
+            )
+        ]
+
+    _run(_verify_acp_models_and_hot_switch())
+
+    # --- D. Codex driver: GET /api/ai/models (model/list) & same-thread model switch ---
+    async def _verify_codex_models_and_thread_persistence():
+        cdx = CodexDriver()
+        monkeypatch.setattr(cdx, "_resolve_codex_exe_from_config", lambda _cfg: "mock_codex.exe")
+        fake_proc_alive = SimpleNamespace(returncode=None)
+        fake_managed = process_guard.ManagedSubprocess(["mock_codex.exe", "app-server", "--stdio"])
+        fake_managed.process = fake_proc_alive  # type: ignore[assignment]
+        sig = ("mock_codex.exe", "http://127.0.0.1:8000/api/ai/mcp", INTERNAL_MCP_TOKEN, False)
+        cdx_handle = _CodexSessionHandle(
+            session_key="s_hot_codex",
+            signature=sig,
+            managed=fake_managed,
+            thread_id="thr_keep_99",
+            initialized=True,
+        )
+        cdx._sessions["s_hot_codex"] = cdx_handle
+
+        turn_start_calls: list[dict[str, Any]] = []
+
+        async def _fake_cdx_rpc(handle: _CodexSessionHandle, method: str, params: dict[str, Any], **_kw):
+            if method == "model/list":
+                if not params.get("cursor"):
+                    return {
+                        "data": [
+                            {"model": "gpt-6.3-astra", "displayName": "GPT-6.3 Astra", "isDefault": True},
+                            {"model": "gpt-internal-hidden", "displayName": "Hidden", "hidden": True},
+                        ],
+                        "nextCursor": "page2",
+                    }
+                return {
+                    "data": [
+                        {"model": "gpt-6.3-mini", "displayName": "GPT-6.3 Mini", "isDefault": False},
+                    ],
+                    "nextCursor": None,
+                }
+            if method == "turn/start":
+                turn_start_calls.append(dict(params))
+                handle.turn_text_chunks.append(f"ok:{params.get('model')}")
+                if handle.turn_done_future is not None and not handle.turn_done_future.done():
+                    handle.turn_done_future.set_result({"status": "completed"})
+                return {"turn": {"id": f"turn_{len(turn_start_calls)}"}}
+            return {}
+
+        cdx._rpc_call = _fake_cdx_rpc  # type: ignore[method-assign]
+        ai_session_manager.set_driver_instance("codex", cdx)
+
+        # D1. GET /api/ai/models?driver=codex&refresh=true via active handle model/list (paginated + hidden filtered)
+        r_cdx_models = client.get("/api/ai/models?driver=codex&refresh=true", headers=AUTH_HEADERS)
+        assert r_cdx_models.status_code == 200
+        cm = r_cdx_models.json()
+        assert cm["driver"] == "codex" and cm["source"] == "live"
+        assert cm["default_model"] == "gpt-6.3-astra"
+        assert [m["id"] for m in cm["models"]] == ["gpt-6.3-astra", "gpt-6.3-mini"]
+
+        # D2. Switch codex_model across turns WITHOUT dropping thread_id!
+        for idx_t, model_id in enumerate(("gpt-6.3-astra", "gpt-6.3-mini"), 1):
+            t_ctx = DriverTurnContext(
+                session_id="s_hot_codex",
+                turn_id=f"t_cdx_{idx_t}",
+                user_message=f"turn {idx_t}",
+                history=[],
+                context_summary="",
+                config=DriverConfig(
+                    driver="codex",
+                    codex_model=model_id,
+                    mcp_http_url="http://127.0.0.1:8000/api/ai/mcp",
+                    mcp_token=INTERNAL_MCP_TOKEN,
+                ),
+                emit=lambda *a: asyncio.sleep(0),
+                request_approval=lambda *a: asyncio.sleep(0, result=False),
+                cancel_event=asyncio.Event(),
+            )
+            reply = await cdx.run_turn(t_ctx)
+            assert reply == f"ok:{model_id}"
+
+        assert len(turn_start_calls) == 2
+        assert turn_start_calls[0]["threadId"] == "thr_keep_99"
+        assert turn_start_calls[1]["threadId"] == "thr_keep_99"
+        assert turn_start_calls[0]["model"] == "gpt-6.3-astra"
+        assert turn_start_calls[1]["model"] == "gpt-6.3-mini"
+        assert cdx._sessions["s_hot_codex"] is cdx_handle
+
+    _run(_verify_codex_models_and_thread_persistence())
+
+
+# ======================================================================
+# 13. Security Audit Round-2 Hardening Regressions (OOM Caps, Streaming Limit, Strict Model Validation)
+# ======================================================================
+
+
+def test_audit_regression_curve_macros_huge_span_oom_guard_and_ornament_cap():
+    import time as _time
+    from app.core.models import MAX_CURVE_POINTS_PER_CHANNEL
+
+    # 1. Huge-span notes: start_pos=0 & start_pos=500_000_000 (plus single 500M-tick long note)
+    proj = create_empty_project()
+    proj.name = "Huge_Span_OOM_Guard"
+    proj.tracks[0].notes = [
+        NoteItem(id="h_start", start_pos=0, length=480, original_length=480, key_number=64, lyric="あ"),
+        NoteItem(
+            id="h_end",
+            start_pos=500_000_000,
+            length=480,
+            original_length=480,
+            key_number=69,
+            lyric="い",
+        ),
+        NoteItem(
+            id="h_giant",
+            start_pos=0,
+            length=500_000_000,
+            original_length=500_000_000,
+            key_number=67,
+            lyric="う",
+        ),
+    ]
+    live_workspace.set_project(proj)
+
+    macro_cases = (
+        ("phrase_arch", ["h_start", "h_end"]),
+        ("tension_push", ["h_start", "h_end"]),
+        ("straight_contrast", ["h_giant"]),
+        ("falsetto_flip", ["h_giant"]),
+        ("growl_accent", ["h_giant"]),
+        ("vibrato_ramp", ["h_giant"]),
+        ("breathy_release", ["h_giant"]),
+    )
+    for gesture, nids in macro_cases:
+        t0 = _time.perf_counter()
+        res = _run(execute_tool("apply_vocal_gesture", {"gesture": gesture, "note_ids": nids}))
+        elapsed = _time.perf_counter() - t0
+        assert res["ok"] is True, f"huge-span {gesture} failed: {res}"
+        assert elapsed < 1.5, f"huge-span {gesture} took too long: {elapsed:.3f}s"
+
+        cur = live_workspace.get_project_copy()
+        assert cur is not None and cur.tracks[0].params is not None
+        for ch, pts in cur.tracks[0].params.curves.items():
+            spec = CURVE_CHANNEL_SPECS[ch]
+            assert len(pts) <= MAX_CURVE_POINTS_PER_CHANNEL, (
+                f"{gesture} exceeded MAX_CURVE_POINTS_PER_CHANNEL on {ch}: {len(pts)}"
+            )
+            assert len(pts) <= 4500, f"{gesture} produced excessive curve points on {ch}: {len(pts)}"
+            assert all(spec["min"] - 1e-6 <= p.value <= spec["max"] + 1e-6 for p in pts)
+
+    # 2. ornament_notes target cap (<= 200 notes even when start_tick/end_tick selects > 200 notes)
+    proj_many = create_empty_project()
+    proj_many.tracks[0].notes = [
+        NoteItem(
+            id=f"m_{i}",
+            start_pos=480 + i * 480,
+            length=240,
+            original_length=240,
+            key_number=60 + (i % 7),
+            lyric="ら",
+        )
+        for i in range(240)
+    ]
+    live_workspace.set_project(proj_many)
+    t_orn = _time.perf_counter()
+    r_orn = _run(
+        execute_tool(
+            "ornament_notes",
+            {"style": "grace_note", "start_tick": 0, "end_tick": 200000, "grace_ticks": 60},
+        )
+    )
+    assert r_orn["ok"] is True
+    assert (_time.perf_counter() - t_orn) < 2.0
+    assert r_orn["data"]["inserted_count"] == 200
+    assert r_orn["data"].get("truncated_targets") == 40
+
+
+def test_audit_regression_api_list_models_streaming_4mib_and_error_body_caps():
+    # 1. 200 OK streaming body exceeding 4 MiB without Content-Length MUST abort early & degrade safely
+    chunks_yielded_200 = 0
+    chunk_512k = b"x" * (512 * 1024)
+
+    class _OversizedModelsStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks_yielded_200
+            for _ in range(100):  # 50 MiB total if not aborted early
+                chunks_yielded_200 += 1
+                yield chunk_512k
+
+        async def aclose(self) -> None:
+            return None
+
+    drv_200 = ApiDriver(
+        http_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    stream=_OversizedModelsStream(),
+                )
+            )
+        )
+    )
+    res_big = _run(
+        drv_200.list_models(
+            DriverConfig(
+                driver="api",
+                api_protocol="openai_compat",
+                api_base_url="https://api.openai.com/v1",
+                api_model="gpt-4o-safe",
+                api_key="sk-stream-cap-1234",
+            ),
+            force_refresh=True,
+        )
+    )
+    assert res_big["source"] == "fallback"
+    assert res_big["models"] and res_big["models"][0]["id"] == "gpt-4o-safe"
+    assert "4 MiB" in (res_big["error"] or "")
+    # 4 MiB / 512 KiB = 8 chunks; must abort immediately on the 9th chunk (never buffer 100 chunks)
+    assert 8 < chunks_yielded_200 <= 10, f"expected early abort around 9 chunks, got {chunks_yielded_200}"
+
+    # 2. 4xx/5xx error stream exceeding 64 KiB MUST also abort early & redact API key
+    chunks_yielded_err = 0
+    secret_k = "sk-err-stream-secret-9999"
+
+    class _OversizedErrorStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks_yielded_err
+            for i in range(40):
+                chunks_yielded_err += 1
+                if i == 0:
+                    yield (f"Rejected key {secret_k} " + ("E" * 32768)).encode("utf-8")
+                else:
+                    yield b"E" * 32768
+
+        async def aclose(self) -> None:
+            return None
+
+    drv_err = ApiDriver(
+        http_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    401,
+                    headers={"content-type": "text/plain"},
+                    stream=_OversizedErrorStream(),
+                )
+            )
+        )
+    )
+    res_err = _run(
+        drv_err.list_models(
+            DriverConfig(
+                driver="api",
+                api_protocol="openai_compat",
+                api_base_url="https://api.openai.com/v1",
+                api_model="gpt-4o-safe",
+                api_key=secret_k,
+            ),
+            force_refresh=True,
+        )
+    )
+    assert res_err["source"] == "fallback"
+    assert secret_k not in (res_err["error"] or "")
+    assert "[REDACTED]" in (res_err["error"] or "")
+    assert chunks_yielded_err <= 4, f"error stream was not capped at 64 KiB: {chunks_yielded_err} chunks"
+
+
+def test_audit_regression_config_model_type_and_control_char_rejections():
+    # Baseline valid config
+    r_init = client.put(
+        "/api/ai/config",
+        headers=AUTH_HEADERS,
+        json={
+            "antigravity_model": "gemini-4-neon-high",
+            "codex_model": "gpt-6.3-astra",
+            "acp_model": "acp-safe-v1",
+            "api": {"model": "gpt-4o-mini"},
+        },
+    )
+    assert r_init.status_code == 200
+
+    invalid_payloads: list[dict[str, Any]] = [
+        # Non-string model fields (dict, list, int, bool)
+        {"acp_model": {"nested": "bad"}},
+        {"antigravity_model": ["gemini-4"]},
+        {"codex_model": 12345},
+        {"codex_model": True},
+        {"api": {"model": ["gpt-4o"]}},
+        {"api": {"model": {"id": "gpt-4o"}}},
+        {"acp": {"model": {"id": "acp-bad"}}},
+        {"api": "not-a-dict"},
+        {"acp": ["not-a-dict"]},
+        # Control characters (\r, \n, \x00, \x1f, \x7f)
+        {"acp_model": "acp-model\r\nX-Injected: 1"},
+        {"antigravity_model": "gemini\x00null"},
+        {"codex_model": "gpt-6\nnewline"},
+        {"api": {"model": "gpt-4o\x1fctrl"}},
+        {"acp": {"model": "acp\x7fdel"}},
+    ]
+    for payload in invalid_payloads:
+        r_put = client.put("/api/ai/config", headers=AUTH_HEADERS, json=payload)
+        assert r_put.status_code == 400, f"PUT accepted or 500'd invalid payload {payload!r}: {r_put.status_code}"
+        r_post = client.post("/api/ai/config", headers=AUTH_HEADERS, json=payload)
+        assert r_post.status_code == 400, f"POST accepted or 500'd invalid payload {payload!r}: {r_post.status_code}"
+
+    # Existing valid configuration remains completely intact
+    cur_cfg = client.get("/api/ai/config", headers=AUTH_HEADERS).json()
+    assert cur_cfg["antigravity_model"] == "gemini-4-neon-high"
+    assert cur_cfg["codex_model"] == "gpt-6.3-astra"
+    assert cur_cfg["acp_model"] == "acp-safe-v1"
+    assert cur_cfg["api"]["model"] == "gpt-4o-mini"

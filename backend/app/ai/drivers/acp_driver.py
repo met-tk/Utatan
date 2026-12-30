@@ -6,13 +6,15 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shlex
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from app.ai.drivers.base import BaseAiDriver, DriverTurnContext, UTATAN_SYSTEM_PROMPT
+from app.ai.drivers.base import BaseAiDriver, DriverConfig, DriverTurnContext, UTATAN_SYSTEM_PROMPT
 from app.ai.process_guard import (
     ManagedSubprocess,
     build_safe_subprocess_argv,
@@ -34,6 +36,12 @@ _TOOL_ALIAS_KEYS = frozenset({"toolname", "tool"})
 _ARGS_ALIAS_KEYS = frozenset({"arguments", "args", "input"})
 _ALLOWED_MCP_WRAPPER_KEYS = _SERVER_ALIAS_KEYS | _TOOL_ALIAS_KEYS | _ARGS_ALIAS_KEYS
 _MAX_RPC_LINE_BYTES = 32 * 1024 * 1024  # 32 MiB ceiling per JSON-RPC line
+_MODELS_CACHE_TTL_SEC = 300.0
+_MODELS_PROBE_TIMEOUT_SEC = 12.0
+_TOOL_PREFIX_RE = re.compile(
+    r"^(?:mcp\s+tool|mcp_tool|mcp__utatan__|mcp__[a-z0-9_-]+__|mcp_utatan_|utatan__|utatan_|utatan[:/.]|mcp:|tool:)\s*:?\s*",
+    re.IGNORECASE,
+)
 
 
 def _get_registered_utatan_tool_names() -> tuple[frozenset[str], frozenset[str]]:
@@ -50,6 +58,380 @@ def _get_registered_utatan_tool_names() -> tuple[frozenset[str], frozenset[str]]
         return frozenset(all_names), frozenset(mutating_names)
     except Exception:
         return frozenset(), frozenset()
+
+
+def _get_utatan_tool_title(tool_name: str) -> str:
+    """Lookup human-readable Chinese title for a registered Utatan tool, if present."""
+    if not tool_name:
+        return ""
+    try:
+        from app.ai.tools import TOOL_REGISTRY
+
+        spec = TOOL_REGISTRY.get(tool_name)
+        if spec is not None and getattr(spec, "title", ""):
+            return str(spec.title)
+    except Exception:
+        pass
+    return ""
+
+
+def _normalize_acp_tool_status(raw_status: Any, *, default: str = "running") -> str:
+    s = str(raw_status or "").strip().lower()
+    if not s:
+        return default
+    if s in ("in_progress", "pending", "started", "running", "queued"):
+        return "running"
+    if s in ("completed", "succeeded", "success", "done", "ok"):
+        return "completed"
+    if s in ("failed", "error", "failure"):
+        return "error"
+    if s in ("denied", "rejected", "cancelled", "canceled"):
+        return "denied"
+    return s
+
+
+def _strip_tool_name_prefixes(raw: str) -> str:
+    name = (raw or "").strip()
+    if not name:
+        return ""
+    prev = ""
+    while name != prev:
+        prev = name
+        name = _TOOL_PREFIX_RE.sub("", name).strip()
+    return name
+
+
+def _extract_mcp_wrapper_fields(raw_input: Any) -> tuple[str, Any]:
+    """If raw_input looks like an MCP wrapper dict, return (inner_tool_name, inner_args)."""
+    if not isinstance(raw_input, dict):
+        return "", raw_input
+    inner_tool = ""
+    inner_args: Any = None
+    has_inner_args = False
+    for k, v in raw_input.items():
+        if not isinstance(k, str):
+            continue
+        lk = k.strip().lower()
+        if lk in ("toolname", "tool", "tool_name") and isinstance(v, str) and v.strip():
+            inner_tool = v.strip()
+        elif lk in ("arguments", "args", "input"):
+            inner_args = v
+            has_inner_args = True
+    return inner_tool, (inner_args if has_inner_args else raw_input)
+
+
+def _format_args_preview(raw_input: Any, max_chars: int = 240) -> str:
+    if raw_input is None or raw_input == {} or raw_input == "":
+        return ""
+    _inner_tool, unwrapped = _extract_mcp_wrapper_fields(raw_input)
+    target = unwrapped if unwrapped is not None else raw_input
+    if target == {} or target == "":
+        return ""
+    try:
+        text = json.dumps(target, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        text = str(target)
+    if len(text) > max_chars:
+        return text[: max_chars - 3] + "..."
+    return text
+
+
+def _resolve_acp_display_tool_name(
+    raw_name: str,
+    raw_title: str,
+    raw_input: Any,
+) -> tuple[str, str]:
+    """Extract clean canonical tool_name and non-redundant human title from an ACP tool update."""
+    inner_tool, _ = _extract_mcp_wrapper_fields(raw_input)
+    cleaned_raw = (raw_name or "").strip()
+    cleaned_title = (raw_title or "").strip()
+
+    candidate = ""
+    if inner_tool:
+        candidate = _strip_tool_name_prefixes(inner_tool)
+    elif cleaned_raw and cleaned_raw.lower() not in _MCP_WRAPPER_TOOL_NAMES:
+        candidate = _strip_tool_name_prefixes(cleaned_raw)
+    elif cleaned_title:
+        candidate = _strip_tool_name_prefixes(cleaned_title)
+    elif cleaned_raw:
+        candidate = cleaned_raw
+
+    tool_name = candidate or "mcp_tool"
+    utatan_title = _get_utatan_tool_title(tool_name)
+    stripped_title = _strip_tool_name_prefixes(cleaned_title)
+    is_redundant_title = (
+        not cleaned_title
+        or cleaned_title.lower() == tool_name.lower()
+        or stripped_title.lower() == tool_name.lower()
+        or cleaned_title.lower() in _MCP_WRAPPER_TOOL_NAMES
+    )
+    if utatan_title and is_redundant_title:
+        title = utatan_title
+    elif not is_redundant_title:
+        title = cleaned_title
+    else:
+        title = utatan_title or tool_name
+    return tool_name, title
+
+
+def _extract_acp_tool_feedback(
+    update: dict[str, Any],
+    norm_status: str,
+) -> tuple[str, Optional[str], bool]:
+    """Recursively inspect rawOutput/content/error/result/message to extract (summary, error, is_error)."""
+    errors: list[str] = []
+    summaries: list[str] = []
+    texts: list[str] = []
+    saw_is_error = norm_status in ("error", "denied")
+
+    def _add_unique(bucket: list[str], value: str) -> None:
+        cleaned = value.strip()
+        if cleaned and cleaned not in bucket:
+            bucket.append(cleaned)
+
+    def _walk(node: Any, *, depth: int = 0, as_error: bool = False) -> None:
+        nonlocal saw_is_error
+        if node is None or depth > 8:
+            return
+        if isinstance(node, str):
+            s = node.strip()
+            if not s:
+                return
+            if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+                try:
+                    parsed = json.loads(s)
+                    _walk(parsed, depth=depth + 1, as_error=as_error)
+                    return
+                except Exception:
+                    pass
+            if as_error:
+                _add_unique(errors, s)
+            else:
+                _add_unique(texts, s)
+            return
+
+        if isinstance(node, list):
+            for item in node[:64]:
+                _walk(item, depth=depth + 1, as_error=as_error)
+            return
+
+        if isinstance(node, dict):
+            node_is_err = (
+                as_error
+                or node.get("isError") is True
+                or node.get("is_error") is True
+                or node.get("ok") is False
+            )
+            if node_is_err:
+                saw_is_error = True
+
+            err_val = node.get("error")
+            if err_val is not None:
+                saw_is_error = True
+                if isinstance(err_val, str) and err_val.strip():
+                    _add_unique(errors, err_val)
+                elif isinstance(err_val, dict):
+                    msg = err_val.get("message") or err_val.get("detail") or err_val.get("error")
+                    if isinstance(msg, str) and msg.strip():
+                        _add_unique(errors, msg)
+                    else:
+                        _walk(err_val, depth=depth + 1, as_error=True)
+                else:
+                    _walk(err_val, depth=depth + 1, as_error=True)
+
+            sum_val = node.get("summary")
+            if isinstance(sum_val, str) and sum_val.strip():
+                _add_unique(summaries, sum_val)
+
+            if node_is_err:
+                for key in ("detail", "message", "reason"):
+                    val = node.get(key)
+                    if isinstance(val, str) and val.strip():
+                        _add_unique(errors, val)
+
+            for key in (
+                "rawOutput",
+                "raw_output",
+                "result",
+                "output",
+                "content",
+                "text",
+                "message",
+                "details",
+                "structuredContent",
+            ):
+                if key in node and node[key] is not None:
+                    val = node[key]
+                    if key == "message" and isinstance(val, str):
+                        if node_is_err:
+                            _add_unique(errors, val)
+                        else:
+                            _add_unique(texts, val)
+                    else:
+                        _walk(val, depth=depth + 1, as_error=node_is_err)
+
+    for top_key, force_err in (
+        ("error", True),
+        ("rawOutput", False),
+        ("raw_output", False),
+        ("result", False),
+        ("output", False),
+        ("content", False),
+        ("message", False),
+        ("details", False),
+    ):
+        if top_key in update and update[top_key] is not None:
+            _walk(update[top_key], depth=0, as_error=force_err)
+
+    if update.get("isError") is True or update.get("is_error") is True:
+        saw_is_error = True
+
+    err_text: Optional[str] = None
+    if errors:
+        err_text = errors[0][:600]
+    elif saw_is_error and texts:
+        err_text = " | ".join(texts[:3])[:600]
+
+    is_error = bool(saw_is_error or err_text)
+    if summaries:
+        summary_text = summaries[0][:240]
+    elif not is_error and texts:
+        summary_text = texts[0][:240]
+    else:
+        summary_text = ""
+
+    return summary_text, err_text, is_error
+
+
+def _parse_acp_models_from_session(
+    sess_res: dict[str, Any],
+) -> tuple[list[dict[str, Any]], str, Optional[str], set[str], set[str]]:
+    """Parse available models and default model from an ACP session/new result.
+
+    Returns (models, default_model_id, model_config_option_id, available_model_ids, config_option_values).
+    """
+    config_option_id: Optional[str] = None
+    config_default = ""
+    config_models: list[dict[str, Any]] = []
+    config_values: set[str] = set()
+
+    raw_cfg_opts = sess_res.get("configOptions") or sess_res.get("config_options") or []
+    if isinstance(raw_cfg_opts, list):
+        for opt in raw_cfg_opts:
+            if not isinstance(opt, dict):
+                continue
+            oid = str(opt.get("id") or "").strip()
+            cat = str(opt.get("category") or "").strip().lower()
+            if cat == "model" or oid.lower() == "model":
+                config_option_id = oid or "model"
+                config_default = str(opt.get("currentValue") or opt.get("current_value") or "").strip()
+                raw_options = opt.get("options") or []
+                flat_options: list[dict[str, Any]] = []
+                if isinstance(raw_options, list):
+                    for entry in raw_options:
+                        if not isinstance(entry, dict):
+                            continue
+                        if isinstance(entry.get("options"), list):
+                            for sub in entry["options"]:
+                                if isinstance(sub, dict):
+                                    flat_options.append(sub)
+                        else:
+                            flat_options.append(entry)
+                seen_cfg: set[str] = set()
+                for item in flat_options:
+                    val = str(item.get("value") or item.get("id") or "").strip()
+                    if not val or val in seen_cfg:
+                        continue
+                    seen_cfg.add(val)
+                    config_values.add(val)
+                    config_models.append(
+                        {
+                            "id": val,
+                            "name": str(item.get("name") or item.get("displayName") or val).strip(),
+                            "description": str(item.get("description") or "").strip(),
+                            "is_default": bool(val == config_default) if config_default else False,
+                        }
+                    )
+                break
+
+    available_models: list[dict[str, Any]] = []
+    available_ids: set[str] = set()
+    models_default = ""
+    raw_models = sess_res.get("models")
+    raw_list: Any = None
+    if isinstance(raw_models, dict):
+        models_default = str(
+            raw_models.get("currentModelId") or raw_models.get("current_model_id") or ""
+        ).strip()
+        raw_list = (
+            raw_models.get("availableModels")
+            or raw_models.get("available_models")
+            or raw_models.get("models")
+            or []
+        )
+    elif isinstance(raw_models, list):
+        raw_list = raw_models
+
+    if isinstance(raw_list, list):
+        seen_ids: set[str] = set()
+        for item in raw_list:
+            if isinstance(item, str):
+                mid = item.strip()
+                if not mid or mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+                available_ids.add(mid)
+                available_models.append(
+                    {
+                        "id": mid,
+                        "name": mid,
+                        "description": "",
+                        "is_default": bool(mid == models_default) if models_default else False,
+                    }
+                )
+                continue
+            if not isinstance(item, dict):
+                continue
+            mid = str(
+                item.get("modelId")
+                or item.get("model_id")
+                or item.get("id")
+                or item.get("value")
+                or ""
+            ).strip()
+            if not mid or mid in seen_ids:
+                continue
+            seen_ids.add(mid)
+            available_ids.add(mid)
+            is_def = (
+                bool(mid == models_default)
+                if models_default
+                else bool(item.get("isDefault") or item.get("is_default") or False)
+            )
+            if is_def and not models_default:
+                models_default = mid
+            available_models.append(
+                {
+                    "id": mid,
+                    "name": str(item.get("name") or item.get("displayName") or mid).strip(),
+                    "description": str(item.get("description") or "").strip(),
+                    "is_default": is_def,
+                }
+            )
+
+    if available_models:
+        default_id = models_default or (available_models[0]["id"] if available_models else "")
+        for entry in available_models:
+            entry["is_default"] = bool(default_id and entry["id"] == default_id)
+        return available_models, default_id, config_option_id, available_ids, config_values
+
+    if config_models:
+        default_id = config_default or (config_models[0]["id"] if config_models else "")
+        for entry in config_models:
+            entry["is_default"] = bool(default_id and entry["id"] == default_id)
+        return config_models, default_id, config_option_id, available_ids, config_values
+
+    return [], models_default or config_default, config_option_id, available_ids, config_values
 
 
 def _extract_utatan_tool_name(raw_name: str, known_tools: frozenset[str]) -> Optional[str]:
@@ -208,6 +590,13 @@ class _AcpSessionHandle:
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active_ctx: Optional[DriverTurnContext] = None
     turn_text_chunks: list[str] = field(default_factory=list)
+    tool_call_meta: dict[str, dict[str, str]] = field(default_factory=dict)
+    available_models: list[dict[str, Any]] = field(default_factory=list)
+    default_model_id: str = ""
+    current_model_id: str = ""
+    model_config_option_id: Optional[str] = None
+    available_model_ids: set[str] = field(default_factory=set)
+    config_model_option_values: set[str] = field(default_factory=set)
 
 
 class AcpDriver(BaseAiDriver):
@@ -220,9 +609,16 @@ class AcpDriver(BaseAiDriver):
         self._session_epoch: dict[str, int] = {}
         self._closing_all: bool = False
         self._lock = asyncio.Lock()
+        self._models_cache: dict[tuple[str, ...], tuple[float, list[dict[str, Any]], str]] = {}
+        self._models_probe_tasks: dict[tuple[str, ...], asyncio.Task[tuple[list[dict[str, Any]], str]]] = {}
+        self._models_lock = asyncio.Lock()
 
-    def _resolve_command(self, ctx: DriverTurnContext) -> list[str]:
-        cfg = ctx.config
+    def _get_configured_model(self, cfg: DriverConfig) -> str:
+        if self.mode == "antigravity":
+            return str(getattr(cfg, "antigravity_model", "") or "").strip()
+        return str(getattr(cfg, "acp_model", "") or "").strip()
+
+    def _resolve_command_from_config(self, cfg: DriverConfig) -> list[str]:
         if self.mode == "antigravity":
             override = (cfg.antigravity_path or "").strip()
             if override:
@@ -260,6 +656,9 @@ class AcpDriver(BaseAiDriver):
         first_exe = cleaned_tokens[0].strip()
         reject_network_or_device_path(first_exe)
         return build_safe_subprocess_argv(first_exe, cleaned_tokens[1:])
+
+    def _resolve_command(self, ctx: DriverTurnContext) -> list[str]:
+        return self._resolve_command_from_config(ctx.config)
 
     async def _send_json(self, handle: _AcpSessionHandle, obj: dict[str, Any]) -> None:
         proc = handle.managed.process
@@ -433,13 +832,53 @@ class AcpDriver(BaseAiDriver):
             if text:
                 await ctx.emit("thought_delta", {"delta": text})
         elif kind in ("tool_call", "tool_call_update"):
+            tid = str(update.get("toolCallId") or "")
+            cached = handle.tool_call_meta.get(tid, {}) if tid else {}
+            raw_name = str(update.get("toolName") or update.get("name") or "").strip()
+            raw_title = str(update.get("title") or "").strip()
+            raw_input = update.get("rawInput") if "rawInput" in update else update.get("raw_input")
+
+            if raw_name or raw_title or raw_input is not None:
+                tool_name, title = _resolve_acp_display_tool_name(raw_name, raw_title, raw_input)
+            else:
+                tool_name = cached.get("tool_name") or "mcp_tool"
+                title = cached.get("title") or tool_name
+
+            if (
+                cached.get("tool_name")
+                and tool_name in ("mcp_tool", "call_mcp_tool", "mcp_call")
+            ):
+                tool_name = cached["tool_name"]
+                if not raw_title:
+                    title = cached.get("title") or tool_name
+
+            args_preview = _format_args_preview(raw_input) or cached.get("args_preview") or ""
+            if tid:
+                handle.tool_call_meta[tid] = {
+                    "tool_name": tool_name,
+                    "title": title,
+                    "args_preview": args_preview,
+                }
+
+            default_status = "running" if kind == "tool_call" else ""
+            norm_status = _normalize_acp_tool_status(update.get("status"), default=default_status)
+            summary_text, error_text, is_error = _extract_acp_tool_feedback(update, norm_status)
+            if is_error and norm_status != "denied":
+                norm_status = "error"
+            elif not norm_status:
+                norm_status = "completed" if (summary_text or error_text) else "running"
+
             await ctx.emit(
                 "harness_tool_update",
                 {
-                    "tool_call_id": str(update.get("toolCallId") or ""),
-                    "title": str(update.get("title") or ""),
-                    "status": str(update.get("status") or ("running" if kind == "tool_call" else "")),
-                    "kind": str(update.get("kind") or ""),
+                    "tool_call_id": tid,
+                    "tool_name": tool_name,
+                    "title": title,
+                    "status": norm_status,
+                    "kind": str(update.get("kind") or "mcp"),
+                    "summary": summary_text,
+                    "error": error_text,
+                    "args_preview": args_preview,
                 },
             )
 
@@ -563,31 +1002,318 @@ class AcpDriver(BaseAiDriver):
             }
         ]
 
+    async def _apply_session_model(
+        self,
+        handle: _AcpSessionHandle,
+        wanted_model: str,
+    ) -> bool:
+        """Hot-switch active model on an existing ACP session without losing context."""
+        if not handle.acp_session_id or not handle.managed.is_running:
+            return False
+        target = (wanted_model or "").strip() or handle.default_model_id
+        if not target:
+            return handle.current_model_id == ""
+        if target == handle.current_model_id:
+            return True
+
+        use_config_first = (
+            target in handle.config_model_option_values
+            and target not in handle.available_model_ids
+        )
+        cfg_opt_id = handle.model_config_option_id or "model"
+
+        async def _try_set_model() -> bool:
+            try:
+                await self._rpc_call(
+                    handle,
+                    "session/set_model",
+                    {"sessionId": handle.acp_session_id, "modelId": target},
+                    timeout=10.0,
+                )
+                return True
+            except Exception as exc:
+                logger.debug("ACP session/set_model(%s) failed: %s", target, exc)
+                return False
+
+        async def _try_set_config_option() -> bool:
+            try:
+                await self._rpc_call(
+                    handle,
+                    "session/set_config_option",
+                    {
+                        "sessionId": handle.acp_session_id,
+                        "configId": cfg_opt_id,
+                        "value": target,
+                    },
+                    timeout=10.0,
+                )
+                return True
+            except Exception as exc:
+                logger.debug("ACP session/set_config_option(%s=%s) failed: %s", cfg_opt_id, target, exc)
+                return False
+
+        if use_config_first:
+            ok = await _try_set_config_option() or await _try_set_model()
+        else:
+            ok = await _try_set_model()
+            if not ok and (handle.model_config_option_id or target in handle.config_model_option_values):
+                ok = await _try_set_config_option()
+
+        if ok:
+            handle.current_model_id = target
+        return ok
+
+    def _record_session_models(
+        self,
+        handle: _AcpSessionHandle,
+        cmd_key: tuple[str, ...],
+        sess_res: dict[str, Any],
+    ) -> None:
+        (
+            models,
+            default_id,
+            cfg_opt_id,
+            avail_ids,
+            cfg_vals,
+        ) = _parse_acp_models_from_session(sess_res)
+        handle.available_models = models
+        handle.default_model_id = default_id
+        handle.current_model_id = default_id
+        handle.model_config_option_id = cfg_opt_id
+        handle.available_model_ids = avail_ids
+        handle.config_model_option_values = cfg_vals
+        if models or default_id:
+            self._models_cache[cmd_key] = (
+                time.monotonic(),
+                [dict(m) for m in models],
+                default_id,
+            )
+
+    async def _probe_models_subprocess(
+        self,
+        argv: list[str],
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Run a lightweight zero-token initialize + session/new handshake to read ACP model catalog."""
+        sandbox_dir = get_ai_sandbox_dir()
+        env = dict(os.environ)
+        managed = ManagedSubprocess(
+            argv,
+            cwd=sandbox_dir,
+            env=env,
+            name=f"acp-probe-{self.mode}",
+        )
+        await managed.start()
+        handle = _AcpSessionHandle(
+            session_key=f"probe_{self.mode}",
+            signature=(self.mode, tuple(argv)),
+            managed=managed,
+        )
+        handle.reader_task = asyncio.create_task(self._reader_loop(handle))
+        handle.stderr_task = asyncio.create_task(self._stderr_loop(handle))
+        try:
+            async def _handshake() -> tuple[list[dict[str, Any]], str]:
+                await self._rpc_call(
+                    handle,
+                    "initialize",
+                    {
+                        "protocolVersion": 1,
+                        "clientCapabilities": {},
+                        "clientInfo": {"name": "utatan", "version": "1.0.0"},
+                    },
+                    timeout=_MODELS_PROBE_TIMEOUT_SEC,
+                )
+                sess_res = await self._rpc_call(
+                    handle,
+                    "session/new",
+                    {"cwd": str(sandbox_dir), "mcpServers": []},
+                    timeout=_MODELS_PROBE_TIMEOUT_SEC,
+                )
+                models, default_id, _, _, _ = _parse_acp_models_from_session(sess_res)
+                return models, default_id
+
+            models, default_id = await asyncio.wait_for(
+                _handshake(),
+                timeout=_MODELS_PROBE_TIMEOUT_SEC,
+            )
+            self._models_cache[tuple(argv)] = (
+                time.monotonic(),
+                [dict(m) for m in models],
+                default_id,
+            )
+            return models, default_id
+        finally:
+            await self._dispose_handle(handle)
+
+    async def list_models(
+        self,
+        cfg: DriverConfig,
+        *,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Return available models for Antigravity or custom ACP CLI using cache or zero-token probe."""
+        configured_model = self._get_configured_model(cfg)
+
+        def _fallback_payload(source: str, error: Optional[str]) -> dict[str, Any]:
+            models = (
+                [
+                    {
+                        "id": configured_model,
+                        "name": configured_model,
+                        "description": "当前已配置模型",
+                        "is_default": True,
+                    }
+                ]
+                if configured_model
+                else []
+            )
+            return {
+                "driver": self.mode,
+                "current_model": configured_model,
+                "default_model": "",
+                "models": models,
+                "source": source,
+                "error": error,
+            }
+
+        try:
+            argv = self._resolve_command_from_config(cfg)
+        except Exception as exc:
+            source = "config" if (self.mode == "acp" and not (cfg.acp_command or "").strip()) else "fallback"
+            return _fallback_payload(source, str(exc))
+
+        cmd_key = tuple(argv)
+        now = time.monotonic()
+
+        if not force_refresh:
+            # 1. Prefer live active session catalog when available
+            async with self._lock:
+                for handle in self._sessions.values():
+                    if (
+                        handle.managed.is_running
+                        and handle.initialized
+                        and len(handle.signature) >= 2
+                        and handle.signature[1] == cmd_key
+                        and handle.available_models
+                    ):
+                        return {
+                            "driver": self.mode,
+                            "current_model": configured_model or handle.current_model_id or handle.default_model_id,
+                            "default_model": handle.default_model_id,
+                            "models": [dict(m) for m in handle.available_models],
+                            "source": "live",
+                            "error": None,
+                        }
+            # 2. Reuse fresh TTL cache
+            cached = self._models_cache.get(cmd_key)
+            if cached is not None and (now - cached[0]) < _MODELS_CACHE_TTL_SEC:
+                _, cached_models, cached_default = cached
+                return {
+                    "driver": self.mode,
+                    "current_model": configured_model or cached_default,
+                    "default_model": cached_default,
+                    "models": [dict(m) for m in cached_models],
+                    "source": "live",
+                    "error": None,
+                }
+
+        # 3. Concurrency-deduplicated lightweight zero-token handshake probe
+        async with self._models_lock:
+            task = self._models_probe_tasks.get(cmd_key)
+            if task is None or task.done():
+                task = asyncio.create_task(self._probe_models_subprocess(argv))
+                self._models_probe_tasks[cmd_key] = task
+
+                def _on_probe_done(done_task: asyncio.Task[Any], key: tuple[str, ...] = cmd_key) -> None:
+                    if self._models_probe_tasks.get(key) is done_task:
+                        self._models_probe_tasks.pop(key, None)
+                    if not done_task.cancelled():
+                        try:
+                            done_task.exception()
+                        except Exception:
+                            pass
+
+                task.add_done_callback(_on_probe_done)
+
+        try:
+            models, default_id = await asyncio.shield(task)
+            return {
+                "driver": self.mode,
+                "current_model": configured_model or default_id,
+                "default_model": default_id,
+                "models": [dict(m) for m in models],
+                "source": "live",
+                "error": None,
+            }
+        except Exception as exc:
+            logger.warning("ACP list_models probe failed (%s): %s", self.mode, exc)
+            return _fallback_payload("fallback", str(exc) or "拉取 ACP 模型列表超时或失败")
+        finally:
+            async with self._models_lock:
+                if self._models_probe_tasks.get(cmd_key) is task and task.done():
+                    self._models_probe_tasks.pop(cmd_key, None)
+
     async def _ensure_session(self, ctx: DriverTurnContext) -> _AcpSessionHandle:
         argv = self._resolve_command(ctx)
         internal_token = ctx.config.mcp_token or INTERNAL_MCP_TOKEN
-        signature = (
+        wanted_model = self._get_configured_model(ctx.config)
+        base_signature = (
             self.mode,
             tuple(argv),
             ctx.config.mcp_http_url,
             internal_token,
-            ctx.config.antigravity_model,
         )
+        signature = (*base_signature, wanted_model)
+
+        hot_switch_candidate: Optional[_AcpSessionHandle] = None
+        candidate_epoch = 0
+        to_dispose: Optional[_AcpSessionHandle] = None
+
         async with self._lock:
             self._closing_all = False
             existing = self._sessions.get(ctx.session_id)
-            if (
-                existing is not None
-                and existing.managed.is_running
-                and existing.initialized
-                and existing.signature == signature
-            ):
-                return existing
-            if existing is not None:
-                await self._dispose_handle(existing)
-                self._sessions.pop(ctx.session_id, None)
-            start_epoch = self._session_epoch.get(ctx.session_id, 0) + 1
-            self._session_epoch[ctx.session_id] = start_epoch
+            if existing is not None and existing.managed.is_running and existing.initialized:
+                if existing.signature == signature:
+                    return existing
+                if len(existing.signature) >= 4 and existing.signature[:4] == base_signature:
+                    hot_switch_candidate = existing
+                    candidate_epoch = self._session_epoch.get(ctx.session_id, 0)
+                else:
+                    to_dispose = self._sessions.pop(ctx.session_id, None)
+            elif existing is not None:
+                to_dispose = self._sessions.pop(ctx.session_id, None)
+
+            if hot_switch_candidate is None:
+                start_epoch = self._session_epoch.get(ctx.session_id, 0) + 1
+                self._session_epoch[ctx.session_id] = start_epoch
+
+        if to_dispose is not None:
+            await self._dispose_handle(to_dispose)
+
+        # Hot-switch model in place without destroying existing ACP conversation context
+        if hot_switch_candidate is not None:
+            switched = await self._apply_session_model(hot_switch_candidate, wanted_model)
+            if switched:
+                async with self._lock:
+                    if (
+                        not self._closing_all
+                        and self._session_epoch.get(ctx.session_id, 0) == candidate_epoch
+                        and self._sessions.get(ctx.session_id) is hot_switch_candidate
+                        and hot_switch_candidate.managed.is_running
+                    ):
+                        hot_switch_candidate.signature = signature
+                        return hot_switch_candidate
+            # Hot-switch failed or session closed concurrently: fall back to fresh session
+            logger.warning(
+                "ACP hot model switch to %r failed on session %s; rebuilding session",
+                wanted_model,
+                ctx.session_id,
+            )
+            async with self._lock:
+                if self._sessions.get(ctx.session_id) is hot_switch_candidate:
+                    self._sessions.pop(ctx.session_id, None)
+                start_epoch = self._session_epoch.get(ctx.session_id, 0) + 1
+                self._session_epoch[ctx.session_id] = start_epoch
+            await self._dispose_handle(hot_switch_candidate)
 
         sandbox_dir = get_ai_sandbox_dir()
         env = dict(os.environ)
@@ -657,18 +1383,12 @@ class AcpDriver(BaseAiDriver):
             if not acp_sid:
                 raise RuntimeError("ACP session/new 未返回有效的 sessionId")
             handle.acp_session_id = acp_sid
+            self._record_session_models(handle, tuple(argv), sess_res)
 
-            wanted_model = (ctx.config.antigravity_model or "").strip() if self.mode == "antigravity" else ""
             if wanted_model:
-                try:
-                    await self._rpc_call(
-                        handle,
-                        "session/set_model",
-                        {"sessionId": acp_sid, "modelId": wanted_model},
-                        timeout=10.0,
-                    )
-                except Exception as exc:
-                    logger.debug("Optional ACP session/set_model skipped: %s", exc)
+                applied = await self._apply_session_model(handle, wanted_model)
+                if not applied:
+                    logger.debug("Optional ACP initial model switch (%s) skipped", wanted_model)
 
             handle.initialized = True
         except Exception:
@@ -718,6 +1438,7 @@ class AcpDriver(BaseAiDriver):
         handle = await self._ensure_session(ctx)
         handle.active_ctx = ctx
         handle.turn_text_chunks = []
+        handle.tool_call_meta.clear()
         prompt_text = self._build_prompt_text(handle, ctx)
 
         try:
@@ -735,6 +1456,7 @@ class AcpDriver(BaseAiDriver):
             return "".join(handle.turn_text_chunks)
         finally:
             handle.active_ctx = None
+            handle.tool_call_meta.clear()
 
     async def cancel_session(self, session_id: str) -> None:
         async with self._lock:
@@ -760,6 +1482,17 @@ class AcpDriver(BaseAiDriver):
             await self._dispose_handle(handle)
 
     async def close_all(self) -> None:
+        async with self._models_lock:
+            probe_tasks = list(self._models_probe_tasks.values())
+            self._models_probe_tasks.clear()
+        for pt in probe_tasks:
+            if not pt.done():
+                pt.cancel()
+        for pt in probe_tasks:
+            try:
+                await pt
+            except (asyncio.CancelledError, Exception):
+                pass
         async with self._lock:
             self._closing_all = True
             for sid in list(self._session_epoch.keys()):

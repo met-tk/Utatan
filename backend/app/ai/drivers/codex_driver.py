@@ -6,12 +6,14 @@ import asyncio
 import json
 import logging
 import os
+import re
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from app.ai.drivers.base import BaseAiDriver, DriverTurnContext, UTATAN_SYSTEM_PROMPT
+from app.ai.drivers.base import BaseAiDriver, DriverConfig, DriverTurnContext, UTATAN_SYSTEM_PROMPT
 from app.ai.process_guard import (
     ManagedSubprocess,
     build_safe_subprocess_argv,
@@ -26,6 +28,217 @@ logger = logging.getLogger("utatan.ai.codex_driver")
 
 _HIGH_RISK_UTATAN_TOOLS = frozenset({"request_user_save"})
 _MAX_RPC_LINE_BYTES = 32 * 1024 * 1024  # 32 MiB ceiling per JSON-RPC line
+_MODELS_CACHE_TTL_SEC = 300.0
+_MODELS_PROBE_TIMEOUT_SEC = 12.0
+_TOOL_PREFIX_RE = re.compile(
+    r"^(?:mcp\s+tool|mcp_tool|mcp__utatan__|mcp__[a-z0-9_-]+__|mcp_utatan_|utatan__|utatan_|utatan[:/.]|mcp:|tool:)\s*:?\s*",
+    re.IGNORECASE,
+)
+
+
+def _get_utatan_tool_title(tool_name: str) -> str:
+    if not tool_name:
+        return ""
+    try:
+        from app.ai.tools import TOOL_REGISTRY
+
+        spec = TOOL_REGISTRY.get(tool_name)
+        if spec is not None and getattr(spec, "title", ""):
+            return str(spec.title)
+    except Exception:
+        pass
+    return ""
+
+
+def _clean_codex_tool_name(raw_tool: str, server: str = "") -> str:
+    name = (raw_tool or "").strip()
+    if server and name.lower().startswith(f"{server.lower()}:"):
+        name = name[len(server) + 1 :].strip()
+    prev = ""
+    while name != prev:
+        prev = name
+        name = _TOOL_PREFIX_RE.sub("", name).strip()
+    return name or (raw_tool or "").strip() or "mcp_tool"
+
+
+def _normalize_codex_tool_status(raw_status: Any, *, default: str = "running") -> str:
+    s = str(raw_status or "").strip().lower()
+    if not s:
+        return default
+    if s in ("in_progress", "pending", "started", "running", "queued"):
+        return "running"
+    if s in ("completed", "succeeded", "success", "done", "ok"):
+        return "completed"
+    if s in ("failed", "error", "failure"):
+        return "error"
+    if s in ("denied", "rejected", "cancelled", "canceled"):
+        return "denied"
+    return s
+
+
+def _format_codex_args_preview(arguments: Any, max_chars: int = 240) -> str:
+    if arguments is None or arguments == {} or arguments == "":
+        return ""
+    try:
+        text = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        text = str(arguments)
+    if len(text) > max_chars:
+        return text[: max_chars - 3] + "..."
+    return text
+
+
+def _extract_codex_tool_feedback(
+    item: dict[str, Any],
+    norm_status: str,
+) -> tuple[str, Optional[str], bool]:
+    """Extract (summary, error, is_error) from Codex mcpToolCall / dynamicToolCall items."""
+    errors: list[str] = []
+    summaries: list[str] = []
+    texts: list[str] = []
+    saw_is_error = norm_status in ("error", "denied")
+
+    def _add_unique(bucket: list[str], value: str) -> None:
+        cleaned = value.strip()
+        if cleaned and cleaned not in bucket:
+            bucket.append(cleaned)
+
+    def _walk(node: Any, *, depth: int = 0, as_error: bool = False) -> None:
+        nonlocal saw_is_error
+        if node is None or depth > 8:
+            return
+        if isinstance(node, str):
+            s = node.strip()
+            if not s:
+                return
+            if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+                try:
+                    parsed = json.loads(s)
+                    _walk(parsed, depth=depth + 1, as_error=as_error)
+                    return
+                except Exception:
+                    pass
+            if as_error:
+                _add_unique(errors, s)
+            else:
+                _add_unique(texts, s)
+            return
+
+        if isinstance(node, list):
+            for entry in node[:64]:
+                _walk(entry, depth=depth + 1, as_error=as_error)
+            return
+
+        if isinstance(node, dict):
+            node_is_err = (
+                as_error
+                or node.get("isError") is True
+                or node.get("is_error") is True
+                or node.get("ok") is False
+            )
+            if node_is_err:
+                saw_is_error = True
+
+            err_val = node.get("error")
+            if err_val is not None:
+                saw_is_error = True
+                if isinstance(err_val, str) and err_val.strip():
+                    _add_unique(errors, err_val)
+                elif isinstance(err_val, dict):
+                    msg = err_val.get("message") or err_val.get("detail") or err_val.get("error")
+                    if isinstance(msg, str) and msg.strip():
+                        _add_unique(errors, msg)
+                    else:
+                        _walk(err_val, depth=depth + 1, as_error=True)
+                else:
+                    _walk(err_val, depth=depth + 1, as_error=True)
+
+            sum_val = node.get("summary")
+            if isinstance(sum_val, str) and sum_val.strip():
+                _add_unique(summaries, sum_val)
+
+            if node_is_err:
+                for key in ("detail", "message", "reason"):
+                    val = node.get(key)
+                    if isinstance(val, str) and val.strip():
+                        _add_unique(errors, val)
+
+            for key in ("result", "output", "content", "text", "message", "structuredContent"):
+                if key in node and node[key] is not None:
+                    val = node[key]
+                    if key == "message" and isinstance(val, str):
+                        if node_is_err:
+                            _add_unique(errors, val)
+                        else:
+                            _add_unique(texts, val)
+                    else:
+                        _walk(val, depth=depth + 1, as_error=node_is_err)
+
+    for top_key, force_err in (
+        ("error", True),
+        ("result", False),
+        ("output", False),
+        ("content", False),
+    ):
+        if top_key in item and item[top_key] is not None:
+            _walk(item[top_key], depth=0, as_error=force_err)
+
+    err_text: Optional[str] = None
+    if errors:
+        err_text = errors[0][:600]
+    elif saw_is_error and texts:
+        err_text = " | ".join(texts[:3])[:600]
+
+    is_error = bool(saw_is_error or err_text)
+    if summaries:
+        summary_text = summaries[0][:240]
+    elif not is_error and texts:
+        summary_text = texts[0][:240]
+    else:
+        summary_text = ""
+
+    return summary_text, err_text, is_error
+
+
+def _parse_codex_model_list(raw_items: list[Any]) -> tuple[list[dict[str, Any]], str]:
+    """Normalize Codex app-server model/list data items to unified Utatan model entries."""
+    visible_items: list[dict[str, Any]] = []
+    all_items: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        all_items.append(item)
+        if item.get("hidden") is True:
+            continue
+        visible_items.append(item)
+
+    source_items = visible_items if visible_items else all_items
+    models: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    default_model = ""
+    for item in source_items:
+        mid = str(item.get("model") or item.get("id") or "").strip()
+        if not mid or mid in seen_ids:
+            continue
+        seen_ids.add(mid)
+        is_def = bool(item.get("isDefault") or item.get("is_default") or False)
+        if is_def and not default_model:
+            default_model = mid
+        models.append(
+            {
+                "id": mid,
+                "name": str(item.get("displayName") or item.get("name") or mid).strip(),
+                "description": str(item.get("description") or "").strip(),
+                "is_default": is_def,
+            }
+        )
+
+    if not default_model and models:
+        default_model = models[0]["id"]
+    if default_model:
+        for entry in models:
+            entry["is_default"] = entry["id"] == default_model
+    return models, default_model
 
 
 def _toml_quote(val: str) -> str:
@@ -201,6 +414,9 @@ class _CodexSessionHandle:
     mcp_ready_event: asyncio.Event = field(default_factory=asyncio.Event)
     mcp_startup_error: Optional[str] = None
     active_mcp_calls: dict[str, tuple[str, str]] = field(default_factory=dict)
+    tool_call_meta: dict[str, dict[str, str]] = field(default_factory=dict)
+    current_model: str = ""
+    default_model: str = ""
 
 
 class CodexDriver(BaseAiDriver):
@@ -213,9 +429,12 @@ class CodexDriver(BaseAiDriver):
         self._session_epoch: dict[str, int] = {}
         self._closing_all: bool = False
         self._lock = asyncio.Lock()
+        self._models_cache: dict[str, tuple[float, list[dict[str, Any]], str]] = {}
+        self._models_probe_tasks: dict[str, asyncio.Task[tuple[list[dict[str, Any]], str]]] = {}
+        self._models_lock = asyncio.Lock()
 
-    def _resolve_codex_exe(self, ctx: DriverTurnContext) -> str:
-        override = (ctx.config.codex_path or "").strip()
+    def _resolve_codex_exe_from_config(self, cfg: DriverConfig) -> str:
+        override = (cfg.codex_path or "").strip()
         if override:
             reject_network_or_device_path(override)
         detected = detect_local_harnesses({"codex": override} if override else None)
@@ -226,6 +445,9 @@ class CodexDriver(BaseAiDriver):
             raise RuntimeError("未检测到本机 Codex CLI (codex.exe)，请在设置中安装或指定路径")
         reject_network_or_device_path(clean_exe)
         return clean_exe
+
+    def _resolve_codex_exe(self, ctx: DriverTurnContext) -> str:
+        return self._resolve_codex_exe_from_config(ctx.config)
 
     def _build_launch_argv(
         self,
@@ -462,27 +684,64 @@ class CodexDriver(BaseAiDriver):
             if itype == "mcpToolCall":
                 cid = str(item.get("id") or "")
                 srv = str(item.get("server") or "").strip()
-                tname = str(item.get("tool") or "").strip()
-                if cid and srv and tname:
-                    handle.active_mcp_calls[cid] = (srv, tname)
+                raw_tool = str(item.get("tool") or "").strip()
+                if cid and srv and raw_tool:
+                    handle.active_mcp_calls[cid] = (srv, raw_tool)
+                tool_name = _clean_codex_tool_name(raw_tool, srv)
+                title = _get_utatan_tool_title(tool_name) or (
+                    f"{srv}:{tool_name}" if srv and srv != "utatan" else tool_name
+                )
+                args_preview = _format_codex_args_preview(
+                    item.get("arguments") if "arguments" in item else item.get("input")
+                )
+                if cid:
+                    handle.tool_call_meta[cid] = {
+                        "tool_name": tool_name,
+                        "title": title,
+                        "args_preview": args_preview,
+                    }
                 if ctx is not None:
                     await ctx.emit(
                         "harness_tool_update",
                         {
                             "tool_call_id": cid,
-                            "title": f"{srv or 'mcp'}:{tname}",
-                            "status": str(item.get("status") or "running"),
+                            "tool_name": tool_name,
+                            "title": title,
+                            "status": _normalize_codex_tool_status(item.get("status"), default="running"),
                             "kind": "mcp",
+                            "summary": "",
+                            "error": None,
+                            "args_preview": args_preview,
                         },
                     )
             elif itype == "dynamicToolCall" and ctx is not None:
+                cid = str(item.get("id") or "")
+                ns = str(item.get("namespace") or "").strip()
+                raw_tool = str(item.get("tool") or "").strip()
+                tool_name = _clean_codex_tool_name(raw_tool, ns)
+                title = _get_utatan_tool_title(tool_name) or (
+                    f"{ns}:{tool_name}" if ns else tool_name
+                )
+                args_preview = _format_codex_args_preview(
+                    item.get("arguments") if "arguments" in item else item.get("input")
+                )
+                if cid:
+                    handle.tool_call_meta[cid] = {
+                        "tool_name": tool_name,
+                        "title": title,
+                        "args_preview": args_preview,
+                    }
                 await ctx.emit(
                     "harness_tool_update",
                     {
-                        "tool_call_id": str(item.get("id") or ""),
-                        "title": f"{item.get('namespace') or 'tool'}:{item.get('tool') or ''}",
-                        "status": str(item.get("status") or "running"),
+                        "tool_call_id": cid,
+                        "tool_name": tool_name,
+                        "title": title,
+                        "status": _normalize_codex_tool_status(item.get("status"), default="running"),
                         "kind": "tool",
+                        "summary": "",
+                        "error": None,
+                        "args_preview": args_preview,
                     },
                 )
             return
@@ -498,13 +757,33 @@ class CodexDriver(BaseAiDriver):
                 cid = str(item.get("id") or "")
                 if cid:
                     handle.active_mcp_calls.pop(cid, None)
-                err_obj = item.get("error")
-                err_msg = err_obj.get("message") if isinstance(err_obj, dict) else (str(err_obj) if err_obj else "")
+                cached = handle.tool_call_meta.get(cid, {}) if cid else {}
+                srv = str(item.get("server") or "").strip()
+                raw_tool = str(item.get("tool") or "").strip()
+                tool_name = (
+                    _clean_codex_tool_name(raw_tool, srv)
+                    if raw_tool
+                    else (cached.get("tool_name") or "mcp_tool")
+                )
+                title = cached.get("title") or _get_utatan_tool_title(tool_name) or (
+                    f"{srv}:{tool_name}" if srv and srv != "utatan" else tool_name
+                )
+                args_preview = (
+                    _format_codex_args_preview(
+                        item.get("arguments") if "arguments" in item else item.get("input")
+                    )
+                    or cached.get("args_preview")
+                    or ""
+                )
+                norm_status = _normalize_codex_tool_status(item.get("status"), default="completed")
+                summary_text, err_msg, is_error = _extract_codex_tool_feedback(item, norm_status)
+                if is_error and norm_status != "denied":
+                    norm_status = "error"
                 if err_msg:
                     logger.warning(
                         "Codex mcpToolCall %s:%s failed: %s",
-                        item.get("server"),
-                        item.get("tool"),
+                        srv or "mcp",
+                        tool_name,
                         err_msg,
                     )
                 if ctx is not None:
@@ -512,35 +791,69 @@ class CodexDriver(BaseAiDriver):
                         "harness_tool_update",
                         {
                             "tool_call_id": cid,
-                            "title": f"{item.get('server') or 'mcp'}:{item.get('tool') or ''}",
-                            "status": "error" if err_msg else str(item.get("status") or "completed"),
+                            "tool_name": tool_name,
+                            "title": title,
+                            "status": norm_status,
                             "kind": "mcp",
-                            "error": err_msg or None,
+                            "summary": summary_text,
+                            "error": err_msg,
+                            "args_preview": args_preview,
                         },
                     )
             elif itype in ("dynamicToolCall", "functionCallOutput") and ctx is not None:
-                tool_label = (
-                    f"{item.get('namespace') or 'tool'}:{item.get('tool') or item.get('name') or ''}"
+                cid = str(item.get("id") or "")
+                cached = handle.tool_call_meta.get(cid, {}) if cid else {}
+                ns = str(item.get("namespace") or "").strip()
+                raw_tool = str(item.get("tool") or item.get("name") or "").strip()
+                tool_name = (
+                    _clean_codex_tool_name(raw_tool, ns)
+                    if raw_tool
+                    else (cached.get("tool_name") or "tool")
                 )
+                title = cached.get("title") or _get_utatan_tool_title(tool_name) or (
+                    f"{ns}:{tool_name}" if ns else tool_name
+                )
+                args_preview = (
+                    _format_codex_args_preview(
+                        item.get("arguments") if "arguments" in item else item.get("input")
+                    )
+                    or cached.get("args_preview")
+                    or ""
+                )
+                norm_status = _normalize_codex_tool_status(item.get("status"), default="completed")
+                summary_text, err_msg, is_error = _extract_codex_tool_feedback(item, norm_status)
+                if is_error and norm_status != "denied":
+                    norm_status = "error"
                 await ctx.emit(
                     "harness_tool_update",
                     {
-                        "tool_call_id": str(item.get("id") or ""),
-                        "title": tool_label,
-                        "status": str(item.get("status") or "completed"),
+                        "tool_call_id": cid,
+                        "tool_name": tool_name,
+                        "title": title,
+                        "status": norm_status,
                         "kind": "tool",
+                        "summary": summary_text,
+                        "error": err_msg,
+                        "args_preview": args_preview,
                     },
                 )
             return
 
         if method == "item/mcpToolCall/progress" and ctx is not None:
+            cid = str(params.get("itemId") or "")
+            cached = handle.tool_call_meta.get(cid, {}) if cid else {}
+            progress_msg = str(params.get("message") or "").strip()
             await ctx.emit(
                 "harness_tool_update",
                 {
-                    "tool_call_id": str(params.get("itemId") or ""),
-                    "title": str(params.get("message") or ""),
+                    "tool_call_id": cid,
+                    "tool_name": cached.get("tool_name") or "mcp_tool",
+                    "title": cached.get("title") or cached.get("tool_name") or "MCP 工具调用",
                     "status": "running",
                     "kind": "mcp",
+                    "summary": progress_msg[:240],
+                    "error": None,
+                    "args_preview": cached.get("args_preview") or "",
                 },
             )
             return
@@ -729,14 +1042,212 @@ class CodexDriver(BaseAiDriver):
             await self._dispose_handle(handle)
             raise
 
+    async def _fetch_models_on_handle(
+        self,
+        handle: _CodexSessionHandle,
+    ) -> tuple[list[dict[str, Any]], str]:
+        all_raw: list[Any] = []
+        cursor: Optional[str] = None
+        for _ in range(5):
+            params: dict[str, Any] = {"cursor": cursor} if cursor else {}
+            res = await self._rpc_call(handle, "model/list", params, timeout=_MODELS_PROBE_TIMEOUT_SEC)
+            data = res.get("data") if isinstance(res, dict) else None
+            if isinstance(data, list):
+                all_raw.extend(data)
+            next_cur = res.get("nextCursor") if isinstance(res, dict) else None
+            if isinstance(next_cur, str) and next_cur.strip():
+                cursor = next_cur.strip()
+            else:
+                break
+        models, default_model = _parse_codex_model_list(all_raw)
+        if default_model and not handle.default_model:
+            handle.default_model = default_model
+        return models, default_model
+
+    async def _probe_models_subprocess(
+        self,
+        exe: str,
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Run a lightweight zero-token initialize + model/list probe against codex app-server."""
+        sandbox_dir = get_ai_sandbox_dir()
+        argv = build_safe_subprocess_argv(
+            exe,
+            (
+                "app-server",
+                "--stdio",
+                "-c",
+                'sandbox_mode="read-only"',
+                "-c",
+                'approval_policy="on-request"',
+            ),
+        )
+        managed = ManagedSubprocess(
+            argv,
+            cwd=sandbox_dir,
+            env=dict(os.environ),
+            name="codex-probe",
+        )
+        await managed.start()
+        handle = _CodexSessionHandle(
+            session_key="probe_codex",
+            signature=(exe,),
+            managed=managed,
+        )
+        handle.reader_task = asyncio.create_task(self._reader_loop(handle))
+        handle.stderr_task = asyncio.create_task(self._stderr_loop(handle))
+        try:
+            async def _handshake() -> tuple[list[dict[str, Any]], str]:
+                await self._rpc_call(
+                    handle,
+                    "initialize",
+                    {"clientInfo": {"name": "utatan", "title": "Utatan", "version": "1.0.0"}},
+                    timeout=_MODELS_PROBE_TIMEOUT_SEC,
+                )
+                await self._send_json(handle, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
+                return await self._fetch_models_on_handle(handle)
+
+            models, default_model = await asyncio.wait_for(
+                _handshake(),
+                timeout=_MODELS_PROBE_TIMEOUT_SEC,
+            )
+            self._models_cache[exe] = (
+                time.monotonic(),
+                [dict(m) for m in models],
+                default_model,
+            )
+            return models, default_model
+        finally:
+            await self._dispose_handle(handle)
+
+    async def list_models(
+        self,
+        cfg: DriverConfig,
+        *,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Fetch Codex models via active app-server handle or lightweight zero-token probe."""
+        configured_model = (cfg.codex_model or "").strip()
+
+        def _fallback_payload(error: Optional[str]) -> dict[str, Any]:
+            models = (
+                [
+                    {
+                        "id": configured_model,
+                        "name": configured_model,
+                        "description": "当前已配置模型",
+                        "is_default": True,
+                    }
+                ]
+                if configured_model
+                else []
+            )
+            return {
+                "driver": "codex",
+                "current_model": configured_model,
+                "default_model": "",
+                "models": models,
+                "source": "fallback",
+                "error": error,
+            }
+
+        try:
+            exe = self._resolve_codex_exe_from_config(cfg)
+        except Exception as exc:
+            return _fallback_payload(str(exc))
+
+        now = time.monotonic()
+        if not force_refresh:
+            cached = self._models_cache.get(exe)
+            if cached is not None and (now - cached[0]) < _MODELS_CACHE_TTL_SEC:
+                _, cached_models, cached_default = cached
+                return {
+                    "driver": "codex",
+                    "current_model": configured_model or cached_default,
+                    "default_model": cached_default,
+                    "models": [dict(m) for m in cached_models],
+                    "source": "live",
+                    "error": None,
+                }
+
+        # 1. Reuse active live app-server session if running for the same Codex binary
+        active_handle: Optional[_CodexSessionHandle] = None
+        async with self._lock:
+            for handle in self._sessions.values():
+                if (
+                    handle.managed.is_running
+                    and handle.initialized
+                    and len(handle.signature) >= 1
+                    and handle.signature[0] == exe
+                ):
+                    active_handle = handle
+                    break
+
+        if active_handle is not None:
+            try:
+                models, default_model = await asyncio.wait_for(
+                    self._fetch_models_on_handle(active_handle),
+                    timeout=_MODELS_PROBE_TIMEOUT_SEC,
+                )
+                self._models_cache[exe] = (
+                    time.monotonic(),
+                    [dict(m) for m in models],
+                    default_model,
+                )
+                return {
+                    "driver": "codex",
+                    "current_model": configured_model or default_model,
+                    "default_model": default_model,
+                    "models": [dict(m) for m in models],
+                    "source": "live",
+                    "error": None,
+                }
+            except Exception as exc:
+                logger.debug("Active Codex session model/list failed (%s); falling back to probe", exc)
+
+        # 2. Deduplicated lightweight zero-token probe
+        async with self._models_lock:
+            task = self._models_probe_tasks.get(exe)
+            if task is None or task.done():
+                task = asyncio.create_task(self._probe_models_subprocess(exe))
+                self._models_probe_tasks[exe] = task
+
+                def _on_probe_done(done_task: asyncio.Task[Any], key: str = exe) -> None:
+                    if self._models_probe_tasks.get(key) is done_task:
+                        self._models_probe_tasks.pop(key, None)
+                    if not done_task.cancelled():
+                        try:
+                            done_task.exception()
+                        except Exception:
+                            pass
+
+                task.add_done_callback(_on_probe_done)
+
+        try:
+            models, default_model = await asyncio.shield(task)
+            return {
+                "driver": "codex",
+                "current_model": configured_model or default_model,
+                "default_model": default_model,
+                "models": [dict(m) for m in models],
+                "source": "live",
+                "error": None,
+            }
+        except Exception as exc:
+            logger.warning("Codex list_models probe failed: %s", exc)
+            return _fallback_payload(str(exc) or "拉取 Codex 模型列表超时或失败")
+        finally:
+            async with self._models_lock:
+                if self._models_probe_tasks.get(exe) is task and task.done():
+                    self._models_probe_tasks.pop(exe, None)
+
     async def _ensure_session(self, ctx: DriverTurnContext) -> _CodexSessionHandle:
         exe = self._resolve_codex_exe(ctx)
         internal_token = ctx.config.mcp_token or INTERNAL_MCP_TOKEN
+        # Exclude codex_model from signature so switching models reuses existing thread_id in place
         signature = (
             exe,
             ctx.config.mcp_http_url,
             internal_token,
-            ctx.config.codex_model,
             ctx.config.read_only_mode,
         )
         async with self._lock:
@@ -760,6 +1271,11 @@ class CodexDriver(BaseAiDriver):
         except Exception as first_err:
             logger.warning("Codex HTTP MCP startup failed (%s); retrying with stdio MCP bridge", first_err)
             handle = await self._spawn_and_handshake(exe, ctx, signature, use_stdio_bridge=True)
+
+        handle.current_model = (ctx.config.codex_model or "").strip()
+        cached_models = self._models_cache.get(exe)
+        if cached_models is not None and cached_models[2]:
+            handle.default_model = cached_models[2]
 
         should_dispose = False
         async with self._lock:
@@ -796,6 +1312,7 @@ class CodexDriver(BaseAiDriver):
         handle.turn_text_chunks = []
         handle.completed_agent_texts = []
         handle.active_mcp_calls.clear()
+        handle.tool_call_meta.clear()
         handle.turn_done_future = loop.create_future()
 
         prompt_parts: list[str] = []
@@ -811,8 +1328,19 @@ class CodexDriver(BaseAiDriver):
             "approvalsReviewer": "user",
             "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
         }
-        if ctx.config.codex_model and ctx.config.codex_model.strip():
-            turn_params["model"] = ctx.config.codex_model.strip()
+        wanted_model = (ctx.config.codex_model or "").strip()
+        if wanted_model:
+            turn_params["model"] = wanted_model
+            handle.current_model = wanted_model
+        else:
+            default_fallback = handle.default_model
+            if not default_fallback and handle.signature:
+                cached = self._models_cache.get(str(handle.signature[0]))
+                if cached is not None:
+                    default_fallback = cached[2]
+            if handle.current_model and default_fallback and handle.current_model != default_fallback:
+                turn_params["model"] = default_fallback
+                handle.current_model = default_fallback
 
         try:
             start_res = await self._rpc_call(handle, "turn/start", turn_params, timeout=30.0)
@@ -859,6 +1387,7 @@ class CodexDriver(BaseAiDriver):
             handle.active_turn_id = ""
             handle.turn_done_future = None
             handle.active_mcp_calls.clear()
+            handle.tool_call_meta.clear()
 
     async def cancel_session(self, session_id: str) -> None:
         async with self._lock:
@@ -887,6 +1416,17 @@ class CodexDriver(BaseAiDriver):
             await self._dispose_handle(handle)
 
     async def close_all(self) -> None:
+        async with self._models_lock:
+            probe_tasks = list(self._models_probe_tasks.values())
+            self._models_probe_tasks.clear()
+        for pt in probe_tasks:
+            if not pt.done():
+                pt.cancel()
+        for pt in probe_tasks:
+            try:
+                await pt
+            except (asyncio.CancelledError, Exception):
+                pass
         async with self._lock:
             self._closing_all = True
             for sid in list(self._session_epoch.keys()):

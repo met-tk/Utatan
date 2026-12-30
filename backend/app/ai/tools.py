@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field as dc_field
+import bisect
 import functools
 import json
 import math
 import time
 import uuid
-from typing import Any, Awaitable, Callable, Literal, Optional
+from typing import Any, Awaitable, Callable, Literal, Optional, Sequence
 
 import anyio
-from pydantic import BaseModel, Field, ValidationError
+import numpy as np
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from app.ai import curve_macros
 from app.ai.schemas import (
@@ -66,6 +68,374 @@ from app.japanese.phonemes import slur_symbol_for_engine
 _NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 _MAX_TICK = 1_000_000_000
 _MAX_NOTES_BATCH = 2000
+_MAX_ORNAMENT_TARGETS = 200
+
+# Standard Krumhansl-Kessler (1982) key-finding pitch-class profiles (C=0 .. B=11)
+_KRUMHANSL_MAJOR = np.array(
+    [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88],
+    dtype=np.float64,
+)
+_KRUMHANSL_MINOR = np.array(
+    [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17],
+    dtype=np.float64,
+)
+_MAJOR_SCALE_INTERVALS: tuple[int, ...] = (0, 2, 4, 5, 7, 9, 11)
+_MINOR_SCALE_INTERVALS: tuple[int, ...] = (0, 2, 3, 5, 7, 8, 10)
+_PITCH_INTERP_ALIASES: dict[str, str] = {
+    "pchip": "pchip",
+    "smooth": "pchip",
+    "cubic": "pchip",
+    "spline": "pchip",
+    "linear": "linear",
+    "ease": "ease",
+}
+
+
+def _coerce_safe_int(val: Any, *, allow_none: bool = False) -> Any:
+    """Safely coerce finite floats or numeric strings to rounded ints without relaxing numeric bounds."""
+    if val is None:
+        if allow_none:
+            return None
+        raise ValueError("整数字段不能为空")
+    if isinstance(val, bool):
+        raise ValueError("布尔值不能作为整数参数")
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError("数值必须为有限数（禁止 NaN / Inf）")
+        return int(round(val))
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            if allow_none:
+                return None
+            raise ValueError("整数字段不能为空字符串")
+        try:
+            return int(s)
+        except ValueError:
+            pass
+        try:
+            f = float(s)
+        except ValueError as exc:
+            raise ValueError(f"无法将 '{val}' 解析为整数") from exc
+        if not math.isfinite(f):
+            raise ValueError("数值必须为有限数（禁止 NaN / Inf）")
+        return int(round(f))
+    raise ValueError(f"期望整数或有限数值，收到 {type(val).__name__}")
+
+
+def _coerce_finite_float(val: Any, *, allow_none: bool = False) -> Any:
+    """Validate finite numeric float input, rejecting bool and NaN/Inf."""
+    if val is None:
+        if allow_none:
+            return None
+        raise ValueError("浮点字段不能为空")
+    if isinstance(val, bool):
+        raise ValueError("布尔值不能作为浮点参数")
+    if isinstance(val, (int, float)):
+        f = float(val)
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            if allow_none:
+                return None
+            raise ValueError("浮点字段不能为空字符串")
+        try:
+            f = float(s)
+        except ValueError as exc:
+            raise ValueError(f"无法将 '{val}' 解析为浮点数") from exc
+    else:
+        raise ValueError(f"期望有限数值，收到 {type(val).__name__}")
+    if not math.isfinite(f):
+        raise ValueError("数值必须为有限数（禁止 NaN / Inf）")
+    return f
+
+
+def _normalize_optional_id(val: Any) -> Any:
+    """Normalize blank or whitespace-only optional ID strings to None so the backend allocates a fresh ID."""
+    if val is None:
+        return None
+    if isinstance(val, str):
+        s = val.strip()
+        return s if s else None
+    return val
+
+
+def _normalize_pitch_interp(val: Any) -> Any:
+    """Map common AI interpolation aliases (smooth/cubic/spline, case-insensitive) to pchip."""
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if not s:
+            return "pchip"
+        return _PITCH_INTERP_ALIASES.get(s, val)
+    return val
+
+
+def _is_breath_or_skipped(note: NoteItem) -> bool:
+    if note.is_skipped:
+        return True
+    lyr = (note.custom_lyric or note.lyric or "").strip().lower()
+    return lyr == "br"
+
+
+def _estimate_key_krumhansl_schmuckler(notes: Sequence[NoteItem]) -> dict[str, Any]:
+    """Estimate musical key (24 major/minor keys) via duration-weighted Krumhansl-Schmuckler correlation."""
+    singing = [n for n in notes if not _is_breath_or_skipped(n)]
+    pool = singing if singing else list(notes)
+    if not pool:
+        default_pcs = list(_MAJOR_SCALE_INTERVALS)
+        return {
+            "key": "C major",
+            "tonic": "C",
+            "tonic_pc": 0,
+            "mode": "major",
+            "scale_pitch_classes": default_pcs,
+            "scale_notes": [_NOTE_NAMES[pc] for pc in default_pcs],
+            "confidence": 0.0,
+            "runner_up": None,
+        }
+
+    hist = np.zeros(12, dtype=np.float64)
+    for n in pool:
+        pc = int(n.key_number) % 12
+        hist[pc] += float(max(1, int(n.length)))
+
+    hist_std = float(np.std(hist))
+    if hist_std < 1e-12:
+        tonic = int(np.argmax(hist))
+        scale_pcs = [(tonic + d) % 12 for d in _MAJOR_SCALE_INTERVALS]
+        return {
+            "key": f"{_NOTE_NAMES[tonic]} major",
+            "tonic": _NOTE_NAMES[tonic],
+            "tonic_pc": tonic,
+            "mode": "major",
+            "scale_pitch_classes": scale_pcs,
+            "scale_notes": [_NOTE_NAMES[pc] for pc in scale_pcs],
+            "confidence": 0.0,
+            "runner_up": None,
+        }
+
+    hist_centered = hist - float(np.mean(hist))
+    hist_norm = float(np.linalg.norm(hist_centered))
+
+    candidates: list[tuple[float, int, str]] = []
+    for tonic in range(12):
+        for mode, base_prof in (("major", _KRUMHANSL_MAJOR), ("minor", _KRUMHANSL_MINOR)):
+            prof = np.roll(base_prof, tonic)
+            prof_centered = prof - float(np.mean(prof))
+            denom = hist_norm * float(np.linalg.norm(prof_centered))
+            corr = float(np.dot(hist_centered, prof_centered) / denom) if denom > 1e-12 else 0.0
+            candidates.append((corr, tonic, mode))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    best_r, best_tonic, best_mode = candidates[0]
+    runner_up = (
+        f"{_NOTE_NAMES[candidates[1][1]]} {candidates[1][2]}" if len(candidates) > 1 else None
+    )
+    intervals = _MAJOR_SCALE_INTERVALS if best_mode == "major" else _MINOR_SCALE_INTERVALS
+    scale_pcs = [(best_tonic + d) % 12 for d in intervals]
+
+    return {
+        "key": f"{_NOTE_NAMES[best_tonic]} {best_mode}",
+        "tonic": _NOTE_NAMES[best_tonic],
+        "tonic_pc": best_tonic,
+        "mode": best_mode,
+        "scale_pitch_classes": scale_pcs,
+        "scale_notes": [_NOTE_NAMES[pc] for pc in scale_pcs],
+        "confidence": round(max(0.0, min(1.0, best_r)), 3),
+        "runner_up": runner_up,
+    }
+
+
+def _step_in_scale(midi_key: int, steps: int, scale_pcs: Sequence[int]) -> int:
+    """Move `steps` diatonic degrees from `midi_key` while staying strictly within `scale_pcs` and [0, 127]."""
+    valid_pcs = sorted({int(pc) % 12 for pc in scale_pcs})
+    if not valid_pcs:
+        valid_pcs = list(_MAJOR_SCALE_INTERVALS)
+    scale_keys = [k for k in range(128) if (k % 12) in valid_pcs]
+    if not scale_keys:
+        return max(0, min(127, int(midi_key)))
+
+    pos = bisect.bisect_left(scale_keys, int(midi_key))
+    if pos < len(scale_keys) and scale_keys[pos] == int(midi_key):
+        target_idx = max(0, min(len(scale_keys) - 1, pos + int(steps)))
+        return scale_keys[target_idx]
+
+    if steps > 0:
+        target_idx = max(0, min(len(scale_keys) - 1, pos + int(steps) - 1))
+    elif steps < 0:
+        target_idx = max(0, min(len(scale_keys) - 1, pos + int(steps)))
+    else:
+        if pos == 0:
+            target_idx = 0
+        elif pos >= len(scale_keys):
+            target_idx = len(scale_keys) - 1
+        else:
+            prev_k = scale_keys[pos - 1]
+            next_k = scale_keys[pos]
+            target_idx = (pos - 1) if abs(midi_key - prev_k) <= abs(next_k - midi_key) else pos
+    return scale_keys[target_idx]
+
+
+def _tick_to_bar_number(
+    tick: int,
+    ticks_per_beat: int,
+    time_signatures: Sequence[TimeSignaturePoint],
+) -> int:
+    """Convert an absolute tick into a 1-indexed musical bar number (M1, M2, ...)."""
+    tpb = max(1, int(ticks_per_beat))
+    ts_list = (
+        sorted(time_signatures, key=lambda ts: ts.bar_index)
+        if time_signatures
+        else [TimeSignaturePoint(bar_index=0, numerator=4, denominator=4)]
+    )
+    if ts_list[0].bar_index > 0:
+        ts_list = [TimeSignaturePoint(bar_index=0, numerator=4, denominator=4)] + list(ts_list)
+
+    t = max(0, int(tick))
+    cur_tick = 0
+    for idx, ts in enumerate(ts_list):
+        bar_ticks = max(1, int(round(tpb * ts.numerator * (4.0 / max(1, ts.denominator)))))
+        if idx + 1 < len(ts_list):
+            next_bar = max(ts.bar_index, ts_list[idx + 1].bar_index)
+            seg_bars = next_bar - ts.bar_index
+            seg_end_tick = cur_tick + seg_bars * bar_ticks
+            if t < seg_end_tick:
+                return ts.bar_index + ((t - cur_tick) // bar_ticks) + 1
+            cur_tick = seg_end_tick
+        else:
+            return ts.bar_index + ((t - cur_tick) // bar_ticks) + 1
+    return 1
+
+
+def _ticks_to_ms_between(
+    start_tick: int,
+    end_tick: int,
+    ticks_per_beat: int,
+    tempos: Sequence[TempoPoint],
+) -> float:
+    """Compute exact duration in milliseconds between two ticks under piecewise-constant tempo changes."""
+    t0 = max(0, int(start_tick))
+    t1 = max(0, int(end_tick))
+    if t1 <= t0:
+        return 0.0
+    tpb = max(1, int(ticks_per_beat))
+    sorted_tempos = (
+        sorted(tempos, key=lambda tp: tp.position)
+        if tempos
+        else [TempoPoint(position=0, bpm=120.0)]
+    )
+    if sorted_tempos[0].position > 0:
+        sorted_tempos = [TempoPoint(position=0, bpm=sorted_tempos[0].bpm)] + list(sorted_tempos)
+
+    total_ms = 0.0
+    for idx, tp in enumerate(sorted_tempos):
+        seg_start = tp.position
+        seg_end = sorted_tempos[idx + 1].position if idx + 1 < len(sorted_tempos) else t1
+        lo = max(t0, seg_start)
+        hi = min(t1, seg_end) if idx + 1 < len(sorted_tempos) else max(lo, t1)
+        if hi > lo:
+            bpm = max(1.0, float(tp.bpm))
+            total_ms += (hi - lo) * (60000.0 / (bpm * tpb))
+        if idx + 1 < len(sorted_tempos) and seg_end >= t1:
+            break
+    return total_ms
+
+
+def _reconstruct_lyrics_from_notes(notes: Sequence[NoteItem]) -> str:
+    """Reconstruct readable phrase lyrics directly from note lyrics when slot.lyric_text is empty."""
+    pieces: list[str] = []
+    for n in notes:
+        if _is_breath_or_skipped(n):
+            continue
+        raw = (n.custom_lyric or n.lyric or "").strip()
+        if not raw:
+            continue
+        if raw == "-" and n.is_slur:
+            continue
+        pieces.append(raw)
+    if not pieces:
+        return ""
+    out_parts: list[str] = []
+    for idx_p, piece in enumerate(pieces):
+        if idx_p > 0:
+            prev_p = pieces[idx_p - 1]
+            prev_ascii = prev_p[-1].isascii() and prev_p[-1].isalnum()
+            curr_ascii = piece[0].isascii() and piece[0].isalnum()
+            bracket_boundary = prev_p.endswith("]") or piece.startswith("[")
+            if prev_ascii or curr_ascii or bracket_boundary:
+                out_parts.append(" ")
+        out_parts.append(piece)
+    return "".join(out_parts)
+
+
+def _classify_pitch_contour(keys: Sequence[int]) -> Literal["ascending", "descending", "arch", "valley", "flat"]:
+    """Classify a phrase pitch sequence into ascending, descending, arch, valley, or flat."""
+    if len(keys) < 2 or (max(keys) - min(keys)) <= 1:
+        return "flat"
+    if len(keys) == 2:
+        diff = keys[1] - keys[0]
+        if diff >= 2:
+            return "ascending"
+        if diff <= -2:
+            return "descending"
+        return "flat"
+
+    n = len(keys)
+    k1 = max(1, n // 3)
+    k2 = max(k1 + 1, (2 * n) // 3)
+    s_avg = sum(keys[:k1]) / float(k1)
+    m_avg = sum(keys[k1:k2]) / float(max(1, k2 - k1))
+    e_avg = sum(keys[k2:]) / float(max(1, n - k2))
+
+    end_diff = e_avg - s_avg
+    mid_vs_ends = m_avg - 0.5 * (s_avg + e_avg)
+
+    if (m_avg > s_avg + 1.0 and m_avg > e_avg + 1.0) or (
+        mid_vs_ends >= 1.5 and abs(end_diff) < abs(mid_vs_ends) * 1.5
+    ):
+        return "arch"
+    if (m_avg < s_avg - 1.0 and m_avg < e_avg - 1.0) or (
+        mid_vs_ends <= -1.5 and abs(end_diff) < abs(mid_vs_ends) * 1.5
+    ):
+        return "valley"
+    if end_diff >= 1.5:
+        return "ascending"
+    if end_diff <= -1.5:
+        return "descending"
+    if mid_vs_ends >= 1.0:
+        return "arch"
+    if mid_vs_ends <= -1.0:
+        return "valley"
+    return "flat"
+
+
+def _range_has_existing_tuning(
+    params: Optional[TrackParams],
+    notes: Sequence[NoteItem],
+    start_tick: int,
+    end_tick: int,
+) -> bool:
+    """Return True if any pitch anchors, non-default curves, phoneme overrides, or retakes exist in [start_tick, end_tick]."""
+    if params is None:
+        return False
+    for pp in params.pitch_points:
+        if start_tick <= pp.tick <= end_tick:
+            return True
+    for ch, pts in params.curves.items():
+        spec = CURVE_CHANNEL_SPECS.get(ch)
+        default_v = spec["default"] if spec else 0.0
+        for cp in pts:
+            if start_tick <= cp.tick <= end_tick and abs(cp.value - default_v) > 1e-4:
+                return True
+    note_ids = {n.id for n in notes}
+    if any(nid in params.phoneme_overrides for nid in note_ids):
+        return True
+    for reg in params.retake_regions:
+        if reg.end_tick >= start_tick and reg.start_tick <= end_tick:
+            return True
+    return False
 
 
 def _midi_to_pitch_name(key_number: int) -> str:
@@ -662,6 +1032,16 @@ class QueryNotesArgs(BaseModel):
     limit: int = Field(default=80, ge=1, le=300)
     offset: int = Field(default=0, ge=0)
 
+    @field_validator("start_tick", "end_tick", mode="before")
+    @classmethod
+    def _coerce_optional_ticks(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=True)
+
+    @field_validator("limit", "offset", mode="before")
+    @classmethod
+    def _coerce_paging_ints(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=False)
+
 
 async def _tool_query_notes(args: QueryNotesArgs, _ctx: ToolExecutionContext) -> ToolOutcome:
     proj = live_workspace.get_project_copy()
@@ -734,6 +1114,30 @@ class AddNoteSpec(BaseModel):
     lyric_language: Optional[LyricLanguage] = None
     is_slur: bool = False
 
+    @model_validator(mode="before")
+    @classmethod
+    def _compat_note_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        if d.get("start_pos") is None and "start" in d:
+            d["start_pos"] = d.pop("start")
+        if d.get("length") is None and "duration" in d:
+            d["length"] = d.pop("duration")
+        if d.get("key_number") is None and "key" in d:
+            d["key_number"] = d.pop("key")
+        return d
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def _norm_id(cls, v: Any) -> Any:
+        return _normalize_optional_id(v)
+
+    @field_validator("start_pos", "length", "key_number", "velocity", mode="before")
+    @classmethod
+    def _coerce_ints(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=False)
+
 
 class UpdateNoteSpec(BaseModel):
     id: str = Field(min_length=1, max_length=128)
@@ -750,12 +1154,50 @@ class UpdateNoteSpec(BaseModel):
     locked: Optional[bool] = None
     clear_custom: bool = False
 
+    @model_validator(mode="before")
+    @classmethod
+    def _compat_update_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        if d.get("id") is None and "note_id" in d:
+            d["id"] = d.pop("note_id")
+        if d.get("start_pos") is None and "start" in d:
+            d["start_pos"] = d.pop("start")
+        if d.get("length") is None and "duration" in d:
+            d["length"] = d.pop("duration")
+        if d.get("key_number") is None and "key" in d:
+            d["key_number"] = d.pop("key")
+        return d
+
+    @field_validator("start_pos", "length", "key_number", "velocity", mode="before")
+    @classmethod
+    def _coerce_optional_ints(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=True)
+
 
 class SplitNoteSpec(BaseModel):
     id: str = Field(min_length=1, max_length=128)
     split_tick: Optional[int] = Field(default=None, ge=0)
     ratio: float = Field(default=0.5, gt=0.05, lt=0.95)
     second_lyric: Optional[str] = Field(default=None, max_length=64)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _compat_split_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        if d.get("id") is None and "note_id" in d:
+            d["id"] = d.pop("note_id")
+        if d.get("split_tick") is None and "tick" in d:
+            d["split_tick"] = d.pop("tick")
+        return d
+
+    @field_validator("split_tick", mode="before")
+    @classmethod
+    def _coerce_split_tick(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=True)
 
 
 class BatchEditNotesArgs(BaseModel):
@@ -793,6 +1235,32 @@ class BatchEditNotesArgs(BaseModel):
     is_slur: Optional[bool] = None
     locked: Optional[bool] = None
     force_locked: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _compat_batch_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        action = d.get("action")
+        if "notes" in d and d.get("notes") is not None:
+            if action == "add" and d.get("notes_to_add") is None:
+                d["notes_to_add"] = d.pop("notes")
+            elif action in ("update", "set_note_language_lyric_phoneme") and d.get("updates") is None:
+                d["updates"] = d.pop("notes")
+        if d.get("length") is None and "duration" in d:
+            d["length"] = d.pop("duration")
+        return d
+
+    @field_validator("start_tick", "end_tick", "semitones", "delta_ticks", "length", mode="before")
+    @classmethod
+    def _coerce_optional_ints(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=True)
+
+    @field_validator("grid_ticks", "max_gap_ticks", mode="before")
+    @classmethod
+    def _coerce_grid_ints(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=False)
 
 
 async def _tool_batch_edit_notes(
@@ -1146,9 +1614,768 @@ async def _tool_batch_edit_notes(
     )
 
 
+class OrnamentNotesArgs(BaseModel):
+    style: Literal["grace_note", "mordent_turn", "breath_note"]
+    track_id: Optional[str] = None
+    track_index: Optional[int] = Field(default=None, ge=0)
+    note_ids: Optional[list[str]] = Field(default=None, max_length=200)
+    slot_id: Optional[str] = None
+    start_tick: Optional[int] = Field(default=None, ge=0, le=_MAX_TICK)
+    end_tick: Optional[int] = Field(default=None, ge=0, le=_MAX_TICK)
+    direction: Literal["up", "down", "auto"] = Field(
+        default="auto",
+        description="装饰方向：up(向上/下倚上滑或上波音)、down(向下/上倚下滑或下波音)、auto(按乐句走向自动选择)",
+    )
+    grace_ticks: int = Field(default=60, ge=20, le=240, description="倚音或单个波音装饰音时长 (ticks)")
+    breath_ticks: int = Field(default=120, ge=45, le=480, description="换气音符 br 时长 (ticks)")
+    min_breath_gap_ticks: int = Field(
+        default=90, ge=45, le=1920, description="插入换气音符所需的最小前置休止间隙 (ticks)"
+    )
+    scale_pitch_classes: Optional[list[int]] = Field(
+        default=None,
+        min_length=1,
+        max_length=12,
+        description="可选手动指定调内音级 (0..11, C=0)，省略则用 Krumhansl-Schmuckler 自动推算",
+    )
+    add_glide: bool = Field(default=True, description="是否为倚音或花腔衔接柔和音高滑音")
+
+    @field_validator("start_tick", "end_tick", mode="before")
+    @classmethod
+    def _coerce_optional_ticks(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=True)
+
+    @field_validator("grace_ticks", "breath_ticks", "min_breath_gap_ticks", mode="before")
+    @classmethod
+    def _coerce_dur_ints(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=False)
+
+    @field_validator("scale_pitch_classes", mode="before")
+    @classmethod
+    def _validate_scale_pcs(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if not isinstance(v, list):
+            raise ValueError("scale_pitch_classes 必须是整数列表")
+        cleaned: list[int] = []
+        for item in v:
+            iv = _coerce_safe_int(item, allow_none=False)
+            if not (0 <= iv <= 11):
+                raise ValueError(f"调内音级必须在 0..11 范围内，收到 {iv}")
+            if iv not in cleaned:
+                cleaned.append(iv)
+        return cleaned
+
+
+def _apply_batch_portamento_glides(
+    params: Optional[TrackParams],
+    glide_groups: Sequence[tuple[list[NoteItem], int, int]],
+) -> TrackParams:
+    """Apply portamento glides for multiple note groups with a single TrackParams clone and merge pass."""
+    work = params.model_copy(deep=True) if params is not None else TrackParams()
+    if not glide_groups:
+        return work
+
+    replaced_ranges: list[tuple[int, int]] = []
+    generated_pts: list[PitchControlPoint] = []
+    mode = work.pitch_mode
+
+    for seg_notes, trans_ticks, max_gap in glide_groups:
+        tmp_params, info = curve_macros.portamento(
+            TrackParams(pitch_mode=mode),
+            seg_notes,
+            transition_ticks=trans_ticks,
+            max_gap_ticks=max_gap,
+        )
+        if tmp_params.pitch_points:
+            generated_pts.extend(tmp_params.pitch_points)
+            rt = info.get("range_ticks")
+            if isinstance(rt, list) and len(rt) == 2:
+                replaced_ranges.append((int(rt[0]), int(rt[1])))
+
+    if not generated_pts:
+        return work
+
+    kept: list[PitchControlPoint] = []
+    for pt in work.pitch_points:
+        if any(lo <= pt.tick <= hi for lo, hi in replaced_ranges):
+            continue
+        kept.append(pt)
+
+    by_tick: dict[int, PitchControlPoint] = {pt.tick: pt for pt in kept}
+    for pt in generated_pts:
+        by_tick[pt.tick] = pt
+
+    merged = [by_tick[t] for t in sorted(by_tick.keys())]
+    work.pitch_points = curve_macros._decimate_sorted_points(merged, MAX_PITCH_CONTROL_POINTS)
+    return work
+
+
+async def _tool_ornament_notes(args: OrnamentNotesArgs, _ctx: ToolExecutionContext) -> ToolOutcome:
+    proj = live_workspace.get_project_copy()
+    assert proj is not None
+    _, trk = _resolve_track(proj, args.track_id, args.track_index)
+    rules = _effective_track_rules(proj, trk)
+    slur_sym = slur_symbol_for_engine(rules.target_engine)
+
+    key_info = _estimate_key_krumhansl_schmuckler(trk.notes)
+    scale_pcs: list[int] = (
+        list(args.scale_pitch_classes)
+        if args.scale_pitch_classes
+        else list(key_info["scale_pitch_classes"])
+    )
+
+    if args.style == "breath_note":
+        all_sorted = sorted(trk.notes, key=lambda n: (n.start_pos, n.key_number))
+        if not all_sorted:
+            raise ValueError("当前音轨没有任何音符，无法插入换气音符")
+
+        if args.note_ids:
+            targets = _select_target_notes(trk, note_ids=args.note_ids)
+        elif args.slot_id:
+            slot_notes = [n for n in _select_target_notes(trk, slot_id=args.slot_id) if not _is_breath_or_skipped(n)]
+            targets = slot_notes[:1]
+        elif args.start_tick is not None or args.end_tick is not None:
+            in_range = [
+                n
+                for n in _select_target_notes(trk, start_tick=args.start_tick, end_tick=args.end_tick)
+                if not _is_breath_or_skipped(n)
+            ]
+            in_range_ids = {x.id for x in in_range}
+            first_in_range_id = in_range[0].id if in_range else None
+            # Pick phrase-opening notes (slot starts or notes preceded by sufficient rest)
+            slot_first_ids: set[str] = set()
+            for sl in trk.slots:
+                s_notes = sorted(
+                    [
+                        n
+                        for n in in_range
+                        if n.slot_id == sl.id or (n.slot_id is None and sl.start_tick <= n.start_pos < sl.end_tick)
+                    ],
+                    key=lambda x: (x.start_pos, x.key_number),
+                )
+                if s_notes:
+                    slot_first_ids.add(s_notes[0].id)
+            targets = []
+            prev_end_scan = 0
+            for n in all_sorted:
+                if n.id in in_range_ids:
+                    gap = n.start_pos - prev_end_scan
+                    if (
+                        n.id in slot_first_ids
+                        or (not slot_first_ids and (n.id == first_in_range_id or gap >= args.min_breath_gap_ticks))
+                    ):
+                        targets.append(n)
+                prev_end_scan = max(prev_end_scan, n.start_pos + n.length)
+        else:
+            sel = _select_target_notes(trk, fallback_to_selection=True)
+            if sel:
+                targets = [n for n in sel if not _is_breath_or_skipped(n)]
+            else:
+                targets = []
+                if trk.slots:
+                    for sl in sorted(trk.slots, key=lambda s: (s.start_tick, s.index)):
+                        s_notes = sorted(
+                            [
+                                n
+                                for n in all_sorted
+                                if not _is_breath_or_skipped(n)
+                                and (
+                                    n.slot_id == sl.id
+                                    or (n.slot_id is None and sl.start_tick <= n.start_pos < sl.end_tick)
+                                )
+                            ],
+                            key=lambda x: (x.start_pos, x.key_number),
+                        )
+                        if s_notes:
+                            targets.append(s_notes[0])
+                else:
+                    prev_e = 0
+                    for idx_n, n in enumerate(all_sorted):
+                        if not _is_breath_or_skipped(n) and (idx_n == 0 or (n.start_pos - prev_e) >= args.min_breath_gap_ticks):
+                            targets.append(n)
+                        prev_e = max(prev_e, n.start_pos + n.length)
+
+        if not targets:
+            raise ValueError("未匹配到任何可前置换气的目标音符")
+
+        targets = sorted(targets, key=lambda x: (x.start_pos, x.key_number))
+        truncated_targets = max(0, len(targets) - _MAX_ORNAMENT_TARGETS)
+        targets = targets[:_MAX_ORNAMENT_TARGETS]
+
+        created_ids: list[str] = []
+        affected: list[NoteItem] = []
+        skipped_tight = 0
+
+        for note in targets:
+            if _is_breath_or_skipped(note):
+                continue
+            preceding = [
+                p
+                for p in trk.notes
+                if p.id != note.id and p.start_pos < note.start_pos
+            ]
+            prev_note = max(preceding, key=lambda p: p.start_pos + p.length) if preceding else None
+            if prev_note is not None:
+                prev_lyr = (prev_note.custom_lyric or prev_note.lyric or "").strip().lower()
+                if prev_lyr == "br" and (note.start_pos - (prev_note.start_pos + prev_note.length)) <= 480:
+                    skipped_tight += 1
+                    continue
+                prev_end = prev_note.start_pos + prev_note.length
+            else:
+                prev_end = 0
+
+            avail_gap = note.start_pos - prev_end
+            if avail_gap < args.min_breath_gap_ticks:
+                skipped_tight += 1
+                continue
+
+            max_fit = avail_gap - 10 if avail_gap >= 60 else avail_gap
+            b_len = min(args.breath_ticks, max_fit)
+            if b_len < 45:
+                skipped_tight += 1
+                continue
+
+            b_start = note.start_pos - b_len
+            if b_start < prev_end or b_start < 0:
+                skipped_tight += 1
+                continue
+
+            eff_lang = note.lyric_language or rules.lyric_language
+            br_phoneme = _derive_note_phoneme_for_language("br", eff_lang, rules)
+            br_note = NoteItem(
+                id=f"n_{uuid.uuid4().hex[:8]}",
+                start_pos=b_start,
+                length=b_len,
+                original_length=b_len,
+                key_number=note.key_number,
+                velocity=max(30, min(70, note.velocity)),
+                lyric="br",
+                custom_lyric="br",
+                phoneme=br_phoneme,
+                custom_phoneme=br_phoneme,
+                lyric_language=note.lyric_language,
+                is_slur=False,
+                slot_id=note.slot_id,
+            )
+            trk.notes.append(br_note)
+            created_ids.append(br_note.id)
+            affected.extend([br_note, note])
+
+        if not created_ids:
+            raise ValueError(
+                f"目标音符前置休止间隙均不足 {args.min_breath_gap_ticks} ticks 或已有换气，未能插入换气音符"
+            )
+        trk.notes.sort(key=lambda n: (n.start_pos, n.key_number))
+        return ToolOutcome(
+            data={
+                "style": "breath_note",
+                "track_id": trk.id,
+                "inserted_ids": created_ids,
+                "inserted_count": len(created_ids),
+                "skipped_count": skipped_tight,
+                "truncated_targets": truncated_targets,
+                "estimated_key": key_info["key"],
+                "scale_pitch_classes": scale_pcs,
+            },
+            summary=f"在音轨「{trk.name}」乐句前插入 {len(created_ids)} 个换气音符 (br)",
+            mutated_project=proj,
+            affected_track_ids=[trk.id],
+            affected_range_ticks=_notes_range_ticks(affected),
+            tx_title=f"插入 {len(created_ids)} 个乐句换气音符",
+        )
+
+    # grace_note or mordent_turn
+    targets = [
+        n
+        for n in _select_target_notes(
+            trk,
+            note_ids=args.note_ids,
+            slot_id=args.slot_id,
+            start_tick=args.start_tick,
+            end_tick=args.end_tick,
+            fallback_to_selection=True,
+        )
+        if not _is_breath_or_skipped(n)
+    ]
+    if not targets:
+        raise ValueError("未匹配到任何目标音符，请提供 note_ids、slot_id 或 start_tick/end_tick")
+
+    targets = sorted(targets, key=lambda x: (x.start_pos, x.key_number))
+    truncated_targets = max(0, len(targets) - _MAX_ORNAMENT_TARGETS)
+    targets = targets[:_MAX_ORNAMENT_TARGETS]
+
+    created_ids = []
+    affected = []
+    skipped_count = 0
+    glide_groups: list[tuple[list[NoteItem], int, int]] = []
+
+    if args.style == "grace_note":
+        for note in targets:
+            if note.locked:
+                skipped_count += 1
+                continue
+            preceding = [
+                p
+                for p in trk.notes
+                if p.id != note.id and p.start_pos < note.start_pos
+            ]
+            prev_note = max(preceding, key=lambda p: p.start_pos + p.length) if preceding else None
+            prev_end = (prev_note.start_pos + prev_note.length) if prev_note is not None else 0
+            avail_gap = max(0, note.start_pos - prev_end)
+
+            if args.direction == "up":
+                step_dir = -1
+            elif args.direction == "down":
+                step_dir = 1
+            else:
+                if (
+                    prev_note is not None
+                    and (note.start_pos - (prev_note.start_pos + prev_note.length)) <= 960
+                    and prev_note.key_number > note.key_number
+                ):
+                    step_dir = 1
+                else:
+                    step_dir = -1
+
+            grace_key = _step_in_scale(note.key_number, step_dir, scale_pcs)
+            if grace_key == note.key_number:
+                grace_key = _step_in_scale(note.key_number, -step_dir, scale_pcs)
+
+            g_len = min(args.grace_ticks, max(20, note.length // 2))
+            if avail_gap >= g_len and note.start_pos - g_len >= prev_end:
+                g_start = note.start_pos - g_len
+            else:
+                # Carve from head of target note without ever touching prev_end
+                if note.length < 45:
+                    skipped_count += 1
+                    continue
+                g_len = min(g_len, max(20, note.length // 3))
+                if note.length - g_len < 25:
+                    skipped_count += 1
+                    continue
+                g_start = note.start_pos
+                note.start_pos = note.start_pos + g_len
+                note.length = note.length - g_len
+                note.original_length = note.length
+
+            eff_lang = note.lyric_language or rules.lyric_language
+            orig_lyr = (note.custom_lyric if note.custom_lyric is not None else note.lyric) or ""
+            grace_ph = (
+                _derive_note_phoneme_for_language(orig_lyr, eff_lang, rules)
+                if orig_lyr
+                else None
+            )
+            grace = NoteItem(
+                id=f"n_{uuid.uuid4().hex[:8]}",
+                start_pos=g_start,
+                length=g_len,
+                original_length=g_len,
+                key_number=grace_key,
+                velocity=max(20, min(127, int(round(note.velocity * 0.9)))),
+                lyric=orig_lyr,
+                custom_lyric=orig_lyr if orig_lyr else None,
+                phoneme=grace_ph,
+                custom_phoneme=grace_ph,
+                lyric_language=note.lyric_language,
+                is_slur=False,
+                slot_id=note.slot_id,
+            )
+            if orig_lyr:
+                note.lyric = slur_sym
+                note.custom_lyric = slur_sym
+                note.is_slur = True
+                note.phoneme = _derive_note_phoneme_for_language(
+                    slur_sym, eff_lang, rules, prev_kana=orig_lyr
+                )
+                note.custom_phoneme = note.phoneme
+
+            trk.notes.append(grace)
+            created_ids.append(grace.id)
+            affected.extend([grace, note])
+
+            if args.add_glide:
+                glide_groups.append(([grace, note], max(20, min(90, g_len)), 60))
+
+        if not created_ids:
+            raise ValueError("目标音符过短或处于锁定状态，未能插入前置调内倚音")
+        if args.add_glide and glide_groups:
+            trk.params = _apply_batch_portamento_glides(trk.params, glide_groups)
+        trk.notes.sort(key=lambda n: (n.start_pos, n.key_number))
+        return ToolOutcome(
+            data={
+                "style": "grace_note",
+                "track_id": trk.id,
+                "inserted_ids": created_ids,
+                "inserted_count": len(created_ids),
+                "skipped_count": skipped_count,
+                "truncated_targets": truncated_targets,
+                "estimated_key": key_info["key"],
+                "scale_pitch_classes": scale_pcs,
+            },
+            summary=f"为音轨「{trk.name}」{len(created_ids)} 个音符添加调内前置倚音（{key_info['key']}）",
+            mutated_project=proj,
+            affected_track_ids=[trk.id],
+            affected_range_ticks=_notes_range_ticks(affected),
+            tx_title=f"添加 {len(created_ids)} 个调内倚音",
+        )
+
+    # style == "mordent_turn"
+    for note in targets:
+        if note.locked or note.length < 120:
+            skipped_count += 1
+            continue
+        orig_start = note.start_pos
+        orig_len = note.length
+        orig_end = orig_start + orig_len
+        eff_lang = note.lyric_language or rules.lyric_language
+        orig_lyr = (note.custom_lyric if note.custom_lyric is not None else note.lyric) or ""
+        slur_ph = _derive_note_phoneme_for_language(
+            slur_sym, eff_lang, rules, prev_kana=orig_lyr or None
+        )
+
+        dir1 = -1 if args.direction == "down" else 1
+        orn_len = min(args.grace_ticks, max(30, orig_len // 6))
+        use_full_turn = orig_len >= orn_len * 5
+
+        if use_full_turn:
+            head_len = max(orn_len, min(orig_len // 4, orn_len * 2))
+            orn_keys = [
+                _step_in_scale(note.key_number, dir1, scale_pcs),
+                _step_in_scale(note.key_number, -dir1, scale_pcs),
+            ]
+        else:
+            orn_len = max(30, min(args.grace_ticks, orig_len // 4))
+            head_len = max(30, orig_len // 4)
+            orn_keys = [_step_in_scale(note.key_number, dir1, scale_pcs)]
+
+        tail_start = orig_start + head_len + orn_len * len(orn_keys)
+        tail_len = orig_end - tail_start
+        if tail_len < 30:
+            skipped_count += 1
+            continue
+
+        # Shorten head note cleanly while keeping original lyric
+        note.length = head_len
+        note.original_length = head_len
+
+        seg_notes: list[NoteItem] = [note]
+        cur_t = orig_start + head_len
+        for o_key in orn_keys:
+            orn_note = NoteItem(
+                id=f"n_{uuid.uuid4().hex[:8]}",
+                start_pos=cur_t,
+                length=orn_len,
+                original_length=orn_len,
+                key_number=o_key,
+                velocity=max(20, min(127, int(round(note.velocity * 0.92)))),
+                lyric=slur_sym,
+                custom_lyric=slur_sym,
+                phoneme=slur_ph,
+                custom_phoneme=slur_ph,
+                lyric_language=note.lyric_language,
+                is_slur=True,
+                slot_id=note.slot_id,
+            )
+            trk.notes.append(orn_note)
+            created_ids.append(orn_note.id)
+            seg_notes.append(orn_note)
+            cur_t += orn_len
+
+        tail_note = NoteItem(
+            id=f"n_{uuid.uuid4().hex[:8]}",
+            start_pos=cur_t,
+            length=orig_end - cur_t,
+            original_length=orig_end - cur_t,
+            key_number=note.key_number,
+            velocity=note.velocity,
+            lyric=slur_sym,
+            custom_lyric=slur_sym,
+            phoneme=slur_ph,
+            custom_phoneme=slur_ph,
+            lyric_language=note.lyric_language,
+            is_slur=True,
+            slot_id=note.slot_id,
+        )
+        trk.notes.append(tail_note)
+        created_ids.append(tail_note.id)
+        seg_notes.append(tail_note)
+        affected.extend(seg_notes)
+
+        if args.add_glide:
+            glide_groups.append((seg_notes, max(20, min(60, orn_len)), 30))
+
+    if not created_ids:
+        raise ValueError("目标音符过短（波音/转音花腔至少需要 120 ticks）或处于锁定状态")
+    if args.add_glide and glide_groups:
+        trk.params = _apply_batch_portamento_glides(trk.params, glide_groups)
+    trk.notes.sort(key=lambda n: (n.start_pos, n.key_number))
+    return ToolOutcome(
+        data={
+            "style": "mordent_turn",
+            "track_id": trk.id,
+            "inserted_ids": created_ids,
+            "inserted_count": len(created_ids),
+            "skipped_count": skipped_count,
+            "truncated_targets": truncated_targets,
+            "estimated_key": key_info["key"],
+            "scale_pitch_classes": scale_pcs,
+        },
+        summary=f"在音轨「{trk.name}」生成调内波音/转音花腔（新增 {len(created_ids)} 个延音装饰音）",
+        mutated_project=proj,
+        affected_track_ids=[trk.id],
+        affected_range_ticks=_notes_range_ticks(affected),
+        tx_title="添加调内波音/转音花腔",
+    )
+
+
 # ======================================================================
 # Domain 4: Musical Sections & Phrase Slots
 # ======================================================================
+
+
+class AnalyzeMusicalContextArgs(BaseModel):
+    track_id: Optional[str] = None
+    track_index: Optional[int] = Field(default=None, ge=0)
+    max_phrases: int = Field(default=48, ge=1, le=200, description="最多返回的乐句数量 (1..200)")
+
+    @field_validator("max_phrases", mode="before")
+    @classmethod
+    def _coerce_max_phrases(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=False)
+
+
+async def _tool_analyze_musical_context(
+    args: AnalyzeMusicalContextArgs, _ctx: ToolExecutionContext
+) -> ToolOutcome:
+    proj = live_workspace.get_project_copy()
+    assert proj is not None
+    _, trk = _resolve_track(proj, args.track_id, args.track_index)
+
+    ordered_notes = sorted(trk.notes, key=lambda n: (n.start_pos, n.key_number))
+    singing_notes = [n for n in ordered_notes if not _is_breath_or_skipped(n)]
+    pitch_pool = singing_notes if singing_notes else ordered_notes
+
+    estimated_key = _estimate_key_krumhansl_schmuckler(ordered_notes)
+
+    if pitch_pool:
+        all_keys = [int(n.key_number) for n in pitch_pool]
+        low_midi = min(all_keys)
+        high_midi = max(all_keys)
+        median_midi = float(np.median(all_keys))
+        pitch_range: dict[str, Any] = {
+            "low_midi": low_midi,
+            "high_midi": high_midi,
+            "median_midi": round(median_midi, 1),
+            "low_pitch": _midi_to_pitch_name(low_midi),
+            "high_pitch": _midi_to_pitch_name(high_midi),
+            "median_pitch": _midi_to_pitch_name(int(round(median_midi))),
+            "span_semitones": high_midi - low_midi,
+        }
+    else:
+        low_midi = 60
+        high_midi = 60
+        pitch_range = {
+            "low_midi": None,
+            "high_midi": None,
+            "median_midi": None,
+            "low_pitch": None,
+            "high_pitch": None,
+            "median_pitch": None,
+            "span_semitones": 0,
+        }
+
+    tempos = (
+        sorted(proj.tempos, key=lambda t: t.position)
+        if proj.tempos
+        else [TempoPoint(position=0, bpm=120.0)]
+    )
+    time_sigs = (
+        sorted(proj.time_signatures, key=lambda ts: ts.bar_index)
+        if proj.time_signatures
+        else [TimeSignaturePoint(bar_index=0, numerator=4, denominator=4)]
+    )
+    unique_bpms = sorted({round(float(t.bpm), 2) for t in tempos})
+    primary_bpm = round(float(tempos[0].bpm), 2)
+    if len(tempos) > 1 and ordered_notes:
+        song_end = max(n.start_pos + n.length for n in ordered_notes)
+        bpm_weights: dict[float, int] = {}
+        for idx_t, tp in enumerate(tempos):
+            seg_s = tp.position
+            seg_e = tempos[idx_t + 1].position if idx_t + 1 < len(tempos) else max(song_end, seg_s)
+            dur_t = max(0, seg_e - seg_s)
+            b_val = round(float(tp.bpm), 2)
+            bpm_weights[b_val] = bpm_weights.get(b_val, 0) + dur_t
+        if bpm_weights:
+            primary_bpm = max(bpm_weights.items(), key=lambda kv: kv[1])[0]
+
+    ts0 = time_sigs[0]
+    tempo_summary: dict[str, Any] = {
+        "primary_bpm": primary_bpm,
+        "min_bpm": min(unique_bpms) if unique_bpms else 120.0,
+        "max_bpm": max(unique_bpms) if unique_bpms else 120.0,
+        "is_variable_tempo": len(unique_bpms) > 1,
+        "tempo_points_count": len(tempos),
+        "primary_time_signature": f"{ts0.numerator}/{ts0.denominator}",
+        "time_signatures": [
+            f"{ts.numerator}/{ts.denominator}@M{ts.bar_index + 1}" for ts in time_sigs[:8]
+        ],
+        "ticks_per_beat": proj.ticks_per_beat,
+    }
+
+    # Resolve phrases: prefer persisted slots; fallback to read-only temporary rest segmentation
+    using_temp_slots = False
+    if trk.slots:
+        active_sections = sorted(trk.sections, key=lambda s: (s.start_tick, s.index))
+        active_slots = sorted(trk.slots, key=lambda s: (s.start_tick, s.index))
+    elif ordered_notes:
+        active_sections, active_slots = _auto_detect_structure(
+            ordered_notes, preserve_lyrics=True
+        )
+        using_temp_slots = True
+    else:
+        active_sections, active_slots = [], []
+
+    sec_label_by_id = {s.id: s.label for s in active_sections}
+    long_note_threshold = max(1, int(round(proj.ticks_per_beat * 1.5)))
+    pitch_span = max(1, high_midi - low_midi)
+
+    # Pre-index chronological note end positions for fast breath-gap lookup
+    note_ends_by_idx: list[int] = []
+    running_end = 0
+    for n in ordered_notes:
+        note_ends_by_idx.append(running_end)
+        running_end = max(running_end, n.start_pos + n.length)
+    idx_by_note_id = {n.id: idx_n for idx_n, n in enumerate(ordered_notes)}
+
+    phrases_out: list[dict[str, Any]] = []
+    for sl in active_slots[: args.max_phrases]:
+        if using_temp_slots:
+            p_notes = [n for n in ordered_notes if sl.start_tick <= n.start_pos < sl.end_tick]
+        else:
+            by_slot = [n for n in ordered_notes if n.slot_id == sl.id]
+            if by_slot:
+                p_notes = [
+                    n
+                    for n in ordered_notes
+                    if n.slot_id == sl.id
+                    or (n.slot_id is None and sl.start_tick <= n.start_pos < sl.end_tick)
+                ]
+            else:
+                p_notes = [
+                    n
+                    for n in ordered_notes
+                    if sl.start_tick <= n.start_pos < sl.end_tick
+                    or (sl.start_tick == sl.end_tick and n.start_pos == sl.start_tick)
+                ]
+
+        p_singing = [n for n in p_notes if not _is_breath_or_skipped(n)]
+        p_pitch_pool = p_singing if p_singing else p_notes
+
+        eff_start = p_notes[0].start_pos if p_notes else sl.start_tick
+        eff_end = (
+            max(n.start_pos + n.length for n in p_notes) if p_notes else sl.end_tick
+        )
+        b1 = _tick_to_bar_number(eff_start, proj.ticks_per_beat, time_sigs)
+        b2 = _tick_to_bar_number(max(eff_start, eff_end - 1), proj.ticks_per_beat, time_sigs)
+        bar_range = f"M{b1}" if b1 == b2 else f"M{b1}-M{b2}"
+
+        slot_text = (sl.lyric_text or "").strip()
+        lyrics_text = slot_text if slot_text else _reconstruct_lyrics_from_notes(p_notes)
+
+        if p_pitch_pool:
+            p_keys = [int(n.key_number) for n in p_pitch_pool]
+            p_low = min(p_keys)
+            p_high = max(p_keys)
+            p_mean = sum(p_keys) / float(len(p_keys))
+            rel_height = (
+                0.5
+                if high_midi == low_midi
+                else max(0.0, min(1.0, (p_mean - low_midi) / float(pitch_span)))
+            )
+            contour = _classify_pitch_contour(p_keys)
+            dur_ms = _ticks_to_ms_between(eff_start, eff_end, proj.ticks_per_beat, tempos)
+            density_nps = round(len(p_pitch_pool) / max(0.05, dur_ms / 1000.0), 2)
+        else:
+            p_low = None
+            p_high = None
+            p_mean = None
+            rel_height = 0.0
+            contour = "flat"
+            density_nps = 0.0
+
+        long_notes = [
+            {
+                "id": n.id,
+                "lyric": (n.custom_lyric or n.lyric or ""),
+                "key_number": n.key_number,
+                "pitch": _midi_to_pitch_name(n.key_number),
+                "start_pos": n.start_pos,
+                "length": n.length,
+                "beats": round(n.length / float(max(1, proj.ticks_per_beat)), 2),
+            }
+            for n in p_singing
+            if n.length >= long_note_threshold
+        ]
+
+        if p_notes:
+            first_idx = idx_by_note_id.get(p_notes[0].id, 0)
+            prev_end_tick = note_ends_by_idx[first_idx]
+            breath_gap_ms = round(
+                _ticks_to_ms_between(prev_end_tick, p_notes[0].start_pos, proj.ticks_per_beat, tempos),
+                1,
+            )
+        else:
+            breath_gap_ms = 0.0
+
+        phrases_out.append(
+            {
+                "slot_id": sl.id,
+                "section_label": sec_label_by_id.get(sl.section_id or "", ""),
+                "bar_range": bar_range,
+                "start_tick": sl.start_tick,
+                "end_tick": sl.end_tick,
+                "note_count": len(p_notes),
+                "lyrics_text": lyrics_text,
+                "pitch_low": p_low,
+                "pitch_high": p_high,
+                "pitch_mean": round(p_mean, 1) if p_mean is not None else None,
+                "pitch_range_text": (
+                    f"{_midi_to_pitch_name(p_low)}-{_midi_to_pitch_name(p_high)}"
+                    if p_low is not None and p_high is not None
+                    else ""
+                ),
+                "relative_height": round(rel_height, 3),
+                "contour": contour,
+                "density_nps": density_nps,
+                "long_notes": long_notes,
+                "breath_gap_before_ms": breath_gap_ms,
+                "has_existing_tuning": _range_has_existing_tuning(
+                    trk.params, p_notes, eff_start, eff_end
+                ),
+            }
+        )
+
+    return ToolOutcome(
+        data={
+            "track_id": trk.id,
+            "track_name": trk.name,
+            "lyric_language": trk.lyric_language or proj.rules.lyric_language,
+            "note_count": len(ordered_notes),
+            "estimated_key": estimated_key,
+            "pitch_range": pitch_range,
+            "tempo_summary": tempo_summary,
+            "is_auto_segmented": using_temp_slots,
+            "total_phrases": len(active_slots),
+            "returned_phrases": len(phrases_out),
+            "truncated": len(active_slots) > len(phrases_out),
+            "phrases": phrases_out,
+        },
+        summary=(
+            f"分析音轨「{trk.name}」全局音乐语境：{estimated_key['key']}，"
+            f"音域 {pitch_range['low_pitch'] or '-'}..{pitch_range['high_pitch'] or '-'}，"
+            f"共 {len(phrases_out)}/{len(active_slots)} 个乐句"
+        ),
+    )
 
 
 class GetStructureArgs(BaseModel):
@@ -1264,6 +2491,11 @@ class ManageSectionsArgs(BaseModel):
     start_tick: Optional[int] = Field(default=None, ge=0)
     end_tick: Optional[int] = Field(default=None, ge=0)
     section_ids_order: Optional[list[str]] = None
+
+    @field_validator("start_tick", "end_tick", mode="before")
+    @classmethod
+    def _coerce_optional_ticks(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=True)
 
 
 async def _tool_manage_sections(args: ManageSectionsArgs, _ctx: ToolExecutionContext) -> ToolOutcome:
@@ -1386,6 +2618,11 @@ class ManageSlotsArgs(BaseModel):
     lyric_text: str = Field(default="", max_length=4000)
     lyric_language: Optional[LyricLanguage] = None
     swap: bool = Field(default=False, description="swap_or_copy_lyric 为 True 时互换歌词，False 时复制到目标槽位")
+
+    @field_validator("start_tick", "end_tick", "split_tick", mode="before")
+    @classmethod
+    def _coerce_optional_ticks(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=True)
 
 
 async def _tool_manage_slots(args: ManageSlotsArgs, _ctx: ToolExecutionContext) -> ToolOutcome:
@@ -1907,6 +3144,11 @@ class InspectExpressionCurvesArgs(BaseModel):
     channels: Optional[list[CurveChannelKey]] = None
     max_points_preview: int = Field(default=40, ge=5, le=200)
 
+    @field_validator("start_tick", "end_tick", mode="before")
+    @classmethod
+    def _coerce_optional_ticks(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=True)
+
 
 async def _tool_inspect_expression_curves(
     args: InspectExpressionCurvesArgs, _ctx: ToolExecutionContext
@@ -1971,6 +3213,11 @@ class PredictAiBaselineCurvesArgs(BaseModel):
     singer_id: Optional[int] = None
     start_tick: Optional[int] = Field(default=None, ge=0)
     end_tick: Optional[int] = Field(default=None, ge=0)
+
+    @field_validator("start_tick", "end_tick", mode="before")
+    @classmethod
+    def _coerce_optional_ticks(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=True)
 
 
 async def _tool_predict_ai_baseline_curves(
@@ -2044,6 +3291,26 @@ class PitchControlPointInput(BaseModel):
     value: float = Field(ge=-1200.0, le=11500.0)
     interp: Literal["pchip", "linear", "ease"] = "pchip"
 
+    @field_validator("id", mode="before")
+    @classmethod
+    def _norm_id(cls, v: Any) -> Any:
+        return _normalize_optional_id(v)
+
+    @field_validator("tick", mode="before")
+    @classmethod
+    def _coerce_tick(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=False)
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def _validate_value_finite(cls, v: Any) -> Any:
+        return _coerce_finite_float(v, allow_none=False)
+
+    @field_validator("interp", mode="before")
+    @classmethod
+    def _norm_interp(cls, v: Any) -> Any:
+        return _normalize_pitch_interp(v)
+
 
 class SetPitchControlPointsArgs(BaseModel):
     track_id: Optional[str] = None
@@ -2054,6 +3321,51 @@ class SetPitchControlPointsArgs(BaseModel):
     replace_range_start: Optional[int] = Field(default=None, ge=0)
     replace_range_end: Optional[int] = Field(default=None, ge=0)
     clear_all: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _compat_pitch_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        if d.get("upsert_points") is None and "points" in d:
+            d["upsert_points"] = d.pop("points")
+        if d.get("pitch_mode") is None and "mode" in d:
+            d["pitch_mode"] = d.pop("mode")
+
+        rr = d.get("replace_range")
+        if isinstance(rr, (list, tuple)) and len(rr) == 2:
+            if d.get("replace_range_start") is None:
+                d["replace_range_start"] = rr[0]
+            if d.get("replace_range_end") is None:
+                d["replace_range_end"] = rr[1]
+            d.pop("replace_range", None)
+        elif isinstance(rr, dict):
+            if d.get("replace_range_start") is None:
+                d["replace_range_start"] = rr.get("start", rr.get("start_tick"))
+            if d.get("replace_range_end") is None:
+                d["replace_range_end"] = rr.get("end", rr.get("end_tick"))
+            d.pop("replace_range", None)
+
+        if d.get("replace_range_start") is None and "range_start" in d:
+            d["replace_range_start"] = d.pop("range_start")
+        if d.get("replace_range_end") is None and "range_end" in d:
+            d["replace_range_end"] = d.pop("range_end")
+
+        if rr is not False:
+            if d.get("replace_range_start") is None and "start_tick" in d:
+                d["replace_range_start"] = d.pop("start_tick")
+            if d.get("replace_range_end") is None and "end_tick" in d:
+                d["replace_range_end"] = d.pop("end_tick")
+
+        if isinstance(d.get("replace_range"), bool):
+            d.pop("replace_range", None)
+        return d
+
+    @field_validator("replace_range_start", "replace_range_end", mode="before")
+    @classmethod
+    def _coerce_range_ticks(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=True)
 
 
 async def _tool_set_pitch_control_points(
@@ -2136,6 +3448,11 @@ class ApplyVocalGestureArgs(BaseModel):
         "vibrato_ramp",
         "breathy_release",
         "tension_push",
+        "falsetto_flip",
+        "sob_break",
+        "growl_accent",
+        "straight_contrast",
+        "phrase_arch",
     ]
     track_id: Optional[str] = None
     track_index: Optional[int] = Field(default=None, ge=0)
@@ -2155,7 +3472,26 @@ class ApplyVocalGestureArgs(BaseModel):
     tension_peak: Optional[float] = Field(default=None, ge=-1.0, le=1.0)
     expr_peak: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     dynamics_boost_db: Optional[float] = Field(default=None, ge=-24.0, le=12.0)
+    tension_drop: Optional[float] = Field(default=None, ge=-1.0, le=1.0)
+    flip_ratio: Optional[float] = Field(default=None, ge=0.0, le=0.7)
+    pitch_drift_cents: Optional[float] = Field(default=None, ge=-200.0, le=200.0)
+    position_ratio: Optional[float] = Field(default=None, ge=0.05, le=0.75)
+    dip_cents: Optional[float] = Field(default=None, ge=-600.0, le=600.0)
+    dynamics_dip_db: Optional[float] = Field(default=None, ge=-24.0, le=0.0)
+    breathiness_pulse: Optional[float] = Field(default=None, ge=-1.0, le=1.0)
+    break_ticks: Optional[int] = Field(default=None, ge=25, le=240)
+    growl_peak: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    expr_level: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    pitch_flatten_strength: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    peak_ratio: Optional[float] = Field(default=None, ge=0.15, le=0.85)
+    dynamics_peak_db: Optional[float] = Field(default=None, ge=-24.0, le=12.0)
+    dynamics_edge_db: Optional[float] = Field(default=None, ge=-24.0, le=12.0)
     per_note: bool = False
+
+    @field_validator("start_tick", "end_tick", "transition_ticks", "break_ticks", mode="before")
+    @classmethod
+    def _coerce_optional_ints(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=True)
 
 
 async def _tool_apply_vocal_gesture(
@@ -2217,7 +3553,7 @@ async def _tool_apply_vocal_gesture(
             kw["dynamics_drop_db"] = args.dynamics_drop_db
         new_params, info = curve_macros.breathy_release(trk.params, notes, **kw)
         label = "气声收尾 (breathy_release)"
-    else:
+    elif g == "tension_push":
         kw = {"per_note": args.per_note}
         if args.tension_peak is not None:
             kw["tension_peak"] = args.tension_peak
@@ -2227,6 +3563,66 @@ async def _tool_apply_vocal_gesture(
             kw["dynamics_boost_db"] = args.dynamics_boost_db
         new_params, info = curve_macros.tension_push(trk.params, notes, **kw)
         label = "高潮张力推进 (tension_push)"
+    elif g == "falsetto_flip":
+        kw = {}
+        if args.breathiness_peak is not None:
+            kw["breathiness_peak"] = args.breathiness_peak
+        if args.tension_drop is not None:
+            kw["tension_drop"] = args.tension_drop
+        if args.dynamics_drop_db is not None:
+            kw["dynamics_drop_db"] = args.dynamics_drop_db
+        if args.flip_ratio is not None:
+            kw["flip_ratio"] = args.flip_ratio
+        if args.pitch_drift_cents is not None:
+            kw["pitch_drift_cents"] = args.pitch_drift_cents
+        new_params, info = curve_macros.falsetto_flip(trk.params, notes, **kw)
+        label = "假音气声翻转 (falsetto_flip)"
+    elif g == "sob_break":
+        kw = {}
+        if args.position_ratio is not None:
+            kw["position_ratio"] = args.position_ratio
+        if args.dip_cents is not None:
+            kw["dip_cents"] = args.dip_cents
+        if args.dynamics_dip_db is not None:
+            kw["dynamics_dip_db"] = args.dynamics_dip_db
+        if args.breathiness_pulse is not None:
+            kw["breathiness_pulse"] = args.breathiness_pulse
+        if args.break_ticks is not None:
+            kw["break_ticks"] = args.break_ticks
+        new_params, info = curve_macros.sob_break(trk.params, notes, **kw)
+        label = "哭腔哽咽断奏 (sob_break)"
+    elif g == "growl_accent":
+        kw = {}
+        if args.growl_peak is not None:
+            kw["growl_peak"] = args.growl_peak
+        if args.tension_peak is not None:
+            kw["tension_peak"] = args.tension_peak
+        if args.dynamics_boost_db is not None:
+            kw["dynamics_boost_db"] = args.dynamics_boost_db
+        new_params, info = curve_macros.growl_accent(trk.params, notes, **kw)
+        label = "嘶哑爆发重音 (growl_accent)"
+    elif g == "straight_contrast":
+        kw = {}
+        if args.expr_level is not None:
+            kw["expr_level"] = args.expr_level
+        if args.pitch_flatten_strength is not None:
+            kw["pitch_flatten_strength"] = args.pitch_flatten_strength
+        new_params, info = curve_macros.straight_contrast(trk.params, notes, **kw)
+        label = "克制直音反差 (straight_contrast)"
+    else:
+        kw = {}
+        if args.peak_ratio is not None:
+            kw["peak_ratio"] = args.peak_ratio
+        if args.dynamics_peak_db is not None:
+            kw["dynamics_peak_db"] = args.dynamics_peak_db
+        if args.dynamics_edge_db is not None:
+            kw["dynamics_edge_db"] = args.dynamics_edge_db
+        if args.tension_peak is not None:
+            kw["tension_peak"] = args.tension_peak
+        if args.expr_peak is not None:
+            kw["expr_peak"] = args.expr_peak
+        new_params, info = curve_macros.phrase_arch(trk.params, notes, **kw)
+        label = "乐句拱形动态 (phrase_arch)"
 
     trk.params = new_params
     r = info.get("range_ticks")
@@ -2244,6 +3640,23 @@ async def _tool_apply_vocal_gesture(
 class CurveKeyframeInput(BaseModel):
     tick: int = Field(ge=0, le=_MAX_TICK)
     value: float
+
+    @model_validator(mode="before")
+    @classmethod
+    def _compat_pair(cls, data: Any) -> Any:
+        if isinstance(data, (list, tuple)) and len(data) >= 2:
+            return {"tick": data[0], "value": data[1]}
+        return data
+
+    @field_validator("tick", mode="before")
+    @classmethod
+    def _coerce_tick(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=False)
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def _validate_value_finite(cls, v: Any) -> Any:
+        return _coerce_finite_float(v, allow_none=False)
 
 
 class EditExpressionCurveArgs(BaseModel):
@@ -2263,6 +3676,16 @@ class EditExpressionCurveArgs(BaseModel):
     window_ticks: int = Field(default=60, ge=10, le=960)
     smooth_method: Literal["gaussian", "moving_average"] = "gaussian"
     morph_target_speaker: Optional[str] = Field(default=None, max_length=128)
+
+    @field_validator("start_tick", "end_tick", mode="before")
+    @classmethod
+    def _coerce_optional_ticks(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=True)
+
+    @field_validator("step_ticks", "window_ticks", mode="before")
+    @classmethod
+    def _coerce_step_ints(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=False)
 
 
 async def _tool_edit_expression_curve(
@@ -2416,6 +3839,11 @@ class RunAiRetakeArgs(BaseModel):
     bank_id: Optional[str] = Field(default=None, max_length=64)
     speaker: Optional[str] = Field(default=None, max_length=128)
 
+    @field_validator("start_tick", "end_tick", "seed", mode="before")
+    @classmethod
+    def _coerce_ints(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=False)
+
 
 async def _tool_run_ai_retake(args: RunAiRetakeArgs, _ctx: ToolExecutionContext) -> ToolOutcome:
     if args.end_tick <= args.start_tick:
@@ -2521,6 +3949,11 @@ class ControlTransportArgs(BaseModel):
     backing_muted: Optional[bool] = None
     backing_offset_ms: Optional[float] = Field(default=None, ge=-600000.0, le=600000.0)
 
+    @field_validator("start_tick", "end_tick", mode="before")
+    @classmethod
+    def _coerce_optional_ticks(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=True)
+
 
 async def _tool_control_transport(
     args: ControlTransportArgs, ctx: ToolExecutionContext
@@ -2571,6 +4004,11 @@ class ControlViewArgs(BaseModel):
     show_slots: Optional[bool] = None
     active_curve_channel: Optional[CurveChannelKey] = None
     visible_curve_channels: Optional[list[CurveChannelKey]] = None
+
+    @field_validator("start_tick", "end_tick", mode="before")
+    @classmethod
+    def _coerce_optional_ticks(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=True)
 
 
 async def _tool_control_view(args: ControlViewArgs, ctx: ToolExecutionContext) -> ToolOutcome:
@@ -2676,6 +4114,11 @@ class ExportLyricsClipboardArgs(BaseModel):
     end_tick: Optional[int] = Field(default=None, ge=0)
     engine: Optional[EngineType] = None
     separator: str = Field(default=" ", max_length=16)
+
+    @field_validator("start_tick", "end_tick", mode="before")
+    @classmethod
+    def _coerce_optional_ticks(cls, v: Any) -> Any:
+        return _coerce_safe_int(v, allow_none=True)
 
 
 async def _tool_export_lyrics_clipboard(
@@ -2797,7 +4240,7 @@ async def _tool_revert_ai_transaction(
 
 
 # ======================================================================
-# Tool Registry (29 focused tools across 10 capability domains)
+# Tool Registry (31 focused tools across 10 capability domains)
 # ======================================================================
 
 _TOOL_SPECS: tuple[ToolSpec, ...] = (
@@ -2864,7 +4307,27 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
         args_model=BatchEditNotesArgs,
         handler=_tool_batch_edit_notes,
     ),
+    ToolSpec(
+        name="ornament_notes",
+        title="调内倚音/花腔与换气",
+        description="按 Krumhansl-Schmuckler 自动推算调内音阶（或自定义 scale_pitch_classes）为旋律音符添加调内前置倚音 (grace_note)、长音波音/转音花腔 (mordent_turn) 或乐句前置换气音符 br (breath_note)，严格防重叠且支持完整撤回。",
+        category="note",
+        mutates_project=True,
+        requires_project=True,
+        args_model=OrnamentNotesArgs,
+        handler=_tool_ornament_notes,
+    ),
     # 4. Musical Sections & Phrase Slots
+    ToolSpec(
+        name="analyze_musical_context",
+        title="全局音乐语境分析",
+        description="一次性紧凑分析全曲调性/音阶（Krumhansl-Schmuckler）、总音域、BPM/拍号、各乐句完整歌词（槽位为空时自动从音符拼接还原）、相对音域高度、旋律轮廓、音符密度、长音列表、句前换气间隙及既有调音状态。",
+        category="structure",
+        mutates_project=False,
+        requires_project=True,
+        args_model=AnalyzeMusicalContextArgs,
+        handler=_tool_analyze_musical_context,
+    ),
     ToolSpec(
         name="get_structure",
         title="读取曲式段落与槽位",
@@ -2980,7 +4443,7 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="apply_vocal_gesture",
         title="施加声乐技法宏",
-        description="对目标音符施加确定性声乐技法宏：scoop(入音滑音)、fall(尾音下坠/上挑)、portamento(音间弯音)、vibrato_ramp(长音渐强颤音)、breathy_release(气声收尾)、tension_push(副歌张力推进)。",
+        description="对目标音符施加确定性声乐技法宏：scoop(入音滑音)、fall(尾音下坠/上挑)、portamento(音间弯音)、vibrato_ramp(长音渐强颤音)、breathy_release(气声收尾)、tension_push(副歌张力推进)、falsetto_flip(假音气声翻转)、sob_break(哭腔哽咽断奏)、growl_accent(嘶哑爆发重音)、straight_contrast(克制直音反差)、phrase_arch(乐句拱形动态)。",
         category="expression",
         mutates_project=True,
         requires_project=True,
@@ -3293,18 +4756,59 @@ async def execute_tool(
 
     if spec.requires_project and not live_workspace.has_project():
         err_msg = "当前未连接或未加载任何 Utatan 工程，请先在主工作台打开或新建工程"
+        fail_rec = ToolExecutionRecord(
+            id=step_id,
+            tool_name=spec.name,
+            title=spec.title,
+            summary=f"{spec.title}失败：{err_msg}",
+            category=spec.category,
+            status="error",
+            args_preview=args_preview,
+            started_at=started_at,
+            finished_at=time.time(),
+            error=err_msg,
+        )
+        live_workspace.emit_activity(
+            AiEvent(
+                type="tool_call_finished",
+                session_id=eff_ctx.session_id,
+                turn_id=eff_ctx.turn_id,
+                payload={"step": fail_rec.model_dump(), "source": eff_ctx.source},
+            )
+        )
         return {"ok": False, "tool_name": spec.name, "error": err_msg}
 
     try:
         parsed_args = spec.args_model.model_validate(raw_args)
     except ValidationError as exc:
         err_detail = "; ".join(
-            f"{'.'.join(str(x) for x in e['loc'])}: {e['msg']}" for e in exc.errors()[:5]
+            f"{'.'.join(str(x) for x in e['loc']) or 'args'}: {e['msg']}" for e in exc.errors()[:5]
+        )
+        err_msg = f"工具参数校验失败：{err_detail}"
+        fail_rec = ToolExecutionRecord(
+            id=step_id,
+            tool_name=spec.name,
+            title=spec.title,
+            summary=f"{spec.title}参数校验失败：{err_detail}",
+            category=spec.category,
+            status="error",
+            args_preview=args_preview,
+            started_at=started_at,
+            finished_at=time.time(),
+            error=err_msg,
+        )
+        live_workspace.emit_activity(
+            AiEvent(
+                type="tool_call_finished",
+                session_id=eff_ctx.session_id,
+                turn_id=eff_ctx.turn_id,
+                payload={"step": fail_rec.model_dump(), "source": eff_ctx.source},
+            )
         )
         return {
             "ok": False,
             "tool_name": spec.name,
-            "error": f"工具参数校验失败：{err_detail}",
+            "error": err_msg,
         }
 
     live_workspace.emit_activity(

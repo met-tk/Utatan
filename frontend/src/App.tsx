@@ -866,6 +866,8 @@ export const App: React.FC = () => {
   const [rowHeight, setRowHeight] = useState<number>(23);
   const [metronome, setMetronome] = useState<boolean>(false);
   const [rangeEnabled, setRangeEnabled] = useState<boolean>(false);
+  const rangeEnabledRef = useRef<boolean>(rangeEnabled);
+  rangeEnabledRef.current = rangeEnabled;
   const [customRange, setCustomRange] = useState<{ start: number; end: number } | null>(null);
   const [loopEnabled, setLoopEnabled] = useState<boolean>(false);
   const [showPhonemes, setShowPhonemes] = useState<boolean>(true);
@@ -4791,9 +4793,17 @@ export const App: React.FC = () => {
     void startAudition(startAt, null, loopEnabled);
   }, [isPlaying, activePlayRange, loopEnabled, project, backingMeta, backingOffsetMs, startAudition]);
 
+  const handleClearPlayRange = useCallback(() => {
+    setRangeEnabled(false);
+    if (audioEngine.isCurrentlyPlaying()) {
+      const curTick = Math.max(0, audioEngine.getCurrentTick());
+      void startAudition(curTick, null, loopEnabled);
+    }
+  }, [loopEnabled, startAudition]);
+
   const handleToggleRange = useCallback(() => {
     if (rangeEnabled) {
-      setRangeEnabled(false);
+      handleClearPlayRange();
       return;
     }
     if (!customRange) {
@@ -4808,7 +4818,7 @@ export const App: React.FC = () => {
       }
     }
     setRangeEnabled(true);
-  }, [rangeEnabled, customRange, activeSlot, activeTrack]);
+  }, [rangeEnabled, handleClearPlayRange, customRange, activeSlot, activeTrack]);
 
   const handleChangePlayRange = useCallback(
     (nextRange: { start: number; end: number }, enableRange = true) => {
@@ -6463,11 +6473,47 @@ export const App: React.FC = () => {
           startTick + 240,
           Math.round(Number(data.end_tick ?? startTick + 1920) || startTick + 1920)
         );
-        const loop = typeof data.loop === "boolean" ? data.loop : true;
+        const loop = typeof data.loop === "boolean" ? data.loop : false;
+        const explicitLock = data.lock_range === true;
+        const isTransient = data.transient === true;
+        const shouldLockRange = explicitLock || loop;
         const range = { start: startTick, end: endTick };
-        setCustomRange(range);
-        setRangeEnabled(true);
-        setLoopEnabled(loop);
+
+        // Briefly highlight notes inside the auditioned span for immediate visual clarity
+        const curProj = projectRef.current;
+        const curTrack = curProj?.tracks[curProj.active_track_index];
+        if (curTrack && curTrack.notes.length > 0) {
+          const highlightIds = new Set<string>();
+          for (const n of curTrack.notes) {
+            if (n.start_pos + n.length > startTick && n.start_pos < endTick) {
+              highlightIds.add(n.id);
+            }
+          }
+          if (highlightIds.size > 0) {
+            setAiHighlightNoteIds(highlightIds);
+            if (aiHighlightTimerRef.current !== null) {
+              window.clearTimeout(aiHighlightTimerRef.current);
+            }
+            aiHighlightTimerRef.current = window.setTimeout(() => {
+              setAiHighlightNoteIds(new Set());
+            }, 1800);
+          }
+        }
+
+        if (shouldLockRange) {
+          setCustomRange(range);
+          setRangeEnabled(true);
+          setLoopEnabled(loop);
+        } else if (!isTransient) {
+          setCustomRange(range);
+          if (typeof data.loop === "boolean") {
+            setLoopEnabled(data.loop);
+          }
+        } else if (!rangeEnabledRef.current) {
+          // Transient audition while range lock was off: keep rangeEnabled false so user can play freely afterward
+          setCustomRange(range);
+        }
+
         setPlayheadTick(startTick);
         audioEngine.setCurrentTick(startTick);
         void startAudition(startTick, range, loop);
@@ -6986,8 +7032,44 @@ export const App: React.FC = () => {
       // Pause workbench shortcuts while Settings, Voicebank Hub, or Update modal is open
       if (settingsOpen || updateDialogOpen || voicebankHubOpen) return;
 
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      const inText = tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT";
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      const inText =
+        tag === "TEXTAREA" ||
+        tag === "INPUT" ||
+        tag === "SELECT" ||
+        Boolean(targetEl?.isContentEditable);
+
+      // Escape: prioritize clearing note selection when no popover/menu/inline editor is active
+      if (
+        e.key === "Escape" &&
+        !inText &&
+        !e.defaultPrevented &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey
+      ) {
+        if (
+          document.querySelector(
+            ".candidate-bubble, .expr-popover, .inline-note-editor, .glass-popover, .modal-backdrop, .slot-lang-popover"
+          )
+        ) {
+          return;
+        }
+        if (selectedNoteIds.size > 0) {
+          e.preventDefault();
+          setSelectedNoteIds(new Set());
+          return;
+        }
+        if (rangeEnabled) {
+          e.preventDefault();
+          handleClearPlayRange();
+          return;
+        }
+        return;
+      }
+
       const combo = eventToShortcutCombo(e);
       if (!combo) return;
 
@@ -7020,6 +7102,7 @@ export const App: React.FC = () => {
     keymap,
     project?.can_in_place_patch,
     selectedNoteIds,
+    rangeEnabled,
     gridTicks,
     handleUndo,
     handleRedo,
@@ -7027,6 +7110,7 @@ export const App: React.FC = () => {
     handleSaveKroll,
     handleTogglePlay,
     handleToggleRange,
+    handleClearPlayRange,
     handleToggleNotepad,
     handleToggleAiChat,
     selectTool,
@@ -7508,6 +7592,7 @@ export const App: React.FC = () => {
             showVelocity={showVelocity}
             spotlight={spotlight}
             playRange={activePlayRange}
+            loopEnabled={loopEnabled}
             playheadTick={playheadTick}
             isPlaying={isPlaying}
             hoveredNoteIds={hoveredNoteIds}
@@ -7551,6 +7636,8 @@ export const App: React.FC = () => {
               }
             }}
             onChangePlayRange={handleChangePlayRange}
+            onClearPlayRange={handleClearPlayRange}
+            onToggleLoop={() => setLoopEnabled((v) => !v)}
             onChangeBackingOffsetMs={handleChangeBackingOffsetMs}
             onPreviewBackingOffsetMs={handlePreviewBackingOffsetMs}
             onBackingWaveHeightChange={handleBackingWaveHeightChange}

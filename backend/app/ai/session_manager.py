@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shlex
 import stat
 import threading
@@ -57,6 +58,153 @@ _APPROVAL_TIMEOUT_SEC = 180.0
 
 _VALID_DRIVERS: frozenset[str] = frozenset({"api", "antigravity", "codex", "acp"})
 _VALID_PROTOCOLS: frozenset[str] = frozenset({"openai_compat", "anthropic", "gemini"})
+_TOOL_NAME_PREFIX_RE = re.compile(
+    r"^(?:mcp\s+tool|mcp_tool|mcp__utatan__|mcp__[a-z0-9_-]+__|mcp_utatan_|utatan__|utatan_|utatan[:/.]|mcp:|tool:)\s*:?\s*",
+    re.IGNORECASE,
+)
+_GENERIC_TOOL_NAMES: frozenset[str] = frozenset({"", "tool", "mcp_tool", "call_mcp_tool", "mcp_call"})
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _validate_model_field(value: Any, field_name: str) -> str:
+    """Strictly validate model ID strings against non-string coercion and control characters."""
+    if not isinstance(value, str):
+        raise ValueError(f"模型字段 {field_name} 必须是字符串")
+    if _CONTROL_CHARS_RE.search(value):
+        raise ValueError(f"模型字段 {field_name} 不允许包含控制字符")
+    cleaned = value.strip()
+    if len(cleaned) > 200:
+        raise ValueError(f"模型字段 {field_name} 长度超出 200 字符上限")
+    return cleaned
+
+
+def _clean_tool_name(raw: Any) -> str:
+    name = str(raw or "").strip()
+    if not name:
+        return ""
+    prev = ""
+    while name != prev:
+        prev = name
+        name = _TOOL_NAME_PREFIX_RE.sub("", name).strip()
+    return name
+
+
+def _normalize_tool_status(raw_status: Any, *, has_error: bool = False) -> str:
+    s = str(raw_status or "").strip().lower()
+    if s in ("in_progress", "pending", "started", "running", "queued"):
+        norm = "running"
+    elif s in ("completed", "succeeded", "success", "done", "ok"):
+        norm = "completed"
+    elif s in ("failed", "error", "failure"):
+        norm = "error"
+    elif s in ("denied", "rejected", "cancelled", "canceled"):
+        norm = "denied"
+    else:
+        norm = s or "running"
+    if has_error and norm not in ("error", "denied"):
+        return "error"
+    return norm
+
+
+def _merge_tool_records(
+    existing: dict[str, Any],
+    incoming: dict[str, Any],
+    *,
+    incoming_origin: str,
+) -> dict[str, Any]:
+    """Merge an incoming tool update into an existing turn record without losing real error/summary details."""
+    merged = dict(existing)
+    merged["id"] = existing.get("id") or incoming.get("id") or f"h_{uuid.uuid4().hex[:8]}"
+
+    ex_name = _clean_tool_name(existing.get("tool_name") or "")
+    in_name = _clean_tool_name(incoming.get("tool_name") or "")
+    if in_name and in_name.lower() not in _GENERIC_TOOL_NAMES:
+        merged["tool_name"] = in_name
+    elif ex_name:
+        merged["tool_name"] = ex_name
+    else:
+        merged["tool_name"] = str(incoming.get("tool_name") or existing.get("tool_name") or "mcp_tool")
+
+    in_title = str(incoming.get("title") or "").strip()
+    ex_title = str(existing.get("title") or "").strip()
+    if incoming_origin == "backend" and in_title:
+        merged["title"] = in_title
+    elif in_title and (not ex_title or _clean_tool_name(ex_title).lower() == merged["tool_name"].lower()):
+        merged["title"] = in_title
+    elif ex_title:
+        merged["title"] = ex_title
+    else:
+        merged["title"] = merged["tool_name"]
+
+    in_err = str(incoming.get("error") or "").strip() or None
+    ex_err = str(existing.get("error") or "").strip() or None
+    if in_err and (not ex_err or incoming_origin == "backend"):
+        merged["error"] = in_err
+    else:
+        merged["error"] = ex_err or in_err
+
+    in_sum = str(incoming.get("summary") or "").strip()
+    ex_sum = str(existing.get("summary") or "").strip()
+    if in_sum and (not ex_sum or incoming_origin == "backend"):
+        merged["summary"] = in_sum
+    else:
+        merged["summary"] = ex_sum or in_sum
+
+    in_args = str(incoming.get("args_preview") or "").strip()
+    ex_args = str(existing.get("args_preview") or "").strip()
+    if in_args and (not ex_args or incoming_origin == "backend"):
+        merged["args_preview"] = in_args
+    else:
+        merged["args_preview"] = ex_args or in_args
+
+    in_res = str(incoming.get("result_preview") or "").strip()
+    ex_res = str(existing.get("result_preview") or "").strip()
+    merged["result_preview"] = in_res or ex_res
+
+    in_cat = str(incoming.get("category") or "").strip()
+    ex_cat = str(existing.get("category") or "").strip()
+    if in_cat and (not ex_cat or (incoming_origin == "backend" and ex_cat in ("mcp", "execute", "other", "tool"))):
+        merged["category"] = in_cat
+    else:
+        merged["category"] = ex_cat or in_cat or "mcp"
+
+    if incoming.get("affected_track_ids"):
+        merged["affected_track_ids"] = list(incoming["affected_track_ids"])
+    elif "affected_track_ids" not in merged:
+        merged["affected_track_ids"] = []
+
+    if incoming.get("affected_range_ticks") is not None:
+        merged["affected_range_ticks"] = incoming["affected_range_ticks"]
+    elif "affected_range_ticks" not in merged:
+        merged["affected_range_ticks"] = None
+
+    ex_status = _normalize_tool_status(existing.get("status"), has_error=bool(ex_err))
+    in_status = _normalize_tool_status(incoming.get("status"), has_error=bool(in_err))
+    if ex_status in ("error", "denied"):
+        # Never downgrade a recorded error/denied state back to running or completed
+        merged["status"] = "denied" if (ex_status == "denied" or in_status == "denied") else "error"
+    elif in_status in ("error", "denied"):
+        merged["status"] = in_status
+    elif ex_status == "completed" and in_status == "running":
+        merged["status"] = "completed"
+    else:
+        merged["status"] = in_status
+    if merged["error"] and merged["status"] not in ("error", "denied"):
+        merged["status"] = "error"
+
+    merged["started_at"] = existing.get("started_at") or incoming.get("started_at") or time.time()
+    in_fin = incoming.get("finished_at")
+    ex_fin = existing.get("finished_at")
+    if in_fin is not None:
+        merged["finished_at"] = in_fin
+    elif ex_fin is not None:
+        merged["finished_at"] = ex_fin
+    elif merged["status"] in ("completed", "error", "denied"):
+        merged["finished_at"] = time.time()
+    else:
+        merged["finished_at"] = None
+
+    return merged
 
 
 def _default_config_dict() -> dict[str, Any]:
@@ -73,6 +221,7 @@ def _default_config_dict() -> dict[str, Any]:
         "antigravity_model": "",
         "codex_path": "",
         "codex_model": "",
+        "acp_model": "",
         "acp": {
             "command": "",
             "args": [],
@@ -206,6 +355,8 @@ class _ChatSession:
     active_turn_id: Optional[str] = None
     cancel_event: Optional[asyncio.Event] = None
     task: Optional[asyncio.Task[None]] = None
+    tool_id_aliases: dict[str, str] = field(default_factory=dict)
+    tool_merged_sources: dict[str, set[str]] = field(default_factory=dict)
 
     def to_summary(self) -> dict[str, Any]:
         return {
@@ -291,21 +442,29 @@ class AiSessionManager:
                     merged["api"]["protocol"] = api_raw["protocol"]
                 if isinstance(api_raw.get("base_url"), str) and api_raw["base_url"].strip():
                     merged["api"]["base_url"] = api_raw["base_url"].strip()
-                if isinstance(api_raw.get("model"), str):
-                    merged["api"]["model"] = api_raw["model"].strip()
+                if isinstance(api_raw.get("model"), str) and not _CONTROL_CHARS_RE.search(api_raw["model"]):
+                    merged["api"]["model"] = api_raw["model"].strip()[:200]
                 if isinstance(api_raw.get("temperature"), (int, float)):
                     merged["api"]["temperature"] = max(0.0, min(2.0, float(api_raw["temperature"])))
                 if isinstance(api_raw.get("max_tokens"), int):
                     merged["api"]["max_tokens"] = max(128, min(65536, int(api_raw["max_tokens"])))
-            for k in ("antigravity_path", "antigravity_model", "codex_path", "codex_model"):
+            for k in ("antigravity_path", "antigravity_model", "codex_path", "codex_model", "acp_model"):
                 if isinstance(raw.get(k), str):
-                    merged[k] = raw[k].strip()
+                    if k.endswith("_model") and _CONTROL_CHARS_RE.search(raw[k]):
+                        continue
+                    merged[k] = raw[k].strip()[:200] if k.endswith("_model") else raw[k].strip()
             acp_raw = raw.get("acp")
             if isinstance(acp_raw, dict):
                 if isinstance(acp_raw.get("command"), str):
                     merged["acp"]["command"] = acp_raw["command"].strip()
                 if isinstance(acp_raw.get("args"), list):
                     merged["acp"]["args"] = [str(a) for a in acp_raw["args"][:32]]
+                if (
+                    not merged["acp_model"]
+                    and isinstance(acp_raw.get("model"), str)
+                    and not _CONTROL_CHARS_RE.search(acp_raw["model"])
+                ):
+                    merged["acp_model"] = acp_raw["model"].strip()[:200]
             if isinstance(raw.get("external_mcp_enabled"), bool):
                 merged["external_mcp_enabled"] = raw["external_mcp_enabled"]
             if isinstance(raw.get("read_only_mode"), bool):
@@ -366,6 +525,8 @@ class AiSessionManager:
                 raise ValueError(f"不支持的 AI 驱动类型: {drv}")
             next_cfg["active_driver"] = drv
 
+        if "api" in patch and patch["api"] is not None and not isinstance(patch["api"], dict):
+            raise ValueError("api 配置项必须是对象")
         api_patch = patch.get("api") if isinstance(patch.get("api"), dict) else {}
         # Also support flat aliases if provided
         proto_val = api_patch.get("protocol", patch.get("api_protocol"))
@@ -385,7 +546,7 @@ class AiSessionManager:
 
         model_val = api_patch.get("model", patch.get("api_model"))
         if model_val is not None:
-            next_cfg["api"]["model"] = str(model_val).strip()[:200]
+            next_cfg["api"]["model"] = _validate_model_field(model_val, "api.model")
 
         temp_val = api_patch.get("temperature")
         if temp_val is not None:
@@ -413,11 +574,15 @@ class AiSessionManager:
                     reject_network_or_device_path(val)
                 next_cfg[path_field] = val
 
-        for model_field in ("antigravity_model", "codex_model"):
+        for model_field in ("antigravity_model", "codex_model", "acp_model"):
             if model_field in patch and patch[model_field] is not None:
-                next_cfg[model_field] = str(patch[model_field]).strip()[:200]
+                next_cfg[model_field] = _validate_model_field(patch[model_field], model_field)
 
+        if "acp" in patch and patch["acp"] is not None and not isinstance(patch["acp"], dict):
+            raise ValueError("acp 配置项必须是对象")
         acp_patch = patch.get("acp") if isinstance(patch.get("acp"), dict) else {}
+        if "acp_model" not in patch and acp_patch.get("model") is not None:
+            next_cfg["acp_model"] = _validate_model_field(acp_patch.get("model"), "acp.model")
         acp_cmd = acp_patch.get("command", patch.get("acp_command"))
         acp_args = acp_patch.get("args", patch.get("acp_args"))
         if isinstance(acp_args, list):
@@ -466,24 +631,98 @@ class AiSessionManager:
             cfg = json.loads(json.dumps(self._config))
         drv: DriverId = driver_override if driver_override in _VALID_DRIVERS else cfg["active_driver"]
         proto = cfg["api"]["protocol"]
-        return DriverConfig(
-            driver=drv,
-            api_protocol=proto,
-            api_base_url=cfg["api"]["base_url"],
-            api_model=cfg["api"]["model"],
-            api_key=self._load_api_key(proto) if drv == "api" else "",
-            api_temperature=float(cfg["api"].get("temperature", 0.4)),
-            api_max_tokens=int(cfg["api"].get("max_tokens", 4096)),
-            antigravity_path=cfg.get("antigravity_path", ""),
-            antigravity_model=cfg.get("antigravity_model", ""),
-            codex_path=cfg.get("codex_path", ""),
-            codex_model=cfg.get("codex_model", ""),
-            acp_command=cfg["acp"].get("command", ""),
-            acp_args=list(cfg["acp"].get("args") or []),
-            read_only_mode=bool(cfg.get("read_only_mode", False)),
-            mcp_http_url=get_mcp_http_url(),
-            mcp_token=INTERNAL_MCP_TOKEN,
+        acp_model_val = str(cfg.get("acp_model", "") or "")
+        dc_kwargs: dict[str, Any] = {
+            "driver": drv,
+            "api_protocol": proto,
+            "api_base_url": cfg["api"]["base_url"],
+            "api_model": cfg["api"]["model"],
+            "api_key": self._load_api_key(proto) if drv == "api" else "",
+            "api_temperature": float(cfg["api"].get("temperature", 0.4)),
+            "api_max_tokens": int(cfg["api"].get("max_tokens", 4096)),
+            "antigravity_path": cfg.get("antigravity_path", ""),
+            "antigravity_model": cfg.get("antigravity_model", ""),
+            "codex_path": cfg.get("codex_path", ""),
+            "codex_model": cfg.get("codex_model", ""),
+            "acp_command": cfg["acp"].get("command", ""),
+            "acp_args": list(cfg["acp"].get("args") or []),
+            "read_only_mode": bool(cfg.get("read_only_mode", False)),
+            "mcp_http_url": get_mcp_http_url(),
+            "mcp_token": INTERNAL_MCP_TOKEN,
+        }
+        dc_fields = getattr(DriverConfig, "__dataclass_fields__", {})
+        if "acp_model" in dc_fields:
+            dc_kwargs["acp_model"] = acp_model_val
+        driver_cfg = DriverConfig(**dc_kwargs)
+        if not hasattr(driver_cfg, "acp_model"):
+            setattr(driver_cfg, "acp_model", acp_model_val)
+        return driver_cfg
+
+    async def list_models(
+        self,
+        *,
+        driver: Optional[DriverId] = None,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """List available models for the target (or active) AI driver in unified schema."""
+        if driver is not None and driver not in _VALID_DRIVERS:
+            raise ValueError(f"不支持的 AI 驱动类型: {driver}")
+        cfg = self._build_driver_config(driver_override=driver)
+        with self._lock:
+            drv_obj = self._drivers.get(cfg.driver)
+
+        if drv_obj is not None and callable(getattr(drv_obj, "list_models", None)):
+            raw_res = await drv_obj.list_models(cfg, force_refresh=force_refresh)
+            if isinstance(raw_res, dict):
+                source = raw_res.get("source")
+                if source not in ("live", "config", "fallback"):
+                    source = "fallback"
+                normalized_models: list[dict[str, Any]] = []
+                for item in raw_res.get("models") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    mid = str(item.get("id") or "").strip()
+                    if not mid:
+                        continue
+                    normalized_models.append(
+                        {
+                            "id": mid,
+                            "name": str(item.get("name") or mid).strip(),
+                            "description": str(item.get("description") or "").strip(),
+                            "is_default": bool(item.get("is_default", False)),
+                        }
+                    )
+                err_val = raw_res.get("error")
+                return {
+                    "driver": cfg.driver,
+                    "current_model": str(raw_res.get("current_model") or ""),
+                    "default_model": str(raw_res.get("default_model") or ""),
+                    "models": normalized_models,
+                    "source": source,
+                    "error": str(err_val) if err_val else None,
+                }
+
+        # Fallback for custom/mock drivers without list_models
+        configured_map = {
+            "api": cfg.api_model,
+            "antigravity": cfg.antigravity_model,
+            "codex": cfg.codex_model,
+            "acp": str(getattr(cfg, "acp_model", "") or ""),
+        }
+        cur_m = (configured_map.get(cfg.driver) or "").strip()
+        models = (
+            [{"id": cur_m, "name": cur_m, "description": "当前已配置模型", "is_default": True}]
+            if cur_m
+            else []
         )
+        return {
+            "driver": cfg.driver,
+            "current_model": cur_m,
+            "default_model": cur_m,
+            "models": models,
+            "source": "config",
+            "error": None,
+        }
 
     # ------------------------------------------------------------------
     # Status & MCP Snippets
@@ -672,23 +911,83 @@ class AiSessionManager:
         session_id: str,
         turn_id: str,
         record: dict[str, Any],
-    ) -> None:
+        *,
+        origin: str = "api",
+    ) -> dict[str, Any]:
+        rec = dict(record)
+        clean_name = _clean_tool_name(rec.get("tool_name") or rec.get("title") or "")
+        if clean_name:
+            rec["tool_name"] = clean_name
+        elif not rec.get("tool_name"):
+            rec["tool_name"] = "mcp_tool"
+        rec["status"] = _normalize_tool_status(rec.get("status"), has_error=bool(rec.get("error")))
+        if not rec.get("id"):
+            rec["id"] = f"h_{uuid.uuid4().hex[:8]}"
+
         if not session_id or not turn_id:
-            return
+            return rec
+
         with self._lock:
             sess = self._sessions.get(session_id)
             if sess is None:
-                return
+                return rec
             for msg in reversed(sess.messages):
                 if msg.get("role") == "assistant" and msg.get("turn_id") == turn_id:
                     tools = msg.setdefault("tools", [])
-                    rid = record.get("id")
+                    incoming_id = str(rec.get("id") or "")
+                    canonical_id = sess.tool_id_aliases.get(incoming_id, incoming_id)
+
+                    # 1. Exact ID or aliased ID match
                     for idx, existing in enumerate(tools):
-                        if rid and existing.get("id") == rid:
-                            tools[idx] = {**existing, **record}
-                            return
-                    tools.append(record)
-                    return
+                        if canonical_id and existing.get("id") == canonical_id:
+                            merged = _merge_tool_records(existing, rec, incoming_origin=origin)
+                            tools[idx] = merged
+                            if incoming_id:
+                                sess.tool_id_aliases[incoming_id] = merged["id"]
+                            sess.tool_merged_sources.setdefault(merged["id"], set()).add(origin)
+                            return dict(merged)
+
+                    # 2. Cross-origin dedup/merge (backend executor <-> harness tool_call)
+                    if origin in ("backend", "harness") and clean_name:
+                        other_origin = "harness" if origin == "backend" else "backend"
+                        now = time.time()
+                        max_age = 120.0 if origin == "backend" else 15.0
+                        best_idx = -1
+                        for idx in range(len(tools) - 1, -1, -1):
+                            existing = tools[idx]
+                            ex_id = str(existing.get("id") or "")
+                            ex_name = _clean_tool_name(existing.get("tool_name") or existing.get("title") or "")
+                            if ex_name.lower() != clean_name.lower():
+                                continue
+                            sources = sess.tool_merged_sources.get(ex_id, set())
+                            if origin in sources or other_origin not in sources:
+                                continue
+                            started_at = existing.get("started_at")
+                            if isinstance(started_at, (int, float)) and (now - float(started_at)) > max_age:
+                                continue
+                            best_idx = idx
+                            # Prefer an actively running harness record immediately
+                            if existing.get("status") == "running":
+                                break
+                        if best_idx >= 0:
+                            existing = tools[best_idx]
+                            merged = _merge_tool_records(existing, rec, incoming_origin=origin)
+                            tools[best_idx] = merged
+                            if incoming_id:
+                                sess.tool_id_aliases[incoming_id] = merged["id"]
+                            sess.tool_merged_sources.setdefault(merged["id"], set()).add(origin)
+                            return dict(merged)
+
+                    # 3. Brand new tool record
+                    if not rec.get("title"):
+                        rec["title"] = rec["tool_name"]
+                    if rec["status"] in ("completed", "error", "denied") and rec.get("finished_at") is None:
+                        rec["finished_at"] = time.time()
+                    tools.append(rec)
+                    sess.tool_id_aliases[rec["id"]] = rec["id"]
+                    sess.tool_merged_sources.setdefault(rec["id"], set()).add(origin)
+                    return dict(rec)
+            return rec
 
     def _attach_tx_id_to_turn(self, session_id: str, turn_id: str, tx_id: str) -> None:
         if not session_id or not turn_id or not tx_id:
@@ -708,7 +1007,7 @@ class AiSessionManager:
         etype = event.type
         payload = dict(event.payload or {})
 
-        if etype == "tool_step_recorded":
+        if etype in ("tool_step_recorded", "tool_call_finished"):
             step = payload.get("step")
             if isinstance(step, dict):
                 # Direct API turns already emit tool_start/tool_end with call_id; avoid duplicates
@@ -717,13 +1016,18 @@ class AiSessionManager:
                     with self._lock:
                         s_obj = self._sessions.get(event.session_id)
                         sess_driver = s_obj.driver if s_obj is not None else None
-                if sess_driver != "api":
-                    self._attach_tool_record_to_turn(event.session_id, event.turn_id, step)
+                if sess_driver != "api" and event.session_id and event.turn_id:
+                    merged = self._attach_tool_record_to_turn(
+                        event.session_id,
+                        event.turn_id,
+                        step,
+                        origin="backend",
+                    )
                     self.publish_event(
                         "tool_end",
                         session_id=event.session_id,
                         turn_id=event.turn_id,
-                        payload={"record": step},
+                        payload={"record": merged},
                     )
             return
 
@@ -1034,27 +1338,37 @@ class AiSessionManager:
                     )
             elif event_name == "harness_tool_update":
                 tid = str(data.get("tool_call_id") or f"h_{uuid.uuid4().hex[:8]}")
+                raw_err = data.get("error")
+                err_str = str(raw_err).strip() if isinstance(raw_err, str) and raw_err.strip() else None
+                raw_tool_name = str(data.get("tool_name") or "").strip()
+                raw_title = str(data.get("title") or "").strip()
+                clean_name = _clean_tool_name(raw_tool_name or raw_title) or "mcp_tool"
+                norm_status = _normalize_tool_status(
+                    data.get("status") or "running",
+                    has_error=bool(err_str),
+                )
+                now_ts = time.time()
                 rec = {
                     "id": tid,
-                    "tool_name": str(data.get("title") or "mcp_tool"),
-                    "title": str(data.get("title") or "MCP 工具调用"),
-                    "summary": "",
+                    "tool_name": clean_name,
+                    "title": raw_title or clean_name,
+                    "summary": str(data.get("summary") or "").strip(),
                     "category": str(data.get("kind") or "mcp"),
-                    "status": str(data.get("status") or "running"),
-                    "args_preview": "",
-                    "result_preview": "",
+                    "status": norm_status,
+                    "args_preview": str(data.get("args_preview") or "").strip(),
+                    "result_preview": str(data.get("result_preview") or "").strip(),
                     "affected_track_ids": [],
                     "affected_range_ticks": None,
-                    "started_at": time.time(),
-                    "finished_at": None,
-                    "error": None,
+                    "started_at": now_ts,
+                    "finished_at": now_ts if norm_status in ("completed", "error", "denied") else None,
+                    "error": err_str,
                 }
-                self._attach_tool_record_to_turn(session_id, turn_id, rec)
+                merged = self._attach_tool_record_to_turn(session_id, turn_id, rec, origin="harness")
                 self.publish_event(
                     "tool_update",
                     session_id=session_id,
                     turn_id=turn_id,
-                    payload={"record": rec},
+                    payload={"record": merged},
                 )
 
         async def _request_approval(tool_name: str, reason: str, args_preview: str) -> bool:

@@ -96,6 +96,7 @@ def get_ai_config() -> dict[str, Any]:
 
 
 @ai_router.post("/config")
+@ai_router.put("/config")
 async def update_ai_config(request: Request) -> dict[str, Any]:
     try:
         body = await request.json()
@@ -105,10 +106,21 @@ async def update_ai_config(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail="AI 配置请求体必须是对象")
     try:
         return ai_session_manager.update_config(body)
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except OSError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@ai_router.get("/models")
+async def list_ai_models(
+    driver: Optional[DriverId] = None,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    try:
+        return await ai_session_manager.list_models(driver=driver, force_refresh=refresh)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @ai_router.get("/mcp/snippet")

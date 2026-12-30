@@ -4,9 +4,11 @@ import {
   IconCheck,
   IconClipboard,
   IconDuplicate,
+  IconFocusTarget,
   IconGlue,
   IconLegato,
   IconLock,
+  IconLoop,
   IconLoopRange,
   IconLyricClear,
   IconMagnet,
@@ -20,6 +22,7 @@ import {
   IconSlurNote,
   IconSnapPlayhead,
   IconTrash,
+  IconWinClose,
 } from "../components/Icons";
 import { formatShortcutLabel, type ResolvedKeymap, type ShortcutActionId } from "../shortcuts";
 import type {
@@ -99,6 +102,7 @@ interface PianoRollProps {
   showVelocity: boolean;
   spotlight: boolean;
   playRange: { start: number; end: number } | null;
+  loopEnabled?: boolean;
   playheadTick: number;
   isPlaying: boolean;
   hoveredNoteIds: Set<string>;
@@ -120,6 +124,8 @@ interface PianoRollProps {
   onHoverNote: (note: NoteItem | null) => void;
   onSeekPlayhead: (tick: number) => void;
   onChangePlayRange: (range: { start: number; end: number }, enableRange?: boolean) => void;
+  onClearPlayRange?: () => void;
+  onToggleLoop?: () => void;
   onChangeBackingOffsetMs?: (nextMs: number) => void;
   onBackingWaveHeightChange?: (nextH: number) => void;
   onPreviewBackingOffsetMs?: (nextMs: number) => void;
@@ -322,6 +328,12 @@ interface SlotContextState {
   y: number;
   slot: PhraseSlot | null;
   tick: number;
+}
+
+interface RangeContextState {
+  x: number;
+  y: number;
+  range: { start: number; end: number };
 }
 
 interface AnchorMenuState {
@@ -670,6 +682,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   showVelocity,
   spotlight,
   playRange,
+  loopEnabled = false,
   playheadTick,
   isPlaying,
   hoveredNoteIds,
@@ -685,6 +698,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   onHoverNote,
   onSeekPlayhead,
   onChangePlayRange,
+  onClearPlayRange,
+  onToggleLoop,
   onChangeBackingOffsetMs,
   onBackingWaveHeightChange,
   onPreviewBackingOffsetMs,
@@ -762,6 +777,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const [inlineEdit, setInlineEdit] = useState<InlineEditState | null>(null);
   const inlineComposingRef = useRef<boolean>(false);
   const [slotMenu, setSlotMenu] = useState<SlotContextState | null>(null);
+  const [rangeMenu, setRangeMenu] = useState<RangeContextState | null>(null);
+  const [hoveredRangeClose, setHoveredRangeClose] = useState<boolean>(false);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const [hoveredGhost, setHoveredGhost] = useState<{ trackIndex: number; noteId: string } | null>(null);
   const [selectedPointIds, setSelectedPointIds] = useState<Set<string>>(() => new Set());
@@ -781,15 +798,17 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
   // Dismiss any open right-click context menu on Escape, outside mousedown, or window blur
   useEffect(() => {
-    if (!bubble && !canvasMenu && !slotMenu && !anchorMenu) return;
+    if (!bubble && !canvasMenu && !slotMenu && !anchorMenu && !rangeMenu) return;
     const closeAllMenus = () => {
       setBubble(null);
       setCanvasMenu(null);
       setSlotMenu(null);
       setAnchorMenu(null);
+      setRangeMenu(null);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
         closeAllMenus();
       }
     };
@@ -806,13 +825,13 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       window.removeEventListener("mousedown", onMouseDown);
       window.removeEventListener("blur", closeAllMenus);
     };
-  }, [bubble, canvasMenu, slotMenu, anchorMenu]);
+  }, [bubble, canvasMenu, slotMenu, anchorMenu, rangeMenu]);
 
   // Clamp active context menu strictly within the window viewport after layout
   useLayoutEffect(() => {
     const el = contextMenuRef.current;
-    if (!el || (!bubble && !canvasMenu && !slotMenu)) return;
-    const anchor = bubble ?? canvasMenu ?? slotMenu;
+    if (!el || (!bubble && !canvasMenu && !slotMenu && !rangeMenu)) return;
+    const anchor = bubble ?? canvasMenu ?? slotMenu ?? rangeMenu;
     if (!anchor) return;
     const pad = 8;
     const rect = el.getBoundingClientRect();
@@ -820,7 +839,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     const clampedTop = Math.max(pad, Math.min(window.innerHeight - rect.height - pad, anchor.y));
     el.style.left = `${clampedLeft}px`;
     el.style.top = `${clampedTop}px`;
-  }, [bubble, canvasMenu, slotMenu]);
+  }, [bubble, canvasMenu, slotMenu, rangeMenu]);
   const [internalActiveLanes, setInternalActiveLanes] = useState<ExpressionLaneKey[]>(["pitch_dev"]);
   const [internalDrawerH, setInternalDrawerH] = useState<number>(DEFAULT_DRAWER_H);
   const [previewDrawerH, setPreviewDrawerH] = useState<number | null>(null);
@@ -955,6 +974,13 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const activeSlots = previewSlots ?? slots;
   const activeSections = previewSections ?? sections;
   const effectivePlayRange = previewRange ?? playRange;
+
+  useEffect(() => {
+    if (!effectivePlayRange) {
+      setHoveredRangeClose(false);
+      setRangeMenu(null);
+    }
+  }, [effectivePlayRange]);
 
   const effectiveActiveLanes = useMemo<ExpressionLaneKey[]>(() => {
     const raw =
@@ -1517,9 +1543,61 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     [activeSections, tickToX]
   );
 
+  const getPlayRangeCloseRect = useCallback(() => {
+    if (
+      !onClearPlayRange ||
+      previewRange !== null ||
+      !effectivePlayRange ||
+      effectivePlayRange.end <= effectivePlayRange.start
+    ) {
+      return null;
+    }
+    const W = viewport.width;
+    const lx0 = tickToX(effectivePlayRange.start);
+    const lx1 = tickToX(effectivePlayRange.end);
+    if (lx1 < KEY_WIDTH || lx0 > W) return null;
+
+    const rw = lx1 - lx0;
+    const w = 16;
+    const h = 14;
+    const y = 4.5;
+
+    let x: number;
+    if (rw < 56) {
+      x = lx1 + 4;
+      if (x + w > W - 2) {
+        const leftAlt = lx0 - 4 - w;
+        x = leftAlt >= KEY_WIDTH + 2 ? leftAlt : Math.max(KEY_WIDTH + 2, W - w - 2);
+      }
+    } else if (lx1 > W - 2) {
+      x = W - w - 6;
+      if (x < Math.max(KEY_WIDTH + 4, lx0 + 10)) {
+        return null;
+      }
+    } else {
+      x = lx1 - 9 - w;
+      if (x < KEY_WIDTH + 2) {
+        x = lx1 + 4;
+      }
+    }
+
+    if (x + w <= KEY_WIDTH || x >= W) return null;
+    return { x: Math.round(x), y, w, h };
+  }, [onClearPlayRange, previewRange, effectivePlayRange, viewport.width, tickToX]);
+
   const hitTestPlayRange = useCallback(
     (x: number, y: number) => {
       if (!effectivePlayRange || x < KEY_WIDTH || y < 0 || y > RULER_H) return null;
+      const closeRect = getPlayRangeCloseRect();
+      if (
+        closeRect &&
+        x >= closeRect.x &&
+        x <= closeRect.x + closeRect.w &&
+        y >= closeRect.y &&
+        y <= closeRect.y + closeRect.h
+      ) {
+        return "close" as const;
+      }
       const lx0 = tickToX(effectivePlayRange.start);
       const lx1 = tickToX(effectivePlayRange.end);
       if (Math.abs(x - lx0) <= 7) return "left" as const;
@@ -1527,7 +1605,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       if (x > lx0 + 7 && x < lx1 - 7 && y <= 11) return "body" as const;
       return null;
     },
-    [effectivePlayRange, tickToX]
+    [effectivePlayRange, tickToX, getPlayRangeCloseRect]
   );
 
   const hitTestKeyboardPitch = useCallback(
@@ -2198,6 +2276,47 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       ctx.fillText(String(b + 1), bx + 4, RULER_H / 2 + 0.5);
     }
 
+    // Embedded minimal linear close capsule on active playback range bar
+    const rangeCloseRect = getPlayRangeCloseRect();
+    if (rangeCloseRect) {
+      const { x: cx0, y: cy0, w: cw, h: ch } = rangeCloseRect;
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(cx0 + 0.5, cy0 + 0.5, cw - 1, ch - 1, 4);
+      if (hoveredRangeClose) {
+        ctx.fillStyle = isLight ? "rgba(225, 29, 72, 0.18)" : "rgba(244, 63, 94, 0.30)";
+        ctx.fill();
+        ctx.strokeStyle = isLight ? "rgba(225, 29, 72, 0.78)" : "rgba(251, 113, 133, 0.85)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = isLight ? "rgba(255, 255, 255, 0.86)" : "rgba(13, 14, 18, 0.76)";
+        ctx.fill();
+        ctx.strokeStyle = isLight ? `${accent}78` : `${accent}66`;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      const midX = cx0 + cw * 0.5;
+      const midY = cy0 + ch * 0.5;
+      const arm = 3.1;
+      ctx.strokeStyle = hoveredRangeClose
+        ? isLight
+          ? "#e11d48"
+          : "#ffe4e6"
+        : isLight
+          ? "#334155"
+          : "#cbd5e1";
+      ctx.lineWidth = hoveredRangeClose ? 1.65 : 1.45;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(midX - arm, midY - arm);
+      ctx.lineTo(midX + arm, midY + arm);
+      ctx.moveTo(midX + arm, midY - arm);
+      ctx.lineTo(midX - arm, midY + arm);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     // 4b. Sticky Section Lane (22..44px)
     ctx.fillStyle = themePalette.railBg;
     ctx.fillRect(KEY_WIDTH, RULER_H, W - KEY_WIDTH, SECTION_H);
@@ -2853,6 +2972,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     drawerPaneH,
     spotlight,
     effectivePlayRange,
+    getPlayRangeCloseRect,
+    hoveredRangeClose,
     pressedKey,
     hoveredGhost,
     hoveredNoteIds,
@@ -3928,6 +4049,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const tag = (document.activeElement as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.key === "Escape") {
+        e.preventDefault();
         setSelectedPointIds(new Set());
         setAnchorMenu(null);
         return;
@@ -4134,6 +4256,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     setBubble(null);
     setCanvasMenu(null);
     setSlotMenu(null);
+    setRangeMenu(null);
     setInlineEdit(null);
     setAnchorMenu(null);
 
@@ -4253,24 +4376,42 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       return;
     }
 
-    // Measure ruler: L/R locator drag, Shift+drag custom range draw, or playhead seek
+    // Measure ruler: L/R locator drag, inline close button, Shift+drag custom range draw, or playhead seek
     if (y < RULER_H && x >= KEY_WIDTH) {
+      if (e.button === 2) {
+        // Right-click on ruler is handled by onContextMenu without moving playhead
+        return;
+      }
+      if (e.button !== 0) {
+        return;
+      }
       if (e.shiftKey) {
+        setHoveredRangeClose(false);
         const anchor = quantize(xToTick(x), gridTicks || 120);
         dragRef.current = { kind: "range_create", anchorTick: anchor };
         setPreviewRangeSynced({ start: anchor, end: anchor + (gridTicks || 240) });
         return;
       }
       const rangeHit = hitTestPlayRange(x, y);
+      if (rangeHit === "close") {
+        e.stopPropagation();
+        setHoveredRangeClose(false);
+        setPreviewRangeSynced(null);
+        onClearPlayRange?.();
+        return;
+      }
       if (rangeHit === "left" && effectivePlayRange) {
+        setHoveredRangeClose(false);
         dragRef.current = { kind: "range_left", originEnd: effectivePlayRange.end };
         return;
       }
       if (rangeHit === "right" && effectivePlayRange) {
+        setHoveredRangeClose(false);
         dragRef.current = { kind: "range_right", originStart: effectivePlayRange.start };
         return;
       }
       if (rangeHit === "body" && effectivePlayRange) {
+        setHoveredRangeClose(false);
         dragRef.current = {
           kind: "range_move",
           offsetTick: xToTick(x) - effectivePlayRange.start,
@@ -4834,6 +4975,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
     const drag = dragRef.current;
     if (drag.kind === "none") {
+      const hitRange = hitTestPlayRange(x, y);
+      const nextHoverRangeClose = hitRange === "close";
+      setHoveredRangeClose((prev) =>
+        prev === nextHoverRangeClose ? prev : nextHoverRangeClose
+      );
+
       const onWaveResize = hasBackingWave && Math.abs(y - effectiveHeaderH) <= 4;
       if (onWaveResize) {
         onHoverNote(null);
@@ -4883,11 +5030,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         return { trackIndex: ghostHit.trackIndex, noteId: ghostHit.note.id };
       });
       if (canvasRef.current) {
-        const hitRange = hitTestPlayRange(x, y);
         const hitSl = hitTestSlot(x, y);
         const hitSec = hitTestSection(x, y);
         const inWaveLane = hasBackingWave && x >= KEY_WIDTH && y >= HEADER_H && y < effectiveHeaderH;
-        if (hitRange === "left" || hitRange === "right") {
+        if (hitRange === "close") {
+          canvasRef.current.style.cursor = "pointer";
+        } else if (hitRange === "left" || hitRange === "right") {
           canvasRef.current.style.cursor = "ew-resize";
         } else if (hitRange === "body") {
           canvasRef.current.style.cursor = "grab";
@@ -5813,10 +5961,89 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     };
   }, []);
 
+  const fitViewportToRange = useCallback(
+    (range: { start: number; end: number }) => {
+      const spanTicks = Math.max(240, range.end - range.start);
+      const availW = Math.max(200, viewport.width - KEY_WIDTH);
+      const targetPxPerTick = (availW * 0.78) / spanTicks;
+      const nextZoom = Math.max(0.1, Math.min(12.0, Number((targetPxPerTick / 0.16).toFixed(2))));
+      const nextPxPerTick = 0.16 * nextZoom;
+      const centerTick = (range.start + range.end) * 0.5;
+      const nextScrollX = Math.max(0, centerTick * nextPxPerTick - availW * 0.5);
+
+      liveZoomXRef.current = nextZoom;
+      onZoomXChange(nextZoom);
+      liveScrollXRef.current = nextScrollX;
+      setScrollX(nextScrollX);
+
+      const inRangeNotes = activeNotes.filter(
+        (n) => n.start_pos + n.length > range.start && n.start_pos < range.end
+      );
+      if (inRangeNotes.length > 0) {
+        const avgPitch =
+          inRangeNotes.reduce((sum, n) => sum + n.key_number, 0) / inRangeNotes.length;
+        const totalRows = MAX_PITCH - MIN_PITCH + 1;
+        const rollH = Math.max(80, rollBottom - effectiveHeaderH);
+        const maxScrollY = Math.max(0, totalRows * rowHeight - rollH);
+        const nextScrollY = Math.max(
+          0,
+          Math.min(maxScrollY, (MAX_PITCH - avgPitch) * rowHeight - rollH * 0.45)
+        );
+        liveScrollYRef.current = nextScrollY;
+        setScrollY(nextScrollY);
+      }
+    },
+    [viewport.width, onZoomXChange, activeNotes, rollBottom, effectiveHeaderH, rowHeight]
+  );
+
+  const handleCanvasContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    if (!effectivePlayRange || effectivePlayRange.end <= effectivePlayRange.start) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    if (y < 0 || y >= RULER_H || x < KEY_WIDTH) return;
+    const hitRange = hitTestPlayRange(x, y);
+    const clickTick = xToTick(x);
+    const inRangeTick =
+      clickTick >= effectivePlayRange.start && clickTick <= effectivePlayRange.end;
+    if (!hitRange && !inRangeTick) return;
+
+    setBubble(null);
+    setCanvasMenu(null);
+    setSlotMenu(null);
+    setAnchorMenu(null);
+    setInlineEdit(null);
+    setHoveredRangeClose(false);
+    setRangeMenu({
+      x: e.clientX + 4,
+      y: e.clientY + 6,
+      range: { start: effectivePlayRange.start, end: effectivePlayRange.end },
+    });
+  };
+
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
+
+    // Double-click inside active playback range on ruler immediately clears range lock
+    if (
+      y >= 0 &&
+      y < RULER_H &&
+      x >= KEY_WIDTH &&
+      effectivePlayRange &&
+      effectivePlayRange.end > effectivePlayRange.start
+    ) {
+      const clickTick = xToTick(x);
+      if (clickTick >= effectivePlayRange.start && clickTick <= effectivePlayRange.end) {
+        setHoveredRangeClose(false);
+        setPreviewRangeSynced(null);
+        setRangeMenu(null);
+        onClearPlayRange?.();
+        return;
+      }
+    }
 
     // Ignore double-click on backing waveform bottom resize hotzone
     if (hasBackingWave && Math.abs(y - effectiveHeaderH) <= 4) {
@@ -6707,6 +6934,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           if (e.button === 1) e.preventDefault();
         }}
         onPointerLeave={() => {
+          setHoveredRangeClose((prev) => (prev ? false : prev));
           if (dragRef.current.kind === "none") {
             onHoverNote(null);
             setHoveredGhost(null);
@@ -6716,6 +6944,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             }
           }
         }}
+        onContextMenu={handleCanvasContextMenu}
         onDoubleClick={handleDoubleClick}
       />
       <canvas
@@ -8005,6 +8234,106 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 <IconSlotAdd size={14} />
               </button>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Hover Tooltip for Ruler Play-Range Close Hotzone */}
+      {(() => {
+        if (
+          !hoveredRangeClose ||
+          rangeMenu ||
+          bubble ||
+          canvasMenu ||
+          slotMenu ||
+          anchorMenu
+        ) {
+          return null;
+        }
+        const closeRect = getPlayRangeCloseRect();
+        if (!closeRect) return null;
+        const rangeKey = getShortcutBadge("transport.toggleRange") ?? "P";
+        const centerX = closeRect.x + closeRect.w * 0.5;
+        const nearRight = centerX > viewport.width - 160;
+        const nearLeft = centerX < KEY_WIDTH + 140;
+        const tipStyle: React.CSSProperties = nearRight
+          ? {
+              position: "absolute",
+              top: closeRect.y + closeRect.h + 6,
+              right: Math.max(8, viewport.width - (closeRect.x + closeRect.w + 8)),
+              left: "auto",
+            }
+          : nearLeft
+            ? {
+                position: "absolute",
+                top: closeRect.y + closeRect.h + 6,
+                left: Math.max(KEY_WIDTH + 4, closeRect.x),
+              }
+            : {
+                position: "absolute",
+                top: closeRect.y + closeRect.h + 6,
+                left: centerX,
+                transform: "translateX(-50%)",
+              };
+        return (
+          <div className="studio-tooltip placement-below" style={tipStyle}>
+            <span>{`点击取消区间播放限制（或双击区间条 / 按 ${rangeKey}）`}</span>
+          </div>
+        );
+      })()}
+
+      {/* Right-Click Ruler Playback Range Micro Menu */}
+      {rangeMenu && effectivePlayRange && (
+        <div
+          ref={contextMenuRef}
+          className="candidate-bubble ctx-menu-palette"
+          style={{ left: rangeMenu.x, top: rangeMenu.y, minWidth: 0 }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div className="ctx-row" style={{ borderTop: "none", paddingTop: 0 }}>
+            <button
+              type="button"
+              className="icon-btn danger"
+              aria-label="Clear Playback Range"
+              data-tip="解除区间播放限制"
+              data-kbd={getShortcutBadge("transport.toggleRange")}
+              onClick={() => {
+                setRangeMenu(null);
+                setHoveredRangeClose(false);
+                setPreviewRangeSynced(null);
+                onClearPlayRange?.();
+              }}
+            >
+              <IconWinClose size={13} />
+            </button>
+            {onToggleLoop && (
+              <button
+                type="button"
+                className={`icon-btn ${loopEnabled ? "active" : ""}`}
+                aria-label="Toggle Range Loop"
+                data-tip={loopEnabled ? "关闭区间循环" : "开启区间循环"}
+                data-kbd={getShortcutBadge("transport.toggleLoop")}
+                onClick={() => {
+                  onToggleLoop();
+                  setRangeMenu(null);
+                }}
+              >
+                <IconLoop size={14} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Fit View To Playback Range"
+              data-tip="聚焦适配区间视图"
+              onClick={() => {
+                fitViewportToRange(rangeMenu.range);
+                setRangeMenu(null);
+              }}
+            >
+              <IconFocusTarget size={14} />
+            </button>
           </div>
         </div>
       )}

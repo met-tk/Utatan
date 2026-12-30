@@ -3,20 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import hashlib
 import json
 import logging
 import re
+import time
 from typing import Any, Callable, Optional
 
+import anyio
 import httpx
 
-from app.ai.drivers.base import BaseAiDriver, DriverTurnContext, UTATAN_SYSTEM_PROMPT
+from app.ai.drivers.base import BaseAiDriver, DriverConfig, DriverTurnContext, UTATAN_SYSTEM_PROMPT
 from app.core.security import assert_safe_llm_base_url
 
 logger = logging.getLogger("utatan.ai.api_driver")
 
 MAX_TOOL_ROUNDS = 16
 MAX_TOOL_RESULT_CHARS = 32_000
+_MODELS_TIMEOUT_SEC = 8.0
+_MODELS_CACHE_TTL_SEC = 60.0
+_MAX_MODELS_RESPONSE_BYTES = 4 * 1024 * 1024
+_MAX_ERROR_RESPONSE_BYTES = 64 * 1024
 _SAFE_GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
@@ -174,6 +182,7 @@ class ApiDriver(BaseAiDriver):
         http_client_factory: Optional[Callable[[], httpx.AsyncClient]] = None,
     ) -> None:
         self._http_client_factory = http_client_factory
+        self._models_cache: dict[tuple[str, str, str], tuple[float, list[dict[str, Any]]]] = {}
 
     def _build_client(self) -> httpx.AsyncClient:
         if self._http_client_factory is not None:
@@ -181,11 +190,313 @@ class ApiDriver(BaseAiDriver):
         timeout = httpx.Timeout(connect=20.0, read=180.0, write=30.0, pool=10.0)
         return httpx.AsyncClient(timeout=timeout, follow_redirects=False)
 
+    def _build_models_client(self) -> httpx.AsyncClient:
+        if self._http_client_factory is not None:
+            return self._http_client_factory()
+        timeout = httpx.Timeout(
+            connect=5.0,
+            read=_MODELS_TIMEOUT_SEC,
+            write=5.0,
+            pool=5.0,
+        )
+        return httpx.AsyncClient(timeout=timeout, follow_redirects=False)
+
+    def _build_models_request(
+        self,
+        cfg: DriverConfig,
+        safe_base_url: str,
+    ) -> tuple[str, dict[str, str]]:
+        protocol = cfg.api_protocol
+        if protocol == "anthropic":
+            if safe_base_url.endswith("/messages"):
+                endpoint = safe_base_url[: -len("/messages")] + "/models"
+            elif safe_base_url.endswith("/models"):
+                endpoint = safe_base_url
+            elif safe_base_url.endswith("/v1"):
+                endpoint = f"{safe_base_url}/models"
+            else:
+                endpoint = f"{safe_base_url}/v1/models"
+            headers: dict[str, str] = {
+                "Accept": "application/json",
+                "anthropic-version": "2023-06-01",
+            }
+            if cfg.api_key:
+                headers["x-api-key"] = cfg.api_key
+            return endpoint, headers
+
+        if protocol == "gemini":
+            if safe_base_url.endswith("/models"):
+                endpoint = safe_base_url
+            elif safe_base_url.endswith("/v1beta") or safe_base_url.endswith("/v1"):
+                endpoint = f"{safe_base_url}/models"
+            else:
+                endpoint = f"{safe_base_url}/v1beta/models"
+            headers = {"Accept": "application/json"}
+            if cfg.api_key:
+                headers["x-goog-api-key"] = cfg.api_key
+            return endpoint, headers
+
+        # OpenAI-compatible default
+        if safe_base_url.endswith("/chat/completions"):
+            endpoint = safe_base_url[: -len("/chat/completions")] + "/models"
+        elif safe_base_url.endswith("/models"):
+            endpoint = safe_base_url
+        else:
+            endpoint = f"{safe_base_url}/models"
+        headers = {"Accept": "application/json"}
+        if cfg.api_key:
+            headers["Authorization"] = f"Bearer {cfg.api_key}"
+        return endpoint, headers
+
+    def _parse_models_payload(
+        self,
+        protocol: str,
+        payload: Any,
+        configured_model: str,
+    ) -> list[dict[str, Any]]:
+        if protocol == "gemini":
+            raw_items = payload.get("models") if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+            if not isinstance(raw_items, list):
+                return []
+            gen_items = [
+                item
+                for item in raw_items
+                if isinstance(item, dict)
+                and (
+                    not isinstance(item.get("supportedGenerationMethods"), list)
+                    or "generateContent" in item.get("supportedGenerationMethods", [])
+                )
+            ]
+            source_items = gen_items if gen_items else [i for i in raw_items if isinstance(i, dict)]
+            models: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for item in source_items:
+                raw_name = str(item.get("name") or item.get("id") or "").strip()
+                mid = raw_name[7:] if raw_name.startswith("models/") else raw_name
+                if not mid or mid in seen:
+                    continue
+                seen.add(mid)
+                models.append(
+                    {
+                        "id": mid,
+                        "name": str(item.get("displayName") or item.get("display_name") or mid).strip(),
+                        "description": str(item.get("description") or "").strip(),
+                        "is_default": bool(configured_model and mid == configured_model),
+                    }
+                )
+            return models
+
+        if protocol == "anthropic":
+            raw_items = payload.get("data") if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+            if not isinstance(raw_items, list):
+                return []
+            models = []
+            seen = set()
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("id") or item.get("name") or "").strip()
+                if not mid or mid in seen:
+                    continue
+                seen.add(mid)
+                models.append(
+                    {
+                        "id": mid,
+                        "name": str(item.get("display_name") or item.get("displayName") or item.get("name") or mid).strip(),
+                        "description": str(item.get("description") or "").strip(),
+                        "is_default": bool(configured_model and mid == configured_model),
+                    }
+                )
+            return models
+
+        # OpenAI-compatible
+        if isinstance(payload, dict):
+            raw_items = payload.get("data")
+            if not isinstance(raw_items, list):
+                raw_items = payload.get("models")
+        elif isinstance(payload, list):
+            raw_items = payload
+        else:
+            raw_items = []
+        if not isinstance(raw_items, list):
+            return []
+
+        models = []
+        seen = set()
+        for item in raw_items:
+            if isinstance(item, str):
+                mid = item.strip()
+                if not mid or mid in seen:
+                    continue
+                seen.add(mid)
+                models.append(
+                    {
+                        "id": mid,
+                        "name": mid,
+                        "description": "",
+                        "is_default": bool(configured_model and mid == configured_model),
+                    }
+                )
+                continue
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id") or item.get("model") or item.get("name") or "").strip()
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            owner = str(item.get("owned_by") or "").strip()
+            desc = str(item.get("description") or "").strip() or (f"owned by {owner}" if owner else "")
+            models.append(
+                {
+                    "id": mid,
+                    "name": str(item.get("display_name") or item.get("name") or mid).strip(),
+                    "description": desc,
+                    "is_default": bool(configured_model and mid == configured_model),
+                }
+            )
+        return models
+
+    async def list_models(
+        self,
+        cfg: DriverConfig,
+        *,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Fetch live models from OpenAI-compat / Anthropic / Gemini /models endpoint with SSRF protection."""
+        configured_raw = (cfg.api_model or "").strip()
+        configured_model = (
+            configured_raw[7:]
+            if cfg.api_protocol == "gemini" and configured_raw.startswith("models/")
+            else configured_raw
+        )
+
+        def _fallback(source: str, error: Optional[str]) -> dict[str, Any]:
+            models = (
+                [
+                    {
+                        "id": configured_model,
+                        "name": configured_model,
+                        "description": "当前已配置模型",
+                        "is_default": True,
+                    }
+                ]
+                if configured_model
+                else []
+            )
+            return {
+                "driver": "api",
+                "current_model": configured_model,
+                "default_model": configured_model,
+                "models": models,
+                "source": source,
+                "error": redact_api_key(error, cfg.api_key) if error else None,
+            }
+
+        if not (cfg.api_base_url or "").strip():
+            return _fallback("config", "尚未配置 API Base URL")
+
+        try:
+            safe_base_url = await anyio.to_thread.run_sync(
+                functools.partial(
+                    assert_safe_llm_base_url,
+                    cfg.api_base_url,
+                    resolve_dns=(self._http_client_factory is None),
+                )
+            )
+        except ValueError as exc:
+            return _fallback("fallback", str(exc))
+
+        key_fp = hashlib.sha256((cfg.api_key or "").encode("utf-8")).hexdigest()[:16]
+        cache_key = (cfg.api_protocol, safe_base_url, key_fp)
+        now = time.monotonic()
+        if self._http_client_factory is None and not force_refresh:
+            cached = self._models_cache.get(cache_key)
+            if cached is not None and (now - cached[0]) < _MODELS_CACHE_TTL_SEC:
+                cached_models = [
+                    {**m, "is_default": bool(configured_model and m["id"] == configured_model)}
+                    for m in cached[1]
+                ]
+                default_m = configured_model or (cached_models[0]["id"] if cached_models else "")
+                return {
+                    "driver": "api",
+                    "current_model": configured_model or default_m,
+                    "default_model": default_m,
+                    "models": cached_models,
+                    "source": "live",
+                    "error": None,
+                }
+
+        endpoint, headers = self._build_models_request(cfg, safe_base_url)
+        try:
+            async with self._build_models_client() as client:
+                async with client.stream(
+                    "GET",
+                    endpoint,
+                    headers=headers,
+                    timeout=_MODELS_TIMEOUT_SEC,
+                    follow_redirects=False,
+                ) as resp:
+                    if 300 <= resp.status_code < 400:
+                        raise RuntimeError(_format_http_error(resp.status_code, "", api_key=cfg.api_key))
+                    if resp.status_code >= 400:
+                        err_buf = bytearray()
+                        async for chunk in resp.aiter_bytes():
+                            if not chunk:
+                                continue
+                            remaining = _MAX_ERROR_RESPONSE_BYTES - len(err_buf)
+                            if remaining <= 0:
+                                break
+                            err_buf.extend(chunk[:remaining])
+                            if len(err_buf) >= _MAX_ERROR_RESPONSE_BYTES:
+                                break
+                        body_text = err_buf.decode("utf-8", errors="replace")
+                        raise RuntimeError(
+                            _format_http_error(resp.status_code, body_text, api_key=cfg.api_key)
+                        )
+
+                    content_len = resp.headers.get("content-length")
+                    if content_len:
+                        try:
+                            if int(content_len.strip()) > _MAX_MODELS_RESPONSE_BYTES:
+                                raise RuntimeError("模型列表响应体积超过安全上限 (4 MiB)")
+                        except ValueError:
+                            pass
+
+                    body_buf = bytearray()
+                    total_bytes = 0
+                    async for chunk in resp.aiter_bytes():
+                        if not chunk:
+                            continue
+                        total_bytes += len(chunk)
+                        if total_bytes > _MAX_MODELS_RESPONSE_BYTES:
+                            raise RuntimeError("模型列表响应体积超过安全上限 (4 MiB)")
+                        body_buf.extend(chunk)
+                    payload = json.loads(body_buf.decode("utf-8", errors="replace"))
+        except Exception as exc:
+            logger.debug("API list_models failed (%s): %s", cfg.api_protocol, redact_api_key(str(exc), cfg.api_key))
+            return _fallback("fallback", str(exc) or "拉取远程模型列表失败")
+
+        models = self._parse_models_payload(cfg.api_protocol, payload, configured_model)
+        if self._http_client_factory is None:
+            self._models_cache[cache_key] = (now, [dict(m) for m in models])
+        default_m = configured_model or (models[0]["id"] if models else "")
+        return {
+            "driver": "api",
+            "current_model": configured_model or default_m,
+            "default_model": default_m,
+            "models": models,
+            "source": "live",
+            "error": None,
+        }
+
     async def run_turn(self, ctx: DriverTurnContext) -> str:
         cfg = ctx.config
-        safe_base_url = assert_safe_llm_base_url(
-            cfg.api_base_url,
-            resolve_dns=(self._http_client_factory is None),
+        safe_base_url = await anyio.to_thread.run_sync(
+            functools.partial(
+                assert_safe_llm_base_url,
+                cfg.api_base_url,
+                resolve_dns=(self._http_client_factory is None),
+            )
         )
         model = (cfg.api_model or "").strip()
         if not model:

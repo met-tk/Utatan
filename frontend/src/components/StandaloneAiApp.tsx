@@ -6,6 +6,7 @@ import {
   dispatchAiUiCommandApi,
   getAiConfigApi,
   getAiMcpSnippetApi,
+  getAiModelsApi,
   getAiSessionApi,
   getAiStatusApi,
   listAiSessionsApi,
@@ -28,9 +29,11 @@ import type {
   AiApiProtocol,
   AiChatMessage,
   AiConfigState,
+  AiConfigUpdatePayload,
   AiDriverId,
   AiEventEnvelope,
   AiMcpSnippetsResponse,
+  AiModelCatalogResponse,
   AiSessionDetail,
   AiSessionSummary,
   AiStatusResponse,
@@ -137,12 +140,14 @@ const INITIAL_CONFIG: AiConfigState = {
     api_key_masked: "",
   },
   antigravity_path: "",
+  antigravity_model: "",
   codex_path: "",
   codex_model: "",
   acp: {
     command: "",
     args: [],
   },
+  acp_model: "",
   external_mcp_enabled: true,
   read_only_mode: false,
 };
@@ -270,12 +275,123 @@ function formatShortTime(ts: number | string | undefined): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+const MODEL_SOURCE_LABELS: Record<AiModelCatalogResponse["source"], string> = {
+  live: "在线拉取",
+  config: "已配置",
+  fallback: "本地回退",
+};
+
+const IconModelChip: React.FC<{ size?: number }> = ({ size = 11.5 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={1.65}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <path d="M12 3.5 4 7.8l8 4.3 8-4.3L12 3.5Z" />
+    <path d="m4 12.2 8 4.3 8-4.3" />
+    <path d="m4 16.6 8 4.3 8-4.3" />
+  </svg>
+);
+
+function getConfiguredModelForDriver(cfg: AiConfigState, driver: AiDriverId): string {
+  if (driver === "api") return (cfg.api.model || "").trim();
+  if (driver === "antigravity") return (cfg.antigravity_model || "").trim();
+  if (driver === "codex") return (cfg.codex_model || "").trim();
+  return (cfg.acp_model || "").trim();
+}
+
+function shortenModelLabel(modelId: string): string {
+  const trimmed = modelId.trim();
+  if (!trimmed) return "";
+  const parts = trimmed.split("/");
+  return parts[parts.length - 1] || trimmed;
+}
+
+function normalizeToolStatus(status: string): string {
+  const s = status.trim().toLowerCase();
+  if (s === "in_progress" || s === "pending" || s === "started") return "running";
+  if (s === "failed") return "error";
+  return s || "completed";
+}
+
+function isToolRunning(status: string): boolean {
+  const s = status.trim().toLowerCase();
+  return s === "running" || s === "in_progress" || s === "pending" || s === "started";
+}
+
 function isToolOk(status: string): boolean {
   return status === "completed" || status === "success" || status === "ok";
 }
 
 function isToolError(status: string): boolean {
   return status === "error" || status === "denied" || status === "failed";
+}
+
+function cleanToolName(raw: string | null | undefined): string {
+  let name = String(raw ?? "").trim();
+  if (!name) return "tool";
+  let prev = "";
+  while (name !== prev) {
+    prev = name;
+    name = name
+      .replace(
+        /^(?:mcp\s+tool|mcp_tool|mcp__utatan__|mcp__[a-z0-9_-]+__|utatan__|utatan\.|tool\s*:)\s*:?\s*/i,
+        ""
+      )
+      .trim();
+  }
+  return name || "tool";
+}
+
+function isRedundantWithToolName(
+  candidate: string,
+  cleanedName: string,
+  rawName: string
+): boolean {
+  const c = candidate.trim();
+  if (!c) return true;
+  const cLow = c.toLowerCase();
+  if (cLow === cleanedName.toLowerCase() || cLow === rawName.trim().toLowerCase()) {
+    return true;
+  }
+  if (cleanToolName(c).toLowerCase() === cleanedName.toLowerCase()) {
+    return true;
+  }
+  return false;
+}
+
+function resolveToolDisplay(
+  t: ToolExecutionRecord,
+  opts?: { fallbackErrorText?: string }
+): { name: string; detail: string; isError: boolean } {
+  const rawName = String(t.tool_name || t.title || "tool");
+  const name = cleanToolName(rawName);
+  const errState = isToolError(t.status);
+  const candidates: Array<{ text: string | null | undefined; asErr: boolean }> = [
+    { text: t.error, asErr: true },
+    { text: t.summary, asErr: errState },
+    { text: t.args_preview, asErr: false },
+    { text: t.title, asErr: false },
+  ];
+  for (const item of candidates) {
+    const txt = typeof item.text === "string" ? item.text.trim() : "";
+    if (txt && !isRedundantWithToolName(txt, name, rawName)) {
+      return { name, detail: txt, isError: item.asErr || errState };
+    }
+  }
+  if (errState) {
+    return {
+      name,
+      detail: opts?.fallbackErrorText ?? "参数校验未通过，Agent 正在重试",
+      isError: true,
+    };
+  }
+  return { name, detail: "", isError: false };
 }
 
 /** Safe minimal Markdown renderer without dangerouslySetInnerHTML. */
@@ -540,37 +656,217 @@ const StepTransactionCard: React.FC<StepCardProps> = ({
 
       {expanded && tx.steps.length > 0 && (
         <div className="ai-step-details">
-          {tx.steps.map((st) => (
-            <div key={st.id} className="ai-step-detail-item">
-              <div className="ai-step-detail-top">
-                <span className="ai-tool-left">
-                  {st.status === "running" ? (
-                    <span className="ai-tool-spinner" />
-                  ) : isToolError(st.status) ? (
-                    <span className="ai-tool-icon-err">
-                      <IconAlertCircle size={12} />
-                    </span>
-                  ) : (
-                    <span className="ai-tool-icon-ok">
-                      <IconCheck size={12} />
+          {tx.steps.map((st) => {
+            const disp = resolveToolDisplay(st, { fallbackErrorText: "参数校验未通过" });
+            return (
+              <div key={st.id} className="ai-step-detail-item">
+                <div className="ai-step-detail-top">
+                  <span className="ai-tool-left">
+                    {isToolRunning(st.status) ? (
+                      <span className="ai-tool-spinner" />
+                    ) : isToolError(st.status) ? (
+                      <span className="ai-tool-icon-err">
+                        <IconAlertCircle size={12} />
+                      </span>
+                    ) : (
+                      <span className="ai-tool-icon-ok">
+                        <IconCheck size={12} />
+                      </span>
+                    )}
+                    <span className="ai-tool-name">{disp.name}</span>
+                  </span>
+                  {disp.detail && !st.error && (
+                    <span className="ai-tool-summary" title={disp.detail}>
+                      {disp.detail}
                     </span>
                   )}
-                  <span className="ai-tool-name">{st.tool_name}</span>
-                </span>
-                <span className="ai-tool-summary">{st.summary || st.title}</span>
-              </div>
-              {st.args_preview && (
-                <div className="ai-step-detail-args" title={st.args_preview}>
-                  {st.args_preview}
                 </div>
+                {st.args_preview && st.args_preview.trim() !== disp.detail && (
+                  <div className="ai-step-detail-args" title={st.args_preview}>
+                    {st.args_preview}
+                  </div>
+                )}
+                {st.error && (
+                  <div className="ai-step-detail-args" style={{ color: "var(--danger)" }}>
+                    {st.error}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};
+
+interface DrawerModelFieldProps {
+  label: string;
+  placeholder: string;
+  value: string;
+  onChange: (next: string) => void;
+  catalog?: AiModelCatalogResponse;
+  loading: boolean;
+  allowDefaultOption?: boolean;
+  onEnsureLoaded: () => void;
+  onRefresh: () => void;
+}
+
+const DrawerModelField: React.FC<DrawerModelFieldProps> = ({
+  label,
+  placeholder,
+  value,
+  onChange,
+  catalog,
+  loading,
+  allowDefaultOption = false,
+  onEnsureLoaded,
+  onRefresh,
+}) => {
+  const [listOpen, setListOpen] = useState(false);
+  const models = catalog?.models ?? [];
+  const trimmedVal = value.trim();
+
+  const handleToggleList = () => {
+    const next = !listOpen;
+    setListOpen(next);
+    if (next) {
+      onEnsureLoaded();
+    }
+  };
+
+  return (
+    <div className="ai-field">
+      <div className="ai-field-label">
+        <span>{label}</span>
+        {loading ? (
+          <span className="ai-field-meta">拉取中...</span>
+        ) : catalog ? (
+          <span className="ai-field-meta">
+            {models.length > 0
+              ? `${models.length} 个模型 · ${MODEL_SOURCE_LABELS[catalog.source]}`
+              : catalog.default_model
+                ? `默认 ${shortenModelLabel(catalog.default_model)}`
+                : MODEL_SOURCE_LABELS[catalog.source]}
+          </span>
+        ) : null}
+      </div>
+
+      <div className="ai-input-row">
+        <input
+          type="text"
+          className="ai-input"
+          placeholder={placeholder}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+        />
+        <button
+          type="button"
+          className={`ai-icon-btn ${listOpen ? "active" : ""}`}
+          aria-label="Toggle Available Models"
+          data-tip={listOpen ? "收起候选模型列表" : "展开候选模型下拉选择"}
+          onClick={handleToggleList}
+        >
+          <IconChevron size={12.5} collapsed={!listOpen} />
+        </button>
+        <button
+          type="button"
+          className="ai-icon-btn"
+          aria-label="Fetch Available Models"
+          data-tip="拉取当前驱动可用模型列表"
+          disabled={loading}
+          onClick={() => {
+            setListOpen(true);
+            onRefresh();
+          }}
+        >
+          <IconRefresh size={12.5} className={loading ? "ai-spin-svg" : undefined} />
+        </button>
+      </div>
+
+      {listOpen && (
+        <div className="ai-drawer-model-panel">
+          {catalog?.error && (
+            <div className="ai-model-pop-notice">
+              <IconAlertCircle size={11.5} />
+              <span>{catalog.error}</span>
+            </div>
+          )}
+
+          {loading && models.length === 0 ? (
+            <div className="ai-model-pop-empty">
+              <span className="ai-tool-spinner" />
+              <span>正在拉取可用模型列表...</span>
+            </div>
+          ) : (
+            <div className="ai-drawer-model-list">
+              {allowDefaultOption && (
+                <button
+                  type="button"
+                  className={`ai-model-item ${!trimmedVal ? "active" : ""}`}
+                  onClick={() => {
+                    onChange("");
+                    setListOpen(false);
+                  }}
+                >
+                  <div className="ai-model-item-main">
+                    <span className="ai-model-item-name">使用默认模型</span>
+                    {catalog?.default_model && (
+                      <span className="ai-model-item-sub">{catalog.default_model}</span>
+                    )}
+                  </div>
+                  <span className="ai-model-item-right">
+                    <span className="ai-model-tag">AUTO</span>
+                    {!trimmedVal && (
+                      <span className="ai-model-check">
+                        <IconCheck size={11.5} />
+                      </span>
+                    )}
+                  </span>
+                </button>
               )}
-              {st.error && (
-                <div className="ai-step-detail-args" style={{ color: "var(--danger)" }}>
-                  {st.error}
+
+              {models.map((m) => {
+                const isSelected = trimmedVal === m.id;
+                const showSubId = m.name !== m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className={`ai-model-item ${isSelected ? "active" : ""}`}
+                    title={m.description ? `${m.id} — ${m.description}` : m.id}
+                    onClick={() => {
+                      onChange(m.id);
+                      setListOpen(false);
+                    }}
+                  >
+                    <div className="ai-model-item-main">
+                      <span className="ai-model-item-name">{m.name}</span>
+                      {(showSubId || m.description) && (
+                        <span className="ai-model-item-sub">
+                          {showSubId ? m.id : m.description}
+                        </span>
+                      )}
+                    </div>
+                    <span className="ai-model-item-right">
+                      {m.is_default && <span className="ai-model-tag">默认</span>}
+                      {isSelected && (
+                        <span className="ai-model-check">
+                          <IconCheck size={11.5} />
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+
+              {models.length === 0 && (
+                <div className="ai-model-pop-empty">
+                  <span>暂无在线模型列表，可直接在上方输入框手填模型 ID</span>
                 </div>
               )}
             </div>
-          ))}
+          )}
         </div>
       )}
     </div>
@@ -654,10 +950,20 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
   const [draft, setDraft] = useState<string>("");
   const [attachContext, setAttachContext] = useState<boolean>(true);
   const [driverMenuOpen, setDriverMenuOpen] = useState<boolean>(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState<boolean>(false);
+  const [customModelInput, setCustomModelInput] = useState<string>("");
+  const [modelCatalogs, setModelCatalogs] = useState<
+    Partial<Record<AiDriverId, AiModelCatalogResponse>>
+  >({});
+  const [modelLoadingMap, setModelLoadingMap] = useState<
+    Partial<Record<AiDriverId, boolean>>
+  >({});
+  const [modelSwitching, setModelSwitching] = useState<boolean>(false);
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("driver");
   const [snippetTab, setSnippetTab] = useState<SnippetTab>("antigravity");
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
+  const [expandedRetries, setExpandedRetries] = useState<Record<string, boolean>>({});
   const [busyTxId, setBusyTxId] = useState<string | null>(null);
   const [checkpointPromptTxId, setCheckpointPromptTxId] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -671,14 +977,20 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
   const [cfgApiKeyInput, setCfgApiKeyInput] = useState<string>("");
   const [cfgShowApiKey, setCfgShowApiKey] = useState<boolean>(false);
   const [cfgAntigravityPath, setCfgAntigravityPath] = useState<string>("");
+  const [cfgAntigravityModel, setCfgAntigravityModel] = useState<string>("");
   const [cfgCodexPath, setCfgCodexPath] = useState<string>("");
   const [cfgCodexModel, setCfgCodexModel] = useState<string>("");
   const [cfgAcpCommand, setCfgAcpCommand] = useState<string>("");
   const [cfgAcpArgs, setCfgAcpArgs] = useState<string>("");
+  const [cfgAcpModel, setCfgAcpModel] = useState<string>("");
   const [cfgSaving, setCfgSaving] = useState<boolean>(false);
   const [cfgFeedback, setCfgFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
+  const configRef = useRef<AiConfigState>(config);
+  configRef.current = config;
   const driverMenuRef = useRef<HTMLDivElement | null>(null);
+  const modelMenuRef = useRef<HTMLDivElement | null>(null);
+  const inflightModelFetchRef = useRef<Partial<Record<AiDriverId, Promise<void>>>>({});
   const streamRef = useRef<HTMLDivElement | null>(null);
   const pinnedToBottomRef = useRef<boolean>(true);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -737,6 +1049,27 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
     return () => window.removeEventListener("mousedown", onDown);
   }, [driverMenuOpen]);
 
+  // Close quick model switcher popover on outside click or Escape
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (modelMenuRef.current && !modelMenuRef.current.contains(e.target as Node)) {
+        setModelMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setModelMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [modelMenuOpen]);
+
   // Sync config form state when backend config loads
   const applyLoadedConfig = useCallback((cfg: AiConfigState) => {
     setConfig(cfg);
@@ -745,11 +1078,68 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
     setCfgBaseUrl(cfg.api.base_url || "");
     setCfgModel(cfg.api.model || "");
     setCfgAntigravityPath(cfg.antigravity_path || "");
+    setCfgAntigravityModel(cfg.antigravity_model || "");
     setCfgCodexPath(cfg.codex_path || "");
     setCfgCodexModel(cfg.codex_model || "");
     setCfgAcpCommand(cfg.acp.command || "");
     setCfgAcpArgs((cfg.acp.args || []).join(" "));
+    setCfgAcpModel(cfg.acp_model || "");
   }, []);
+
+  const fetchModelsForDriver = useCallback(
+    async (driver: AiDriverId, refresh = false) => {
+      if (!refresh && inflightModelFetchRef.current[driver]) {
+        return inflightModelFetchRef.current[driver];
+      }
+      const task = (async () => {
+        setModelLoadingMap((prev) => ({ ...prev, [driver]: true }));
+        try {
+          const catalog = await getAiModelsApi(driver, refresh);
+          setModelCatalogs((prev) => ({ ...prev, [driver]: catalog }));
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : "拉取模型列表失败";
+          setModelCatalogs((prev) => {
+            const existing = prev[driver];
+            return {
+              ...prev,
+              [driver]: existing
+                ? { ...existing, error: errMsg }
+                : {
+                    driver,
+                    current_model: getConfiguredModelForDriver(configRef.current, driver),
+                    default_model: "",
+                    models: [],
+                    source: "fallback",
+                    error: errMsg,
+                  },
+            };
+          });
+        } finally {
+          setModelLoadingMap((prev) => ({ ...prev, [driver]: false }));
+          delete inflightModelFetchRef.current[driver];
+        }
+      })();
+      inflightModelFetchRef.current[driver] = task;
+      return task;
+    },
+    []
+  );
+
+  // Auto-load models when model popover opens or active driver changes while open
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    if (!modelCatalogs[config.active_driver]) {
+      void fetchModelsForDriver(config.active_driver, false);
+    }
+  }, [modelMenuOpen, config.active_driver, modelCatalogs, fetchModelsForDriver]);
+
+  // Auto-load models for selected driver when driver configuration tab is open
+  useEffect(() => {
+    if (!drawerOpen || drawerTab !== "driver") return;
+    if (!modelCatalogs[cfgDriver]) {
+      void fetchModelsForDriver(cfgDriver, false);
+    }
+  }, [drawerOpen, drawerTab, cfgDriver, modelCatalogs, fetchModelsForDriver]);
 
   const refreshBackendSnapshot = useCallback(async (forceRefreshHarnesses = false) => {
     const [stRes, cfgRes, txRes] = await Promise.allSettled([
@@ -1100,20 +1490,25 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
       case "tool_call":
       case "tool_update":
       case "tool_end":
-      case "tool_result": {
+      case "tool_result":
+      case "tool_call_finished": {
         const rec = (p.record ?? p.tool ?? p) as Partial<ToolExecutionRecord>;
         const toolId = String(rec.id ?? p.tool_call_id ?? p.call_id ?? `t_${Date.now()}`);
-        const toolName = String(rec.tool_name ?? p.name ?? "tool");
-        const statusVal =
-          rec.status ??
-          (ev.type === "tool_start" || ev.type === "tool_call" ? "running" : "completed");
+        const rawToolName = String(rec.tool_name ?? p.name ?? rec.title ?? "tool");
+        const cleanedName = cleanToolName(rawToolName);
+        const statusVal = normalizeToolStatus(
+          String(
+            rec.status ??
+              (ev.type === "tool_start" || ev.type === "tool_call" ? "running" : "completed")
+          )
+        );
         const built: ToolExecutionRecord = {
           id: toolId,
-          tool_name: toolName,
-          title: String(rec.title ?? toolName),
+          tool_name: cleanedName,
+          title: String(rec.title ?? cleanedName),
           summary: String(rec.summary ?? ""),
           category: String(rec.category ?? "project"),
-          status: String(statusVal),
+          status: statusVal,
           args_preview: String(rec.args_preview ?? ""),
           result_preview: String(rec.result_preview ?? ""),
           affected_track_ids: Array.isArray(rec.affected_track_ids) ? rec.affected_track_ids : [],
@@ -1122,10 +1517,10 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
             : null,
           started_at: rec.started_at ?? Date.now(),
           finished_at: rec.finished_at ?? null,
-          error: typeof rec.error === "string" ? rec.error : null,
+          error: typeof rec.error === "string" && rec.error.trim() ? rec.error.trim() : null,
         };
-        if (built.status === "running") {
-          setLiveStatusLine(`执行 ${built.title || built.tool_name}`);
+        if (isToolRunning(built.status)) {
+          setLiveStatusLine(`执行 ${cleanedName}`);
         }
         if (isForActiveSession) {
           updateTurnAssistant((m) => {
@@ -1133,7 +1528,30 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
             const hit = existing.findIndex((t) => t.id === built.id);
             const nextTools =
               hit >= 0
-                ? existing.map((t, i) => (i === hit ? { ...t, ...built } : t))
+                ? existing.map((t, i) => {
+                    if (i !== hit) return t;
+                    return {
+                      ...t,
+                      ...built,
+                      tool_name:
+                        built.tool_name && built.tool_name !== "tool"
+                          ? built.tool_name
+                          : cleanToolName(t.tool_name),
+                      title: built.title && built.title !== "tool" ? built.title : t.title,
+                      summary: built.summary || t.summary,
+                      args_preview: built.args_preview || t.args_preview,
+                      result_preview: built.result_preview || t.result_preview,
+                      error: isToolOk(built.status)
+                        ? null
+                        : built.error || (isToolError(built.status) ? t.error : null),
+                      affected_track_ids:
+                        built.affected_track_ids.length > 0
+                          ? built.affected_track_ids
+                          : t.affected_track_ids,
+                      affected_range_ticks:
+                        built.affected_range_ticks ?? t.affected_range_ticks,
+                    };
+                  })
                 : [...existing, built];
             return { ...m, tools: nextTools };
           });
@@ -1528,7 +1946,8 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
       command: "play_range",
       start_tick: range[0],
       end_tick: Math.max(range[1], range[0] + 480),
-      loop: true,
+      loop: false,
+      transient: true,
     }).catch(() => {});
   }, []);
 
@@ -1625,6 +2044,50 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
     [applyLoadedConfig]
   );
 
+  const handleQuickModelSwitch = useCallback(
+    async (driver: AiDriverId, rawModelId: string) => {
+      const nextModel = rawModelId.trim();
+      if (driver === "api" && !nextModel) return;
+      setModelSwitching(true);
+      setErrorBanner(null);
+      try {
+        let patch: AiConfigUpdatePayload;
+        if (driver === "api") {
+          patch = { api: { model: nextModel } };
+        } else if (driver === "antigravity") {
+          patch = { antigravity_model: nextModel };
+        } else if (driver === "codex") {
+          patch = { codex_model: nextModel };
+        } else {
+          patch = { acp_model: nextModel };
+        }
+        const nextCfg = await updateAiConfigApi(patch);
+        applyLoadedConfig(nextCfg);
+        setModelCatalogs((prev) => {
+          const cur = prev[driver];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [driver]: {
+              ...cur,
+              current_model: nextModel || cur.default_model,
+            },
+          };
+        });
+        setCustomModelInput("");
+        setModelMenuOpen(false);
+        setLiveStatusLine(
+          nextModel ? `模型：${shortenModelLabel(nextModel)}` : "已恢复默认模型"
+        );
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : "切换模型失败");
+      } finally {
+        setModelSwitching(false);
+      }
+    },
+    [applyLoadedConfig]
+  );
+
   const handleSaveConfig = useCallback(async () => {
     setCfgSaving(true);
     setCfgFeedback(null);
@@ -1642,14 +2105,21 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
           ...(cfgApiKeyInput.trim() ? { api_key: cfgApiKeyInput.trim() } : {}),
         },
         antigravity_path: cfgAntigravityPath.trim(),
+        antigravity_model: cfgAntigravityModel.trim(),
         codex_path: cfgCodexPath.trim(),
         codex_model: cfgCodexModel.trim(),
         acp: {
           command: cfgAcpCommand.trim(),
           args: parsedArgs,
         },
+        acp_model: cfgAcpModel.trim(),
       });
       applyLoadedConfig(next);
+      setModelCatalogs((prev) => {
+        const copy = { ...prev };
+        delete copy[cfgDriver];
+        return copy;
+      });
       setCfgApiKeyInput("");
       setCfgFeedback({ ok: true, text: "已保存配置" });
       void refreshBackendSnapshot();
@@ -1668,10 +2138,12 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
     cfgModel,
     cfgApiKeyInput,
     cfgAntigravityPath,
+    cfgAntigravityModel,
     cfgCodexPath,
     cfgCodexModel,
     cfgAcpCommand,
     cfgAcpArgs,
+    cfgAcpModel,
     applyLoadedConfig,
     refreshBackendSnapshot,
   ]);
@@ -1684,6 +2156,11 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         api: { clear_api_key: true },
       });
       applyLoadedConfig(next);
+      setModelCatalogs((prev) => {
+        const copy = { ...prev };
+        delete copy.api;
+        return copy;
+      });
       setCfgApiKeyInput("");
       setCfgFeedback({ ok: true, text: "已清除加密密钥" });
     } catch (err) {
@@ -1952,6 +2429,21 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
   );
 
   const activeDriverReady = getDriverReadyState(config.active_driver);
+  const activeCatalog = modelCatalogs[config.active_driver];
+  const activeModelLoading = Boolean(modelLoadingMap[config.active_driver]);
+  const activeConfiguredModel = getConfiguredModelForDriver(config, config.active_driver);
+  const activeEffectiveModel =
+    activeConfiguredModel ||
+    activeCatalog?.current_model ||
+    activeCatalog?.default_model ||
+    "";
+  const compactModelLabel = activeEffectiveModel
+    ? shortenModelLabel(activeEffectiveModel)
+    : "默认模型";
+  const activeCatalogModels = activeCatalog?.models ?? [];
+  const customOverrideInList = Boolean(
+    activeConfiguredModel && activeCatalogModels.some((m) => m.id === activeConfiguredModel)
+  );
   const projectLabel = contextHint?.project_name || status?.project_name || "未连接工程";
   const trackLabel = contextHint?.active_track_name || status?.active_track_name || "";
   const isWorkspaceLive = Boolean(embedded || status?.ws_connected || contextHint?.project_id);
@@ -2049,7 +2541,10 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
               className={`ai-driver-pill ${driverMenuOpen ? "open" : ""}`}
               aria-label="Switch AI Driver"
               data-tip={`当前驱动：${DRIVER_META[config.active_driver].label}（${activeDriverReady.detail}）`}
-              onClick={() => setDriverMenuOpen((v) => !v)}
+              onClick={() => {
+                setModelMenuOpen(false);
+                setDriverMenuOpen((v) => !v);
+              }}
             >
               <span
                 className={`ai-status-dot ${
@@ -2371,16 +2866,21 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                             />
                           </label>
 
-                          <label className="ai-field">
-                            <span className="ai-field-label">Model</span>
-                            <input
-                              type="text"
-                              className="ai-input"
-                              placeholder="gpt-4o / claude-sonnet-4-5 / gemini-2.5-pro"
-                              value={cfgModel}
-                              onChange={(e) => setCfgModel(e.target.value)}
-                            />
-                          </label>
+                          <DrawerModelField
+                            key="model_field_api"
+                            label="Model"
+                            placeholder="gpt-4o / claude-sonnet-4-5 / gemini-2.5-pro"
+                            value={cfgModel}
+                            onChange={setCfgModel}
+                            catalog={modelCatalogs.api}
+                            loading={Boolean(modelLoadingMap.api)}
+                            onEnsureLoaded={() => {
+                              if (!modelCatalogs.api) {
+                                void fetchModelsForDriver("api", false);
+                              }
+                            }}
+                            onRefresh={() => void fetchModelsForDriver("api", true)}
+                          />
 
                           <div className="ai-field">
                             <span className="ai-field-label">
@@ -2450,6 +2950,22 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                               onChange={(e) => setCfgAntigravityPath(e.target.value)}
                             />
                           </label>
+                          <DrawerModelField
+                            key="model_field_antigravity"
+                            label="指定模型（可选）"
+                            placeholder="留空使用 Antigravity 默认模型"
+                            value={cfgAntigravityModel}
+                            onChange={setCfgAntigravityModel}
+                            catalog={modelCatalogs.antigravity}
+                            loading={Boolean(modelLoadingMap.antigravity)}
+                            allowDefaultOption
+                            onEnsureLoaded={() => {
+                              if (!modelCatalogs.antigravity) {
+                                void fetchModelsForDriver("antigravity", false);
+                              }
+                            }}
+                            onRefresh={() => void fetchModelsForDriver("antigravity", true)}
+                          />
                         </div>
                       )}
 
@@ -2470,16 +2986,22 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                               onChange={(e) => setCfgCodexPath(e.target.value)}
                             />
                           </label>
-                          <label className="ai-field">
-                            <span className="ai-field-label">指定模型覆盖（可选）</span>
-                            <input
-                              type="text"
-                              className="ai-input"
-                              placeholder="留空使用 Codex 默认模型"
-                              value={cfgCodexModel}
-                              onChange={(e) => setCfgCodexModel(e.target.value)}
-                            />
-                          </label>
+                          <DrawerModelField
+                            key="model_field_codex"
+                            label="指定模型覆盖（可选）"
+                            placeholder="留空使用 Codex 默认模型"
+                            value={cfgCodexModel}
+                            onChange={setCfgCodexModel}
+                            catalog={modelCatalogs.codex}
+                            loading={Boolean(modelLoadingMap.codex)}
+                            allowDefaultOption
+                            onEnsureLoaded={() => {
+                              if (!modelCatalogs.codex) {
+                                void fetchModelsForDriver("codex", false);
+                              }
+                            }}
+                            onRefresh={() => void fetchModelsForDriver("codex", true)}
+                          />
                         </div>
                       )}
 
@@ -2506,6 +3028,22 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                               onChange={(e) => setCfgAcpArgs(e.target.value)}
                             />
                           </label>
+                          <DrawerModelField
+                            key="model_field_acp"
+                            label="指定模型覆盖（可选）"
+                            placeholder="留空使用 ACP 客户端默认模型"
+                            value={cfgAcpModel}
+                            onChange={setCfgAcpModel}
+                            catalog={modelCatalogs.acp}
+                            loading={Boolean(modelLoadingMap.acp)}
+                            allowDefaultOption
+                            onEnsureLoaded={() => {
+                              if (!modelCatalogs.acp) {
+                                void fetchModelsForDriver("acp", false);
+                              }
+                            }}
+                            onRefresh={() => void fetchModelsForDriver("acp", true)}
+                          />
                         </div>
                       )}
 
@@ -2739,15 +3277,27 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                     }
 
                     const isThinkingOpen = Boolean(expandedThinking[msg.id]);
-                    const hasTools = Boolean(msg.tools && msg.tools.length > 0);
-                    const activeTools = hasTools
-                      ? msg.tools!.filter(
+                    const isRetryOpen = Boolean(expandedRetries[msg.id]);
+                    const rawTools = msg.tools ?? [];
+                    const isMsgStreaming =
+                      msg.status === "streaming" || rawTools.some((t) => isToolRunning(t.status));
+                    const isTurnSucceededWithSteps =
+                      !isMsgStreaming &&
+                      msg.status !== "error" &&
+                      msg.status !== "cancelled" &&
+                      !msg.error &&
+                      turnTxList.length > 0;
+                    const foldedRetryTools = isTurnSucceededWithSteps
+                      ? rawTools.filter((t) => isToolError(t.status))
+                      : [];
+                    const visibleTools = isTurnSucceededWithSteps
+                      ? []
+                      : rawTools.filter(
                           (t) =>
-                            t.status === "running" ||
+                            isToolRunning(t.status) ||
                             isToolError(t.status) ||
                             turnTxList.length === 0
-                        )
-                      : [];
+                        );
 
                     return (
                       <div key={msg.id} className="ai-msg-row role-assistant">
@@ -2779,36 +3329,101 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                           </div>
                         )}
 
-                        {activeTools.length > 0 && (
-                          <div className="ai-tool-list">
-                            {activeTools.map((t) => (
-                              <div
-                                key={t.id}
-                                className={`ai-tool-row ${
-                                  isToolError(t.status) ? "status-error" : ""
-                                }`}
-                              >
-                                <span className="ai-tool-left">
-                                  {t.status === "running" ? (
-                                    <span className="ai-tool-spinner" />
-                                  ) : isToolError(t.status) ? (
-                                    <span className="ai-tool-icon-err">
-                                      <IconAlertCircle size={12} />
-                                    </span>
-                                  ) : isToolOk(t.status) ? (
-                                    <span className="ai-tool-icon-ok">
-                                      <IconCheck size={12} />
-                                    </span>
-                                  ) : (
-                                    <IconToolNode size={12} />
-                                  )}
-                                  <span className="ai-tool-name">{t.tool_name}</span>
-                                  <span className="ai-tool-summary">
-                                    {t.error || t.summary || t.args_preview || t.title}
-                                  </span>
+                        {foldedRetryTools.length > 0 && (
+                          <div className="ai-retry-collapse">
+                            <button
+                              type="button"
+                              className={`ai-retry-toggle ${isRetryOpen ? "open" : ""}`}
+                              data-tip={
+                                isRetryOpen
+                                  ? "收起历史重试报错明细"
+                                  : "展开查看自动重试前的具体报错原因"
+                              }
+                              onClick={() =>
+                                setExpandedRetries((prev) => ({
+                                  ...prev,
+                                  [msg.id]: !prev[msg.id],
+                                }))
+                              }
+                            >
+                              <span className="ai-retry-left">
+                                <span className="ai-retry-icon">
+                                  <IconAlertCircle size={11.5} />
                                 </span>
+                                <span>自动重试 {foldedRetryTools.length} 次</span>
+                              </span>
+                              <IconChevron size={11} collapsed={!isRetryOpen} />
+                            </button>
+                            {isRetryOpen && (
+                              <div className="ai-retry-list">
+                                {foldedRetryTools.map((t) => {
+                                  const disp = resolveToolDisplay(t, {
+                                    fallbackErrorText: "参数校验未通过，Agent 已自动重试",
+                                  });
+                                  return (
+                                    <div key={t.id} className="ai-retry-item">
+                                      <div className="ai-retry-item-head">
+                                        <span className="ai-tool-icon-err">
+                                          <IconAlertCircle size={11} />
+                                        </span>
+                                        <span className="ai-tool-name">{disp.name}</span>
+                                      </div>
+                                      {disp.detail && (
+                                        <div className="ai-tool-err-detail" title={disp.detail}>
+                                          {disp.detail}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
                               </div>
-                            ))}
+                            )}
+                          </div>
+                        )}
+
+                        {visibleTools.length > 0 && (
+                          <div className="ai-tool-list">
+                            {visibleTools.map((t) => {
+                              const errRow = isToolError(t.status);
+                              const disp = resolveToolDisplay(t, {
+                                fallbackErrorText: "参数校验未通过，Agent 正在重试",
+                              });
+                              return (
+                                <div
+                                  key={t.id}
+                                  className={`ai-tool-row ${errRow ? "status-error" : ""}`}
+                                >
+                                  <div className="ai-tool-row-main">
+                                    <span className="ai-tool-left">
+                                      {isToolRunning(t.status) ? (
+                                        <span className="ai-tool-spinner" />
+                                      ) : errRow ? (
+                                        <span className="ai-tool-icon-err">
+                                          <IconAlertCircle size={12} />
+                                        </span>
+                                      ) : isToolOk(t.status) ? (
+                                        <span className="ai-tool-icon-ok">
+                                          <IconCheck size={12} />
+                                        </span>
+                                      ) : (
+                                        <IconToolNode size={12} />
+                                      )}
+                                      <span className="ai-tool-name">{disp.name}</span>
+                                    </span>
+                                    {!errRow && disp.detail && (
+                                      <span className="ai-tool-summary" title={disp.detail}>
+                                        {disp.detail}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {errRow && disp.detail && (
+                                    <div className="ai-tool-err-detail" title={disp.detail}>
+                                      {disp.detail}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
                           </div>
                         )}
 
@@ -2985,32 +3600,252 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                     )}
                   </div>
 
-                  <div className="ai-composer-foot">
-                    <button
-                      type="button"
-                      className={`ai-ctx-pill ${attachContext ? "active" : ""}`}
-                      aria-pressed={attachContext}
-                      data-tip={
-                        attachContext
-                          ? "已开启：发送时附带当前选中音符与乐句槽位上下文"
-                          : "已关闭：点击开启附带当前选区与乐句槽位上下文"
-                      }
-                      onClick={() => setAttachContext((v) => !v)}
-                    >
-                      <IconContextLink size={11} />
-                      <span>
-                        {selCount > 0
-                          ? `选区 (${selCount})`
-                          : contextHint?.active_slot_index !== null &&
-                              contextHint?.active_slot_index !== undefined
-                            ? `槽位 #${contextHint.active_slot_index + 1}`
-                            : "选区上下文"}
-                      </span>
-                    </button>
+                  <div className="ai-composer-foot" ref={modelMenuRef}>
+                    <div className="ai-composer-foot-left">
+                      <button
+                        type="button"
+                        className={`ai-ctx-pill ${attachContext ? "active" : ""}`}
+                        aria-pressed={attachContext}
+                        data-tip={
+                          attachContext
+                            ? "已开启：发送时附带当前选中音符与乐句槽位上下文"
+                            : "已关闭：点击开启附带当前选区与乐句槽位上下文"
+                        }
+                        onClick={() => setAttachContext((v) => !v)}
+                      >
+                        <IconContextLink size={11} />
+                        <span>
+                          {selCount > 0
+                            ? `选区 (${selCount})`
+                            : contextHint?.active_slot_index !== null &&
+                                contextHint?.active_slot_index !== undefined
+                              ? `槽位 #${contextHint.active_slot_index + 1}`
+                              : "上下文"}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className={`ai-model-pill ${modelMenuOpen ? "open" : ""} ${
+                          activeConfiguredModel ? "has-override" : ""
+                        }`}
+                        aria-label="Quick Switch AI Model"
+                        aria-expanded={modelMenuOpen}
+                        data-tip={`${DRIVER_META[config.active_driver].label} · 当前模型：${
+                          activeEffectiveModel || "默认模型"
+                        }（点击快捷切换或自定义）`}
+                        onClick={() => {
+                          setDriverMenuOpen(false);
+                          setModelMenuOpen((prev) => {
+                            const next = !prev;
+                            if (next) {
+                              setCustomModelInput("");
+                            }
+                            return next;
+                          });
+                        }}
+                      >
+                        {modelSwitching || activeModelLoading ? (
+                          <span className="ai-tool-spinner ai-model-pill-spin" />
+                        ) : (
+                          <IconModelChip size={11} />
+                        )}
+                        <span className="ai-model-pill-text">{compactModelLabel}</span>
+                        <IconChevron size={10} collapsed={!modelMenuOpen} />
+                      </button>
+                    </div>
 
                     <span className="ai-hint-mono">
                       {isRunning ? liveStatusLine : "Enter 发送"}
                     </span>
+
+                    {modelMenuOpen && (
+                      <div className="ai-model-popover" role="dialog" aria-label="Model Switcher">
+                        <div className="ai-model-pop-head">
+                          <div className="ai-model-pop-head-left">
+                            <span className="ai-model-pop-drv">
+                              {DRIVER_META[config.active_driver].short}
+                            </span>
+                            <span className="ai-model-pop-src">
+                              {activeModelLoading
+                                ? "拉取中..."
+                                : activeCatalog
+                                  ? MODEL_SOURCE_LABELS[activeCatalog.source]
+                                  : "可用模型"}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="ai-icon-btn"
+                            aria-label="Refresh Models"
+                            data-tip="重新拉取当前驱动可用模型列表"
+                            disabled={activeModelLoading}
+                            onClick={() =>
+                              void fetchModelsForDriver(config.active_driver, true)
+                            }
+                          >
+                            <IconRefresh
+                              size={12}
+                              className={activeModelLoading ? "ai-spin-svg" : undefined}
+                            />
+                          </button>
+                        </div>
+
+                        {activeCatalog?.error && (
+                          <div className="ai-model-pop-notice">
+                            <IconAlertCircle size={11.5} />
+                            <span>{activeCatalog.error}</span>
+                          </div>
+                        )}
+
+                        <div className="ai-model-pop-list">
+                          {activeModelLoading && activeCatalogModels.length === 0 ? (
+                            <div className="ai-model-pop-empty">
+                              <span className="ai-tool-spinner" />
+                              <span>正在拉取可用模型...</span>
+                            </div>
+                          ) : (
+                            <>
+                              {config.active_driver !== "api" && (
+                                <button
+                                  type="button"
+                                  className={`ai-model-item ${!activeConfiguredModel ? "active" : ""}`}
+                                  disabled={modelSwitching}
+                                  onClick={() =>
+                                    void handleQuickModelSwitch(config.active_driver, "")
+                                  }
+                                >
+                                  <div className="ai-model-item-main">
+                                    <span className="ai-model-item-name">使用默认模型</span>
+                                    {activeCatalog?.default_model && (
+                                      <span className="ai-model-item-sub">
+                                        {activeCatalog.default_model}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span className="ai-model-item-right">
+                                    <span className="ai-model-tag">AUTO</span>
+                                    {!activeConfiguredModel && (
+                                      <span className="ai-model-check">
+                                        <IconCheck size={11.5} />
+                                      </span>
+                                    )}
+                                  </span>
+                                </button>
+                              )}
+
+                              {activeConfiguredModel && !customOverrideInList && (
+                                <button
+                                  type="button"
+                                  className="ai-model-item active"
+                                  disabled={modelSwitching}
+                                  onClick={() => setModelMenuOpen(false)}
+                                >
+                                  <div className="ai-model-item-main">
+                                    <span className="ai-model-item-name">
+                                      {activeConfiguredModel}
+                                    </span>
+                                    <span className="ai-model-item-sub">当前自定义模型</span>
+                                  </div>
+                                  <span className="ai-model-item-right">
+                                    <span className="ai-model-check">
+                                      <IconCheck size={11.5} />
+                                    </span>
+                                  </span>
+                                </button>
+                              )}
+
+                              {activeCatalogModels.map((m) => {
+                                const isSelected =
+                                  activeConfiguredModel === m.id ||
+                                  (!activeConfiguredModel &&
+                                    config.active_driver === "api" &&
+                                    activeEffectiveModel === m.id);
+                                const showSubId = m.name !== m.id;
+                                return (
+                                  <button
+                                    key={m.id}
+                                    type="button"
+                                    className={`ai-model-item ${isSelected ? "active" : ""}`}
+                                    disabled={modelSwitching}
+                                    title={m.description ? `${m.id} — ${m.description}` : m.id}
+                                    onClick={() =>
+                                      void handleQuickModelSwitch(config.active_driver, m.id)
+                                    }
+                                  >
+                                    <div className="ai-model-item-main">
+                                      <span className="ai-model-item-name">{m.name}</span>
+                                      {(showSubId || m.description) && (
+                                        <span className="ai-model-item-sub">
+                                          {showSubId ? m.id : m.description}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <span className="ai-model-item-right">
+                                      {m.is_default && (
+                                        <span className="ai-model-tag">默认</span>
+                                      )}
+                                      {isSelected && (
+                                        <span className="ai-model-check">
+                                          <IconCheck size={11.5} />
+                                        </span>
+                                      )}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+
+                              {activeCatalogModels.length === 0 && !activeConfiguredModel && (
+                                <div className="ai-model-pop-empty">
+                                  <span>暂无在线列表，可在下方输入任意模型 ID</span>
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+
+                        <div className="ai-model-pop-custom">
+                          <input
+                            type="text"
+                            className="ai-model-custom-input"
+                            placeholder="自定义模型 ID，回车生效..."
+                            value={customModelInput}
+                            onChange={(e) => setCustomModelInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              e.stopPropagation();
+                              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                if (customModelInput.trim()) {
+                                  void handleQuickModelSwitch(
+                                    config.active_driver,
+                                    customModelInput
+                                  );
+                                }
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                setModelMenuOpen(false);
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="ai-icon-btn active"
+                            aria-label="Apply Custom Model"
+                            data-tip="应用输入的自定义模型 ID"
+                            disabled={!customModelInput.trim() || modelSwitching}
+                            onClick={() =>
+                              void handleQuickModelSwitch(
+                                config.active_driver,
+                                customModelInput
+                              )
+                            }
+                          >
+                            <IconCheck size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
               </>

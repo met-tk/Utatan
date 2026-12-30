@@ -100,12 +100,16 @@ export interface AiConfigState {
   active_driver: AiDriverId;
   api: AiApiDriverConfig;
   antigravity_path: string;
+  antigravity_model?: string;
   codex_path: string;
   codex_model: string;
   acp: AiCustomAcpConfig;
+  acp_model?: string;
   external_mcp_enabled: boolean;
   read_only_mode: boolean;
 }
+
+export type AiConfigPublic = AiConfigState;
 
 export interface AiConfigUpdatePayload {
   active_driver?: AiDriverId;
@@ -119,14 +123,34 @@ export interface AiConfigUpdatePayload {
     max_tokens?: number;
   };
   antigravity_path?: string;
+  antigravity_model?: string;
   codex_path?: string;
   codex_model?: string;
   acp?: {
     command?: string;
     args?: string[];
   };
+  acp_model?: string;
   external_mcp_enabled?: boolean;
   read_only_mode?: boolean;
+}
+
+export type AiConfigUpdatePatch = AiConfigUpdatePayload;
+
+export interface AiModelOption {
+  id: string;
+  name: string;
+  description?: string;
+  is_default?: boolean;
+}
+
+export interface AiModelCatalogResponse {
+  driver: AiDriverId;
+  current_model: string;
+  default_model: string;
+  models: AiModelOption[];
+  source: "live" | "config" | "fallback";
+  error?: string | null;
 }
 
 export interface AiStatusResponse {
@@ -207,6 +231,8 @@ export type AiUiCommand =
       start_tick: number;
       end_tick: number;
       loop?: boolean;
+      transient?: boolean;
+      lock_range?: boolean;
     }
   | {
       command: "toggle_play";

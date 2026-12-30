@@ -359,9 +359,10 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     notes = (
         f"Utatan {version} 正式发行版\n\n"
-        "- 全功能 AI 接入与 10 大能力域语义操控：新增 29 个强校验 AI 领域工具与 9 项确定性声乐技法曲线宏（入音滑音 scoop、尾音下坠 fall、音间连滑 portamento、渐强颤音、气声渐弱、高音张力推进及 13 通道曲线绘制/平滑/擦除），完整覆盖多轨混音、音符批处理、曲式槽位、日/中/英分拍校验填词、歌词本、DiffSinger AI 重抽与走带/视图协同\n"
-        "- 四路统一 AI 驱动体系：原生支持直连 API（OpenAI 兼容 / Anthropic / Gemini + Windows DPAPI 加密存储）、Antigravity 原生 ACP（`agy acp` 动态会话级 MCP 注入）、Codex 原生 App Server（`codex app-server`）以及通用 ACP / 独立外部 MCP Server（`Utatan.exe --mcp-stdio`），内外 MCP 令牌物理隔离、严格 Fail-Closed 审批、绝不绕过路径授权表\n"
-        "- 独立置顶悬浮 AI 对话窗（`Alt+A`）：原生无边框副窗支持置顶、失焦半透明、双击卷起折叠、8 套暗/亮工作室主题实时同步、流式思考与工具过程展示、概括性步骤卡片（聚焦高亮画布、局部乐句试听、检查点/正交单步一键撤回与恢复并与主工程 `Ctrl+Z / Ctrl+Y` 统一）"
+        "- 全驱动动态模型拉取与聊天窗快捷热切：新增 `GET /api/ai/models` 与 `PUT /api/ai/config` 接口，支持 Antigravity ACP（`session/new` 解析 + `session/set_model` 同会话热切）、Codex App-Server（`model/list` + 同线程切模型）、通用 ACP 及直连 API（OpenAI 兼容 / Anthropic / Gemini 流式 4 MiB 安全限额拉取 `/models`）；AI 悬浮窗输入栏新增快捷模型切换胶囊与全驱动模型配置项\n"
+        "- 根治 AI 工具报错显示并大幅提升容错：完整提取并透传 ACP/Codex 工具真实错误详情，合并去重工具条，将已自动自纠重试成功的历史报错收敛为可展开小胶囊；`set_pitch_control_points` 与 `batch_edit_notes` 支持浮点 tick 安全取整、空白 ID 归一化及常见别名\n"
+        "- 标尺播放区间直观取消与试听优化：在钢琴卷帘标尺播放区间条内嵌纯线性 `×` 关闭热区，支持双击区间条秒退与右键纯图标上下文菜单（解除限制 / 切换循环 / 聚焦区间），强化顶栏锁定指示，AI 步骤卡片单次试听不再把全曲锁死在循环区间内\n"
+        "- AI 全局音乐语境感知与艺术调声增强（工具扩展至 31 项）：新增 `analyze_musical_context`（Krumhansl-Schmuckler 调性音阶推算、全曲音域、纯音符歌词自动拼合还原、相对音高与长音/换气点地图）、5 项高阶声乐技法宏（假音气声翻转 `falsetto_flip`、哭腔断奏 `sob_break`、嘶哑爆发 `growl_accent`、克制直音反差 `straight_contrast`、乐句拱形动态 `phrase_arch`，全量自带自适应步长 OOM 防护）以及调内倚音/花腔/换气工具 `ornament_notes`"
     )
     manifest = {
         "tag_name": tag,

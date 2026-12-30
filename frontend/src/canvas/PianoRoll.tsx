@@ -796,7 +796,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     [keymap]
   );
 
-  // Dismiss any open right-click context menu on Escape, outside mousedown, or window blur
+  // Dismiss any open right-click context menu on Escape, outside pointerdown, or window blur
   useEffect(() => {
     if (!bubble && !canvasMenu && !slotMenu && !anchorMenu && !rangeMenu) return;
     const closeAllMenus = () => {
@@ -812,17 +812,17 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         closeAllMenus();
       }
     };
-    const onMouseDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest(".candidate-bubble, .expr-popover")) return;
       closeAllMenus();
     };
     window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("blur", closeAllMenus);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("blur", closeAllMenus);
     };
   }, [bubble, canvasMenu, slotMenu, anchorMenu, rangeMenu]);
@@ -830,8 +830,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   // Clamp active context menu strictly within the window viewport after layout
   useLayoutEffect(() => {
     const el = contextMenuRef.current;
-    if (!el || (!bubble && !canvasMenu && !slotMenu && !rangeMenu)) return;
-    const anchor = bubble ?? canvasMenu ?? slotMenu ?? rangeMenu;
+    if (!el || (!bubble && !canvasMenu && !slotMenu && !rangeMenu && !anchorMenu)) return;
+    const anchor = bubble ?? canvasMenu ?? slotMenu ?? rangeMenu ?? anchorMenu;
     if (!anchor) return;
     const pad = 8;
     const rect = el.getBoundingClientRect();
@@ -839,7 +839,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     const clampedTop = Math.max(pad, Math.min(window.innerHeight - rect.height - pad, anchor.y));
     el.style.left = `${clampedLeft}px`;
     el.style.top = `${clampedTop}px`;
-  }, [bubble, canvasMenu, slotMenu, rangeMenu]);
+  }, [bubble, canvasMenu, slotMenu, rangeMenu, anchorMenu]);
   const [internalActiveLanes, setInternalActiveLanes] = useState<ExpressionLaneKey[]>(["pitch_dev"]);
   const [internalDrawerH, setInternalDrawerH] = useState<number>(DEFAULT_DRAWER_H);
   const [previewDrawerH, setPreviewDrawerH] = useState<number | null>(null);
@@ -4334,26 +4334,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
     // Slot lane interactions
     if (y >= RULER_H + SECTION_H && y < HEADER_H && x >= KEY_WIDTH) {
+      if (e.button !== 0) return;
       const hitSl = hitTestSlot(x, y);
-      if (e.button === 2) {
-        if (hitSl) {
-          onSelectSlot(hitSl.slot.id);
-          setSlotMenu({
-            x: e.clientX + 4,
-            y: e.clientY + 6,
-            slot: hitSl.slot,
-            tick: quantize(xToTick(x), gridTicks || 120),
-          });
-        } else {
-          setSlotMenu({
-            x: e.clientX + 4,
-            y: e.clientY + 6,
-            slot: null,
-            tick: quantizeFloor(xToTick(x), gridTicks || 120),
-          });
-        }
-        return;
-      }
       if (hitSl) {
         onSelectSlot(hitSl.slot.id);
         if (tool === "slot_slice") {
@@ -4369,6 +4351,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
     // Section lane interactions
     if (y >= RULER_H && y < RULER_H + SECTION_H && x >= KEY_WIDTH) {
+      if (e.button !== 0) return;
       const hitSec = hitTestSection(x, y);
       if (hitSec && (hitSec.edge === "left" || hitSec.edge === "right")) {
         dragRef.current = { kind: "section_edge", sectionId: hitSec.section.id, edge: hitSec.edge };
@@ -4563,20 +4546,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const pts = originParams.pitch_points;
       const mode = originParams.pitch_mode;
 
-      // Right-click on a control point opens interp/delete micro popover
-      if (e.button === 2) {
-        const hitPt = hitTestControlPoint(x, y, pts, mode);
-        if (hitPt) {
-          setSelectedPointIds(new Set([hitPt.id]));
-          setAnchorMenu({
-            x: Math.min(window.innerWidth - 150, Math.max(12, e.clientX + 6)),
-            y: Math.min(window.innerHeight - 60, Math.max(12, e.clientY + 6)),
-            point: hitPt,
-          });
-        }
-        return;
-      }
-
       if (e.button !== 0) return;
 
       // 1. Check multi-select bounding box scale handle
@@ -4707,6 +4676,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       return;
     }
 
+    if (e.button !== 0) return;
+
     // Slot slice tool directly on main canvas
     if (tool === "slot_slice" && x >= KEY_WIDTH) {
       const sliceTick = quantize(xToTick(x), gridTicks || 120);
@@ -4718,54 +4689,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     const hit = hitTestNote(x, y);
-
-    if (e.button === 2) {
-      const clickTick = quantizeFloor(xToTick(x), gridTicks || 120);
-      if (hit) {
-        if (!selectedNoteIds.has(hit.note.id)) {
-          onSelectNotes(new Set([hit.note.id]));
-        }
-        setBubble({
-          x: e.clientX + 6,
-          y: e.clientY + 6,
-          note: hit.note,
-          noteIndex: hit.index,
-          clickTick,
-        });
-        return;
-      }
-      if (selectedNoteIds.size > 0) {
-        let firstIdx = -1;
-        let firstNote: NoteItem | null = null;
-        for (let i = 0; i < notes.length; i++) {
-          if (selectedNoteIds.has(notes[i].id)) {
-            if (!firstNote || notes[i].start_pos < firstNote.start_pos) {
-              firstNote = notes[i];
-              firstIdx = i;
-            }
-          }
-        }
-        if (firstNote) {
-          setBubble({
-            x: e.clientX + 6,
-            y: e.clientY + 6,
-            note: firstNote,
-            noteIndex: firstIdx,
-            clickTick,
-          });
-          return;
-        }
-      }
-      const containingSlot =
-        activeSlots.find((s) => clickTick >= s.start_tick && clickTick < s.end_tick) ?? null;
-      setCanvasMenu({
-        x: e.clientX + 6,
-        y: e.clientY + 6,
-        tick: clickTick,
-        containingSlot,
-      });
-      return;
-    }
 
     if (tool === "split") {
       if (hit) {
@@ -5998,27 +5921,133 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
   const handleCanvasContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
-    if (!effectivePlayRange || effectivePlayRange.end <= effectivePlayRange.start) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
-    if (y < 0 || y >= RULER_H || x < KEY_WIDTH) return;
-    const hitRange = hitTestPlayRange(x, y);
-    const clickTick = xToTick(x);
-    const inRangeTick =
-      clickTick >= effectivePlayRange.start && clickTick <= effectivePlayRange.end;
-    if (!hitRange && !inRangeTick) return;
 
-    setBubble(null);
-    setCanvasMenu(null);
-    setSlotMenu(null);
-    setAnchorMenu(null);
-    setInlineEdit(null);
-    setHoveredRangeClose(false);
-    setRangeMenu({
-      x: e.clientX + 4,
+    if (showVelocity && y > rollBottom) return;
+
+    const resetMenus = () => {
+      setBubble(null);
+      setCanvasMenu(null);
+      setSlotMenu(null);
+      setAnchorMenu(null);
+      setRangeMenu(null);
+      setInlineEdit(null);
+      setHoveredRangeClose(false);
+    };
+
+    // 1. Top measure ruler playback range context menu
+    if (y >= 0 && y < RULER_H && x >= KEY_WIDTH) {
+      if (!effectivePlayRange || effectivePlayRange.end <= effectivePlayRange.start) return;
+      const hitRange = hitTestPlayRange(x, y);
+      const clickTick = xToTick(x);
+      const inRangeTick =
+        clickTick >= effectivePlayRange.start && clickTick <= effectivePlayRange.end;
+      if (!hitRange && !inRangeTick) return;
+      resetMenus();
+      setRangeMenu({
+        x: e.clientX + 4,
+        y: e.clientY + 6,
+        range: { start: effectivePlayRange.start, end: effectivePlayRange.end },
+      });
+      return;
+    }
+
+    // 2. Slot lane context menu
+    if (y >= RULER_H + SECTION_H && y < HEADER_H && x >= KEY_WIDTH) {
+      const hitSl = hitTestSlot(x, y);
+      resetMenus();
+      if (hitSl) {
+        onSelectSlot(hitSl.slot.id);
+        setSlotMenu({
+          x: e.clientX + 4,
+          y: e.clientY + 6,
+          slot: hitSl.slot,
+          tick: quantize(xToTick(x), gridTicks || 120),
+        });
+      } else {
+        setSlotMenu({
+          x: e.clientX + 4,
+          y: e.clientY + 6,
+          slot: null,
+          tick: quantizeFloor(xToTick(x), gridTicks || 120),
+        });
+      }
+      return;
+    }
+
+    // 3. Main piano roll canvas context menu
+    if (x < KEY_WIDTH || y < effectiveHeaderH || y > rollBottom) return;
+
+    if (tool === "pitch_pen" || tool === "pitch_smooth" || tool === "pitch_eraser") {
+      return;
+    }
+
+    if (tool === "pitch_anchor") {
+      const originParams = normalizeTrackParams(liveTrackParamsRef.current);
+      const hitPt = hitTestControlPoint(x, y, originParams.pitch_points, originParams.pitch_mode);
+      if (hitPt) {
+        resetMenus();
+        setSelectedPointIds(new Set([hitPt.id]));
+        setAnchorMenu({
+          x: e.clientX + 6,
+          y: e.clientY + 6,
+          point: hitPt,
+        });
+      }
+      return;
+    }
+
+    const hit = hitTestNote(x, y);
+    const clickTick = quantizeFloor(xToTick(x), gridTicks || 120);
+    if (hit) {
+      resetMenus();
+      if (!selectedNoteIds.has(hit.note.id)) {
+        onSelectNotes(new Set([hit.note.id]));
+      }
+      setBubble({
+        x: e.clientX + 6,
+        y: e.clientY + 6,
+        note: hit.note,
+        noteIndex: hit.index,
+        clickTick,
+      });
+      return;
+    }
+
+    if (selectedNoteIds.size > 0) {
+      let firstIdx = -1;
+      let firstNote: NoteItem | null = null;
+      for (let i = 0; i < notes.length; i++) {
+        if (selectedNoteIds.has(notes[i].id)) {
+          if (!firstNote || notes[i].start_pos < firstNote.start_pos) {
+            firstNote = notes[i];
+            firstIdx = i;
+          }
+        }
+      }
+      if (firstNote) {
+        resetMenus();
+        setBubble({
+          x: e.clientX + 6,
+          y: e.clientY + 6,
+          note: firstNote,
+          noteIndex: firstIdx,
+          clickTick,
+        });
+        return;
+      }
+    }
+
+    const containingSlot =
+      activeSlots.find((s) => clickTick >= s.start_tick && clickTick < s.end_tick) ?? null;
+    resetMenus();
+    setCanvasMenu({
+      x: e.clientX + 6,
       y: e.clientY + 6,
-      range: { start: effectivePlayRange.start, end: effectivePlayRange.end },
+      tick: clickTick,
+      containingSlot,
     });
   };
 
@@ -6386,6 +6415,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     setBubble(null);
     setCanvasMenu(null);
     setSlotMenu(null);
+    setRangeMenu(null);
     setInlineEdit(null);
     setAnchorMenu(null);
     if (e.button !== 0 && e.button !== 2) return;
@@ -7348,6 +7378,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       {/* Right-Click Smart Pitch Control Point Micro Popover */}
       {anchorMenu && (
         <div
+          ref={contextMenuRef}
           className="candidate-bubble expr-popover"
           style={{ left: anchorMenu.x, top: anchorMenu.y, minWidth: 122 }}
           onPointerDown={(e) => e.stopPropagation()}

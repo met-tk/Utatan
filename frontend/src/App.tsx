@@ -89,16 +89,12 @@ import {
   IconPitchPen,
   IconPitchWave,
   IconPointer,
-  IconRedo,
   IconScissors,
   IconSlotSlice,
   IconSmoothBrush,
   IconSpotlight,
   IconTracks,
-  IconUndo,
   IconWinClose,
-  IconZoomIn,
-  IconZoomOut,
 } from "./components/Icons";
 import { MicroHeader, type FlashKey } from "./components/MicroHeader";
 import { NotepadDeck } from "./components/NotepadDeck";
@@ -7420,29 +7416,6 @@ export const App: React.FC = () => {
             <div className="tool-rail-sep" />
 
             <button
-              className="rail-btn"
-              aria-label="Undo"
-              data-tip="撤销"
-              data-kbd={keymap["project.undo"] ? formatShortcutLabel(keymap["project.undo"]) : undefined}
-              disabled={undoStack.length === 0}
-              onClick={handleUndo}
-            >
-              <IconUndo />
-            </button>
-            <button
-              className="rail-btn"
-              aria-label="Redo"
-              data-tip="重做"
-              data-kbd={keymap["project.redo"] ? formatShortcutLabel(keymap["project.redo"]) : undefined}
-              disabled={redoStack.length === 0}
-              onClick={handleRedo}
-            >
-              <IconRedo />
-            </button>
-
-            <div className="tool-rail-sep" />
-
-            <button
               className={`rail-btn ${spotlight ? "active" : ""}`}
               aria-label="Spotlight Focus"
               data-tip="当前乐句聚光灯聚焦开关"
@@ -7459,15 +7432,6 @@ export const App: React.FC = () => {
               onClick={() => setShowPitchOverlay((v) => !v)}
             >
               <IconPitchWave />
-            </button>
-            <button
-              className={`rail-btn ${showVelocity ? "active" : ""}`}
-              aria-label="Expression Lanes"
-              data-tip="展开 / 收起底部多通道表现力曲线面板"
-              data-kbd={keymap["view.toggleVelocity"] ? formatShortcutLabel(keymap["view.toggleVelocity"]) : undefined}
-              onClick={() => setShowVelocity((v) => !v)}
-            >
-              <IconExpressionLanes />
             </button>
 
             <div className="tool-rail-sep" />
@@ -7504,20 +7468,13 @@ export const App: React.FC = () => {
 
           <div className="tool-rail-group">
             <button
-              className="rail-btn"
-              aria-label="Zoom In"
-              data-tip="放大时间轴（Ctrl+滚轮横向 / Ctrl+Shift+滚轮纵向缩放 / 中键拖动画布）"
-              onClick={() => setZoomX((z) => Math.min(12.0, +(z * 1.25).toFixed(2)))}
+              className={`rail-btn ${showVelocity ? "active" : ""}`}
+              aria-label="Expression Lanes"
+              data-tip="展开 / 收起底部多通道表现力曲线面板"
+              data-kbd={keymap["view.toggleVelocity"] ? formatShortcutLabel(keymap["view.toggleVelocity"]) : undefined}
+              onClick={() => setShowVelocity((v) => !v)}
             >
-              <IconZoomIn />
-            </button>
-            <button
-              className="rail-btn"
-              aria-label="Zoom Out"
-              data-tip="缩小时间轴（Ctrl+滚轮横向 / Ctrl+Shift+滚轮纵向缩放 / 中键拖动画布）"
-              onClick={() => setZoomX((z) => Math.max(0.1, +(z * 0.8).toFixed(2)))}
-            >
-              <IconZoomOut />
+              <IconExpressionLanes />
             </button>
           </div>
         </aside>

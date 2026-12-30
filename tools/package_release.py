@@ -359,10 +359,8 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     notes = (
         f"Utatan {version} 正式发行版\n\n"
-        "- 全驱动动态模型拉取与聊天窗快捷热切：新增 `GET /api/ai/models` 与 `PUT /api/ai/config` 接口，支持 Antigravity ACP（`session/new` 解析 + `session/set_model` 同会话热切）、Codex App-Server（`model/list` + 同线程切模型）、通用 ACP 及直连 API（OpenAI 兼容 / Anthropic / Gemini 流式 4 MiB 安全限额拉取 `/models`）；AI 悬浮窗输入栏新增快捷模型切换胶囊与全驱动模型配置项\n"
-        "- 根治 AI 工具报错显示并大幅提升容错：完整提取并透传 ACP/Codex 工具真实错误详情，合并去重工具条，将已自动自纠重试成功的历史报错收敛为可展开小胶囊；`set_pitch_control_points` 与 `batch_edit_notes` 支持浮点 tick 安全取整、空白 ID 归一化及常见别名\n"
-        "- 标尺播放区间直观取消与试听优化：在钢琴卷帘标尺播放区间条内嵌纯线性 `×` 关闭热区，支持双击区间条秒退与右键纯图标上下文菜单（解除限制 / 切换循环 / 聚焦区间），强化顶栏锁定指示，AI 步骤卡片单次试听不再把全曲锁死在循环区间内\n"
-        "- AI 全局音乐语境感知与艺术调声增强（工具扩展至 31 项）：新增 `analyze_musical_context`（Krumhansl-Schmuckler 调性音阶推算、全曲音域、纯音符歌词自动拼合还原、相对音高与长音/换气点地图）、5 项高阶声乐技法宏（假音气声翻转 `falsetto_flip`、哭腔断奏 `sob_break`、嘶哑爆发 `growl_accent`、克制直音反差 `straight_contrast`、乐句拱形动态 `phrase_arch`，全量自带自适应步长 OOM 防护）以及调内倚音/花腔/换气工具 `ornament_notes`"
+        "- 修复钢琴卷帘右键上下文菜单无法弹出问题：彻底解决 `pointerdown -> mousedown` 同点击竞态导致菜单瞬间自毁的缺陷，将音符/多选、空白画布、顶部槽位泳道、音高锚点及标尺区间右键菜单统一迁至 `contextmenu` 弹出，外部点击关闭改为捕获阶段 `pointerdown`，并拦截右键误触发左键编辑工具（保留音高画笔右键擦除）及补齐锚点菜单视口钳位\n"
+        "- 精简并重排左侧工具栏：移除左下角放大/缩小按钮与中部的撤销/重做按钮（保留滚轮缩放与 `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` 快捷键），将底部多通道表现力曲线面板开关移至左下角固定位置"
     )
     manifest = {
         "tag_name": tag,

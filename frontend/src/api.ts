@@ -1,4 +1,5 @@
 import type {
+  AudioComputeStatus,
   BuiltinSingerStatus,
   EngineType,
   ExpressionCurvesResponse,
@@ -10,6 +11,7 @@ import type {
   NoteItem,
   NotepadPage,
   PhraseSlot,
+  RenderDeviceMode,
   SectionItem,
   StickyNotePrefs,
   StructuredAlignmentReport,
@@ -764,4 +766,23 @@ export async function triggerAiRetakeApi(
     signal,
   });
   return handleJson<ExpressionCurvesResponse>(res);
+}
+
+export async function getAudioComputeStatusApi(): Promise<AudioComputeStatus> {
+  const res = await fetch("/api/audio/compute", {
+    headers: await authHeaders(),
+  });
+  return handleJson<AudioComputeStatus>(res);
+}
+
+export async function updateAudioComputeApi(req: {
+  mode?: RenderDeviceMode;
+  cpu_threads?: number;
+}): Promise<AudioComputeStatus> {
+  const res = await fetch("/api/audio/compute", {
+    method: "POST",
+    headers: await authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(req),
+  });
+  return handleJson<AudioComputeStatus>(res);
 }

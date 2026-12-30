@@ -546,6 +546,36 @@ export type ThemePresetId =
   | "mist"
   | "sakura";
 export type AuditionMode = "ai" | "diffsinger" | "utau" | "hybrid" | "vocal" | "piano";
+export type RenderDeviceMode = "auto" | "gpu" | "cpu";
+
+export interface AudioComputeStatus {
+  mode: RenderDeviceMode;
+  cpu_threads: number;
+  effective_cpu_threads: number;
+  cpu_count: number;
+  max_cpu_threads: number;
+  diffsinger: {
+    onnx_ready: boolean;
+    onnx_providers: string[];
+    selected_providers: string[];
+    mode: RenderDeviceMode;
+    gpu_available: boolean;
+    active_device: "gpu" | "cpu";
+    active_provider: string;
+    cpu_threads: number;
+    effective_cpu_threads: number;
+    cpu_count: number;
+  };
+  voicevox: {
+    ready: boolean;
+    is_gpu_mode: boolean;
+    gpu_available: boolean;
+    supported_devices: { cpu: boolean; dml: boolean; cuda: boolean };
+    acceleration_mode: RenderDeviceMode;
+    cpu_threads: number;
+    error: string | null;
+  };
+}
 
 export interface StickyNotePrefs {
   x: number;
@@ -571,6 +601,8 @@ export interface StudioSettings {
   aiSingerId: number;
   diffsingerBankId: string | null;
   diffsingerSpeaker: string | null;
+  renderDevice: RenderDeviceMode;
+  renderCpuThreads: number;
   autoCheckUpdates: boolean;
   useUpdateMirrors: boolean;
   ignoredUpdateVersion: string | null;
@@ -592,6 +624,8 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   aiSingerId: 6000,
   diffsingerBankId: null,
   diffsingerSpeaker: null,
+  renderDevice: "auto",
+  renderCpuThreads: 0,
   autoCheckUpdates: true,
   useUpdateMirrors: true,
   ignoredUpdateVersion: null,
@@ -759,6 +793,8 @@ export interface BuiltinSingerStatus {
   default_singer_id: number;
   lead_in_frames: number;
   frame_rate: number;
+  is_gpu_mode?: boolean;
+  supported_devices?: { cpu: boolean; dml: boolean; cuda: boolean };
   error: string | null;
   singers: BuiltinSingerInfo[];
 }

@@ -18,6 +18,7 @@ from typing import Any, Literal, Optional
 
 import yaml
 
+from app.audio.compute_config import get_compute_config
 from app.audio.diffsinger_catalog import (
     DEFAULT_VOCODER_ID,
     normalize_lang_code,
@@ -319,8 +320,41 @@ def _parse_max_depth(raw_val: Any, use_continuous_acceleration: bool) -> float:
     return max(0.01, min(1.0, scaled))
 
 
+class _LockedOrtSession:
+    """Thread-safe proxy serializing inference runs on DirectML/GPU ONNX Runtime sessions."""
+
+    def __init__(self, session: Any) -> None:
+        self._session = session
+        self._lock = threading.Lock()
+
+    def run(self, output_names: Any, input_feed: Any, run_options: Any = None) -> Any:
+        with self._lock:
+            return self._session.run(output_names, input_feed, run_options)
+
+    def get_inputs(self) -> Any:
+        return self._session.get_inputs()
+
+    def get_outputs(self) -> Any:
+        return self._session.get_outputs()
+
+    def get_providers(self) -> Any:
+        return self._session.get_providers()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+
+def _select_gpu_provider(avail: list[str]) -> Optional[str]:
+    for cand in ("DmlExecutionProvider", "CUDAExecutionProvider", "ROCMExecutionProvider", "CoreMLExecutionProvider"):
+        if cand in avail:
+            return cand
+    return None
+
+
 def get_onnx_runtime_info() -> dict[str, Any]:
-    """Return ONNX Runtime availability and local execution providers (excluding cloud Azure)."""
+    """Return ONNX Runtime availability, local execution providers, and active compute target."""
+    cfg = get_compute_config()
+    mode = cfg["mode"]
     try:
         import numpy as _np  # noqa: F401
         import onnxruntime as ort
@@ -329,47 +363,86 @@ def get_onnx_runtime_info() -> dict[str, Any]:
         avail = [p for p in raw if p not in _EXCLUDED_ORT_PROVIDERS]
         order_rank = {name: idx for idx, name in enumerate(_PREFERRED_ORT_ORDER)}
         avail.sort(key=lambda name: (order_rank.get(name, len(_PREFERRED_ORT_ORDER)), name))
-        selected = (
-            ["DmlExecutionProvider", "CPUExecutionProvider"]
-            if "DmlExecutionProvider" in avail
-            else ["CPUExecutionProvider"]
-        )
+        gpu_provider = _select_gpu_provider(avail)
+        gpu_available = gpu_provider is not None
+
+        if mode != "cpu" and gpu_provider is not None:
+            selected = [gpu_provider, "CPUExecutionProvider"]
+            active_device = "gpu"
+            active_provider = gpu_provider
+        else:
+            selected = ["CPUExecutionProvider"]
+            active_device = "cpu"
+            active_provider = "CPUExecutionProvider"
+
         return {
             "onnx_ready": True,
             "onnx_providers": avail,
             "selected_providers": selected,
+            "mode": mode,
+            "gpu_available": gpu_available,
+            "active_device": active_device,
+            "active_provider": active_provider,
+            "cpu_threads": cfg["cpu_threads"],
+            "effective_cpu_threads": cfg["effective_cpu_threads"],
+            "cpu_count": cfg["cpu_count"],
         }
     except Exception:
         return {
             "onnx_ready": False,
             "onnx_providers": [],
             "selected_providers": [],
+            "mode": mode,
+            "gpu_available": False,
+            "active_device": "cpu",
+            "active_provider": "",
+            "cpu_threads": cfg["cpu_threads"],
+            "effective_cpu_threads": cfg["effective_cpu_threads"],
+            "cpu_count": cfg["cpu_count"],
         }
 
 
 def _create_ort_session(model_path: Path) -> Any:
-    """Create an ONNX Runtime session preferring DirectML when available and falling back to CPU."""
+    """Create an ONNX Runtime session honoring shared compute device & thread config."""
     import onnxruntime as ort
 
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = min(4, max(1, os.cpu_count() or 2))
-    opts.inter_op_num_threads = 1
-    opts.log_severity_level = 3
+    cfg = get_compute_config()
+    mode = cfg["mode"]
+    threads = int(cfg["effective_cpu_threads"])
 
-    avail = set(ort.get_available_providers())
-    if "DmlExecutionProvider" in avail:
+    raw_avail = [str(p) for p in ort.get_available_providers()]
+    avail = [p for p in raw_avail if p not in _EXCLUDED_ORT_PROVIDERS]
+    gpu_provider = _select_gpu_provider(avail)
+
+    if mode != "cpu" and gpu_provider is not None:
+        gpu_opts = ort.SessionOptions()
+        gpu_opts.intra_op_num_threads = threads
+        gpu_opts.inter_op_num_threads = 1
+        gpu_opts.log_severity_level = 3
+        if gpu_provider == "DmlExecutionProvider":
+            # Mandatory for DirectML stability on dynamic-shape vocal models
+            gpu_opts.enable_mem_pattern = False
+            gpu_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         try:
-            return ort.InferenceSession(
+            sess = ort.InferenceSession(
                 str(model_path),
-                sess_options=opts,
-                providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+                sess_options=gpu_opts,
+                providers=[gpu_provider, "CPUExecutionProvider"],
             )
+            active = list(sess.get_providers())
+            if active and active[0] == gpu_provider:
+                return _LockedOrtSession(sess)
+            return sess
         except Exception as exc:
-            logger.info("DirectML session init fell back to CPU for %s: %s", model_path.name, exc)
+            logger.info("%s session init fell back to CPU for %s: %s", gpu_provider, model_path.name, exc)
 
+    cpu_opts = ort.SessionOptions()
+    cpu_opts.intra_op_num_threads = threads
+    cpu_opts.inter_op_num_threads = 1
+    cpu_opts.log_severity_level = 3
     return ort.InferenceSession(
         str(model_path),
-        sess_options=opts,
+        sess_options=cpu_opts,
         providers=["CPUExecutionProvider"],
     )
 
@@ -4625,6 +4698,7 @@ class DiffSingerEngine:
         self._vocoder_cache: OrderedDict[str, LoadedVocoder] = OrderedDict()
         self._bank_gen: dict[str, int] = {}
         self._vocoder_gen: dict[str, int] = {}
+        self._compute_epoch: int = 0
         self._wav_cache: OrderedDict[str, bytes] = OrderedDict()
         self._wav_lead_in_cache: dict[str, float] = {}
         self._wav_cache_bytes: int = 0
@@ -4640,6 +4714,18 @@ class DiffSingerEngine:
 
     def get_runtime_info(self) -> dict[str, Any]:
         return get_onnx_runtime_info()
+
+    def reconfigure_compute(self) -> dict[str, Any]:
+        """Drop cached ONNX sessions so subsequent renders recreate them on the new device/thread config."""
+        with self._session_lock:
+            self._compute_epoch += 1
+            for bid in list(self._bank_cache.keys()):
+                self._bank_gen[bid] = self._bank_gen.get(bid, 0) + 1
+            for vid in list(self._vocoder_cache.keys()):
+                self._vocoder_gen[vid] = self._vocoder_gen.get(vid, 0) + 1
+            self._bank_cache.clear()
+            self._vocoder_cache.clear()
+        return self.get_runtime_info()
 
     def _extract_bank_expression_capabilities(self, loaded_bank: LoadedDiffSingerBank) -> dict[str, Any]:
         ac_in = {inp.name for inp in loaded_bank.acoustic_session.get_inputs()}
@@ -4753,6 +4839,7 @@ class DiffSingerEngine:
         validate_bank_id(bank_id)
         with self._session_lock:
             gen_before = self._bank_gen.get(bank_id, 0)
+            epoch_before = self._compute_epoch
 
         bank_dir = voicebank_manager.get_installed_bank_dir(bank_id)
         if bank_dir is None:
@@ -4815,7 +4902,7 @@ class DiffSingerEngine:
         )
 
         with self._session_lock:
-            if self._bank_gen.get(bank_id, 0) == gen_before:
+            if self._bank_gen.get(bank_id, 0) == gen_before and self._compute_epoch == epoch_before:
                 self._bank_cache[bank_id] = loaded
                 self._bank_cache.move_to_end(bank_id)
                 while len(self._bank_cache) > _MAX_SESSION_BANKS:
@@ -4834,6 +4921,7 @@ class DiffSingerEngine:
 
         with self._session_lock:
             voc_gen_before = self._vocoder_gen.get(voc_key, 0)
+            epoch_before = self._compute_epoch
             cached = self._vocoder_cache.get(voc_key)
             if cached is not None and cached.root_dir == voc_dir.resolve():
                 self._vocoder_cache.move_to_end(voc_key)
@@ -4877,7 +4965,7 @@ class DiffSingerEngine:
         )
 
         with self._session_lock:
-            if self._vocoder_gen.get(voc_key, 0) == voc_gen_before:
+            if self._vocoder_gen.get(voc_key, 0) == voc_gen_before and self._compute_epoch == epoch_before:
                 self._vocoder_cache[voc_key] = loaded
                 self._vocoder_cache.move_to_end(voc_key)
                 while len(self._vocoder_cache) > _MAX_SESSION_VOCODERS:

@@ -613,3 +613,61 @@ export const IconExpressionLanes: React.FC<IconProps> = ({ size = 16, className 
     <path d="M8.2 17.8c2.6 0 4.1-3.6 6.8-3.6 1.9 0 3.1 2.3 5.3 2.3" />
   </svg>
 );
+
+export const IconSlotAdd: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M12.5 5.5H6a2.2 2.2 0 0 0-2.2 2.2v8.6A2.2 2.2 0 0 0 6 18.5h12a2.2 2.2 0 0 0 2.2-2.2v-4.2" />
+    <path d="M7.5 12h5.5" />
+    <path d="M17.8 3.5v5.6M15 6.3h5.6" />
+  </svg>
+);
+
+export const IconLyricClear: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M4.5 7.5h8.5" />
+    <path d="M4.5 12h6" />
+    <path d="M4.5 16.5h4.5" />
+    <path d="M14.5 11.5l5.5 5.5" />
+    <path d="M20 11.5l-5.5 5.5" />
+  </svg>
+);
+
+export const IconLegato: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...base(size)} className={className}>
+    <rect x="3" y="12.5" width="9" height="4.8" rx="1.4" />
+    <rect x="12" y="10.2" width="9" height="4.8" rx="1.4" />
+    <path d="M6.5 9.8C8.8 5.2 14.2 4.6 17.5 7.6" />
+  </svg>
+);
+
+export const IconPaste: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M9 4.5h6a1 1 0 0 1 1 1v1.2H8V5.5a1 1 0 0 1 1-1Z" />
+    <path d="M16 5.8h1.5a2 2 0 0 1 2 2v10.7a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2V7.8a2 2 0 0 1 2-2H8" />
+    <path d="M12 10.5v6" />
+    <path d="m9.4 13.9 2.6 2.6 2.6-2.6" />
+  </svg>
+);
+
+export const IconSlurNote: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M4.5 10.5c2.2-4.2 12.8-4.2 15 0" />
+    <path d="M7.5 15h9" strokeWidth={2.0} />
+  </svg>
+);
+
+export const IconSelectAll: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...base(size)} className={className}>
+    <rect x="3.5" y="4" width="17" height="16" rx="2.4" strokeDasharray="3.2 2.4" />
+    <path d="M7.5 9.5h4.5" />
+    <path d="M12 14h4.5" />
+  </svg>
+);
+
+export const IconLoopRange: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="M6.5 5.5H4.2v13h2.3" />
+    <path d="M17.5 5.5h2.3v13h-2.3" />
+    <polygon points="10 8.2 15.8 12 10 15.8 10 8.2" fill="currentColor" stroke="none" />
+  </svg>
+);

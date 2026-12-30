@@ -31,6 +31,7 @@ interface SlotDeckProps {
   totalNotes: number;
   totalOverflow: number;
   activeSlotId: string | null;
+  focusSlotInputTrigger?: { slotId: string; seq: number } | null;
   hoveredMoraId: string | null;
   lyricLanguage?: LyricLanguage;
   onSelectSlot: (slotId: string, scrollRoll?: boolean) => void;
@@ -83,6 +84,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
   totalNotes,
   totalOverflow,
   activeSlotId,
+  focusSlotInputTrigger = null,
   hoveredMoraId,
   lyricLanguage = "ja",
   onSelectSlot,
@@ -257,6 +259,37 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
   };
 
   const inputRefs = useRef<Map<string, HTMLInputElement>>(new Map());
+  const lastFocusSlotInputSeqRef = useRef<number>(-1);
+
+  useEffect(() => {
+    if (!focusSlotInputTrigger || focusSlotInputTrigger.seq === lastFocusSlotInputSeqRef.current) {
+      return;
+    }
+    const targetSlot = slots.find((s) => s.id === focusSlotInputTrigger.slotId);
+    if (!targetSlot) return;
+
+    if (targetSlot.section_id) {
+      setCollapsedSections((prev) => {
+        if (!prev.has(targetSlot.section_id!)) return prev;
+        const next = new Set(prev);
+        next.delete(targetSlot.section_id!);
+        return next;
+      });
+    }
+
+    const seq = focusSlotInputTrigger.seq;
+    const slotId = focusSlotInputTrigger.slotId;
+    const timer = window.setTimeout(() => {
+      const el = inputRefs.current.get(slotId);
+      if (el) {
+        lastFocusSlotInputSeqRef.current = seq;
+        el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        el.focus();
+        el.select();
+      }
+    }, 45);
+    return () => window.clearTimeout(timer);
+  }, [focusSlotInputTrigger, slots]);
 
   const noteById = useMemo(() => {
     const map = new Map<string, NoteItem>();

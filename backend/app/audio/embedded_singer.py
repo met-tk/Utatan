@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from app.audio.compute_config import get_compute_config
 from app.audio.expression_curves import (
     CURVE_CHANNEL_SPECS,
     apply_vocal_expression_dsp,
@@ -218,6 +219,13 @@ class EmbeddedVoicevoxEngine:
         self._synth_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._synthesizer: Any = None
+        self._ort: Any = None
+        self._ojt: Any = None
+        self._vvm_files: list[Path] = []
+        self._supported_devices: dict[str, bool] = {"cpu": True, "dml": False, "cuda": False}
+        self._is_gpu_mode: bool = False
+        self._applied_mode: str = ""
+        self._applied_cpu_threads: int = 0
         self._singers: list[EmbeddedSingerInfo] = []
         self._valid_singer_ids: set[int] = set()
         self._teacher_style_id: int = 6000
@@ -233,9 +241,12 @@ class EmbeddedVoicevoxEngine:
             raise FileNotFoundError("Embedded VOICEVOX runtime directory missing")
 
         dll_candidates = sorted(
-            p.resolve()
-            for p in (root / "onnxruntime").rglob("voicevox_onnxruntime*.dll")
-            if p.is_file() and not p.is_symlink()
+            (
+                p.resolve()
+                for p in (root / "onnxruntime").rglob("voicevox_onnxruntime*.dll")
+                if p.is_file() and not p.is_symlink()
+            ),
+            key=lambda p: (0 if "dml" in str(p).lower() else 1, str(p)),
         )
         dll_path: Optional[Path] = None
         for cand in dll_candidates:
@@ -280,6 +291,43 @@ class EmbeddedVoicevoxEngine:
 
         return dll_path, dic_dir, vvm_files
 
+    def _build_synthesizer(
+        self,
+        ort: Any,
+        ojt: Any,
+        vvm_files: list[Path],
+        mode: str,
+        cpu_threads: int,
+    ) -> tuple[Any, bool]:
+        from voicevox_core.blocking import Synthesizer, VoiceModelFile
+
+        vv_mode = {"auto": "AUTO", "gpu": "GPU", "cpu": "CPU"}.get(mode, "AUTO")
+        threads = max(0, int(cpu_threads or 0))
+        synth: Any = None
+        if vv_mode != "CPU":
+            try:
+                synth = Synthesizer(
+                    ort,
+                    ojt,
+                    acceleration_mode=vv_mode,
+                    cpu_num_threads=threads,
+                )
+            except Exception as exc:
+                logger.warning("VOICEVOX %s init failed, falling back to CPU: %s", vv_mode, exc)
+        if synth is None:
+            synth = Synthesizer(
+                ort,
+                ojt,
+                acceleration_mode="CPU",
+                cpu_num_threads=threads,
+            )
+        for vvm in vvm_files:
+            with VoiceModelFile.open(str(vvm)) as model:
+                synth.load_voice_model(model)
+        raw_gpu = getattr(synth, "is_gpu_mode", False)
+        is_gpu = bool(raw_gpu() if callable(raw_gpu) else raw_gpu)
+        return synth, is_gpu
+
     def ensure_loaded(self) -> bool:
         if self._loaded and self._synthesizer is not None:
             return True
@@ -290,17 +338,29 @@ class EmbeddedVoicevoxEngine:
                 from voicevox_core.blocking import (
                     Onnxruntime,
                     OpenJtalk,
-                    Synthesizer,
-                    VoiceModelFile,
                 )
 
                 dll_path, dic_dir, vvm_files = self._find_runtime_assets()
-                ort = Onnxruntime.load_once(filename=str(dll_path))
+                ort = Onnxruntime.get()
+                if ort is None:
+                    ort = Onnxruntime.load_once(filename=str(dll_path))
+                dev_info = ort.supported_devices()
+                self._supported_devices = {
+                    "cpu": bool(getattr(dev_info, "cpu", True)),
+                    "dml": bool(getattr(dev_info, "dml", False)),
+                    "cuda": bool(getattr(dev_info, "cuda", False)),
+                }
                 ojt = OpenJtalk(str(dic_dir))
-                synth = Synthesizer(ort, ojt)
-                for vvm in vvm_files:
-                    with VoiceModelFile.open(str(vvm)) as model:
-                        synth.load_voice_model(model)
+                cfg = get_compute_config()
+                # VOICEVOX uses 0 for automatic thread pool sizing
+                vv_threads = int(cfg["cpu_threads"])
+                synth, is_gpu = self._build_synthesizer(
+                    ort,
+                    ojt,
+                    vvm_files,
+                    cfg["mode"],
+                    vv_threads,
+                )
 
                 sing_entries: list[EmbeddedSingerInfo] = []
                 decode_entries: list[EmbeddedSingerInfo] = []
@@ -334,7 +394,13 @@ class EmbeddedVoicevoxEngine:
                 if not combined:
                     raise RuntimeError("Loaded .vvm models contain zero singing styles")
 
+                self._ort = ort
+                self._ojt = ojt
+                self._vvm_files = vvm_files
                 self._synthesizer = synth
+                self._is_gpu_mode = is_gpu
+                self._applied_mode = cfg["mode"]
+                self._applied_cpu_threads = vv_threads
                 self._singers = combined
                 self._valid_singer_ids = {s.id for s in combined}
                 self._teacher_style_id = sing_entries[0].id if sing_entries else combined[0].id
@@ -342,15 +408,71 @@ class EmbeddedVoicevoxEngine:
                 self._load_error = None
                 self._loaded = True
                 logger.info(
-                    "Embedded VOICEVOX Core loaded (%d singing styles, teacher=%d)",
+                    "Embedded VOICEVOX Core loaded (%d singing styles, teacher=%d, gpu=%s, mode=%s)",
                     len(combined),
                     self._teacher_style_id,
+                    is_gpu,
+                    cfg["mode"],
                 )
                 return True
             except Exception as exc:
                 self._load_error = "Embedded AI singing runtime failed to initialize"
                 logger.warning("Embedded VOICEVOX Core unavailable: %s", exc)
                 return False
+
+    def reconfigure_compute(self) -> dict[str, Any]:
+        """Rebuild the VOICEVOX synthesizer on the requested device/thread configuration."""
+        with self._init_lock:
+            cfg = get_compute_config()
+            mode = cfg["mode"]
+            vv_threads = int(cfg["cpu_threads"])
+            if not self._loaded or self._ort is None or self._ojt is None:
+                return self.get_compute_info()
+            if mode == self._applied_mode and vv_threads == self._applied_cpu_threads:
+                return self.get_compute_info()
+            try:
+                new_synth, is_gpu = self._build_synthesizer(
+                    self._ort,
+                    self._ojt,
+                    self._vvm_files,
+                    mode,
+                    vv_threads,
+                )
+            except Exception as exc:
+                logger.warning("Failed to reconfigure VOICEVOX synthesizer: %s", exc)
+                return self.get_compute_info()
+
+            with self._synth_lock:
+                old_synth = self._synthesizer
+                self._synthesizer = new_synth
+                self._is_gpu_mode = is_gpu
+                self._applied_mode = mode
+                self._applied_cpu_threads = vv_threads
+            if old_synth is not None and hasattr(old_synth, "close"):
+                try:
+                    old_synth.close()
+                except Exception:
+                    pass
+            logger.info(
+                "Embedded VOICEVOX Core reconfigured (mode=%s, gpu=%s, threads=%d)",
+                mode,
+                is_gpu,
+                vv_threads,
+            )
+            return self.get_compute_info()
+
+    def get_compute_info(self) -> dict[str, Any]:
+        cfg = get_compute_config()
+        gpu_avail = bool(self._supported_devices.get("dml") or self._supported_devices.get("cuda"))
+        return {
+            "ready": self._loaded,
+            "is_gpu_mode": self._is_gpu_mode,
+            "gpu_available": gpu_avail,
+            "supported_devices": dict(self._supported_devices),
+            "acceleration_mode": self._applied_mode or cfg["mode"],
+            "cpu_threads": self._applied_cpu_threads if self._loaded else int(cfg["cpu_threads"]),
+            "error": self._load_error,
+        }
 
     def warmup_async(self) -> None:
         """Warm up ONNX Runtime & s0.vvm in a background daemon thread without delaying startup."""
@@ -369,6 +491,8 @@ class EmbeddedVoicevoxEngine:
             "default_singer_id": self._default_singer_id,
             "lead_in_frames": LEAD_IN_FRAMES,
             "frame_rate": VOICEVOX_FRAME_RATE,
+            "is_gpu_mode": self._is_gpu_mode,
+            "supported_devices": dict(self._supported_devices),
             "error": self._load_error,
             "singers": [
                 {

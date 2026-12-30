@@ -1,13 +1,27 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { audioEngine, TempoTimeline, type BackingAudioMeta } from "../audio/synth";
 import {
   IconCheck,
+  IconClipboard,
+  IconDuplicate,
   IconGlue,
+  IconLegato,
   IconLock,
+  IconLoopRange,
+  IconLyricClear,
+  IconMagnet,
+  IconPaste,
+  IconPlay,
+  IconRetakeDice,
   IconScissors,
+  IconSelectAll,
+  IconSlotAdd,
   IconSlotSlice,
+  IconSlurNote,
+  IconSnapPlayhead,
   IconTrash,
 } from "../components/Icons";
+import { formatShortcutLabel, type ResolvedKeymap, type ShortcutActionId } from "../shortcuts";
 import type {
   AiRetakeRegion,
   CurveChannelKey,
@@ -124,6 +138,25 @@ interface PianoRollProps {
   onSplitSlotAtTick: (slotId: string, tick: number) => void;
   onMergeSlotWithNext: (slotId: string) => void;
   onDeleteSlot: (slotId: string) => void;
+  keymap?: ResolvedKeymap;
+  hasCopiedNotes?: boolean;
+  onCreateSlotFromRange?: (startTick: number, endTick: number) => void;
+  onClearNotesLyrics?: (noteIds: string[]) => void;
+  onClearSlotLyrics?: (slotId: string) => void;
+  onDuplicateSlot?: (slotId: string) => void;
+  onSetNotesSlur?: (noteIds: string[]) => void;
+  onTransposeNotes?: (semitones: number, targetIds?: Set<string>) => void;
+  onQuantizeNotes?: (targetIds?: Set<string>) => void;
+  onLegatoNotes?: (targetIds?: Set<string>) => void;
+  onCopyNotes?: (targetIds?: Set<string>) => void;
+  onPasteNotesAtTick?: (targetTick?: number) => void;
+  onDuplicateNotes?: (targetIds?: Set<string>) => void;
+  onSplitNotesHalf?: (targetIds?: Set<string>) => void;
+  onMergeSelectedNotes?: (targetIds?: Set<string>) => void;
+  onToggleLockNotes?: (targetIds?: Set<string>) => void;
+  onDeleteNotes?: (targetIds?: Set<string>) => void;
+  onSelectAllNotes?: () => void;
+  onPlaySelectionRange?: (startTick: number, endTick: number) => void;
   onZoomXChange: (nextZoom: number) => void;
   onRowHeightChange: (nextH: number) => void;
   trackParams?: TrackParams | null;
@@ -261,8 +294,16 @@ const NOTE_LANG_BADGE_LABELS: Record<LyricLanguage, string> = {
 interface ContextBubbleState {
   x: number;
   y: number;
-  note: NoteItem;
+  note: NoteItem | null;
   noteIndex: number;
+  clickTick: number;
+}
+
+interface CanvasContextState {
+  x: number;
+  y: number;
+  tick: number;
+  containingSlot: PhraseSlot | null;
 }
 
 interface InlineEditState {
@@ -279,7 +320,7 @@ interface InlineEditState {
 interface SlotContextState {
   x: number;
   y: number;
-  slot: PhraseSlot;
+  slot: PhraseSlot | null;
   tick: number;
 }
 
@@ -365,6 +406,10 @@ type DragMode =
       startClientY: number;
       originNotes: Map<string, { start_pos: number; key_number: number }>;
       lastPreviewPitch: number;
+      lastClientX: number;
+      lastClientY: number;
+      lastX: number;
+      lastY: number;
     }
   | {
       kind: "resize_right";
@@ -373,6 +418,10 @@ type DragMode =
       originStart: number;
       originLength: number;
       maxEndTick: number | null;
+      lastClientX: number;
+      lastClientY: number;
+      lastX: number;
+      lastY: number;
     }
   | {
       kind: "resize_left";
@@ -381,6 +430,10 @@ type DragMode =
       originStart: number;
       originEnd: number;
       minStartTick: number;
+      lastClientX: number;
+      lastClientY: number;
+      lastX: number;
+      lastY: number;
     }
   | {
       kind: "slur";
@@ -397,6 +450,10 @@ type DragMode =
       startTick: number;
       pitch: number;
       currentEndTick: number;
+      lastClientX: number;
+      lastClientY: number;
+      lastX: number;
+      lastY: number;
     }
   | {
       kind: "keyboard";
@@ -646,6 +703,25 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   onSplitSlotAtTick,
   onMergeSlotWithNext,
   onDeleteSlot,
+  keymap,
+  hasCopiedNotes = false,
+  onCreateSlotFromRange,
+  onClearNotesLyrics,
+  onClearSlotLyrics,
+  onDuplicateSlot,
+  onSetNotesSlur,
+  onTransposeNotes,
+  onQuantizeNotes,
+  onLegatoNotes,
+  onCopyNotes,
+  onPasteNotesAtTick,
+  onDuplicateNotes,
+  onSplitNotesHalf,
+  onMergeSelectedNotes,
+  onToggleLockNotes,
+  onDeleteNotes,
+  onSelectAllNotes,
+  onPlaySelectionRange,
   onZoomXChange,
   onRowHeightChange,
   trackParams = null,
@@ -682,16 +758,69 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const [previewWaveH, setPreviewWaveH] = useState<number | null>(null);
   const [pressedKey, setPressedKey] = useState<number | null>(null);
   const [bubble, setBubble] = useState<ContextBubbleState | null>(null);
+  const [canvasMenu, setCanvasMenu] = useState<CanvasContextState | null>(null);
   const [inlineEdit, setInlineEdit] = useState<InlineEditState | null>(null);
   const inlineComposingRef = useRef<boolean>(false);
   const [slotMenu, setSlotMenu] = useState<SlotContextState | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const [hoveredGhost, setHoveredGhost] = useState<{ trackIndex: number; noteId: string } | null>(null);
   const [selectedPointIds, setSelectedPointIds] = useState<Set<string>>(() => new Set());
   const [anchorMenu, setAnchorMenu] = useState<AnchorMenuState | null>(null);
   const [bubbleConsonantDraft, setBubbleConsonantDraft] = useState<number | null>(null);
   useEffect(() => {
     setBubbleConsonantDraft(null);
-  }, [bubble?.note.id]);
+  }, [bubble?.note?.id]);
+
+  const getShortcutBadge = useCallback(
+    (id: ShortcutActionId): string | undefined => {
+      const combo = keymap?.[id];
+      return combo ? formatShortcutLabel(combo) : undefined;
+    },
+    [keymap]
+  );
+
+  // Dismiss any open right-click context menu on Escape, outside mousedown, or window blur
+  useEffect(() => {
+    if (!bubble && !canvasMenu && !slotMenu && !anchorMenu) return;
+    const closeAllMenus = () => {
+      setBubble(null);
+      setCanvasMenu(null);
+      setSlotMenu(null);
+      setAnchorMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        closeAllMenus();
+      }
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".candidate-bubble, .expr-popover")) return;
+      closeAllMenus();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("blur", closeAllMenus);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("blur", closeAllMenus);
+    };
+  }, [bubble, canvasMenu, slotMenu, anchorMenu]);
+
+  // Clamp active context menu strictly within the window viewport after layout
+  useLayoutEffect(() => {
+    const el = contextMenuRef.current;
+    if (!el || (!bubble && !canvasMenu && !slotMenu)) return;
+    const anchor = bubble ?? canvasMenu ?? slotMenu;
+    if (!anchor) return;
+    const pad = 8;
+    const rect = el.getBoundingClientRect();
+    const clampedLeft = Math.max(pad, Math.min(window.innerWidth - rect.width - pad, anchor.x));
+    const clampedTop = Math.max(pad, Math.min(window.innerHeight - rect.height - pad, anchor.y));
+    el.style.left = `${clampedLeft}px`;
+    el.style.top = `${clampedTop}px`;
+  }, [bubble, canvasMenu, slotMenu]);
   const [internalActiveLanes, setInternalActiveLanes] = useState<ExpressionLaneKey[]>(["pitch_dev"]);
   const [internalDrawerH, setInternalDrawerH] = useState<number>(DEFAULT_DRAWER_H);
   const [previewDrawerH, setPreviewDrawerH] = useState<number | null>(null);
@@ -2776,6 +2905,53 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     [getDrawerLaneRect]
   );
 
+  // Resolve active or hovered vertical alignment ruler position from the expression drawer
+  const resolveDrawerGuide = useCallback((): {
+    x: number;
+    laneIdx: number;
+    color: string;
+    active: boolean;
+  } | null => {
+    if (!showVelocity) return null;
+    const dDrag = drawerDragRef.current;
+    if (dDrag.kind === "curve_paint") {
+      return {
+        x: dDrag.hudX,
+        laneIdx: dDrag.laneIdx,
+        color: dDrag.lastErase ? "#fb7185" : CURVE_CHANNEL_META[dDrag.channel].color,
+        active: true,
+      };
+    }
+    if (dDrag.kind === "curve_smooth") {
+      return {
+        x: dDrag.cursorX,
+        laneIdx: dDrag.laneIdx,
+        color: "#38bdf8",
+        active: true,
+      };
+    }
+    if (dDrag.kind === "curve_eraser") {
+      return {
+        x: dDrag.cursorX,
+        laneIdx: dDrag.laneIdx,
+        color: "#fb7185",
+        active: true,
+      };
+    }
+    const dHover = drawerHoverRef.current;
+    if (dHover) {
+      const laneKey =
+        effectiveActiveLanes[dHover.laneIdx] ?? effectiveActiveLanes[0] ?? "pitch_dev";
+      return {
+        x: dHover.x,
+        laneIdx: dHover.laneIdx,
+        color: CURVE_CHANNEL_META[laneKey].color,
+        active: dDrag.kind === "drawer_velocity",
+      };
+    }
+    return null;
+  }, [showVelocity, effectiveActiveLanes]);
+
   // Dedicated 60fps Pitch Curve Overlay Renderer (separate transparent layer above notes, below playhead)
   const drawPitchOverlayCanvas = useCallback(() => {
     const cv = pitchCanvasRef.current;
@@ -2796,7 +2972,70 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
 
+    const drawUpwardDrawerGuide = () => {
+      if (!showVelocity || rollBottom <= effectiveHeaderH) return;
+      const guide = resolveDrawerGuide();
+      if (!guide) return;
+      const rollX = Math.round(KEY_WIDTH + guide.x) + 0.5;
+      if (rollX < KEY_WIDTH || rollX > W) return;
+
+      ctx.save();
+      // Vertical ruler line spanning from measure ruler down to drawer seam
+      ctx.strokeStyle = guide.color;
+      ctx.lineWidth = guide.active ? 1.25 : 1;
+      ctx.globalAlpha = guide.active ? 0.85 : 0.52;
+      if (!guide.active) ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(rollX, RULER_H);
+      ctx.lineTo(rollX, rollBottom);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Subtle ruler top cap triangle & bottom seam dot
+      ctx.fillStyle = guide.color;
+      ctx.globalAlpha = guide.active ? 0.95 : 0.72;
+      ctx.beginPath();
+      ctx.moveTo(rollX - 3.5, RULER_H - 5);
+      ctx.lineTo(rollX + 3.5, RULER_H - 5);
+      ctx.lineTo(rollX, RULER_H + 1);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(rollX, rollBottom - 1.5, guide.active ? 2.6 : 2, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Highlight note intersections at the exact cursor tick inside the piano roll
+      const guideTick = (guide.x + scrollX) / pxPerTick;
+      ctx.beginPath();
+      ctx.rect(KEY_WIDTH, effectiveHeaderH, W - KEY_WIDTH, rollBottom - effectiveHeaderH);
+      ctx.clip();
+
+      ctx.strokeStyle = guide.color;
+      ctx.lineWidth = 2.4;
+      ctx.globalAlpha = 0.95;
+      for (let i = 0; i < activeNotes.length; i++) {
+        const n = activeNotes[i];
+        if (n.is_skipped) continue;
+        if (guideTick < n.start_pos || guideTick > n.start_pos + n.length) continue;
+        const ny = pitchToY(n.key_number) + 1.5;
+        const nh = rowHeight - 3;
+        if (ny + nh < effectiveHeaderH || ny > rollBottom) continue;
+        ctx.beginPath();
+        ctx.moveTo(rollX, ny);
+        ctx.lineTo(rollX, ny + nh);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(rollX, ny, 2.2, 0, Math.PI * 2);
+        ctx.arc(rollX, ny + nh, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    };
+
     if (!pitchOverlayVisible || rollBottom <= effectiveHeaderH) {
+      drawUpwardDrawerGuide();
       ctx.restore();
       return;
     }
@@ -3233,12 +3472,15 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     ctx.restore();
+    drawUpwardDrawerGuide();
     ctx.restore();
   }, [
     viewport,
     pitchOverlayVisible,
+    showVelocity,
     rollBottom,
     effectiveHeaderH,
+    scrollX,
     themePalette.isLight,
     themePalette.laneWhite,
     themePalette.laneBlack,
@@ -3263,6 +3505,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     selectedPointIds,
     hoverPos,
     tool,
+    resolveDrawerGuide,
   ]);
 
   // Dedicated 60fps Multi-Channel Expression Drawer Renderer (1..3 parallel stacked lanes)
@@ -3604,6 +3847,22 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       ctx.restore();
     }
 
+    // Matching full-height vertical alignment guide line across all expression lanes
+    const guide = resolveDrawerGuide();
+    if (guide && guide.x >= 0 && guide.x <= W) {
+      const gx = Math.round(guide.x) + 0.5;
+      ctx.save();
+      ctx.strokeStyle = guide.color;
+      ctx.lineWidth = guide.active ? 1.25 : 1;
+      ctx.globalAlpha = guide.active ? 0.85 : 0.52;
+      if (!guide.active) ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(gx, 0);
+      ctx.lineTo(gx, H);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     ctx.restore();
   }, [
     showVelocity,
@@ -3625,6 +3884,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     expressionPreview?.base_variance,
     selectedPointIds,
     tool,
+    resolveDrawerGuide,
   ]);
 
   const drawPitchOverlayRef = useRef(drawPitchOverlayCanvas);
@@ -3872,6 +4132,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     setBubble(null);
+    setCanvasMenu(null);
     setSlotMenu(null);
     setInlineEdit(null);
     setAnchorMenu(null);
@@ -3951,14 +4212,23 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     // Slot lane interactions
     if (y >= RULER_H + SECTION_H && y < HEADER_H && x >= KEY_WIDTH) {
       const hitSl = hitTestSlot(x, y);
-      if (e.button === 2 && hitSl) {
-        onSelectSlot(hitSl.slot.id);
-        setSlotMenu({
-          x: Math.min(window.innerWidth - 150, e.clientX + 4),
-          y: Math.min(window.innerHeight - 90, e.clientY + 6),
-          slot: hitSl.slot,
-          tick: quantize(xToTick(x), gridTicks || 120),
-        });
+      if (e.button === 2) {
+        if (hitSl) {
+          onSelectSlot(hitSl.slot.id);
+          setSlotMenu({
+            x: e.clientX + 4,
+            y: e.clientY + 6,
+            slot: hitSl.slot,
+            tick: quantize(xToTick(x), gridTicks || 120),
+          });
+        } else {
+          setSlotMenu({
+            x: e.clientX + 4,
+            y: e.clientY + 6,
+            slot: null,
+            tick: quantizeFloor(xToTick(x), gridTicks || 120),
+          });
+        }
         return;
       }
       if (hitSl) {
@@ -4309,17 +4579,50 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     const hit = hitTestNote(x, y);
 
     if (e.button === 2) {
+      const clickTick = quantizeFloor(xToTick(x), gridTicks || 120);
       if (hit) {
         if (!selectedNoteIds.has(hit.note.id)) {
           onSelectNotes(new Set([hit.note.id]));
         }
         setBubble({
-          x: Math.min(window.innerWidth - 210, e.clientX + 6),
-          y: Math.min(window.innerHeight - 210, e.clientY + 6),
+          x: e.clientX + 6,
+          y: e.clientY + 6,
           note: hit.note,
           noteIndex: hit.index,
+          clickTick,
         });
+        return;
       }
+      if (selectedNoteIds.size > 0) {
+        let firstIdx = -1;
+        let firstNote: NoteItem | null = null;
+        for (let i = 0; i < notes.length; i++) {
+          if (selectedNoteIds.has(notes[i].id)) {
+            if (!firstNote || notes[i].start_pos < firstNote.start_pos) {
+              firstNote = notes[i];
+              firstIdx = i;
+            }
+          }
+        }
+        if (firstNote) {
+          setBubble({
+            x: e.clientX + 6,
+            y: e.clientY + 6,
+            note: firstNote,
+            noteIndex: firstIdx,
+            clickTick,
+          });
+          return;
+        }
+      }
+      const containingSlot =
+        activeSlots.find((s) => clickTick >= s.start_tick && clickTick < s.end_tick) ?? null;
+      setCanvasMenu({
+        x: e.clientX + 6,
+        y: e.clientY + 6,
+        tick: clickTick,
+        containingSlot,
+      });
       return;
     }
 
@@ -4356,10 +4659,14 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     if (tool === "draw") {
       const pitch = yToPitch(y);
       const step = gridTicks > 0 ? gridTicks : 120;
-      const startTick = quantizeFloor(xToTick(x), step);
-      const initialEnd = startTick + step;
+      const freeStart = e.ctrlKey || e.metaKey || gridTicks <= 0;
+      const startTick = freeStart
+        ? Math.max(0, Math.round(xToTick(x)))
+        : quantizeFloor(xToTick(x), step);
+      const initialLen = freeStart ? Math.max(MIN_NOTE_TICKS, Math.min(step, 120)) : step;
+      const initialEnd = startTick + initialLen;
       const draftId = `n_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-      const draftNote = createDraftNote(draftId, startTick, step, pitch, activeSlotId);
+      const draftNote = createDraftNote(draftId, startTick, initialLen, pitch, activeSlotId);
 
       if (onStartPitchSustain) {
         sustainActiveRef.current = true;
@@ -4375,6 +4682,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         startTick,
         pitch,
         currentEndTick: initialEnd,
+        lastClientX: e.clientX,
+        lastClientY: e.clientY,
+        lastX: x,
+        lastY: y,
       };
       setPreviewNotesSynced(resolveMonophonicOverlap([...notes, draftNote], new Set([draftId])));
       return;
@@ -4387,10 +4698,11 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       if (hit.zone === "candidate") {
         onSelectNotes(new Set([hit.note.id]));
         setBubble({
-          x: Math.min(window.innerWidth - 210, e.clientX + 4),
-          y: Math.min(window.innerHeight - 210, e.clientY + 8),
+          x: e.clientX + 4,
+          y: e.clientY + 8,
           note: hit.note,
           noteIndex: hit.index,
+          clickTick: hit.note.start_pos,
         });
         return;
       }
@@ -4427,6 +4739,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           originStart: hit.note.start_pos,
           originLength: hit.note.length,
           maxEndTick,
+          lastClientX: e.clientX,
+          lastClientY: e.clientY,
+          lastX: x,
+          lastY: y,
         };
         return;
       }
@@ -4447,6 +4763,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           originStart: hit.note.start_pos,
           originEnd: hit.note.start_pos + hit.note.length,
           minStartTick: Math.min(prevMaxEnd, hit.note.start_pos),
+          lastClientX: e.clientX,
+          lastClientY: e.clientY,
+          lastX: x,
+          lastY: y,
         };
         return;
       }
@@ -4480,6 +4800,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         startClientY: e.clientY,
         originNotes: origins,
         lastPreviewPitch: hit.note.key_number,
+        lastClientX: e.clientX,
+        lastClientY: e.clientY,
+        lastX: x,
+        lastY: y,
       };
       return;
     }
@@ -4941,8 +5265,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     if (drag.kind === "move") {
+      drag.lastClientX = clientX;
+      drag.lastClientY = clientY;
+      drag.lastX = x;
+      drag.lastY = y;
       const dtRaw = (clientX - drag.startClientX) / pxPerTick;
-      const dt = gridTicks > 0 ? Math.round(dtRaw / gridTicks) * gridTicks : Math.round(dtRaw);
+      const dt = !freeDragKey && gridTicks > 0 ? Math.round(dtRaw / gridTicks) * gridTicks : Math.round(dtRaw);
       const dp = -Math.round((clientY - drag.startClientY) / rowHeight);
 
       const anchorOrigin = drag.originNotes.get(drag.anchorNoteId);
@@ -4980,12 +5308,16 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     if (drag.kind === "resize_right") {
+      drag.lastClientX = clientX;
+      drag.lastClientY = clientY;
+      drag.lastX = x;
+      drag.lastY = y;
       const dtRaw = (clientX - drag.startClientX) / pxPerTick;
-      const minLen = gridTicks > 0 ? Math.min(gridTicks, 60) : MIN_NOTE_TICKS;
-      const rawLen =
-        gridTicks > 0
-          ? Math.max(minLen, Math.round((drag.originLength + dtRaw) / gridTicks) * gridTicks)
-          : Math.max(MIN_NOTE_TICKS, Math.round(drag.originLength + dtRaw));
+      const useGrid = !freeDragKey && gridTicks > 0;
+      const minLen = useGrid ? Math.min(gridTicks, 60) : MIN_NOTE_TICKS;
+      const rawLen = useGrid
+        ? Math.max(minLen, Math.round((drag.originLength + dtRaw) / gridTicks) * gridTicks)
+        : Math.max(MIN_NOTE_TICKS, Math.round(drag.originLength + dtRaw));
       const maxAllowed =
         drag.maxEndTick !== null ? Math.max(MIN_NOTE_TICKS, drag.maxEndTick - drag.originStart) : Infinity;
       const clampedLen = Math.max(Math.min(minLen, maxAllowed), Math.min(rawLen, maxAllowed));
@@ -4997,12 +5329,17 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     if (drag.kind === "resize_left") {
+      drag.lastClientX = clientX;
+      drag.lastClientY = clientY;
+      drag.lastX = x;
+      drag.lastY = y;
       const dtRaw = (clientX - drag.startClientX) / pxPerTick;
-      const minLen = gridTicks > 0 ? Math.min(gridTicks, 60) : MIN_NOTE_TICKS;
+      const useGrid = !freeDragKey && gridTicks > 0;
+      const minLen = useGrid ? Math.min(gridTicks, 60) : MIN_NOTE_TICKS;
       const effectiveMinLen = Math.max(MIN_NOTE_TICKS, Math.min(minLen, drag.originEnd - drag.originStart));
       const maxStart = drag.originEnd - effectiveMinLen;
       const rawStart = Math.max(drag.minStartTick, drag.originStart + dtRaw);
-      const snappedStart = quantize(rawStart, gridTicks);
+      const snappedStart = useGrid ? quantize(rawStart, gridTicks) : Math.max(0, Math.round(rawStart));
       const nextStart =
         drag.minStartTick <= maxStart
           ? Math.max(drag.minStartTick, Math.min(maxStart, snappedStart))
@@ -5034,11 +5371,25 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     if (drag.kind === "draw") {
+      drag.lastClientX = clientX;
+      drag.lastClientY = clientY;
+      drag.lastX = x;
+      drag.lastY = y;
+      const useGrid = !freeDragKey && gridTicks > 0;
       const step = gridTicks > 0 ? gridTicks : 120;
       const rawTick = xToTick(x);
       let nextStart: number;
       let nextEnd: number;
-      if (rawTick >= drag.anchorTick) {
+      if (!useGrid) {
+        const clampedRaw = Math.max(0, Math.round(rawTick));
+        if (clampedRaw >= drag.anchorTick) {
+          nextStart = drag.anchorTick;
+          nextEnd = Math.max(drag.anchorTick + MIN_NOTE_TICKS, clampedRaw);
+        } else {
+          nextStart = clampedRaw;
+          nextEnd = Math.max(nextStart + MIN_NOTE_TICKS, drag.anchorTick);
+        }
+      } else if (rawTick >= drag.anchorTick) {
         nextStart = drag.anchorTick;
         nextEnd = Math.max(drag.anchorTick + step, Math.ceil(rawTick / step) * step);
       } else {
@@ -5059,7 +5410,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const draftNote = createDraftNote(
         drag.draftId,
         nextStart,
-        Math.max(step, nextEnd - nextStart),
+        Math.max(useGrid ? step : MIN_NOTE_TICKS, nextEnd - nextStart),
         drag.pitch,
         activeSlotId
       );
@@ -5409,9 +5760,17 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       );
     };
     const onWindowKeyChange = (ev: KeyboardEvent) => {
-      if (dragRef.current.kind !== "wave_offset") return;
+      const d = dragRef.current;
+      if (
+        d.kind !== "wave_offset" &&
+        d.kind !== "move" &&
+        d.kind !== "resize_right" &&
+        d.kind !== "resize_left" &&
+        d.kind !== "draw"
+      ) {
+        return;
+      }
       if (ev.key === "Control" || ev.key === "Meta") {
-        const d = dragRef.current;
         pointerMoveHandlerRef.current(
           d.lastClientX,
           d.lastClientY,
@@ -5736,6 +6095,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       if (pending) {
         onCommitNotes(resolveMonophonicOverlap(pending));
       }
+      scheduleCurveRedraw();
       return;
     }
 
@@ -5754,6 +6114,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       if (nextCurve.length > 0) nextCurves[dDrag.channel] = nextCurve;
       else delete nextCurves[dDrag.channel];
       commitTrackParamsDirect({ ...dDrag.originParams, curves: nextCurves });
+      scheduleCurveRedraw();
       return;
     }
 
@@ -5771,6 +6132,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       if (smoothed.length > 0) nextCurves[dDrag.channel] = smoothed;
       else delete nextCurves[dDrag.channel];
       commitTrackParamsDirect({ ...dDrag.originParams, curves: nextCurves });
+      scheduleCurveRedraw();
       return;
     }
 
@@ -5782,6 +6144,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       if (erased.length > 0) nextCurves[dDrag.channel] = erased;
       else delete nextCurves[dDrag.channel];
       commitTrackParamsDirect({ ...dDrag.originParams, curves: nextCurves });
+      scheduleCurveRedraw();
     }
   }, [
     expressionDrawerHeight,
@@ -5789,10 +6152,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     onCommitNotes,
     setPreviewNotesSynced,
     commitTrackParamsDirect,
+    scheduleCurveRedraw,
   ]);
 
   const handleDrawerPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     setBubble(null);
+    setCanvasMenu(null);
     setSlotMenu(null);
     setInlineEdit(null);
     setAnchorMenu(null);
@@ -5934,9 +6299,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
     const dDrag = drawerDragRef.current;
     if (dDrag.kind === "none") {
-      if (tool === "pitch_smooth" || tool === "pitch_eraser") {
-        scheduleCurveRedraw();
-      }
+      scheduleCurveRedraw();
       return;
     }
 
@@ -5944,6 +6307,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       setPreviewNotesSynced(
         paintDrawerVelocityAt(x, y, dDrag.laneIdx, latestPreviewNotesRef.current ?? notes)
       );
+      scheduleCurveRedraw();
       return;
     }
 
@@ -6133,45 +6497,60 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     return null;
   }, [selectedNoteIds, notes, effectivePlayRange, activeSlotId, slots]);
 
-  // Quick note fade-in vibrato toggle (from right-click note context bubble)
-  const toggleNoteQuickVibrato = useCallback(
-    (note: NoteItem) => {
+  // Quick batch fade-in vibrato toggle (from right-click note/selection context palette)
+  const toggleNotesQuickVibrato = useCallback(
+    (targetNotes: NoteItem[]) => {
+      if (targetNotes.length === 0) return;
       const cur = normalizeTrackParams(liveTrackParamsRef.current);
-      const startTick = note.start_pos;
-      const endTick = note.start_pos + note.length;
-      const existingDepth = cur.curves.vibrato_depth ?? [];
-      const midTick = Math.round(startTick + note.length * 0.6);
-      const curDepthAtMid = evaluateFreehandCurve(existingDepth, midTick, 0, 0, 300);
+      let nextDepth = cur.curves.vibrato_depth ?? [];
+      let nextRate = cur.curves.vibrato_rate ?? [];
+
+      let vibCount = 0;
+      for (const note of targetNotes) {
+        const midTick = Math.round(note.start_pos + note.length * 0.6);
+        if (evaluateFreehandCurve(nextDepth, midTick, 0, 0, 300) > 8) {
+          vibCount++;
+        }
+      }
+      const shouldClear = vibCount * 2 > targetNotes.length;
+
+      for (const note of targetNotes) {
+        const startTick = note.start_pos;
+        const endTick = note.start_pos + note.length;
+        if (shouldClear) {
+          nextDepth = eraseCurveRegion(nextDepth, startTick, endTick, 0, 12);
+        } else {
+          const fadeIn = Math.round(startTick + note.length * 0.22);
+          const peakStart = Math.round(startTick + note.length * 0.48);
+          const peakEnd = Math.round(startTick + note.length * 0.88);
+          const stroke: CurvePoint[] = [
+            { tick: startTick, value: 0 },
+            { tick: fadeIn, value: 0 },
+            { tick: peakStart, value: 58 },
+            { tick: peakEnd, value: 52 },
+            { tick: endTick, value: 0 },
+          ];
+          nextDepth = paintCurveStroke(nextDepth, stroke, "vibrato_depth", {
+            simplify: true,
+            transitionTicks: 12,
+          });
+          const rateStroke: CurvePoint[] = [
+            { tick: startTick, value: 5.5 },
+            { tick: endTick, value: 6.2 },
+          ];
+          nextRate = paintCurveStroke(nextRate, rateStroke, "vibrato_rate", {
+            simplify: true,
+            transitionTicks: 12,
+          });
+        }
+      }
 
       const nextCurves = { ...cur.curves };
-      if (curDepthAtMid > 8) {
-        const cleared = eraseCurveRegion(existingDepth, startTick, endTick, 0, 12);
-        if (cleared.length > 0) nextCurves.vibrato_depth = cleared;
-        else delete nextCurves.vibrato_depth;
-      } else {
-        const fadeIn = Math.round(startTick + note.length * 0.22);
-        const peakStart = Math.round(startTick + note.length * 0.48);
-        const peakEnd = Math.round(startTick + note.length * 0.88);
-        const stroke: CurvePoint[] = [
-          { tick: startTick, value: 0 },
-          { tick: fadeIn, value: 0 },
-          { tick: peakStart, value: 58 },
-          { tick: peakEnd, value: 52 },
-          { tick: endTick, value: 0 },
-        ];
-        nextCurves.vibrato_depth = paintCurveStroke(existingDepth, stroke, "vibrato_depth", {
-          simplify: true,
-          transitionTicks: 12,
-        });
-        const existingRate = cur.curves.vibrato_rate ?? [];
-        const rateStroke: CurvePoint[] = [
-          { tick: startTick, value: 5.5 },
-          { tick: endTick, value: 6.2 },
-        ];
-        nextCurves.vibrato_rate = paintCurveStroke(existingRate, rateStroke, "vibrato_rate", {
-          simplify: true,
-          transitionTicks: 12,
-        });
+      if (nextDepth.length > 0) nextCurves.vibrato_depth = nextDepth;
+      else delete nextCurves.vibrato_depth;
+      if (!shouldClear) {
+        if (nextRate.length > 0) nextCurves.vibrato_rate = nextRate;
+        else delete nextCurves.vibrato_rate;
       }
       commitTrackParamsDirect({ ...cur, curves: nextCurves });
     },
@@ -6718,9 +7097,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 onLostPointerCapture={finishDrawerInteraction}
                 onPointerLeave={() => {
                   drawerHoverRef.current = null;
-                  if (tool === "pitch_smooth" || tool === "pitch_eraser") {
-                    scheduleCurveRedraw();
-                  }
+                  scheduleCurveRedraw();
                 }}
               />
               <canvas
@@ -6940,37 +7317,92 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         );
       })()}
 
-      {/* Right-Click Note Candidate & Quick-Action Popover */}
+      {/* Right-Click Unified Note / Selection Context Palette */}
       {bubble && (() => {
-        const isMultiTarget =
-          selectedNoteIds.has(bubble.note.id) && selectedNoteIds.size > 1;
-        const targetIds = isMultiTarget ? Array.from(selectedNoteIds) : [bubble.note.id];
-        const targetIdSet = new Set(targetIds);
-        const matchedNotes = notes.filter((n) => targetIdSet.has(n.id));
-        const targetNotes = matchedNotes.length > 0 ? matchedNotes : [bubble.note];
+        const useSelectionSet =
+          selectedNoteIds.size > 1 &&
+          (!bubble.note || selectedNoteIds.has(bubble.note.id));
+        const targetIdSet = useSelectionSet
+          ? new Set(selectedNoteIds)
+          : bubble.note
+            ? new Set([bubble.note.id])
+            : new Set(selectedNoteIds);
+        const targetNotes = notes
+          .filter((n) => targetIdSet.has(n.id))
+          .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number);
+        const targetIds = targetNotes.map((n) => n.id);
+        const isMultiTarget = targetNotes.length > 1;
+        const singleNote = !isMultiTarget ? (targetNotes[0] ?? bubble.note) : null;
+        const singleNoteIndex = singleNote
+          ? notes.findIndex((n) => n.id === singleNote.id)
+          : bubble.noteIndex;
+
+        const selStart =
+          targetNotes.length > 0
+            ? Math.min(...targetNotes.map((n) => n.start_pos))
+            : bubble.clickTick;
+        const selEnd =
+          targetNotes.length > 0
+            ? Math.max(...targetNotes.map((n) => n.start_pos + n.length))
+            : bubble.clickTick + Math.max(gridTicks * 4, 480);
+
         const firstLang: LyricLanguage | null = targetNotes[0]?.lyric_language ?? null;
-        const isUniformLang = targetNotes.every(
-          (n) => (n.lyric_language ?? null) === firstLang
+        const isUniformLang =
+          targetNotes.length > 0 &&
+          targetNotes.every((n) => (n.lyric_language ?? null) === firstLang);
+        const allLocked = targetNotes.length > 0 && targetNotes.every((n) => n.locked);
+        const hasAnyLyric = targetNotes.some(
+          (n) =>
+            Boolean((n.lyric || "").trim()) ||
+            n.custom_lyric !== null ||
+            n.custom_phoneme !== null ||
+            n.is_slur ||
+            n.is_skipped
         );
+
+        let vibCount = 0;
+        for (const tn of targetNotes) {
+          const midTick = Math.round(tn.start_pos + tn.length * 0.6);
+          if (
+            evaluateFreehandCurve(
+              normalizedTrackParams.curves.vibrato_depth,
+              midTick,
+              0,
+              0,
+              300
+            ) > 8
+          ) {
+            vibCount++;
+          }
+        }
+        const batchHasVib = targetNotes.length > 0 && vibCount * 2 > targetNotes.length;
 
         return (
           <div
-            className="candidate-bubble"
+            ref={contextMenuRef}
+            className="candidate-bubble ctx-menu-palette"
             style={{ left: bubble.x, top: bubble.y }}
             onPointerDown={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
           >
-            {bubble.note.reading_candidates.length > 1 &&
-              bubble.note.token_id &&
-              bubble.note.slot_id && (
+            {isMultiTarget && (
+              <div className="ctx-header-strip">
+                <span className="ctx-count-pill">×{targetNotes.length}</span>
+              </div>
+            )}
+
+            {singleNote &&
+              singleNote.reading_candidates.length > 1 &&
+              singleNote.token_id &&
+              singleNote.slot_id && (
                 <div className="candidate-row">
-                  {bubble.note.reading_candidates.map((cand) => (
+                  {singleNote.reading_candidates.map((cand) => (
                     <button
                       key={cand}
-                      className={`candidate-chip ${cand.startsWith(bubble.note.lyric) ? "selected" : ""}`}
+                      className={`candidate-chip ${cand.startsWith(singleNote.lyric) ? "selected" : ""}`}
                       onClick={() => {
-                        if (bubble.note.slot_id && bubble.note.token_id) {
-                          onSelectSlotReading(bubble.note.slot_id, bubble.note.token_id, cand);
+                        if (singleNote.slot_id && singleNote.token_id) {
+                          onSelectSlotReading(singleNote.slot_id, singleNote.token_id, cand);
                         }
                         setBubble(null);
                       }}
@@ -6981,6 +7413,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 </div>
               )}
 
+            {/* Render Language Row */}
             <div className="note-lang-row">
               {NOTE_LANG_OPTIONS.map((opt) => {
                 const isAct = isUniformLang && firstLang === opt.value;
@@ -6998,7 +7431,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                     className={`note-lang-btn ${opt.cls} ${isAct ? "active" : ""}`.trim()}
                     data-tip={tip}
                     onClick={() => {
-                      onChangeNotesLanguage(targetIds, opt.value);
+                      if (targetIds.length > 0) onChangeNotesLanguage(targetIds, opt.value);
                       setBubble(null);
                     }}
                   >
@@ -7008,62 +7441,286 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               })}
             </div>
 
-            <div className="bubble-actions">
+            {/* Lyrics & Slot Row */}
+            <div className="ctx-row">
               <button
-                className={`icon-btn ${bubble.note.locked ? "active" : ""}`}
-                aria-label="Lock"
-                data-tip={bubble.note.locked ? "解锁音符" : "锁定音符防自动覆盖"}
+                type="button"
+                className="icon-btn"
+                aria-label="New Lyric Block"
+                data-tip={isMultiTarget ? "以选区范围新建歌词块" : "以此音符新建歌词块"}
                 onClick={() => {
-                  onCommitNotes(
-                    notes.map((n) => (n.id === bubble.note.id ? { ...n, locked: !n.locked } : n))
-                  );
+                  onCreateSlotFromRange?.(selStart, selEnd);
                   setBubble(null);
                 }}
               >
-                <IconLock />
+                <IconSlotAdd size={14} />
               </button>
               <button
+                type="button"
                 className="icon-btn"
-                aria-label="Split"
-                data-tip="对半切分音符"
+                aria-label="Clear Lyrics"
+                disabled={!hasAnyLyric}
+                data-tip={isMultiTarget ? "清除所选范围歌词" : "清除此音符歌词"}
                 onClick={() => {
-                  splitNoteAt(bubble.note, bubble.note.start_pos + Math.floor(bubble.note.length / 2));
+                  if (targetIds.length > 0) onClearNotesLyrics?.(targetIds);
                   setBubble(null);
                 }}
               >
-                <IconScissors size={14} />
+                <IconLyricClear size={14} />
               </button>
               <button
+                type="button"
                 className="icon-btn"
-                aria-label="Merge"
-                data-tip="与后一音符合并"
-                disabled={bubble.noteIndex >= notes.length - 1}
+                aria-label="Set Slur"
+                data-tip="设为延音滑音 (-)"
                 onClick={() => {
-                  mergeWithNext(bubble.noteIndex);
+                  if (targetIds.length > 0) onSetNotesSlur?.(targetIds);
                   setBubble(null);
                 }}
               >
-                <IconGlue size={14} />
-              </button>
-              <button
-                className="icon-btn"
-                aria-label="Delete"
-                data-tip="删除音符"
-                onClick={() => {
-                  onCommitNotes(notes.filter((n) => n.id !== bubble.note.id));
-                  onSelectNotes(new Set());
-                  setBubble(null);
-                }}
-              >
-                <IconTrash size={14} />
+                <IconSlurNote size={14} />
               </button>
             </div>
 
-            {/* Compact Per-Note Consonant Timing Micro Slider + 1-Click Quick Vibrato */}
-            {(() => {
-              const ov = normalizedTrackParams.phoneme_overrides[bubble.note.id];
+            {/* Pitch & Rhythm Row */}
+            <div className="ctx-row">
+              <button
+                type="button"
+                className="icon-btn ctx-sym-btn"
+                aria-label="Octave Up"
+                data-tip="升高八度"
+                data-kbd={getShortcutBadge("note.octaveUp")}
+                onClick={() => {
+                  onTransposeNotes?.(12, targetIdSet);
+                  setBubble(null);
+                }}
+              >
+                +8va
+              </button>
+              <button
+                type="button"
+                className="icon-btn ctx-sym-btn"
+                aria-label="Octave Down"
+                data-tip="降低八度"
+                data-kbd={getShortcutBadge("note.octaveDown")}
+                onClick={() => {
+                  onTransposeNotes?.(-12, targetIdSet);
+                  setBubble(null);
+                }}
+              >
+                -8va
+              </button>
+              <button
+                type="button"
+                className="icon-btn ctx-sym-btn"
+                aria-label="Semitone Up"
+                data-tip="升高半音"
+                data-kbd={getShortcutBadge("note.transposeUp")}
+                onClick={() => {
+                  onTransposeNotes?.(1, targetIdSet);
+                  setBubble(null);
+                }}
+              >
+                +1
+              </button>
+              <button
+                type="button"
+                className="icon-btn ctx-sym-btn"
+                aria-label="Semitone Down"
+                data-tip="降低半音"
+                data-kbd={getShortcutBadge("note.transposeDown")}
+                onClick={() => {
+                  onTransposeNotes?.(-1, targetIdSet);
+                  setBubble(null);
+                }}
+              >
+                -1
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Quantize"
+                data-tip="量化对齐至当前网格"
+                data-kbd={getShortcutBadge("note.quantize")}
+                onClick={() => {
+                  onQuantizeNotes?.(targetIdSet);
+                  setBubble(null);
+                }}
+              >
+                <IconMagnet size={13} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Legato"
+                data-tip="连音消除缝隙 (Legato)"
+                onClick={() => {
+                  onLegatoNotes?.(targetIdSet);
+                  setBubble(null);
+                }}
+              >
+                <IconLegato size={14} />
+              </button>
+            </div>
+
+            {/* Structure & Edit Row */}
+            <div className="ctx-row">
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Copy"
+                data-tip="复制选中音符"
+                data-kbd={getShortcutBadge("note.copy")}
+                onClick={() => {
+                  onCopyNotes?.(targetIdSet);
+                  setBubble(null);
+                }}
+              >
+                <IconClipboard size={13} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Duplicate"
+                data-tip="向后连贴复制"
+                data-kbd={getShortcutBadge("note.duplicate")}
+                onClick={() => {
+                  onDuplicateNotes?.(targetIdSet);
+                  setBubble(null);
+                }}
+              >
+                <IconDuplicate size={13} />
+              </button>
+              <button
+                type="button"
+                className={`icon-btn ${allLocked ? "active" : ""}`}
+                aria-label="Lock"
+                data-tip={allLocked ? "解锁音符" : "锁定音符防自动覆盖"}
+                data-kbd={getShortcutBadge("note.toggleLock")}
+                onClick={() => {
+                  if (onToggleLockNotes) {
+                    onToggleLockNotes(targetIdSet);
+                  } else {
+                    onCommitNotes(
+                      notes.map((n) =>
+                        targetIdSet.has(n.id) ? { ...n, locked: !allLocked } : n
+                      )
+                    );
+                  }
+                  setBubble(null);
+                }}
+              >
+                <IconLock size={13} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Split"
+                data-tip="对半切分音符"
+                data-kbd={getShortcutBadge("note.splitHalf")}
+                onClick={() => {
+                  if (onSplitNotesHalf) {
+                    onSplitNotesHalf(targetIdSet);
+                  } else if (singleNote) {
+                    splitNoteAt(
+                      singleNote,
+                      singleNote.start_pos + Math.floor(singleNote.length / 2)
+                    );
+                  }
+                  setBubble(null);
+                }}
+              >
+                <IconScissors size={13} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Merge"
+                data-tip={isMultiTarget ? "合并选中的音符" : "与后一音符合并"}
+                data-kbd={isMultiTarget ? getShortcutBadge("note.mergeSelected") : undefined}
+                disabled={!isMultiTarget && (singleNoteIndex < 0 || singleNoteIndex >= notes.length - 1)}
+                onClick={() => {
+                  if (isMultiTarget && onMergeSelectedNotes) {
+                    onMergeSelectedNotes(targetIdSet);
+                  } else if (singleNoteIndex >= 0) {
+                    mergeWithNext(singleNoteIndex);
+                  }
+                  setBubble(null);
+                }}
+              >
+                <IconGlue size={13} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn danger"
+                aria-label="Delete"
+                data-tip={isMultiTarget ? "删除选中音符" : "删除音符"}
+                data-kbd={getShortcutBadge("note.delete")}
+                onClick={() => {
+                  if (onDeleteNotes) {
+                    onDeleteNotes(targetIdSet);
+                  } else {
+                    onCommitNotes(notes.filter((n) => !targetIdSet.has(n.id)));
+                    onSelectNotes(new Set());
+                  }
+                  setBubble(null);
+                }}
+              >
+                <IconTrash size={13} />
+              </button>
+            </div>
+
+            {/* Audition & Expression Row */}
+            <div className="ctx-row">
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Loop Selection"
+                data-tip="设选区为播放区间并循环试听"
+                onClick={() => {
+                  onPlaySelectionRange?.(selStart, selEnd);
+                  setBubble(null);
+                }}
+              >
+                <IconLoopRange size={14} />
+              </button>
+              {onTriggerAiRetake && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="AI Retake Selection"
+                  disabled={isRetaking}
+                  data-tip="选区 AI 重抽表现力"
+                  data-kbd={getShortcutBadge("curve.aiRetake")}
+                  onClick={() => {
+                    onTriggerAiRetake(selStart, selEnd, "both");
+                    setBubble(null);
+                  }}
+                >
+                  <IconRetakeDice size={14} />
+                </button>
+              )}
+              {isMultiTarget && (
+                <button
+                  type="button"
+                  className={`icon-btn ${batchHasVib ? "active" : ""}`}
+                  aria-label="Batch Vibrato"
+                  data-tip={batchHasVib ? "清除选区音符颤音" : "为选区音符批量添加渐入颤音"}
+                  onClick={() => {
+                    toggleNotesQuickVibrato(targetNotes);
+                    setBubble(null);
+                  }}
+                >
+                  <MiniIconVibrato size={13} />
+                </button>
+              )}
+            </div>
+
+            {/* Single-Note Compact Consonant Timing Slider + Quick Vibrato */}
+            {singleNote && (() => {
+              const ov = normalizedTrackParams.phoneme_overrides[singleNote.id];
               const cScale = bubbleConsonantDraft ?? ov?.consonant_scale ?? 1.0;
-              const midTick = Math.round(bubble.note.start_pos + bubble.note.length * 0.6);
+              const midTick = Math.round(singleNote.start_pos + singleNote.length * 0.6);
               const hasVib =
                 evaluateFreehandCurve(
                   normalizedTrackParams.curves.vibrato_depth,
@@ -7073,16 +7730,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                   300
                 ) > 8;
               return (
-                <div
-                  className="note-expr-micro-row"
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 4,
-                    paddingTop: 4,
-                    borderTop: "1px solid var(--border-hairline)",
-                  }}
-                >
+                <div className="note-expr-micro-row ctx-expr-row">
                   <span
                     style={{
                       color: "var(--text-muted)",
@@ -7101,16 +7749,16 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                     step={0.05}
                     value={cScale}
                     aria-label="Consonant Duration Scale"
-                    style={{ width: 68, margin: 0, accentColor: engineMeta.accent }}
+                    style={{ flex: 1, minWidth: 64, margin: 0, accentColor: engineMeta.accent }}
                     onChange={(ev) => {
                       const nextV = parseFloat(ev.target.value);
                       setBubbleConsonantDraft(nextV);
-                      updateNoteConsonantScale(bubble.note.id, nextV, false);
+                      updateNoteConsonantScale(singleNote.id, nextV, false);
                     }}
                     onPointerUp={(ev) => {
                       const nextV = parseFloat((ev.currentTarget as HTMLInputElement).value);
                       setBubbleConsonantDraft(null);
-                      updateNoteConsonantScale(bubble.note.id, nextV, true);
+                      updateNoteConsonantScale(singleNote.id, nextV, true);
                     }}
                     onKeyUp={(ev) => {
                       if (
@@ -7125,19 +7773,19 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                       ) {
                         const nextV = parseFloat((ev.currentTarget as HTMLInputElement).value);
                         setBubbleConsonantDraft(null);
-                        updateNoteConsonantScale(bubble.note.id, nextV, true);
+                        updateNoteConsonantScale(singleNote.id, nextV, true);
                       }
                     }}
                     onBlur={(ev) => {
                       if (bubbleConsonantDraft !== null) {
                         const nextV = parseFloat((ev.currentTarget as HTMLInputElement).value);
                         setBubbleConsonantDraft(null);
-                        updateNoteConsonantScale(bubble.note.id, nextV, true);
+                        updateNoteConsonantScale(singleNote.id, nextV, true);
                       }
                     }}
                     onDoubleClick={() => {
                       setBubbleConsonantDraft(null);
-                      updateNoteConsonantScale(bubble.note.id, 1.0, true);
+                      updateNoteConsonantScale(singleNote.id, 1.0, true);
                     }}
                   />
                   <button
@@ -7147,7 +7795,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                     style={{ minWidth: 30, fontSize: 9.5, padding: "0 3px" }}
                     onClick={() => {
                       setBubbleConsonantDraft(null);
-                      updateNoteConsonantScale(bubble.note.id, 1.0, true);
+                      updateNoteConsonantScale(singleNote.id, 1.0, true);
                     }}
                   >
                     {cScale.toFixed(1)}x
@@ -7158,7 +7806,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                     aria-label="Quick Vibrato"
                     data-tip={hasVib ? "清除此音符颤音" : "为此音符一键添加渐入颤音"}
                     onClick={() => {
-                      toggleNoteQuickVibrato(bubble.note);
+                      toggleNotesQuickVibrato([singleNote]);
                       setBubble(null);
                     }}
                   >
@@ -7171,48 +7819,192 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         );
       })()}
 
-      {/* Right-Click Slot Context Micro Menu */}
-      {slotMenu && (
+      {/* Right-Click Empty Canvas Micro Menu */}
+      {canvasMenu && (
         <div
-          className="candidate-bubble"
-          style={{ left: slotMenu.x, top: slotMenu.y, minWidth: 108 }}
+          ref={contextMenuRef}
+          className="candidate-bubble ctx-menu-palette"
+          style={{ left: canvasMenu.x, top: canvasMenu.y, minWidth: 0 }}
           onPointerDown={(e) => e.stopPropagation()}
           onMouseDown={(e) => e.stopPropagation()}
         >
-          <div className="bubble-actions" style={{ borderTop: "none", paddingTop: 0 }}>
+          <div className="ctx-row" style={{ borderTop: "none", paddingTop: 0 }}>
             <button
+              type="button"
               className="icon-btn"
-              aria-label="Split Slot"
-              data-tip="在此处切分乐句槽位"
+              aria-label="Paste Here"
+              disabled={!hasCopiedNotes}
+              data-tip="在此位置粘贴音符"
+              data-kbd={getShortcutBadge("note.paste")}
               onClick={() => {
-                onSplitSlotAtTick(slotMenu.slot.id, slotMenu.tick);
-                setSlotMenu(null);
+                onPasteNotesAtTick?.(canvasMenu.tick);
+                setCanvasMenu(null);
               }}
             >
-              <IconSlotSlice size={14} />
+              <IconPaste size={14} />
             </button>
             <button
+              type="button"
               className="icon-btn"
-              aria-label="Merge Slot"
-              data-tip="与下一槽位合并"
+              aria-label="New Lyric Block Here"
+              data-tip="在此位置新建空白歌词块"
               onClick={() => {
-                onMergeSlotWithNext(slotMenu.slot.id);
-                setSlotMenu(null);
+                const span = Math.max(gridTicks * 4, 960);
+                onCreateSlotFromRange?.(canvasMenu.tick, canvasMenu.tick + span);
+                setCanvasMenu(null);
               }}
             >
-              <IconGlue size={14} />
+              <IconSlotAdd size={14} />
+            </button>
+            {canvasMenu.containingSlot &&
+              canvasMenu.tick > canvasMenu.containingSlot.start_tick + 60 &&
+              canvasMenu.tick < canvasMenu.containingSlot.end_tick - 60 && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="Split Containing Slot"
+                  data-tip="在此处切分所在乐句槽位"
+                  onClick={() => {
+                    if (canvasMenu.containingSlot) {
+                      onSplitSlotAtTick(canvasMenu.containingSlot.id, canvasMenu.tick);
+                    }
+                    setCanvasMenu(null);
+                  }}
+                >
+                  <IconSlotSlice size={14} />
+                </button>
+              )}
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Select All"
+              data-tip="全选当前乐句 / 整轨音符"
+              data-kbd={getShortcutBadge("note.selectAll")}
+              onClick={() => {
+                onSelectAllNotes?.();
+                setCanvasMenu(null);
+              }}
+            >
+              <IconSelectAll size={14} />
             </button>
             <button
+              type="button"
               className="icon-btn"
-              aria-label="Delete Slot"
-              data-tip="删除乐句槽位"
+              aria-label="Seek Playhead"
+              data-tip="将播放头定位至此"
               onClick={() => {
-                onDeleteSlot(slotMenu.slot.id);
-                setSlotMenu(null);
+                onSeekPlayhead(canvasMenu.tick);
+                setCanvasMenu(null);
               }}
             >
-              <IconTrash size={14} />
+              <IconSnapPlayhead size={14} />
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Right-Click Slot Lane Context Micro Menu */}
+      {slotMenu && (
+        <div
+          ref={contextMenuRef}
+          className="candidate-bubble ctx-menu-palette"
+          style={{ left: slotMenu.x, top: slotMenu.y, minWidth: 0 }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div className="ctx-row" style={{ borderTop: "none", paddingTop: 0 }}>
+            {slotMenu.slot ? (
+              <>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="Loop Slot"
+                  data-tip="循环试听本句"
+                  onClick={() => {
+                    if (slotMenu.slot) onPlaySlotLoop(slotMenu.slot);
+                    setSlotMenu(null);
+                  }}
+                >
+                  <IconPlay size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="Clear Slot Lyrics"
+                  disabled={!slotMenu.slot.lyric_text.trim()}
+                  data-tip="清空本句歌词"
+                  onClick={() => {
+                    if (slotMenu.slot) onClearSlotLyrics?.(slotMenu.slot.id);
+                    setSlotMenu(null);
+                  }}
+                >
+                  <IconLyricClear size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="Split Slot"
+                  data-tip="在此处切分乐句槽位"
+                  onClick={() => {
+                    if (slotMenu.slot) onSplitSlotAtTick(slotMenu.slot.id, slotMenu.tick);
+                    setSlotMenu(null);
+                  }}
+                >
+                  <IconSlotSlice size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="Duplicate Slot"
+                  data-tip="克隆此句槽位"
+                  onClick={() => {
+                    if (slotMenu.slot) onDuplicateSlot?.(slotMenu.slot.id);
+                    setSlotMenu(null);
+                  }}
+                >
+                  <IconDuplicate size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="Merge Slot"
+                  data-tip="与下一槽位合并"
+                  onClick={() => {
+                    if (slotMenu.slot) onMergeSlotWithNext(slotMenu.slot.id);
+                    setSlotMenu(null);
+                  }}
+                >
+                  <IconGlue size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn danger"
+                  aria-label="Delete Slot"
+                  disabled={slots.length <= 1}
+                  data-tip="删除乐句槽位"
+                  onClick={() => {
+                    if (slotMenu.slot) onDeleteSlot(slotMenu.slot.id);
+                    setSlotMenu(null);
+                  }}
+                >
+                  <IconTrash size={14} />
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="New Lyric Block"
+                data-tip="在此位置新建空白歌词块"
+                onClick={() => {
+                  const span = Math.max(gridTicks * 4, 960);
+                  onCreateSlotFromRange?.(slotMenu.tick, slotMenu.tick + span);
+                  setSlotMenu(null);
+                }}
+              >
+                <IconSlotAdd size={14} />
+              </button>
+            )}
           </div>
         </div>
       )}

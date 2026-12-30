@@ -14,6 +14,7 @@ import {
   exportProjectApi,
   fetchExpressionCurvesApi,
   fetchFormatsApi,
+  getAudioComputeStatusApi,
   getAutosaveApi,
   getBuiltinSingerStatusApi,
   getPreferencesApi,
@@ -40,6 +41,7 @@ import {
   triggerAiRetakeApi,
   triggerDownload,
   uninstallVoicebankApi,
+  updateAudioComputeApi,
   type ImportLocalDiffSingerResponse,
   type NotepadSyncState,
 } from "./api";
@@ -55,6 +57,13 @@ import {
 } from "./audio/synth";
 import { PianoRoll } from "./canvas/PianoRoll";
 import { MIN_NOTE_TICKS, resolveMonophonicOverlap } from "./utils/noteOverlap";
+import {
+  applyLegatoToSelectedNotes,
+  clearLyricsForSelectedNotes,
+  clearSingleSlotLyrics,
+  createSlotForRange,
+  setNotesAsSlur,
+} from "./utils/slotRangeOps";
 import {
   IconEraser,
   IconExpressionLanes,
@@ -110,6 +119,7 @@ import {
   normalizeLanguageCode,
   resolveEffectiveNoteLanguage,
   type AiRetakeRegion,
+  type AudioComputeStatus,
   type AuditionMode,
   type BuiltinSingerStatus,
   type CurveChannelKey,
@@ -129,6 +139,7 @@ import {
   type NotepadPage,
   type PhonemeTimingOverride,
   type PhraseSlot,
+  type RenderDeviceMode,
   type SectionItem,
   type StickyNotePrefs,
   type TempoPoint,
@@ -712,6 +723,15 @@ function normalizeStudioSettings(raw: unknown): StudioSettings {
         : DEFAULT_STUDIO_SETTINGS.aiSingerId,
     diffsingerBankId,
     diffsingerSpeaker,
+    renderDevice:
+      parsed.renderDevice === "auto" ||
+      parsed.renderDevice === "gpu" ||
+      parsed.renderDevice === "cpu"
+        ? parsed.renderDevice
+        : DEFAULT_STUDIO_SETTINGS.renderDevice,
+    renderCpuThreads: Math.round(
+      numInRange(parsed.renderCpuThreads, 0, 32, DEFAULT_STUDIO_SETTINGS.renderCpuThreads)
+    ),
     autoCheckUpdates:
       typeof parsed.autoCheckUpdates === "boolean"
         ? parsed.autoCheckUpdates
@@ -883,6 +903,8 @@ export const App: React.FC = () => {
   const [voicebankLoading, setVoicebankLoading] = useState<boolean>(false);
   const [voicebankRefreshing, setVoicebankRefreshing] = useState<boolean>(false);
   const [builtinStatus, setBuiltinStatus] = useState<BuiltinSingerStatus | null>(null);
+  const [audioComputeStatus, setAudioComputeStatus] = useState<AudioComputeStatus | null>(null);
+  const [computeSwitching, setComputeSwitching] = useState<boolean>(false);
   const [updateState, setUpdateState] = useState<UpdateState | null>(null);
   const [updateDialogOpen, setUpdateDialogOpen] = useState<boolean>(false);
   const [isSynthesizing, setIsSynthesizing] = useState<boolean>(false);
@@ -897,6 +919,11 @@ export const App: React.FC = () => {
 
   const [undoStack, setUndoStack] = useState<HistoryEntry[]>([]);
   const [redoStack, setRedoStack] = useState<HistoryEntry[]>([]);
+  const [hasCopiedNotes, setHasCopiedNotes] = useState<boolean>(false);
+  const [focusSlotInputTrigger, setFocusSlotInputTrigger] = useState<{
+    slotId: string;
+    seq: number;
+  } | null>(null);
 
   const copiedNotesRef = useRef<NoteItem[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -4690,6 +4717,65 @@ export const App: React.FC = () => {
     [startAudition]
   );
 
+  // Fetch live audio compute device status (DiffSinger + VOICEVOX GPU/CPU backends)
+  useEffect(() => {
+    let cancelled = false;
+    void getAudioComputeStatusApi()
+      .then((st) => {
+        if (!cancelled) setAudioComputeStatus(st);
+      })
+      .catch(() => {
+        // Backend compute status endpoint unavailable in offline dev preview
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [prefsHydrated]);
+
+  const handleUpdateRenderCompute = useCallback(
+    async (nextMode: RenderDeviceMode, nextThreads: number) => {
+      const clampedThreads = Math.max(0, Math.min(32, Math.round(nextThreads)));
+      setSettings((prev) => ({
+        ...prev,
+        renderDevice: nextMode,
+        renderCpuThreads: clampedThreads,
+      }));
+      setComputeSwitching(true);
+      try {
+        const st = await updateAudioComputeApi({
+          mode: nextMode,
+          cpu_threads: clampedThreads,
+        });
+        setAudioComputeStatus(st);
+        setSettings((prev) =>
+          prev.renderDevice === st.mode && prev.renderCpuThreads === st.cpu_threads
+            ? prev
+            : { ...prev, renderDevice: st.mode, renderCpuThreads: st.cpu_threads }
+        );
+        const dsProv = st.diffsinger.active_provider || "";
+        const label =
+          st.mode === "cpu"
+            ? "CPU"
+            : dsProv.includes("Dml")
+              ? "GPU (DirectML)"
+              : dsProv.includes("CUDA")
+                ? "GPU (CUDA)"
+                : st.diffsinger.active_device === "gpu" || st.voicevox.is_gpu_mode
+                  ? "GPU"
+                  : "CPU（已回退）";
+        showToast(`渲染引擎已切换：${label}`, "ok");
+      } catch (err) {
+        showToast(
+          `切换渲染设备失败：${err instanceof Error ? err.message : "请稍后重试"}`,
+          "error"
+        );
+      } finally {
+        setComputeSwitching(false);
+      }
+    },
+    [showToast]
+  );
+
   const handlePickUtauFolder = useCallback(async () => {
     if (!window.pywebview?.api?.pick_voicebank_dir) return;
     const dir = await window.pywebview.api.pick_voicebank_dir();
@@ -5587,6 +5673,334 @@ export const App: React.FC = () => {
     }
   }, [project, activeTrack, showToast, triggerFlash]);
 
+  const handleSelectAllNotes = useCallback(() => {
+    if (!activeTrack) return;
+    const slotNoteIds = activeSlotId
+      ? activeTrack.notes.filter((n) => n.slot_id === activeSlotId).map((n) => n.id)
+      : [];
+    const allSlotSelected =
+      slotNoteIds.length > 0 && slotNoteIds.every((id) => selectedNoteIds.has(id));
+    if (slotNoteIds.length > 0 && !allSlotSelected) {
+      setSelectedNoteIds(new Set(slotNoteIds));
+    } else {
+      setSelectedNoteIds(new Set(activeTrack.notes.map((n) => n.id)));
+    }
+  }, [activeTrack, activeSlotId, selectedNoteIds]);
+
+  const handleCopyNotes = useCallback(
+    (targetIds?: Set<string>) => {
+      if (!activeTrack) return;
+      const ids = targetIds ?? selectedNoteIds;
+      if (ids.size === 0) return;
+      copiedNotesRef.current = activeTrack.notes
+        .filter((n) => ids.has(n.id))
+        .map((n) => ({ ...n }));
+      setHasCopiedNotes(copiedNotesRef.current.length > 0);
+    },
+    [activeTrack, selectedNoteIds]
+  );
+
+  const handlePasteNotesAtTick = useCallback(
+    (targetTick?: number) => {
+      if (!activeTrack || copiedNotesRef.current.length === 0) return;
+      const minStart = Math.min(...copiedNotesRef.current.map((n) => n.start_pos));
+      const anchorTick = Math.max(
+        0,
+        Math.round(targetTick !== undefined ? targetTick : audioEngine.getCurrentTick())
+      );
+      const offset = anchorTick - minStart;
+      const stamp = Date.now().toString(36);
+      const pasted: NoteItem[] = copiedNotesRef.current.map((n, i) => ({
+        ...n,
+        id: `n_${stamp}_${i}_${Math.random().toString(36).slice(2, 5)}`,
+        start_pos: Math.max(0, n.start_pos + offset),
+        source_note_index: null,
+      }));
+      const pastedIds = new Set(pasted.map((n) => n.id));
+      mutateTrack((t) => ({
+        ...t,
+        notes: resolveMonophonicOverlap([...t.notes, ...pasted], pastedIds),
+      }));
+      setSelectedNoteIds(pastedIds);
+    },
+    [activeTrack, mutateTrack]
+  );
+
+  const handleDuplicateNotes = useCallback(
+    (targetIds?: Set<string>) => {
+      if (!activeTrack) return;
+      const ids = targetIds ?? selectedNoteIds;
+      if (ids.size === 0) return;
+      const sel = activeTrack.notes.filter((n) => ids.has(n.id));
+      if (sel.length === 0) return;
+      const minStart = Math.min(...sel.map((n) => n.start_pos));
+      const maxEnd = Math.max(...sel.map((n) => n.start_pos + n.length));
+      const span = Math.max(240, maxEnd - minStart);
+      const stamp = Date.now().toString(36);
+      const duped: NoteItem[] = sel.map((n, i) => ({
+        ...n,
+        id: `n_${stamp}_d${i}_${Math.random().toString(36).slice(2, 5)}`,
+        start_pos: n.start_pos + span,
+        source_note_index: null,
+      }));
+      const dupedIds = new Set(duped.map((n) => n.id));
+      mutateTrack((t) => ({
+        ...t,
+        notes: resolveMonophonicOverlap([...t.notes, ...duped], dupedIds),
+      }));
+      setSelectedNoteIds(dupedIds);
+    },
+    [activeTrack, selectedNoteIds, mutateTrack]
+  );
+
+  const handleDeleteNotes = useCallback(
+    (targetIds?: Set<string>) => {
+      const ids = targetIds ?? selectedNoteIds;
+      if (ids.size === 0) return;
+      mutateTrack((t) => ({
+        ...t,
+        notes: t.notes.filter((n) => !ids.has(n.id)),
+      }));
+      setSelectedNoteIds(new Set());
+    },
+    [selectedNoteIds, mutateTrack]
+  );
+
+  const handleTransposeNotes = useCallback(
+    (semitones: number, targetIds?: Set<string>) => {
+      if (!activeTrack || semitones === 0) return;
+      const ids = targetIds ?? selectedNoteIds;
+      if (ids.size === 0) return;
+      const firstHit = activeTrack.notes.find((n) => ids.has(n.id)) ?? null;
+      const previewPitch = firstHit
+        ? Math.max(36, Math.min(96, firstHit.key_number + semitones))
+        : 64;
+      mutateTrack((t) => ({
+        ...t,
+        notes: t.notes.map((n) => {
+          if (!ids.has(n.id)) return n;
+          return { ...n, key_number: Math.max(36, Math.min(96, n.key_number + semitones)) };
+        }),
+      }));
+      if (firstHit) handlePreviewNote(firstHit, previewPitch, true);
+    },
+    [activeTrack, selectedNoteIds, mutateTrack, handlePreviewNote]
+  );
+
+  const handleQuantizeNotes = useCallback(
+    (targetIds?: Set<string>) => {
+      const ids = targetIds ?? selectedNoteIds;
+      if (ids.size === 0) return;
+      const step = gridTicks > 0 ? gridTicks : 120;
+      const qIds = new Set(ids);
+      mutateTrack((t) => ({
+        ...t,
+        notes: resolveMonophonicOverlap(
+          t.notes.map((n) => {
+            if (!qIds.has(n.id)) return n;
+            const qStart = Math.max(0, Math.round(n.start_pos / step) * step);
+            const qLen = Math.max(MIN_NOTE_TICKS, Math.round(n.length / step) * step || step);
+            return { ...n, start_pos: qStart, length: qLen, original_length: qLen };
+          }),
+          qIds
+        ),
+      }));
+      showToast("已将选中音符量化对齐至当前网格", "info");
+    },
+    [selectedNoteIds, gridTicks, mutateTrack, showToast]
+  );
+
+  const handleLegatoNotes = useCallback(
+    (targetIds?: Set<string>) => {
+      if (!activeTrack) return;
+      const ids = targetIds ?? selectedNoteIds;
+      if (ids.size === 0) return;
+      const nextNotes = applyLegatoToSelectedNotes(activeTrack.notes, ids, MIN_NOTE_TICKS);
+      if (nextNotes === activeTrack.notes) return;
+      mutateTrack((t) => ({
+        ...t,
+        notes: resolveMonophonicOverlap(
+          applyLegatoToSelectedNotes(t.notes, ids, MIN_NOTE_TICKS)
+        ),
+      }));
+      showToast("已对选中音符执行连音衔接", "info");
+    },
+    [activeTrack, selectedNoteIds, mutateTrack, showToast]
+  );
+
+  const handleSplitNotesHalf = useCallback(
+    (targetIds?: Set<string>) => {
+      if (!activeTrack) return;
+      const ids = targetIds ?? selectedNoteIds;
+      if (ids.size === 0) return;
+      const newSel = new Set<string>();
+      const stamp = Date.now().toString(36);
+      const nextNotes = activeTrack.notes
+        .flatMap((n) => {
+          if (!ids.has(n.id) || n.length < 60) return [n];
+          const lenA = Math.floor(n.length / 2);
+          const lenB = n.length - lenA;
+          const noteA: NoteItem = { ...n, length: lenA, original_length: lenA };
+          const noteB: NoteItem = {
+            ...n,
+            id: `n_${stamp}_s${Math.random().toString(36).slice(2, 6)}`,
+            start_pos: n.start_pos + lenA,
+            length: lenB,
+            original_length: lenB,
+            lyric: "",
+            phoneme: null,
+            custom_lyric: null,
+            custom_phoneme: null,
+            is_slur: false,
+            source_note_index: null,
+          };
+          newSel.add(noteA.id);
+          newSel.add(noteB.id);
+          return [noteA, noteB];
+        })
+        .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number);
+      if (newSel.size === 0) return;
+      mutateTrack((t) => ({ ...t, notes: nextNotes }));
+      setSelectedNoteIds(newSel);
+    },
+    [activeTrack, selectedNoteIds, mutateTrack]
+  );
+
+  const handleMergeSelectedNotes = useCallback(
+    (targetIds?: Set<string>) => {
+      if (!activeTrack) return;
+      const ids = targetIds ?? selectedNoteIds;
+      if (ids.size < 2) return;
+      const orderedSel = activeTrack.notes
+        .filter((n) => ids.has(n.id))
+        .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number);
+      if (orderedSel.length < 2) return;
+      const head = orderedSel[0];
+      const maxEnd = Math.max(...orderedSel.map((n) => n.start_pos + n.length));
+      const mergedLen = Math.max(MIN_NOTE_TICKS, maxEnd - head.start_pos);
+      const dropIds = new Set(orderedSel.slice(1).map((n) => n.id));
+      mutateTrack((t) => ({
+        ...t,
+        notes: resolveMonophonicOverlap(
+          t.notes
+            .filter((n) => !dropIds.has(n.id))
+            .map((n) =>
+              n.id === head.id ? { ...n, length: mergedLen, original_length: mergedLen } : n
+            ),
+          new Set([head.id])
+        ),
+      }));
+      setSelectedNoteIds(new Set([head.id]));
+    },
+    [activeTrack, selectedNoteIds, mutateTrack]
+  );
+
+  const handleToggleLockNotes = useCallback(
+    (targetIds?: Set<string>) => {
+      if (!activeTrack) return;
+      const ids = targetIds ?? selectedNoteIds;
+      if (ids.size === 0) return;
+      const selNotes = activeTrack.notes.filter((n) => ids.has(n.id));
+      const allLocked = selNotes.length > 0 && selNotes.every((n) => n.locked);
+      mutateTrack((t) => ({
+        ...t,
+        notes: t.notes.map((n) => (ids.has(n.id) ? { ...n, locked: !allLocked } : n)),
+      }));
+    },
+    [activeTrack, selectedNoteIds, mutateTrack]
+  );
+
+  const handleCreateSlotFromRange = useCallback(
+    (startTick: number, endTick: number) => {
+      if (!activeTrack) return;
+      const res = createSlotForRange({
+        sections: activeTrack.sections,
+        slots: activeTrack.slots,
+        notes: activeTrack.notes,
+        startTick,
+        endTick,
+        slotReports: report?.slot_reports,
+        defaultLyricLanguage: activeTrack.lyric_language ?? null,
+      });
+      mutateTrack((t) => ({
+        ...t,
+        sections: res.sections,
+        slots: res.slots,
+      }));
+      setActiveSlotId(res.createdSlotId);
+      setDeckOpen(true);
+      setFocusSlotInputTrigger((prev) => ({
+        slotId: res.createdSlotId,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+      showToast(res.reusedExisting ? "已定位到现有空白歌词块" : "已在选区新建歌词块", "ok");
+    },
+    [activeTrack, report?.slot_reports, mutateTrack, showToast]
+  );
+
+  const handleClearNotesLyrics = useCallback(
+    (noteIds: string[]) => {
+      if (!activeTrack || noteIds.length === 0) return;
+      const idSet = new Set(noteIds);
+      const res = clearLyricsForSelectedNotes(
+        activeTrack.notes,
+        activeTrack.slots,
+        idSet,
+        report?.slot_reports
+      );
+      mutateTrack((t) => ({
+        ...t,
+        notes: res.notes,
+        slots: res.slots,
+      }));
+      if (res.clearedCount > 0) {
+        showToast(`已清除 ${res.clearedCount} 个音符的歌词`, "info");
+      }
+    },
+    [activeTrack, report?.slot_reports, mutateTrack, showToast]
+  );
+
+  const handleClearSlotLyrics = useCallback(
+    (slotId: string) => {
+      if (!activeTrack) return;
+      const res = clearSingleSlotLyrics(activeTrack.notes, activeTrack.slots, slotId);
+      mutateTrack((t) => ({
+        ...t,
+        notes: res.notes,
+        slots: res.slots,
+      }));
+      showToast("已清空本句歌词", "info");
+    },
+    [activeTrack, mutateTrack, showToast]
+  );
+
+  const handleSetNotesSlur = useCallback(
+    (noteIds: string[]) => {
+      if (!activeTrack || noteIds.length === 0) return;
+      const idSet = new Set(noteIds);
+      mutateTrack((t) => ({
+        ...t,
+        notes: setNotesAsSlur(t.notes, idSet, "-"),
+      }));
+    },
+    [activeTrack, mutateTrack]
+  );
+
+  const handlePlaySelectionRange = useCallback(
+    (startTick: number, endTick: number) => {
+      const safeStart = Math.max(0, Math.round(startTick));
+      const safeEnd = Math.max(safeStart + 240, Math.round(endTick));
+      const range = { start: safeStart, end: safeEnd };
+      setCustomRange(range);
+      setRangeEnabled(true);
+      setLoopEnabled(true);
+      setPlayheadTick(safeStart);
+      audioEngine.setCurrentTick(safeStart);
+      void startAudition(safeStart, range, true);
+    },
+    [startAudition]
+  );
+
   const keymap = useMemo(
     () => resolveKeymap(settings.shortcutOverrides),
     [settings.shortcutOverrides]
@@ -5632,142 +6046,15 @@ export const App: React.FC = () => {
       "view.toggleSpotlight": () => setSpotlight((v) => !v),
       "view.togglePhonemes": () => setShowPhonemes((v) => !v),
 
-      "note.selectAll": () => {
-        if (!activeTrack) return;
-        const slotNoteIds = activeSlotId
-          ? activeTrack.notes.filter((n) => n.slot_id === activeSlotId).map((n) => n.id)
-          : [];
-        const allSlotSelected =
-          slotNoteIds.length > 0 && slotNoteIds.every((id) => selectedNoteIds.has(id));
-        if (slotNoteIds.length > 0 && !allSlotSelected) {
-          setSelectedNoteIds(new Set(slotNoteIds));
-        } else {
-          setSelectedNoteIds(new Set(activeTrack.notes.map((n) => n.id)));
-        }
-      },
-      "note.copy": () => {
-        if (!activeTrack || selectedNoteIds.size === 0) return;
-        copiedNotesRef.current = activeTrack.notes
-          .filter((n) => selectedNoteIds.has(n.id))
-          .map((n) => ({ ...n }));
-      },
-      "note.paste": () => {
-        if (!activeTrack || copiedNotesRef.current.length === 0) return;
-        const minStart = Math.min(...copiedNotesRef.current.map((n) => n.start_pos));
-        const curTick = Math.round(audioEngine.getCurrentTick());
-        const offset = Math.max(0, curTick - minStart);
-        const pasted: NoteItem[] = copiedNotesRef.current.map((n, i) => ({
-          ...n,
-          id: `n_${Date.now().toString(36)}_${i}_${Math.random().toString(36).slice(2, 5)}`,
-          start_pos: n.start_pos + offset,
-          source_note_index: null,
-        }));
-        const pastedIds = new Set(pasted.map((n) => n.id));
-        mutateTrack((t) => ({
-          ...t,
-          notes: resolveMonophonicOverlap([...t.notes, ...pasted], pastedIds),
-        }));
-        setSelectedNoteIds(pastedIds);
-      },
-      "note.duplicate": () => {
-        if (!activeTrack || selectedNoteIds.size === 0) return;
-        const sel = activeTrack.notes.filter((n) => selectedNoteIds.has(n.id));
-        const minStart = Math.min(...sel.map((n) => n.start_pos));
-        const maxEnd = Math.max(...sel.map((n) => n.start_pos + n.length));
-        const span = Math.max(240, maxEnd - minStart);
-        const duped: NoteItem[] = sel.map((n, i) => ({
-          ...n,
-          id: `n_${Date.now().toString(36)}_d${i}_${Math.random().toString(36).slice(2, 5)}`,
-          start_pos: n.start_pos + span,
-          source_note_index: null,
-        }));
-        const dupedIds = new Set(duped.map((n) => n.id));
-        mutateTrack((t) => ({
-          ...t,
-          notes: resolveMonophonicOverlap([...t.notes, ...duped], dupedIds),
-        }));
-        setSelectedNoteIds(dupedIds);
-      },
-      "note.delete": () => {
-        if (selectedNoteIds.size === 0) return;
-        mutateTrack((t) => ({
-          ...t,
-          notes: t.notes.filter((n) => !selectedNoteIds.has(n.id)),
-        }));
-        setSelectedNoteIds(new Set());
-      },
-      "note.transposeUp": () => {
-        if (!activeTrack || selectedNoteIds.size === 0) return;
-        let previewNote: NoteItem | null = null;
-        let previewPitch = 64;
-        mutateTrack((t) => ({
-          ...t,
-          notes: t.notes.map((n) => {
-            if (!selectedNoteIds.has(n.id)) return n;
-            const p = Math.max(36, Math.min(96, n.key_number + 1));
-            if (previewNote === null) {
-              previewNote = n;
-              previewPitch = p;
-            }
-            return { ...n, key_number: p };
-          }),
-        }));
-        if (previewNote !== null) handlePreviewNote(previewNote, previewPitch, true);
-      },
-      "note.transposeDown": () => {
-        if (!activeTrack || selectedNoteIds.size === 0) return;
-        let previewNote: NoteItem | null = null;
-        let previewPitch = 64;
-        mutateTrack((t) => ({
-          ...t,
-          notes: t.notes.map((n) => {
-            if (!selectedNoteIds.has(n.id)) return n;
-            const p = Math.max(36, Math.min(96, n.key_number - 1));
-            if (previewNote === null) {
-              previewNote = n;
-              previewPitch = p;
-            }
-            return { ...n, key_number: p };
-          }),
-        }));
-        if (previewNote !== null) handlePreviewNote(previewNote, previewPitch, true);
-      },
-      "note.octaveUp": () => {
-        if (!activeTrack || selectedNoteIds.size === 0) return;
-        let previewNote: NoteItem | null = null;
-        let previewPitch = 64;
-        mutateTrack((t) => ({
-          ...t,
-          notes: t.notes.map((n) => {
-            if (!selectedNoteIds.has(n.id)) return n;
-            const p = Math.max(36, Math.min(96, n.key_number + 12));
-            if (previewNote === null) {
-              previewNote = n;
-              previewPitch = p;
-            }
-            return { ...n, key_number: p };
-          }),
-        }));
-        if (previewNote !== null) handlePreviewNote(previewNote, previewPitch, true);
-      },
-      "note.octaveDown": () => {
-        if (!activeTrack || selectedNoteIds.size === 0) return;
-        let previewNote: NoteItem | null = null;
-        let previewPitch = 64;
-        mutateTrack((t) => ({
-          ...t,
-          notes: t.notes.map((n) => {
-            if (!selectedNoteIds.has(n.id)) return n;
-            const p = Math.max(36, Math.min(96, n.key_number - 12));
-            if (previewNote === null) {
-              previewNote = n;
-              previewPitch = p;
-            }
-            return { ...n, key_number: p };
-          }),
-        }));
-        if (previewNote !== null) handlePreviewNote(previewNote, previewPitch, true);
-      },
+      "note.selectAll": () => handleSelectAllNotes(),
+      "note.copy": () => handleCopyNotes(),
+      "note.paste": () => handlePasteNotesAtTick(),
+      "note.duplicate": () => handleDuplicateNotes(),
+      "note.delete": () => handleDeleteNotes(),
+      "note.transposeUp": () => handleTransposeNotes(1),
+      "note.transposeDown": () => handleTransposeNotes(-1),
+      "note.octaveUp": () => handleTransposeNotes(12),
+      "note.octaveDown": () => handleTransposeNotes(-12),
       "note.nudgeLeft": () => {
         if (selectedNoteIds.size === 0) return;
         const step = gridTicks > 0 ? gridTicks : 60;
@@ -5820,88 +6107,10 @@ export const App: React.FC = () => {
           }),
         }));
       },
-      "note.quantize": () => {
-        if (selectedNoteIds.size === 0) return;
-        const step = gridTicks > 0 ? gridTicks : 120;
-        const qIds = new Set(selectedNoteIds);
-        mutateTrack((t) => ({
-          ...t,
-          notes: resolveMonophonicOverlap(
-            t.notes.map((n) => {
-              if (!qIds.has(n.id)) return n;
-              const qStart = Math.max(0, Math.round(n.start_pos / step) * step);
-              const qLen = Math.max(MIN_NOTE_TICKS, Math.round(n.length / step) * step || step);
-              return { ...n, start_pos: qStart, length: qLen, original_length: qLen };
-            }),
-            qIds
-          ),
-        }));
-        showToast("已将选中音符量化对齐至当前网格", "info");
-      },
-      "note.splitHalf": () => {
-        if (!activeTrack || selectedNoteIds.size === 0) return;
-        const newSel = new Set<string>();
-        let didSplit = false;
-        mutateTrack((t) => ({
-          ...t,
-          notes: t.notes
-            .flatMap((n) => {
-              if (!selectedNoteIds.has(n.id) || n.length < 60) return [n];
-              didSplit = true;
-              const lenA = Math.floor(n.length / 2);
-              const lenB = n.length - lenA;
-              const noteA: NoteItem = { ...n, length: lenA, original_length: lenA };
-              const noteB: NoteItem = {
-                ...n,
-                id: `n_${Date.now().toString(36)}_s${Math.random().toString(36).slice(2, 6)}`,
-                start_pos: n.start_pos + lenA,
-                length: lenB,
-                original_length: lenB,
-                lyric: "",
-                phoneme: null,
-                custom_lyric: null,
-                custom_phoneme: null,
-                is_slur: false,
-                source_note_index: null,
-              };
-              newSel.add(noteA.id);
-              newSel.add(noteB.id);
-              return [noteA, noteB];
-            })
-            .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number),
-        }));
-        if (didSplit) setSelectedNoteIds(newSel);
-      },
-      "note.mergeSelected": () => {
-        if (!activeTrack || selectedNoteIds.size < 2) return;
-        const orderedSel = activeTrack.notes
-          .filter((n) => selectedNoteIds.has(n.id))
-          .sort((a, b) => a.start_pos - b.start_pos || a.key_number - b.key_number);
-        if (orderedSel.length < 2) return;
-        const head = orderedSel[0];
-        const maxEnd = Math.max(...orderedSel.map((n) => n.start_pos + n.length));
-        const mergedLen = Math.max(MIN_NOTE_TICKS, maxEnd - head.start_pos);
-        const dropIds = new Set(orderedSel.slice(1).map((n) => n.id));
-        mutateTrack((t) => ({
-          ...t,
-          notes: resolveMonophonicOverlap(
-            t.notes
-              .filter((n) => !dropIds.has(n.id))
-              .map((n) => (n.id === head.id ? { ...n, length: mergedLen, original_length: mergedLen } : n)),
-            new Set([head.id])
-          ),
-        }));
-        setSelectedNoteIds(new Set([head.id]));
-      },
-      "note.toggleLock": () => {
-        if (!activeTrack || selectedNoteIds.size === 0) return;
-        const selNotes = activeTrack.notes.filter((n) => selectedNoteIds.has(n.id));
-        const allLocked = selNotes.length > 0 && selNotes.every((n) => n.locked);
-        mutateTrack((t) => ({
-          ...t,
-          notes: t.notes.map((n) => (selectedNoteIds.has(n.id) ? { ...n, locked: !allLocked } : n)),
-        }));
-      },
+      "note.quantize": () => handleQuantizeNotes(),
+      "note.splitHalf": () => handleSplitNotesHalf(),
+      "note.mergeSelected": () => handleMergeSelectedNotes(),
+      "note.toggleLock": () => handleToggleLockNotes(),
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -5943,8 +6152,6 @@ export const App: React.FC = () => {
     voicebankHubOpen,
     keymap,
     project?.can_in_place_patch,
-    activeTrack,
-    activeSlotId,
     selectedNoteIds,
     gridTicks,
     handleUndo,
@@ -5954,11 +6161,19 @@ export const App: React.FC = () => {
     handleTogglePlay,
     handleToggleRange,
     handleToggleNotepad,
-    handlePreviewNote,
     selectTool,
     handleShortcutAiRetake,
+    handleSelectAllNotes,
+    handleCopyNotes,
+    handlePasteNotesAtTick,
+    handleDuplicateNotes,
+    handleDeleteNotes,
+    handleTransposeNotes,
+    handleQuantizeNotes,
+    handleSplitNotesHalf,
+    handleMergeSelectedNotes,
+    handleToggleLockNotes,
     mutateTrack,
-    showToast,
   ]);
 
   // Bidirectional roll <-> slot mora highlight set
@@ -6505,6 +6720,25 @@ export const App: React.FC = () => {
             onSplitSlotAtTick={handleSplitSlotAtTick}
             onMergeSlotWithNext={handleMergeSlotWithNext}
             onDeleteSlot={handleDeleteSlot}
+            keymap={keymap}
+            hasCopiedNotes={hasCopiedNotes}
+            onCreateSlotFromRange={handleCreateSlotFromRange}
+            onClearNotesLyrics={handleClearNotesLyrics}
+            onClearSlotLyrics={handleClearSlotLyrics}
+            onDuplicateSlot={handleDuplicateSlot}
+            onSetNotesSlur={handleSetNotesSlur}
+            onTransposeNotes={handleTransposeNotes}
+            onQuantizeNotes={handleQuantizeNotes}
+            onLegatoNotes={handleLegatoNotes}
+            onCopyNotes={handleCopyNotes}
+            onPasteNotesAtTick={handlePasteNotesAtTick}
+            onDuplicateNotes={handleDuplicateNotes}
+            onSplitNotesHalf={handleSplitNotesHalf}
+            onMergeSelectedNotes={handleMergeSelectedNotes}
+            onToggleLockNotes={handleToggleLockNotes}
+            onDeleteNotes={handleDeleteNotes}
+            onSelectAllNotes={handleSelectAllNotes}
+            onPlaySelectionRange={handlePlaySelectionRange}
             onZoomXChange={setZoomX}
             onRowHeightChange={setRowHeight}
           />
@@ -6520,6 +6754,7 @@ export const App: React.FC = () => {
             totalNotes={report?.total_notes ?? activeTrack?.notes.length ?? 0}
             totalOverflow={report?.total_overflow ?? 0}
             activeSlotId={activeSlotId}
+            focusSlotInputTrigger={focusSlotInputTrigger}
             hoveredMoraId={hoveredMoraId ?? hoveredNoteMoraId}
             lyricLanguage={effectiveActiveVoice.effectiveLanguage}
             onSelectSlot={handleSelectSlot}
@@ -6605,7 +6840,10 @@ export const App: React.FC = () => {
           hasActiveDownloads={hasActiveDownloads}
           updateState={updateState}
           loadedUtau={loadedUtau}
+          audioComputeStatus={audioComputeStatus}
+          computeSwitching={computeSwitching}
           onChange={setSettings}
+          onUpdateRenderCompute={(mode, threads) => void handleUpdateRenderCompute(mode, threads)}
           onSelectLyricLanguage={handleSelectLyricLanguage}
           onSelectDiffSinger={(bankId, speaker) => handleSelectDiffSinger(bankId, speaker)}
           onOpenVoicebankHub={openVoicebankHub}

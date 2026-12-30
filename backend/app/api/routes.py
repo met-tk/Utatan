@@ -37,6 +37,11 @@ from app.adapters.in_place_patcher import (
     apply_in_place_patch_tracks,
     atomic_write_bytes,
 )
+from app.audio.compute_config import (
+    apply_preferences_compute_config,
+    get_compute_config,
+    set_compute_config,
+)
 from app.audio.diffsinger_catalog import validate_bank_id, voicebank_manager
 from app.audio.diffsinger_engine import diffsinger_engine
 from app.audio.embedded_singer import embedded_singer
@@ -965,12 +970,11 @@ def delete_session_autosave() -> dict[str, object]:
     return {"cleared": True}
 
 
-@router.get("/preferences")
-def get_preferences() -> dict[str, Any]:
+def load_saved_preferences_dict() -> dict[str, Any]:
     with _PREFERENCES_LOCK:
         target = _get_preferences_path(create_dir=False)
         if target is None or not os.path.lexists(target):
-            return {"has_preferences": False, "preferences": {}}
+            return {}
         try:
             info = target.lstat()
             if (
@@ -980,18 +984,24 @@ def get_preferences() -> dict[str, Any]:
                 or info.st_nlink != 1
                 or info.st_size > MAX_PREFERENCES_BYTES
             ):
-                return {"has_preferences": False, "preferences": {}}
+                return {}
             with target.open("rb") as fp:
                 raw_bytes = fp.read(MAX_PREFERENCES_BYTES + 1)
             if len(raw_bytes) > MAX_PREFERENCES_BYTES:
-                return {"has_preferences": False, "preferences": {}}
+                return {}
             data = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
-            if not isinstance(data, dict):
-                return {"has_preferences": False, "preferences": {}}
-            return {"has_preferences": True, "preferences": data}
+            return data if isinstance(data, dict) else {}
         except Exception:
             logger.warning("Ignoring unreadable preferences file")
-            return {"has_preferences": False, "preferences": {}}
+            return {}
+
+
+@router.get("/preferences")
+def get_preferences() -> dict[str, Any]:
+    data = load_saved_preferences_dict()
+    if not data:
+        return {"has_preferences": False, "preferences": {}}
+    return {"has_preferences": True, "preferences": data}
 
 
 @router.post("/preferences")
@@ -1039,6 +1049,11 @@ async def save_preferences(request: Request) -> dict[str, Any]:
         except OSError as exc:
             logger.warning("Could not write preferences file: %s", exc)
             raise HTTPException(status_code=500, detail="保存偏好设置失败") from exc
+    if "renderDevice" in req.preferences or "renderCpuThreads" in req.preferences:
+        changed = apply_preferences_compute_config(req.preferences)
+        if changed:
+            await anyio.to_thread.run_sync(diffsinger_engine.reconfigure_compute)
+            await anyio.to_thread.run_sync(embedded_singer.reconfigure_compute)
     return {"saved": True, "bytes": len(raw)}
 
 
@@ -1211,6 +1226,38 @@ async def save_notepad_live_state(request: Request) -> dict[str, Any]:
                 "stale": False,
             }
         return {"saved": False, "revision": cur_rev, "load_epoch": cur_epoch, "stale": True}
+
+
+class AudioComputeUpdateRequest(BaseModel):
+    mode: Optional[Literal["auto", "gpu", "cpu"]] = None
+    cpu_threads: Optional[int] = Field(default=None, ge=0, le=32)
+
+
+def _build_compute_status() -> dict[str, Any]:
+    cfg = get_compute_config()
+    return {
+        **cfg,
+        "diffsinger": diffsinger_engine.get_runtime_info(),
+        "voicevox": embedded_singer.get_compute_info(),
+    }
+
+
+@router.get("/audio/compute")
+def get_audio_compute_status() -> dict[str, Any]:
+    """Return shared GPU/CPU compute config and live execution backends for DiffSinger & VOICEVOX."""
+    return _build_compute_status()
+
+
+@router.post("/audio/compute")
+async def update_audio_compute_config(req: AudioComputeUpdateRequest) -> dict[str, Any]:
+    """Switch rendering device mode (auto/gpu/cpu) and CPU thread count live across engines."""
+    changed, _ = set_compute_config(mode=req.mode, cpu_threads=req.cpu_threads)
+    if changed:
+        await anyio.to_thread.run_sync(diffsinger_engine.reconfigure_compute)
+    # Always await embedded_singer.reconfigure_compute (holds _init_lock & fast-returns if converged)
+    # so concurrent requests never return an in-flight stale VOICEVOX backend status.
+    await anyio.to_thread.run_sync(embedded_singer.reconfigure_compute)
+    return _build_compute_status()
 
 
 @router.get("/voicebank/builtin/status")

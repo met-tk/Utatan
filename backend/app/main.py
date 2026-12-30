@@ -14,7 +14,8 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from app.api.routes import router
+from app.api.routes import load_saved_preferences_dict, router
+from app.audio.compute_config import apply_preferences_compute_config
 from app.audio.embedded_singer import embedded_singer
 from app.core.runtime_paths import ensure_owned_user_data_dir, get_frontend_dist, get_version, is_frozen
 from app.core.security import SESSION_TOKEN
@@ -42,6 +43,7 @@ def _is_allowed_origin(origin: str) -> bool:
 async def _lifespan(_app: FastAPI):
     if is_frozen():
         ensure_owned_user_data_dir()
+    apply_preferences_compute_config(load_saved_preferences_dict())
     if os.environ.get("UTATAN_SKIP_SINGER_WARMUP", "").strip() != "1":
         embedded_singer.warmup_async()
     yield

@@ -17,10 +17,12 @@ import {
   SECTION_COLORS,
   THEME_PALETTES,
   formatLangBracket,
+  type AudioComputeStatus,
   type BuiltinSingerStatus,
   type InstalledDiffSingerBank,
   type LoadedVoicebankInfo,
   type LyricLanguage,
+  type RenderDeviceMode,
   type StudioSettings,
   type ThemePresetId,
   type UpdateState,
@@ -44,7 +46,10 @@ interface SettingsModalProps {
   hasActiveDownloads: boolean;
   updateState: UpdateState | null;
   loadedUtau: LoadedVoicebankInfo | null;
+  audioComputeStatus?: AudioComputeStatus | null;
+  computeSwitching?: boolean;
   onChange: (next: StudioSettings) => void;
+  onUpdateRenderCompute?: (mode: RenderDeviceMode, cpuThreads: number) => void;
   onSelectLyricLanguage: (lang: LyricLanguage) => void;
   onSelectDiffSinger: (bankId: string, speaker?: string | null) => void;
   onOpenVoicebankHub: (initialLang?: HubLangFilter) => void;
@@ -61,6 +66,21 @@ const LANG_OPTIONS: Array<{ id: LyricLanguage; label: string }> = [
   { id: "en", label: "英语" },
 ];
 
+const COMPUTE_MODE_OPTIONS: Array<{ id: RenderDeviceMode; label: string }> = [
+  { id: "auto", label: "自动优先 GPU" },
+  { id: "gpu", label: "仅 GPU" },
+  { id: "cpu", label: "仅 CPU" },
+];
+
+function formatOrtProvider(provider: string): string {
+  if (provider === "DmlExecutionProvider") return "DirectML (GPU)";
+  if (provider === "CUDAExecutionProvider") return "CUDA (GPU)";
+  if (provider === "ROCMExecutionProvider") return "ROCm (GPU)";
+  if (provider === "CoreMLExecutionProvider") return "CoreML (GPU)";
+  if (provider === "CPUExecutionProvider") return "CPU";
+  return provider || "未就绪";
+}
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   lyricLanguage,
@@ -69,7 +89,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   hasActiveDownloads,
   updateState,
   loadedUtau,
+  audioComputeStatus = null,
+  computeSwitching = false,
   onChange,
+  onUpdateRenderCompute,
   onSelectLyricLanguage,
   onSelectDiffSinger,
   onOpenVoicebankHub,
@@ -82,6 +105,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [tab, setTab] = useState<"appearance" | "audio" | "shortcuts" | "update">("appearance");
   const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null);
   const [shortcutFilter, setShortcutFilter] = useState<string>("");
+  const [threadDraft, setThreadDraft] = useState<number>(settings.renderCpuThreads);
+
+  useEffect(() => {
+    setThreadDraft(settings.renderCpuThreads);
+  }, [settings.renderCpuThreads]);
 
   const keymap = useMemo(() => resolveKeymap(settings.shortcutOverrides), [settings.shortcutOverrides]);
   const conflicts = useMemo(() => findShortcutConflicts(keymap), [keymap]);
@@ -474,6 +502,135 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {loadedUtau && <LangBadgeGroup languages={["ja"]} compact />}
               </div>
             </div>
+
+            {(() => {
+              const dsInfo = audioComputeStatus?.diffsinger ?? null;
+              const vvInfo = audioComputeStatus?.voicevox ?? null;
+              const anyGpuAvailable = Boolean(dsInfo?.gpu_available || vvInfo?.gpu_available);
+              const anyGpuActive = Boolean(dsInfo?.active_device === "gpu" || vvInfo?.is_gpu_mode);
+              const maxThreads = Math.max(1, audioComputeStatus?.max_cpu_threads ?? 16);
+              const effectiveThreads = audioComputeStatus?.effective_cpu_threads ?? 4;
+              const badgeText = computeSwitching
+                ? "切换中..."
+                : anyGpuActive
+                  ? dsInfo?.active_provider === "CUDAExecutionProvider"
+                    ? "GPU · CUDA"
+                    : "GPU · DirectML"
+                  : audioComputeStatus
+                    ? "CPU"
+                    : "检测中...";
+              const dsLabel = dsInfo
+                ? dsInfo.onnx_ready
+                  ? formatOrtProvider(dsInfo.active_provider)
+                  : "未就绪"
+                : "待检测";
+              const vvLabel = vvInfo
+                ? vvInfo.ready
+                  ? vvInfo.is_gpu_mode
+                    ? vvInfo.supported_devices.cuda
+                      ? "CUDA (GPU)"
+                      : "DirectML (GPU)"
+                    : "CPU"
+                  : "待预热"
+                : "待检测";
+              const commitThreads = (val: number) => {
+                const clamped = Math.max(0, Math.min(maxThreads, Math.round(val)));
+                if (clamped === settings.renderCpuThreads) return;
+                if (onUpdateRenderCompute) {
+                  onUpdateRenderCompute(settings.renderDevice, clamped);
+                } else {
+                  onChange({ ...settings, renderCpuThreads: clamped });
+                }
+              };
+              return (
+                <div className="settings-section">
+                  <div className="settings-row-head">
+                    <span className="settings-label">声音渲染加速（GPU / CPU）</span>
+                    <span className={`builtin-badge ${anyGpuActive && !computeSwitching ? "ready" : ""}`}>
+                      {badgeText}
+                    </span>
+                  </div>
+
+                  <div className="audition-lang-grid">
+                    {COMPUTE_MODE_OPTIONS.map((opt) => {
+                      const active = settings.renderDevice === opt.id;
+                      const gpuUnavailable =
+                        opt.id === "gpu" && audioComputeStatus !== null && !anyGpuAvailable;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={computeSwitching || gpuUnavailable}
+                          className={`mode-chip ${active ? "active" : ""}`}
+                          data-tip={
+                            gpuUnavailable
+                              ? "当前环境未检测到可用 DirectML/CUDA 加速后端"
+                              : opt.id === "auto"
+                                ? "优先使用 GPU（DirectML），不可用时自动回退 CPU"
+                                : opt.id === "gpu"
+                                  ? "强制优先 GPU 推理（不支持的算子自动回退 CPU）"
+                                  : "强制全部使用 CPU 线程推理"
+                          }
+                          onClick={() => {
+                            if (opt.id === settings.renderDevice) return;
+                            if (onUpdateRenderCompute) {
+                              onUpdateRenderCompute(opt.id, settings.renderCpuThreads);
+                            } else {
+                              onChange({ ...settings, renderDevice: opt.id });
+                            }
+                          }}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="settings-status-line">
+                    <IconVoiceWave size={13} />
+                    <span style={{ flex: 1 }}>
+                      DiffSinger: {dsLabel} · VOICEVOX: {vvLabel}
+                    </span>
+                  </div>
+
+                  <div className="slider-row" style={{ marginTop: 2 }}>
+                    <span className="settings-label">CPU 线程数</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={maxThreads}
+                      step={1}
+                      disabled={computeSwitching}
+                      value={Math.min(threadDraft, maxThreads)}
+                      onChange={(e) => setThreadDraft(Number(e.target.value))}
+                      onPointerUp={(e) => commitThreads(Number((e.currentTarget as HTMLInputElement).value))}
+                      onKeyUp={(e) => {
+                        if (
+                          e.key === "ArrowLeft" ||
+                          e.key === "ArrowRight" ||
+                          e.key === "ArrowUp" ||
+                          e.key === "ArrowDown" ||
+                          e.key === "Home" ||
+                          e.key === "End" ||
+                          e.key === "PageUp" ||
+                          e.key === "PageDown"
+                        ) {
+                          commitThreads(Number((e.currentTarget as HTMLInputElement).value));
+                        }
+                      }}
+                      onBlur={(e) => commitThreads(Number((e.currentTarget as HTMLInputElement).value))}
+                    />
+                    <span className="slider-val" style={{ minWidth: 74, textAlign: "right" }}>
+                      {threadDraft === 0 ? `自动 (${effectiveThreads})` : `${threadDraft} 线程`}
+                    </span>
+                  </div>
+
+                  <div className="settings-hint">
+                    DirectML 支持 NVIDIA / AMD / Intel DX12 显卡加速，显卡不可用时自动回退 CPU，切换后下一次渲染即时生效。
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         ) : tab === "shortcuts" ? (
           <div className="settings-body">

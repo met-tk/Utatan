@@ -3291,6 +3291,43 @@ class PitchControlPointInput(BaseModel):
     value: float = Field(ge=-1200.0, le=11500.0)
     interp: Literal["pchip", "linear", "ease"] = "pchip"
 
+    @model_validator(mode="before")
+    @classmethod
+    def _compat_point_input(cls, data: Any) -> Any:
+        if isinstance(data, str):
+            s = data.strip()
+            if len(s) <= 2048 and ((s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]"))):
+                try:
+                    data = json.loads(s)
+                except Exception:
+                    return data
+        if isinstance(data, (list, tuple)) and len(data) >= 2:
+            mapped: dict[str, Any] = {"tick": data[0], "value": data[1]}
+            if len(data) >= 3 and data[2] is not None and str(data[2]).strip():
+                mapped["interp"] = data[2]
+            if len(data) >= 4 and data[3] is not None and str(data[3]).strip():
+                mapped["id"] = data[3]
+            return mapped
+        if isinstance(data, dict):
+            d = dict(data)
+            if d.get("tick") is None:
+                for alt in ("t", "pos", "position", "start_tick"):
+                    if alt in d and d[alt] is not None:
+                        d["tick"] = d[alt]
+                        break
+            if d.get("value") is None:
+                for alt in ("v", "val", "cents", "pitch", "offset"):
+                    if alt in d and d[alt] is not None:
+                        d["value"] = d[alt]
+                        break
+            if d.get("interp") is None:
+                for alt in ("interpolation", "mode"):
+                    if alt in d and d[alt] is not None:
+                        d["interp"] = d[alt]
+                        break
+            return d
+        return data
+
     @field_validator("id", mode="before")
     @classmethod
     def _norm_id(cls, v: Any) -> Any:
@@ -3360,6 +3397,19 @@ class SetPitchControlPointsArgs(BaseModel):
 
         if isinstance(d.get("replace_range"), bool):
             d.pop("replace_range", None)
+
+        raw_pts = d.get("upsert_points")
+        if isinstance(raw_pts, str):
+            s = raw_pts.strip()
+            if len(s) <= 262_144 and ((s.startswith("[") and s.endswith("]")) or (s.startswith("{") and s.endswith("}"))):
+                try:
+                    raw_pts = json.loads(s)
+                except Exception:
+                    raw_pts = d.get("upsert_points")
+        if isinstance(raw_pts, dict):
+            raw_pts = [raw_pts]
+        if raw_pts is not d.get("upsert_points"):
+            d["upsert_points"] = raw_pts
         return d
 
     @field_validator("replace_range_start", "replace_range_end", mode="before")
@@ -3644,8 +3694,28 @@ class CurveKeyframeInput(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _compat_pair(cls, data: Any) -> Any:
+        if isinstance(data, str):
+            s = data.strip()
+            if len(s) <= 2048 and ((s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]"))):
+                try:
+                    data = json.loads(s)
+                except Exception:
+                    return data
         if isinstance(data, (list, tuple)) and len(data) >= 2:
             return {"tick": data[0], "value": data[1]}
+        if isinstance(data, dict):
+            d = dict(data)
+            if d.get("tick") is None:
+                for alt in ("t", "pos", "position", "start_tick"):
+                    if alt in d and d[alt] is not None:
+                        d["tick"] = d[alt]
+                        break
+            if d.get("value") is None:
+                for alt in ("v", "val"):
+                    if alt in d and d[alt] is not None:
+                        d["value"] = d[alt]
+                        break
+            return d
         return data
 
     @field_validator("tick", mode="before")
@@ -3676,6 +3746,26 @@ class EditExpressionCurveArgs(BaseModel):
     window_ticks: int = Field(default=60, ge=10, le=960)
     smooth_method: Literal["gaussian", "moving_average"] = "gaussian"
     morph_target_speaker: Optional[str] = Field(default=None, max_length=128)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _compat_keyframes(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        raw_kf = d.get("keyframes")
+        if isinstance(raw_kf, str):
+            s = raw_kf.strip()
+            if len(s) <= 262_144 and ((s.startswith("[") and s.endswith("]")) or (s.startswith("{") and s.endswith("}"))):
+                try:
+                    raw_kf = json.loads(s)
+                except Exception:
+                    raw_kf = d.get("keyframes")
+        if isinstance(raw_kf, dict):
+            raw_kf = [raw_kf]
+        if raw_kf is not d.get("keyframes"):
+            d["keyframes"] = raw_kf
+        return d
 
     @field_validator("start_tick", "end_tick", mode="before")
     @classmethod
@@ -4433,7 +4523,7 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="set_pitch_control_points",
         title="编辑 PCHIP 音高锚点",
-        description="设置音高模式（offset/absolute），并增删改或按区间替换丝滑 PCHIP 音高控制锚点。",
+        description="设置音高模式（offset/absolute），并增删改或按区间替换丝滑 PCHIP 音高控制锚点。upsert_points 每项为 {\"tick\": 整数, \"value\": 数值, \"interp\": \"pchip\"}（亦兼容 [tick, value] 简写）。",
         category="expression",
         mutates_project=True,
         requires_project=True,

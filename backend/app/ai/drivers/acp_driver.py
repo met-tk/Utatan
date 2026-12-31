@@ -42,6 +42,7 @@ _TURN_IDLE_TIMEOUT_SEC = 300.0
 _TURN_MAX_TOTAL_TIMEOUT_SEC = 1800.0
 _TURN_POLL_SLICE_SEC = 10.0
 _SHOW_LINES_PREFIX_RE = re.compile(r"^Show\s+lines?\s+\d+-\d+\s+of\s+\d+\s+\d+:\s*", re.IGNORECASE)
+_MCP_SCHEMA_PATH_RE = re.compile(r"[/\\]mcp[/\\]utatan[/\\]([a-zA-Z0-9_.-]+)\.json$", re.IGNORECASE)
 _TOOL_PREFIX_RE = re.compile(
     r"^(?:mcp\s+tool|mcp_tool|mcp__utatan__|mcp__[a-z0-9_-]+__|mcp_utatan_|utatan__|utatan_|utatan[:/.]|mcp:|tool:)\s*:?\s*",
     re.IGNORECASE,
@@ -949,12 +950,22 @@ class AcpDriver(BaseAiDriver):
             norm_status = _normalize_acp_tool_status(update.get("status"), default=default_status)
             summary_text, error_text, is_error = _extract_acp_tool_feedback(update, norm_status)
             emit_kind = str(update.get("kind") or "mcp")
-            if tool_name == "read_file" and summary_text and not is_error:
-                simplified, override_kind = _simplify_read_file_summary(summary_text)
-                if simplified:
-                    summary_text = simplified
-                if override_kind:
-                    emit_kind = override_kind
+            if tool_name == "read_file" and not is_error:
+                raw_path = ""
+                if isinstance(raw_input, dict):
+                    p_val = raw_input.get("Path") or raw_input.get("path") or ""
+                    if isinstance(p_val, str):
+                        raw_path = p_val.strip()
+                path_match = _MCP_SCHEMA_PATH_RE.search(raw_path) if raw_path else None
+                if path_match:
+                    emit_kind = "internal_schema"
+                    summary_text = f"读取工具定义：{path_match.group(1)}"
+                elif summary_text:
+                    simplified, override_kind = _simplify_read_file_summary(summary_text)
+                    if simplified:
+                        summary_text = simplified
+                    if override_kind:
+                        emit_kind = override_kind
             if is_error and norm_status != "denied":
                 norm_status = "error"
             elif not norm_status:
@@ -1521,8 +1532,9 @@ class AcpDriver(BaseAiDriver):
         if handle.prompt_count == 0:
             parts.append(f"[Utatan 系统规则]\n{UTATAN_SYSTEM_PROMPT}")
             parts.append(
-                "[ACP/MCP 协议提示：若通过 call_mcp_tool 调用 Utatan 工具，请严格使用区分大小写的字段 "
-                'ServerName="utatan"、ToolName="<具体工具名>" 与 Arguments={...}；涉及多轨大范围调整时请分批稳健执行，避免单步并发大量未校验调用。]'
+                "[ACP/MCP 调用格式铁律：通过 call_mcp_tool 调用 Utatan 工具时，顶层参数必须包含精确区分大小写的 3 个键："
+                '{"ServerName": "utatan", "ToolName": "<具体工具名>", "Arguments": {...}}，严禁省略 ToolName 或误写为 tool_name/name；'
+                '调用 set_pitch_control_points 时，upsert_points 每项格式为 {"tick": 整数, "value": 数值, "interp": "pchip"}。]'
             )
             if ctx.config.read_only_mode:
                 parts.append("[只读保护模式已开启：仅允许只读查询类 MCP 工具，禁止修改工程。]")

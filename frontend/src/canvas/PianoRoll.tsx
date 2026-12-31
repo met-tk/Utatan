@@ -8328,7 +8328,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                   type="button"
                   className="icon-btn"
                   aria-label="Loop Slot"
-                  data-tip="循环试听本句"
+                  data-tip="跳转至此句播放"
                   onClick={() => {
                     if (slotMenu.slot) onPlaySlotLoop(slotMenu.slot);
                     setSlotMenu(null);
@@ -8463,7 +8463,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                     type="button"
                     className="icon-btn"
                     aria-label="Loop Section"
-                    data-tip="循环试听本段落"
+                    data-tip="跳转至本段落播放"
                     onClick={() => {
                       if (sectionMenu.section) onPlaySectionLoop(sectionMenu.section);
                       setSectionMenu(null);

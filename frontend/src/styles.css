@@ -855,75 +855,137 @@ body,
   box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.85);
 }
 
-/* Main Header AI Button Running Animation */
+/* Main Header AI Button Running Animation (Rounded-Rect Border Beam + Spark Breathe) */
+@property --ai-beam-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
 .icon-btn.ai-busy {
   position: relative;
+  isolation: isolate;
   color: var(--accent);
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 44%, transparent);
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 26%, transparent);
   box-shadow: 0 0 0 0 var(--accent-glow);
-  animation: ai-header-breathe 1.6s ease-in-out infinite;
+  animation: ai-header-breathe 2.2s ease-in-out infinite;
 }
 
 .icon-btn.ai-busy::before {
   content: "";
   position: absolute;
-  inset: -2px;
+  inset: -1px;
   border-radius: inherit;
-  border: 1.5px solid transparent;
-  border-top-color: var(--accent);
-  border-right-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  padding: 1.5px;
+  background: conic-gradient(
+    from var(--ai-beam-angle),
+    transparent 0deg,
+    transparent 200deg,
+    color-mix(in srgb, var(--accent) 36%, transparent) 275deg,
+    var(--accent) 338deg,
+    color-mix(in srgb, var(--accent) 60%, #ffffff) 354deg,
+    transparent 360deg
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
   pointer-events: none;
-  animation: ai-header-ring-spin 1.15s linear infinite;
+  animation: ai-beam-orbit 1.9s linear infinite;
+}
+
+[data-theme-mode="light"] .icon-btn.ai-busy::before {
+  background: conic-gradient(
+    from var(--ai-beam-angle),
+    transparent 0deg,
+    transparent 190deg,
+    color-mix(in srgb, var(--accent) 44%, transparent) 268deg,
+    var(--accent) 330deg,
+    color-mix(in srgb, var(--accent) 75%, #0f172a) 352deg,
+    transparent 360deg
+  );
 }
 
 .icon-btn.ai-busy::after {
   content: "";
   position: absolute;
-  top: 2px;
-  right: 2px;
-  width: 5px;
-  height: 5px;
-  border-radius: 999px;
-  background: var(--accent);
-  box-shadow: 0 0 6px var(--accent);
+  inset: 1px;
+  border-radius: 5px;
+  background: radial-gradient(
+    circle at 50% 50%,
+    color-mix(in srgb, var(--accent) 48%, transparent) 0%,
+    transparent 74%
+  );
+  opacity: 0.2;
   pointer-events: none;
-  animation: ai-header-dot-pulse 1.0s ease-in-out infinite;
+  z-index: -1;
+  animation: ai-inner-glow 1.9s ease-in-out infinite;
 }
 
-@keyframes ai-header-ring-spin {
+.icon-btn.ai-busy svg {
+  animation: ai-spark-breathe 1.9s ease-in-out infinite;
+}
+
+@keyframes ai-beam-orbit {
+  from {
+    --ai-beam-angle: 0deg;
+  }
   to {
-    transform: rotate(360deg);
+    --ai-beam-angle: 360deg;
+  }
+}
+
+@keyframes ai-inner-glow {
+  0%,
+  100% {
+    opacity: 0.2;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
+@keyframes ai-spark-breathe {
+  0%,
+  100% {
+    transform: scale(0.94);
+    filter: drop-shadow(0 0 0 transparent);
+  }
+  50% {
+    transform: scale(1.09);
+    filter: drop-shadow(0 0 5px color-mix(in srgb, var(--accent) 72%, transparent));
   }
 }
 
 @keyframes ai-header-breathe {
   0%,
   100% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 30%, transparent);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 22%, transparent);
   }
   50% {
-    box-shadow: 0 0 12px 1px color-mix(in srgb, var(--accent) 42%, transparent);
-  }
-}
-
-@keyframes ai-header-dot-pulse {
-  0%,
-  100% {
-    opacity: 0.45;
-    transform: scale(0.8);
-  }
-  50% {
-    opacity: 1;
-    transform: scale(1.2);
+    box-shadow: 0 0 11px 0.5px color-mix(in srgb, var(--accent) 36%, transparent);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .icon-btn.ai-busy,
   .icon-btn.ai-busy::before,
-  .icon-btn.ai-busy::after {
+  .icon-btn.ai-busy::after,
+  .icon-btn.ai-busy svg {
     animation: none;
+  }
+
+  .icon-btn.ai-busy {
+    border-color: var(--accent);
+  }
+
+  .icon-btn.ai-busy::before {
+    opacity: 0;
   }
 }
 

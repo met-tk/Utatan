@@ -402,14 +402,22 @@ function simplifyReadFileText(rawText: string): { text: string; isSchema: boolea
 }
 
 function getSchemaReadToolName(t: ToolExecutionRecord): string | null {
-  if (t.category === "internal_schema") {
+  if (t.category === "internal_schema" && !isToolError(t.status)) {
     const sum = (t.summary || "").trim();
     const m = /读取工具定义[:：]\s*([a-zA-Z0-9_.:-]+)/.exec(sum);
     return m ? m[1] : sum || t.tool_name;
   }
   const nm = cleanToolName(t.tool_name || t.title).toLowerCase();
   if (nm === "read_file" && !isToolError(t.status)) {
-    const raw = (t.summary || t.result_preview || "").trim();
+    const sum = (t.summary || "").trim();
+    const sumMatch = /^读取工具定义[:：]\s*([a-zA-Z0-9_.:-]+)/.exec(sum);
+    if (sumMatch) return sumMatch[1];
+    const argsRaw = (t.args_preview || "").trim();
+    if (argsRaw) {
+      const pathMatch = /[/\\]mcp[/\\]utatan[/\\]([a-zA-Z0-9_.-]+)\.json/i.exec(argsRaw);
+      if (pathMatch) return pathMatch[1];
+    }
+    const raw = (sum || t.result_preview || "").trim();
     if (raw) {
       const info = simplifyReadFileText(raw);
       if (info.isSchema) return info.schemaTool || info.text;
@@ -494,7 +502,13 @@ function resolveToolDisplay(
         ? simplifyReadFileText(rawTxt).text
         : rawTxt;
     if (txt && !isRedundantWithToolName(txt, name, rawName)) {
-      return { name, detail: txt, isError: item.asErr || errState };
+      const friendlyDetail =
+        (item.asErr || errState) &&
+        name === "call_mcp_tool" &&
+        txt.includes("missing property 'ToolName'")
+          ? "AI 包装调用漏填 ToolName 字段，已自动按规范重调（missing property 'ToolName'）"
+          : txt;
+      return { name, detail: friendlyDetail, isError: item.asErr || errState };
     }
   }
   if (errState) {

@@ -359,11 +359,10 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     notes = (
         f"Utatan {version} 正式发行版\n\n"
-        "- 新增选区右键“重划为独立歌词块（保留原歌词）”：选中含歌词音符后可将其单独划定为独立歌词槽位，完整保留原歌词、多拍汉字词形与拉丁语空格，自动拆分/裁切/吸收重叠旧槽位，与新建空白歌词块按钮并列（纯线性 SVG 图标）\n"
-        "- 完善曲式段落 (`SectionItem`) 完整生命周期与泳道右键菜单：卷帘顶部曲式段落泳道与右侧槽位栏段落标题均支持右键纯图标微菜单（循环试听、重命名、追加槽位、按位置拆分、与下一段合并、色标圆点切换、删除并自动归并所属乐句），段落泳道支持双击内联改名，槽位泳道空白处支持一键重划下方有词音符\n"
-        "- 修复 AI 悬浮窗工具行文字重叠、报错刷屏与 300s 误超时：修正 `.ai-tool-left` 与 `.ai-tool-summary` 弹性截断彻底杜绝重叠；保留 `call_mcp_tool` 真实名称并将 AGY 懒加载 `read_file` 工具定义合并折叠为紧凑胶囊；已自愈报错实时收敛进“自动重试”折叠条并对相同报错按 `×N` 去重聚合，消除双重错误横幅；ACP/Codex 驱动升级为活跃度感知空闲超时（300s 无响应中止 / 30 分钟封顶）并补发取消信令\n"
-        "- 大幅扩展钢琴卷帘窗双轴缩放上下限并适配极限渲染：横向缩放扩展至 `0.02–48.0`，纵向行高扩展至 `4–144px`；增加动态网格线步长与小节标尺步幅自适应，修复极低行高下黑键溢出与标签叠字\n"
-        "- 新增工作室级 AI 运行状态动效：AI 悬浮窗运行期间启用顶部流光能量条、4 柱律动声波均衡器 + 实时运行计时条、流式思考框与输入框脉冲光边；主工作台右上角 AI 按钮同步联动旋转光环与活跃微点提示"
+        "- 优化主工作台顶栏 AI 按钮运行态动效：替换原先旋转歪斜矩形边框为方案 A“圆角边框流光追迹 + 内核星芒呼吸”（基于 `@property --ai-beam-angle`、`conic-gradient` 与 `mask-composite: exclude` 沿 `6px` 圆角边线顺滑流转，零越界且完整适配浅色/深色主题与 `prefers-reduced-motion`）\n"
+        "- 增强 `set_pitch_control_points` 与 `edit_expression_curve` 参数容错：兼容 `[tick, value]` 二/三/四元组简写、常见键别名（`t`/`v`/`pos`/`val`/`cents` 等）、单点对象及安全长度上限内的 JSON 字符串化参数，消除 AI 自动调音时的格式校验重试\n"
+        "- 彻底折叠 AGY 懒加载 `read_file` 工具定义并强化 MCP 调用提示：修复 `_merge_tool_records` 丢弃 `internal_schema` 分类的问题，首条运行事件即识别 `mcp/utatan/<tool>.json` 路径并收敛进“加载工具定义 (N)”；强化 ACP/MCP `call_mcp_tool` 参数大小写模板并在漏填 `ToolName` 的历史重试记录中展示清晰中文说明\n"
+        "- 优化乐句槽位与曲式段落播放按钮（含 `Alt+Space` 与右键菜单播放）：改为直接跳转定位至对应起始位置并顺序播放，不再自动锁定播放区间或开启循环"
     )
     manifest = {
         "tag_name": tag,

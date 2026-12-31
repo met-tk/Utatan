@@ -3625,3 +3625,125 @@ def test_acp_display_name_and_read_file_schema_simplification():
         frozenset({"analyze_musical_context"}),
     )
     assert matched is None and exempt is False
+
+
+def test_pitch_and_curve_tool_input_coercion_compat():
+    """Verify set_pitch_control_points and edit_expression_curve accept shorthand/alias/JSON inputs safely."""
+    from pydantic import ValidationError
+    from app.ai.tools import EditExpressionCurveArgs, SetPitchControlPointsArgs
+
+    # Tuple/list shorthands (2, 3, 4 elements), dict aliases, single dict, and JSON stringified lists
+    a1 = SetPitchControlPointsArgs.model_validate(
+        {
+            "upsert_points": [
+                [240, 150],
+                [480, -80.5, "linear"],
+                [720, 0, "smooth", "pt_custom"],
+                {"t": 960, "v": 120, "mode": "ease"},
+                '{"tick": 1200, "cents": -40}',
+            ]
+        }
+    )
+    assert a1.upsert_points is not None and len(a1.upsert_points) == 5
+    assert (a1.upsert_points[0].tick, a1.upsert_points[0].value, a1.upsert_points[0].interp) == (240, 150.0, "pchip")
+    assert (a1.upsert_points[1].tick, a1.upsert_points[1].value, a1.upsert_points[1].interp) == (480, -80.5, "linear")
+    assert (a1.upsert_points[2].id, a1.upsert_points[2].interp) == ("pt_custom", "pchip")
+    assert (a1.upsert_points[3].tick, a1.upsert_points[3].value, a1.upsert_points[3].interp) == (960, 120.0, "ease")
+    assert (a1.upsert_points[4].tick, a1.upsert_points[4].value) == (1200, -40.0)
+
+    a2 = SetPitchControlPointsArgs.model_validate({"upsert_points": {"pos": 360, "val": 55}})
+    assert a2.upsert_points is not None and len(a2.upsert_points) == 1
+    assert (a2.upsert_points[0].tick, a2.upsert_points[0].value) == (360, 55.0)
+
+    a3 = SetPitchControlPointsArgs.model_validate({"upsert_points": '[{"t": 120, "v": 30}]'})
+    assert a3.upsert_points is not None and len(a3.upsert_points) == 1
+    assert (a3.upsert_points[0].tick, a3.upsert_points[0].value) == (120, 30.0)
+
+    # Non-finite or out-of-range values MUST still be rejected
+    with pytest.raises(ValidationError):
+        SetPitchControlPointsArgs.model_validate({"upsert_points": [[120, 99999]]})
+    with pytest.raises(ValidationError):
+        SetPitchControlPointsArgs.model_validate({"upsert_points": [[-5, 0]]})
+    with pytest.raises(ValidationError):
+        SetPitchControlPointsArgs.model_validate({"upsert_points": [[120, "NaN"]]})
+
+    # CurveKeyframeInput & EditExpressionCurveArgs compat
+    c1 = EditExpressionCurveArgs.model_validate(
+        {
+            "action": "draw",
+            "channel": "breathiness",
+            "keyframes": '[[0, 0.2], {"pos": 480, "val": 0.6}]',
+        }
+    )
+    assert c1.keyframes is not None and len(c1.keyframes) == 2
+    assert (c1.keyframes[0].tick, c1.keyframes[0].value) == (0, 0.2)
+    assert (c1.keyframes[1].tick, c1.keyframes[1].value) == (480, 0.6)
+
+
+def test_internal_schema_category_preserved_across_merge_and_acp_path():
+    """Verify read_file on mcp/utatan/*.json is tagged internal_schema immediately and survives tool merge."""
+    from app.ai.session_manager import _merge_tool_records
+    from app.ai.drivers.base import DriverConfig, DriverTurnContext
+
+    merged = _merge_tool_records(
+        {"id": "tc_1", "tool_name": "read_file", "category": "read", "status": "running", "summary": ""},
+        {
+            "id": "tc_1",
+            "tool_name": "read_file",
+            "category": "internal_schema",
+            "status": "completed",
+            "summary": "读取工具定义：query_notes",
+        },
+        incoming_origin="harness",
+    )
+    assert merged["category"] == "internal_schema"
+    assert merged["summary"] == "读取工具定义：query_notes"
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    async def _emit(event_name: str, payload: dict[str, Any]) -> None:
+        emitted.append((event_name, payload))
+
+    async def _approve(_t: str, _r: str, _a: str) -> bool:
+        return False
+
+    async def _run_notif():
+        drv = AcpDriver(mode="antigravity")
+        handle = _AcpSessionHandle(
+            session_key="s_schema",
+            signature=("antigravity", ("agy",), "", ""),
+            managed=process_guard.ManagedSubprocess(["agy"]),
+            acp_session_id="acp_s_1",
+            initialized=True,
+        )
+        handle.active_ctx = DriverTurnContext(
+            session_id="s_schema",
+            turn_id="t_schema",
+            user_message="",
+            history=[],
+            context_summary="",
+            config=DriverConfig(driver="antigravity"),
+            emit=_emit,
+            request_approval=_approve,
+            cancel_event=asyncio.Event(),
+        )
+        await drv._handle_notification(
+            handle,
+            "session/update",
+            {
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_path_1",
+                    "toolName": "read_file",
+                    "kind": "read",
+                    "status": "in_progress",
+                    "rawInput": {"Path": r"C:\Users\Admin\.gemini\antigravity\mcp\utatan\query_notes.json"},
+                }
+            },
+        )
+
+    _run(_run_notif())
+    assert len(emitted) == 1
+    assert emitted[0][0] == "harness_tool_update"
+    assert emitted[0][1]["kind"] == "internal_schema"
+    assert emitted[0][1]["summary"] == "读取工具定义：query_notes"

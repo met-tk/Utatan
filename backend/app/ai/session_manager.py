@@ -163,7 +163,11 @@ def _merge_tool_records(
 
     in_cat = str(incoming.get("category") or "").strip()
     ex_cat = str(existing.get("category") or "").strip()
-    if in_cat and (not ex_cat or (incoming_origin == "backend" and ex_cat in ("mcp", "execute", "other", "tool"))):
+    if in_cat and (
+        not ex_cat
+        or (in_cat == "internal_schema" and ex_cat in ("read", "mcp", "execute", "other", "tool"))
+        or (incoming_origin == "backend" and ex_cat in ("mcp", "execute", "other", "tool"))
+    ):
         merged["category"] = in_cat
     else:
         merged["category"] = ex_cat or in_cat or "mcp"

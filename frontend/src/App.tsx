@@ -4840,30 +4840,25 @@ export const App: React.FC = () => {
 
   const handlePlaySlotLoop = useCallback(
     (slot: PhraseSlot) => {
+      const startTick = Math.max(0, slot.start_tick);
       setActiveSlotId(slot.id);
-      const range = { start: slot.start_tick, end: Math.max(slot.end_tick, slot.start_tick + 480) };
-      setCustomRange(range);
-      setRangeEnabled(true);
-      setLoopEnabled(true);
-      setPlayheadTick(range.start);
-      audioEngine.setCurrentTick(range.start);
-      void startAudition(range.start, range, true);
+      setRangeEnabled(false);
+      setFocusTickTrigger((prev) => ({ tick: startTick, seq: (prev?.seq ?? 0) + 1 }));
+      setPlayheadTick(startTick);
+      audioEngine.setCurrentTick(startTick);
+      void startAudition(startTick, null, false);
     },
     [startAudition]
   );
 
   const handlePlaySectionLoop = useCallback(
     (section: SectionItem) => {
-      const range = {
-        start: Math.max(0, section.start_tick),
-        end: Math.max(section.end_tick, section.start_tick + 480),
-      };
-      setCustomRange(range);
-      setRangeEnabled(true);
-      setLoopEnabled(true);
-      setPlayheadTick(range.start);
-      audioEngine.setCurrentTick(range.start);
-      void startAudition(range.start, range, true);
+      const startTick = Math.max(0, section.start_tick);
+      setRangeEnabled(false);
+      setFocusTickTrigger((prev) => ({ tick: startTick, seq: (prev?.seq ?? 0) + 1 }));
+      setPlayheadTick(startTick);
+      audioEngine.setCurrentTick(startTick);
+      void startAudition(startTick, null, false);
     },
     [startAudition]
   );

@@ -600,7 +600,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                       className="icon-btn sec-hover-act"
                       style={{ height: 20, minWidth: 20 }}
                       aria-label="Loop Section"
-                      data-tip="循环试听本段落"
+                      data-tip="跳转至本段落播放"
                       onClick={(e) => {
                         e.stopPropagation();
                         onPlaySectionLoop(section);
@@ -800,7 +800,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                             className="icon-btn"
                             style={{ height: 20, minWidth: 20, padding: 0 }}
                             aria-label="Loop Phrase"
-                            data-tip="循环试听本句"
+                            data-tip="跳转至此句播放"
                             data-kbd="Alt+Space"
                             onClick={(e) => {
                               e.stopPropagation();
@@ -1075,7 +1075,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                 type="button"
                 className="icon-btn"
                 aria-label="Loop Section"
-                data-tip="循环试听本段落"
+                data-tip="跳转至本段落播放"
                 onClick={() => {
                   onPlaySectionLoop(deckSectionMenu.section);
                   setDeckSectionMenu(null);
@@ -1185,7 +1185,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
               type="button"
               className="icon-btn"
               aria-label="Loop Slot"
-              data-tip="循环试听本句"
+              data-tip="跳转至此句播放"
               onClick={() => {
                 onPlaySlotLoop(deckSlotMenu.slot);
                 setDeckSlotMenu(null);

@@ -1930,6 +1930,55 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
     }
 
+    // Subtle vertical locator beams & off-screen edge beacons for hovered pronunciation notes (SlotDeck <-> PianoRoll)
+    if (hoveredNoteIds.size > 0) {
+      const hoverStroke = isLight ? "#d97706" : "#fbbf24";
+      const beamFill = isLight ? "rgba(245, 158, 11, 0.13)" : "rgba(251, 191, 36, 0.14)";
+      const beamEdge = isLight ? "rgba(217, 119, 6, 0.34)" : "rgba(251, 191, 36, 0.36)";
+      ctx.save();
+      for (let i = 0; i < activeNotes.length; i++) {
+        const hn = activeNotes[i];
+        if (!hoveredNoteIds.has(hn.id)) continue;
+        const hnx = tickToX(hn.start_pos);
+        const hnw = Math.max(10, hn.length * pxPerTick);
+        const hny = pitchToY(hn.key_number) + (rowHeight >= 10 ? 1.5 : 0.5);
+        const hnh = Math.max(2, rowHeight - (rowHeight >= 10 ? 3 : 1));
+        if (hnx + hnw >= KEY_WIDTH && hnx <= W) {
+          const cx0 = Math.max(KEY_WIDTH, hnx);
+          const cx1 = Math.min(W, hnx + hnw);
+          if (cx1 > cx0) {
+            ctx.fillStyle = beamFill;
+            ctx.fillRect(cx0, effectiveHeaderH, cx1 - cx0, Math.max(0, rollBottom - effectiveHeaderH));
+            ctx.strokeStyle = beamEdge;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(Math.round(cx0) + 0.5, effectiveHeaderH);
+            ctx.lineTo(Math.round(cx0) + 0.5, rollBottom);
+            ctx.stroke();
+          }
+        } else if (hny + hnh >= effectiveHeaderH && hny <= rollBottom) {
+          // Off-screen hovered note directional beacon on left/right edge
+          const isLeftOff = hnx + hnw < KEY_WIDTH;
+          const by = Math.max(effectiveHeaderH + 8, Math.min(rollBottom - 8, hny + hnh * 0.5));
+          const bx = isLeftOff ? KEY_WIDTH + 8 : W - 8;
+          ctx.fillStyle = hoverStroke;
+          ctx.beginPath();
+          if (isLeftOff) {
+            ctx.moveTo(bx - 5, by);
+            ctx.lineTo(bx + 3, by - 5);
+            ctx.lineTo(bx + 3, by + 5);
+          } else {
+            ctx.moveTo(bx + 5, by);
+            ctx.lineTo(bx - 3, by - 5);
+            ctx.lineTo(bx - 3, by + 5);
+          }
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
     // Render sculpted glassmorphic notes
     const activeDrawId = dragRef.current.kind === "draw" ? dragRef.current.draftId : null;
     for (let i = 0; i < activeNotes.length; i++) {
@@ -1947,7 +1996,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const hasLyric = Boolean(n.lyric) && !n.is_skipped;
       const isActivePlay = false;
       const dimmed = Boolean(
-        spotlight && activeSlotId && n.slot_id !== activeSlotId && !isSelected && !isActiveDrawing
+        spotlight &&
+          activeSlotId &&
+          n.slot_id !== activeSlotId &&
+          !isSelected &&
+          !isHovered &&
+          !isActiveDrawing
       );
 
       ctx.save();
@@ -2012,7 +2066,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         // Outer border
         ctx.beginPath();
         ctx.roundRect(nx, ny, nw, nh, noteRadius);
-        if (isSelected || isHovered || isActivePlay) {
+        if (isSelected || isActivePlay) {
           ctx.strokeStyle = isSelected ? (isLight ? "#0f172a" : "#ffffff") : shadeHex(accent, isLight ? -28 : 28);
           ctx.lineWidth = isSelected ? 1.7 : 1.3;
           ctx.stroke();
@@ -2021,6 +2075,25 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           ctx.lineWidth = 0.8;
           ctx.stroke();
         }
+      }
+
+      // Vivid spotlight halo when hovered from SlotDeck pronunciation chips or rhythm dots
+      if (isHovered) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.roundRect(nx, ny, nw, nh, noteRadius);
+        ctx.fillStyle = isLight ? "rgba(255, 251, 235, 0.34)" : "rgba(254, 243, 199, 0.24)";
+        ctx.fill();
+
+        const haloColor = isLight ? "#d97706" : "#fbbf24";
+        ctx.shadowColor = isLight ? "rgba(245, 158, 11, 0.55)" : "rgba(251, 191, 36, 0.72)";
+        ctx.shadowBlur = 10;
+        ctx.strokeStyle = haloColor;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.roundRect(nx - 1.5, ny - 1.5, nw + 3, nh + 3, noteRadius + 1.5);
+        ctx.stroke();
+        ctx.restore();
       }
 
       // Sokuon staccato notch on trimmed tail
@@ -4448,7 +4521,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       return;
     }
 
-    // Measure ruler: L/R locator drag, inline close button, Shift+drag custom range draw, or playhead seek
+    // Measure ruler: Ctrl+Click set Left locator, Alt+Click set Right locator, Shift/Ctrl+Alt+drag draw range, L/R drag, or seek
     if (y < RULER_H && x >= KEY_WIDTH) {
       if (e.button === 2) {
         // Right-click on ruler is handled by onContextMenu without moving playhead
@@ -4457,11 +4530,58 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       if (e.button !== 0) {
         return;
       }
-      if (e.shiftKey) {
+      const modCtrl = e.ctrlKey || e.metaKey;
+      const modAlt = e.altKey;
+      const minStep = gridTicks || 120;
+      const defaultSpan = Math.max((gridTicks || 240) * 4, 1920);
+
+      if (e.shiftKey || (modCtrl && modAlt)) {
+        e.preventDefault();
         setHoveredRangeClose(false);
-        const anchor = quantize(xToTick(x), gridTicks || 120);
+        const anchor = Math.max(0, quantize(xToTick(x), minStep));
         dragRef.current = { kind: "range_create", anchorTick: anchor };
-        setPreviewRangeSynced({ start: anchor, end: anchor + (gridTicks || 240) });
+        setPreviewRangeSynced({ start: anchor, end: anchor + Math.max(minStep, 240) });
+        return;
+      }
+      if (modCtrl) {
+        e.preventDefault();
+        setHoveredRangeClose(false);
+        const leftTick = Math.max(0, quantize(xToTick(x), minStep));
+        let nextRange: { start: number; end: number };
+        if (effectivePlayRange && leftTick < effectivePlayRange.end) {
+          nextRange = { start: leftTick, end: effectivePlayRange.end };
+        } else if (effectivePlayRange) {
+          const span = Math.max(minStep, effectivePlayRange.end - effectivePlayRange.start);
+          nextRange = { start: leftTick, end: leftTick + span };
+        } else {
+          nextRange = { start: leftTick, end: leftTick + defaultSpan };
+        }
+        setPreviewRangeSynced(nextRange);
+        onChangePlayRange(nextRange, true);
+        dragRef.current = { kind: "range_left", originEnd: nextRange.end };
+        return;
+      }
+      if (modAlt) {
+        e.preventDefault();
+        setHoveredRangeClose(false);
+        const rightTick = Math.max(minStep, quantize(xToTick(x), minStep));
+        let nextRange: { start: number; end: number };
+        if (effectivePlayRange && rightTick > effectivePlayRange.start) {
+          nextRange = { start: effectivePlayRange.start, end: rightTick };
+        } else if (effectivePlayRange) {
+          const span = Math.max(minStep, effectivePlayRange.end - effectivePlayRange.start);
+          const nextStart = Math.max(0, rightTick - span);
+          nextRange = { start: nextStart, end: Math.max(nextStart + minStep, rightTick) };
+        } else {
+          const seedStart =
+            playheadTick >= 0 && playheadTick < rightTick
+              ? quantize(playheadTick, minStep)
+              : Math.max(0, rightTick - defaultSpan);
+          nextRange = { start: seedStart, end: Math.max(seedStart + minStep, rightTick) };
+        }
+        setPreviewRangeSynced(nextRange);
+        onChangePlayRange(nextRange, true);
+        dragRef.current = { kind: "range_right", originStart: nextRange.start };
         return;
       }
       const rangeHit = hitTestPlayRange(x, y);
@@ -8253,19 +8373,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             >
               <IconPaste size={14} />
             </button>
-            <button
-              type="button"
-              className="icon-btn"
-              aria-label="New Lyric Block Here"
-              data-tip="在此位置新建空白歌词块"
-              onClick={() => {
-                const span = Math.max(gridTicks * 4, 960);
-                onCreateSlotFromRange?.(canvasMenu.tick, canvasMenu.tick + span);
-                setCanvasMenu(null);
-              }}
-            >
-              <IconSlotAdd size={14} />
-            </button>
             {canvasMenu.containingSlot &&
               canvasMenu.tick > canvasMenu.containingSlot.start_tick + 60 &&
               canvasMenu.tick < canvasMenu.containingSlot.end_tick - 60 && (
@@ -8730,7 +8837,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               };
         return (
           <div className="studio-tooltip placement-below" style={tipStyle}>
-            <span>{`点击取消区间播放限制（或双击区间条 / 按 ${rangeKey}）`}</span>
+            <span>{`点击取消播放选区（或双击选区条 / 按 ${rangeKey}）`}</span>
           </div>
         );
       })()}
@@ -8749,7 +8856,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               type="button"
               className="icon-btn danger"
               aria-label="Clear Playback Range"
-              data-tip="解除区间播放限制"
+              data-tip="取消播放选区"
               data-kbd={getShortcutBadge("transport.toggleRange")}
               onClick={() => {
                 setRangeMenu(null);
@@ -8765,7 +8872,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 type="button"
                 className={`icon-btn ${loopEnabled ? "active" : ""}`}
                 aria-label="Toggle Range Loop"
-                data-tip={loopEnabled ? "关闭区间循环" : "开启区间循环"}
+                data-tip={loopEnabled ? "关闭选区循环" : "开启选区循环"}
                 data-kbd={getShortcutBadge("transport.toggleLoop")}
                 onClick={() => {
                   onToggleLoop();

@@ -154,6 +154,7 @@ import {
   type KanaProject,
   type LoadedVoicebankInfo,
   type LyricLanguage,
+  type MetronomeTimbre,
   type MoraUnit,
   type NoteItem,
   type NotepadPage,
@@ -744,6 +745,24 @@ function normalizeStudioSettings(raw: unknown): StudioSettings {
     backingWaveHeight: Math.round(
       numInRange(parsed.backingWaveHeight, 28, 160, DEFAULT_STUDIO_SETTINGS.backingWaveHeight)
     ),
+    metronomeVolume: numInRange(
+      parsed.metronomeVolume,
+      0,
+      1.5,
+      DEFAULT_STUDIO_SETTINGS.metronomeVolume
+    ),
+    metronomeTimbre: (
+      parsed.metronomeTimbre === "woodblock" ||
+      parsed.metronomeTimbre === "click" ||
+      parsed.metronomeTimbre === "stick" ||
+      parsed.metronomeTimbre === "sine"
+        ? parsed.metronomeTimbre
+        : DEFAULT_STUDIO_SETTINGS.metronomeTimbre
+    ) as MetronomeTimbre,
+    metronomeAccent:
+      typeof parsed.metronomeAccent === "boolean"
+        ? parsed.metronomeAccent
+        : DEFAULT_STUDIO_SETTINGS.metronomeAccent,
     aiSingerId:
       typeof parsed.aiSingerId === "number" && Number.isFinite(parsed.aiSingerId)
         ? Math.round(parsed.aiSingerId)
@@ -903,6 +922,7 @@ export const App: React.FC = () => {
   const [playheadTick, setPlayheadTick] = useState<number>(0);
   const [selectedNoteIds, setSelectedNoteIds] = useState<Set<string>>(new Set());
   const [hoveredMoraId, setHoveredMoraId] = useState<string | null>(null);
+  const [hoveredDeckNoteId, setHoveredDeckNoteId] = useState<string | null>(null);
   const [hoveredNoteMoraId, setHoveredNoteMoraId] = useState<string | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
   const [flash, setFlash] = useState<{ key: FlashKey; ok: boolean } | null>(null);
@@ -3073,6 +3093,18 @@ export const App: React.FC = () => {
     audioEngine.setBackingMix(settings.backingVolume, backingMuted);
   }, [settings.backingVolume, backingMuted]);
 
+  useEffect(() => {
+    audioEngine.setMetronomeConfig({
+      volume: settings.metronomeVolume,
+      timbre: settings.metronomeTimbre,
+      accent: settings.metronomeAccent,
+    });
+  }, [settings.metronomeVolume, settings.metronomeTimbre, settings.metronomeAccent]);
+
+  useEffect(() => {
+    setHoveredDeckNoteId(null);
+  }, [project?.project_id, activeTrack?.id]);
+
   // Automatic debounced session autosave (.utatan snapshot) for seamless resume across restarts
   useEffect(() => {
     if (!project || !autosaveReadyRef.current) return;
@@ -4498,7 +4530,7 @@ export const App: React.FC = () => {
       setIsPlaying(true);
 
       const range = overrideRange !== undefined ? overrideRange : activePlayRange;
-      const shouldLoop = overrideLoop !== undefined ? overrideLoop : loopEnabled;
+      const shouldLoop = Boolean(range) && (overrideLoop !== undefined ? overrideLoop : loopEnabled);
       const leadFrames = builtinStatus?.lead_in_frames ?? 15;
       const frameRate = builtinStatus?.frame_rate ?? 93.75;
       const voicevoxLeadInSec = leadFrames / frameRate;
@@ -4570,6 +4602,7 @@ export const App: React.FC = () => {
       await audioEngine.startPlayback({
         tracks: resolvedTracks,
         tempos: project.tempos,
+        timeSignatures: project.time_signatures,
         ticksPerBeat: project.ticks_per_beat,
         fromTick,
         playRange: range,
@@ -4809,30 +4842,65 @@ export const App: React.FC = () => {
 
   const handleClearPlayRange = useCallback(() => {
     setRangeEnabled(false);
+    setLoopEnabled(false);
     if (audioEngine.isCurrentlyPlaying()) {
       const curTick = Math.max(0, audioEngine.getCurrentTick());
-      void startAudition(curTick, null, loopEnabled);
+      void startAudition(curTick, null, false);
     }
-  }, [loopEnabled, startAudition]);
+  }, [startAudition]);
+
+  const resolveOrSeedRange = useCallback((): { start: number; end: number } => {
+    if (customRange && customRange.end > customRange.start) {
+      return customRange;
+    }
+    const seedSlot = activeSlot ?? activeTrack?.slots[0] ?? null;
+    if (seedSlot) {
+      const seeded = {
+        start: seedSlot.start_tick,
+        end: Math.max(seedSlot.end_tick, seedSlot.start_tick + 480),
+      };
+      setCustomRange(seeded);
+      return seeded;
+    }
+    const fallback = { start: 0, end: 1920 };
+    setCustomRange(fallback);
+    return fallback;
+  }, [customRange, activeSlot, activeTrack]);
 
   const handleToggleRange = useCallback(() => {
     if (rangeEnabled) {
       handleClearPlayRange();
       return;
     }
-    if (!customRange) {
-      const seedSlot = activeSlot ?? activeTrack?.slots[0] ?? null;
-      if (seedSlot) {
-        setCustomRange({
-          start: seedSlot.start_tick,
-          end: Math.max(seedSlot.end_tick, seedSlot.start_tick + 480),
-        });
-      } else {
-        setCustomRange({ start: 0, end: 1920 });
-      }
-    }
+    const nextRange = resolveOrSeedRange();
     setRangeEnabled(true);
-  }, [rangeEnabled, handleClearPlayRange, customRange, activeSlot, activeTrack]);
+    if (audioEngine.isCurrentlyPlaying()) {
+      const curTick = Math.max(0, audioEngine.getCurrentTick());
+      const restartTick =
+        curTick >= nextRange.start && curTick < nextRange.end ? curTick : nextRange.start;
+      void startAudition(restartTick, nextRange, loopEnabled);
+    }
+  }, [rangeEnabled, handleClearPlayRange, resolveOrSeedRange, loopEnabled, startAudition]);
+
+  const handleToggleLoop = useCallback(() => {
+    if (rangeEnabled && loopEnabled) {
+      setLoopEnabled(false);
+      if (audioEngine.isCurrentlyPlaying()) {
+        const curTick = Math.max(0, audioEngine.getCurrentTick());
+        void startAudition(curTick, activePlayRange, false);
+      }
+      return;
+    }
+    const nextRange = rangeEnabled && activePlayRange ? activePlayRange : resolveOrSeedRange();
+    if (!rangeEnabled) setRangeEnabled(true);
+    setLoopEnabled(true);
+    if (audioEngine.isCurrentlyPlaying()) {
+      const curTick = Math.max(0, audioEngine.getCurrentTick());
+      const restartTick =
+        curTick >= nextRange.start && curTick < nextRange.end ? curTick : nextRange.start;
+      void startAudition(restartTick, nextRange, true);
+    }
+  }, [rangeEnabled, loopEnabled, activePlayRange, resolveOrSeedRange, startAudition]);
 
   const handleChangePlayRange = useCallback(
     (nextRange: { start: number; end: number }, enableRange = true) => {
@@ -4848,6 +4916,7 @@ export const App: React.FC = () => {
       const startTick = Math.max(0, slot.start_tick);
       setActiveSlotId(slot.id);
       setRangeEnabled(false);
+      setLoopEnabled(false);
       setFocusTickTrigger((prev) => ({ tick: startTick, seq: (prev?.seq ?? 0) + 1 }));
       setPlayheadTick(startTick);
       audioEngine.setCurrentTick(startTick);
@@ -4860,6 +4929,7 @@ export const App: React.FC = () => {
     (section: SectionItem) => {
       const startTick = Math.max(0, section.start_tick);
       setRangeEnabled(false);
+      setLoopEnabled(false);
       setFocusTickTrigger((prev) => ({ tick: startTick, seq: (prev?.seq ?? 0) + 1 }));
       setPlayheadTick(startTick);
       audioEngine.setCurrentTick(startTick);
@@ -5507,7 +5577,7 @@ export const App: React.FC = () => {
     (sectionId: string) => {
       if (!activeTrack || activeTrack.sections.length <= 1) return;
       const snapshotOrdered = [...activeTrack.sections].sort(
-        (a, b) => a.start_tick - b.start_tick || a.index - b.index
+        (a, b) => (a.index ?? 0) - (b.index ?? 0) || a.start_tick - b.start_tick
       );
       if (snapshotOrdered.findIndex((s) => s.id === sectionId) < 0) return;
 
@@ -5515,7 +5585,7 @@ export const App: React.FC = () => {
         (t) => {
           if (t.sections.length <= 1) return t;
           const ordered = [...t.sections].sort(
-            (a, b) => a.start_tick - b.start_tick || a.index - b.index
+            (a, b) => (a.index ?? 0) - (b.index ?? 0) || a.start_tick - b.start_tick
           );
           const idx = ordered.findIndex((s) => s.id === sectionId);
           if (idx < 0) return t;
@@ -5672,7 +5742,7 @@ export const App: React.FC = () => {
     (sectionId: string) => {
       if (!activeTrack) return;
       const snapshotOrdered = [...activeTrack.sections].sort(
-        (a, b) => a.start_tick - b.start_tick || a.index - b.index
+        (a, b) => (a.index ?? 0) - (b.index ?? 0) || a.start_tick - b.start_tick
       );
       const snapIdx = snapshotOrdered.findIndex((s) => s.id === sectionId);
       if (snapIdx < 0 || snapIdx >= snapshotOrdered.length - 1) return;
@@ -5681,7 +5751,7 @@ export const App: React.FC = () => {
       mutateTrack(
         (t) => {
           const ordered = [...t.sections].sort(
-            (a, b) => a.start_tick - b.start_tick || a.index - b.index
+            (a, b) => (a.index ?? 0) - (b.index ?? 0) || a.start_tick - b.start_tick
           );
           const idx = ordered.findIndex((s) => s.id === sectionId);
           if (idx < 0 || idx >= ordered.length - 1) return t;
@@ -5712,7 +5782,7 @@ export const App: React.FC = () => {
   );
 
   const handleReorderSections = useCallback(
-    (sourceSectionId: string, targetSectionId: string) => {
+    (sourceSectionId: string, targetSectionId: string, position: "before" | "after" = "before") => {
       if (sourceSectionId === targetSectionId) return;
       mutateTrack(
         (t) => {
@@ -5720,10 +5790,12 @@ export const App: React.FC = () => {
             (a, b) => a.index - b.index || a.start_tick - b.start_tick
           );
           const fromIdx = ordered.findIndex((s) => s.id === sourceSectionId);
-          const toIdx = ordered.findIndex((s) => s.id === targetSectionId);
-          if (fromIdx < 0 || toIdx < 0) return t;
+          if (fromIdx < 0) return t;
           const [moved] = ordered.splice(fromIdx, 1);
-          ordered.splice(toIdx, 0, moved);
+          const targetIdx = ordered.findIndex((s) => s.id === targetSectionId);
+          if (targetIdx < 0) return t;
+          const insertIdx = position === "after" ? targetIdx + 1 : targetIdx;
+          ordered.splice(insertIdx, 0, moved);
           return {
             ...t,
             sections: ordered.map((s, i) => ({ ...s, index: i })),
@@ -5813,20 +5885,26 @@ export const App: React.FC = () => {
       mutateTrack((t) => {
         const sl = t.slots.find((item) => item.id === slotId);
         if (!sl || sl.section_id === targetSectionId) return t;
+        const sourceSectionId = sl.section_id;
+        const nextSlots = t.slots.map((item) =>
+          item.id === slotId ? { ...item, section_id: targetSectionId } : item
+        );
+        const nextSections = t.sections.map((sec) => {
+          if (sec.id !== targetSectionId && sec.id !== sourceSectionId) return sec;
+          const owned = nextSlots.filter((s) => s.section_id === sec.id);
+          if (owned.length === 0) return sec;
+          const minTick = Math.min(...owned.map((s) => s.start_tick));
+          const maxTick = Math.max(...owned.map((s) => s.end_tick));
+          return {
+            ...sec,
+            start_tick: minTick,
+            end_tick: Math.max(minTick + 120, maxTick),
+          };
+        });
         return {
           ...t,
-          sections: t.sections.map((sec) =>
-            sec.id === targetSectionId
-              ? {
-                  ...sec,
-                  start_tick: Math.min(sec.start_tick, sl.start_tick),
-                  end_tick: Math.max(sec.end_tick, sl.end_tick),
-                }
-              : sec
-          ),
-          slots: t.slots.map((item) =>
-            item.id === slotId ? { ...item, section_id: targetSectionId } : item
-          ),
+          sections: nextSections,
+          slots: nextSlots,
         };
       });
     },
@@ -7221,7 +7299,7 @@ export const App: React.FC = () => {
       "project.redo": () => handleRedo(),
 
       "transport.playPause": () => handleTogglePlay(),
-      "transport.toggleLoop": () => setLoopEnabled((v) => !v),
+      "transport.toggleLoop": () => handleToggleLoop(),
       "transport.toggleRange": () => handleToggleRange(),
       "transport.toggleMetronome": () => setMetronome((v) => !v),
 
@@ -7396,6 +7474,7 @@ export const App: React.FC = () => {
     handleSaveInPlace,
     handleSaveKroll,
     handleTogglePlay,
+    handleToggleLoop,
     handleToggleRange,
     handleClearPlayRange,
     handleToggleNotepad,
@@ -7415,7 +7494,7 @@ export const App: React.FC = () => {
     mutateTrack,
   ]);
 
-  // Bidirectional roll <-> slot mora highlight set (merged with brief AI focus_range highlight)
+  // Bidirectional roll <-> slot mora / rhythm-dot highlight set (merged with brief AI focus_range highlight)
   const hoveredNoteIds = useMemo(() => {
     const set = new Set<string>();
     if (hoveredMoraId && report) {
@@ -7426,11 +7505,14 @@ export const App: React.FC = () => {
         }
       }
     }
+    if (hoveredDeckNoteId) {
+      set.add(hoveredDeckNoteId);
+    }
     if (aiHighlightNoteIds.size > 0) {
       for (const nid of aiHighlightNoteIds) set.add(nid);
     }
     return set;
-  }, [hoveredMoraId, report, aiHighlightNoteIds]);
+  }, [hoveredMoraId, hoveredDeckNoteId, report, aiHighlightNoteIds]);
 
   // Translucent ghost notes for all other visible tracks in multi-track projects (preserving exact trackIndex)
   const ghostTracks = useMemo(() => {
@@ -7546,6 +7628,9 @@ export const App: React.FC = () => {
         bpm={project?.tempos[0]?.bpm ?? 128}
         gridTicks={gridTicks}
         metronome={metronome}
+        metronomeVolume={settings.metronomeVolume}
+        metronomeTimbre={settings.metronomeTimbre}
+        metronomeAccent={settings.metronomeAccent}
         rangeEnabled={rangeEnabled}
         loopEnabled={loopEnabled}
         isPlaying={isPlaying}
@@ -7587,8 +7672,35 @@ export const App: React.FC = () => {
         onNewProject={() => void loadNewBlankProject(true)}
         onTogglePlay={handleTogglePlay}
         onToggleRange={handleToggleRange}
-        onToggleLoop={() => setLoopEnabled((v) => !v)}
+        onToggleLoop={handleToggleLoop}
         onToggleMetronome={() => setMetronome((v) => !v)}
+        onChangeMetronomeVolume={(vol) => {
+          const clamped = Math.max(0, Math.min(1.5, vol));
+          audioEngine.setMetronomeConfig({
+            volume: clamped,
+            timbre: settings.metronomeTimbre,
+            accent: settings.metronomeAccent,
+          });
+          setSettings((prev) => ({ ...prev, metronomeVolume: clamped }));
+        }}
+        onChangeMetronomeTimbre={(timbre) => {
+          audioEngine.setMetronomeConfig({
+            volume: settings.metronomeVolume,
+            timbre,
+            accent: settings.metronomeAccent,
+          });
+          setSettings((prev) => ({ ...prev, metronomeTimbre: timbre }));
+        }}
+        onToggleMetronomeAccent={() => {
+          const nextAccent = !settings.metronomeAccent;
+          audioEngine.setMetronomeConfig({
+            volume: settings.metronomeVolume,
+            timbre: settings.metronomeTimbre,
+            accent: nextAccent,
+          });
+          setSettings((prev) => ({ ...prev, metronomeAccent: nextAccent }));
+        }}
+        onPreviewMetronome={() => audioEngine.previewMetronomeClick(true)}
         onSelectAuditionMode={handleSelectAuditionMode}
         onSelectLyricLanguage={handleSelectLyricLanguage}
         onSelectAiSinger={handleSelectAiSinger}
@@ -7887,7 +7999,7 @@ export const App: React.FC = () => {
             }}
             onChangePlayRange={handleChangePlayRange}
             onClearPlayRange={handleClearPlayRange}
-            onToggleLoop={() => setLoopEnabled((v) => !v)}
+            onToggleLoop={handleToggleLoop}
             onChangeBackingOffsetMs={handleChangeBackingOffsetMs}
             onPreviewBackingOffsetMs={handlePreviewBackingOffsetMs}
             onBackingWaveHeightChange={handleBackingWaveHeightChange}
@@ -8003,6 +8115,7 @@ export const App: React.FC = () => {
             onMoveSlotToSection={handleMoveSlotToSection}
             onBulkPour={(txt) => void handleBulkPour(txt)}
             onHoverMora={setHoveredMoraId}
+            onHoverNoteId={setHoveredDeckNoteId}
             onClickMora={(slotId, m: MoraUnit) => {
               const noteIds = report?.slot_reports[slotId]?.mora_to_note_ids[m.id] ?? [];
               if (noteIds.length > 0) {

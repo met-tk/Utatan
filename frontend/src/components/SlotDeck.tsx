@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   LYRIC_LANGUAGE_LABELS,
   SECTION_COLORS,
@@ -44,7 +44,11 @@ interface SlotDeckProps {
   onAutoDetectStructure: () => void;
   onAddSection: () => void;
   onRenameSection: (sectionId: string, label: string) => void;
-  onReorderSections: (sourceSectionId: string, targetSectionId: string) => void;
+  onReorderSections: (
+    sourceSectionId: string,
+    targetSectionId: string,
+    position?: "before" | "after"
+  ) => void;
   onPlaySectionLoop?: (section: SectionItem) => void;
   onChangeSectionColor?: (sectionId: string, color: string) => void;
   onMergeSectionWithNext?: (sectionId: string) => void;
@@ -58,9 +62,10 @@ interface SlotDeckProps {
   onMoveSlotToSection: (slotId: string, targetSectionId: string) => void;
   onBulkPour: (bulkText: string) => void;
   onHoverMora: (moraId: string | null) => void;
+  onHoverNoteId?: (noteId: string | null) => void;
   onClickMora: (slotId: string, mora: MoraUnit) => void;
   onSelectReading: (slotId: string, tokenId: string, reading: string) => void;
-  onChangeSlurSpan: (slotId: string, moraId: string, span: number) => void;
+  onChangeSlurSpan?: (slotId: string, moraId: string, span: number) => void;
 }
 
 interface PillBubbleState {
@@ -128,9 +133,9 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
   onMoveSlotToSection,
   onBulkPour,
   onHoverMora,
+  onHoverNoteId,
   onClickMora,
   onSelectReading,
-  onChangeSlurSpan,
 }) => {
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkText, setBulkText] = useState("");
@@ -190,15 +195,111 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
     kind: "slot" | "section";
     sourceId: string;
     sourceSectionId: string | null;
+    color: string;
     badge: string;
     label: string;
+    subCount?: number;
     x: number;
     y: number;
     shiftKey: boolean;
     hoverSlotId: string | null;
     hoverSectionId: string | null;
+    hoverSectionEdge: "before" | "after" | null;
+  } | null>(null);
+  const [justLanded, setJustLanded] = useState<{
+    kind: "slot" | "section";
+    ids: string[];
   } | null>(null);
   const justDraggedRef = useRef<boolean>(false);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const flipNodesRef = useRef<Map<string, HTMLElement>>(new Map());
+  const flipSnapshotRef = useRef<Map<string, number>>(new Map());
+  const autoExpandTimerRef = useRef<number | null>(null);
+  const autoExpandSecRef = useRef<string | null>(null);
+  const landingTimerRef = useRef<number | null>(null);
+  const justDraggedTimerRef = useRef<number | null>(null);
+  const activeDragCancelRef = useRef<(() => void) | null>(null);
+  const onHoverNoteIdRef = useRef(onHoverNoteId);
+  onHoverNoteIdRef.current = onHoverNoteId;
+
+  const registerFlipNode = useCallback((key: string, el: HTMLElement | null) => {
+    if (el) flipNodesRef.current.set(key, el);
+    else flipNodesRef.current.delete(key);
+  }, []);
+
+  const captureFlipSnapshot = useCallback(() => {
+    const snap = new Map<string, number>();
+    for (const [key, el] of flipNodesRef.current.entries()) {
+      snap.set(key, el.getBoundingClientRect().top);
+    }
+    flipSnapshotRef.current = snap;
+  }, []);
+
+  const flashLanded = useCallback((kind: "slot" | "section", ids: string[]) => {
+    if (landingTimerRef.current !== null) {
+      window.clearTimeout(landingTimerRef.current);
+    }
+    setJustLanded({ kind, ids });
+    landingTimerRef.current = window.setTimeout(() => {
+      landingTimerRef.current = null;
+      setJustLanded(null);
+    }, 560);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      activeDragCancelRef.current?.();
+      if (autoExpandTimerRef.current !== null) window.clearTimeout(autoExpandTimerRef.current);
+      if (landingTimerRef.current !== null) window.clearTimeout(landingTimerRef.current);
+      if (justDraggedTimerRef.current !== null) window.clearTimeout(justDraggedTimerRef.current);
+      onHoverNoteIdRef.current?.(null);
+    };
+  }, []);
+
+  // Native FLIP position animation after section reorder or cross-section slot move
+  useLayoutEffect(() => {
+    const prev = flipSnapshotRef.current;
+    if (prev.size === 0) return;
+    flipSnapshotRef.current = new Map();
+
+    const movedEls: HTMLElement[] = [];
+    for (const [key, prevTop] of prev.entries()) {
+      const el = flipNodesRef.current.get(key);
+      if (!el) continue;
+      const nextTop = el.getBoundingClientRect().top;
+      const deltaY = prevTop - nextTop;
+      if (Math.abs(deltaY) < 1.5 || Math.abs(deltaY) > 900) continue;
+      el.style.transition = "none";
+      el.style.transform = `translateY(${deltaY}px)`;
+      movedEls.push(el);
+    }
+    if (movedEls.length === 0) return;
+
+    // Force single layout reflow so browser commits inverted start positions
+    void movedEls[0].offsetHeight;
+
+    let cleanTimer: number | null = null;
+    const rafId = window.requestAnimationFrame(() => {
+      for (const el of movedEls) {
+        el.style.transition = "transform 250ms cubic-bezier(0.22, 1, 0.36, 1)";
+        el.style.transform = "";
+      }
+      cleanTimer = window.setTimeout(() => {
+        for (const el of movedEls) {
+          el.style.transition = "";
+          el.style.transform = "";
+        }
+      }, 270);
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      if (cleanTimer !== null) window.clearTimeout(cleanTimer);
+      for (const el of movedEls) {
+        el.style.transition = "";
+        el.style.transform = "";
+      }
+    };
+  }, [sections, slots]);
 
   const beginPointerDrag = (
     e: React.PointerEvent,
@@ -206,54 +307,123 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
       kind: "slot" | "section";
       sourceId: string;
       sourceSectionId: string | null;
+      color: string;
       badge: string;
       label: string;
+      subCount?: number;
     }
   ) => {
     if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest("input, textarea, button")) return;
+    // Cancel any leftover drag session before starting a fresh one
+    activeDragCancelRef.current?.();
 
     const startX = e.clientX;
     const startY = e.clientY;
     let active = false;
+    let finished = false;
     let curHoverSlot: string | null = null;
     let curHoverSec: string | null = null;
+    let curHoverEdge: "before" | "after" | null = null;
+    let lastClientY = startY;
+    let autoScrollRaf: number | null = null;
+
+    const clearAutoExpand = () => {
+      if (autoExpandTimerRef.current !== null) {
+        window.clearTimeout(autoExpandTimerRef.current);
+        autoExpandTimerRef.current = null;
+      }
+      autoExpandSecRef.current = null;
+    };
+
+    const scheduleAutoExpand = (secId: string | null) => {
+      if (!secId) {
+        clearAutoExpand();
+        return;
+      }
+      if (autoExpandSecRef.current === secId) return;
+      clearAutoExpand();
+      autoExpandSecRef.current = secId;
+      autoExpandTimerRef.current = window.setTimeout(() => {
+        autoExpandTimerRef.current = null;
+        setCollapsedSections((prev) => {
+          if (!prev.has(secId)) return prev;
+          const next = new Set(prev);
+          next.delete(secId);
+          return next;
+        });
+      }, 420);
+    };
+
+    const stepAutoScroll = () => {
+      if (!active) {
+        autoScrollRaf = null;
+        return;
+      }
+      const container = scrollContainerRef.current;
+      if (container) {
+        const rect = container.getBoundingClientRect();
+        const edgeZone = 44;
+        if (lastClientY < rect.top + edgeZone) {
+          const ratio = Math.max(0.15, (rect.top + edgeZone - lastClientY) / edgeZone);
+          container.scrollTop -= Math.round(ratio * 11);
+        } else if (lastClientY > rect.bottom - edgeZone) {
+          const ratio = Math.max(0.15, (lastClientY - (rect.bottom - edgeZone)) / edgeZone);
+          container.scrollTop += Math.round(ratio * 11);
+        }
+      }
+      autoScrollRaf = window.requestAnimationFrame(stepAutoScroll);
+    };
 
     const onMove = (ev: PointerEvent) => {
+      lastClientY = ev.clientY;
       const dist = Math.hypot(ev.clientX - startX, ev.clientY - startY);
       if (!active) {
         if (dist < 6) return;
         active = true;
         justDraggedRef.current = true;
+        autoScrollRaf = window.requestAnimationFrame(stepAutoScroll);
       }
       ev.preventDefault();
 
       const el = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
       let nextSlot: string | null = null;
       let nextSec: string | null = null;
+      let nextEdge: "before" | "after" | null = null;
 
       if (spec.kind === "slot") {
-        const slotEl = el?.closest<HTMLElement>("[data-slot-id]");
-        const hitSlotId = slotEl?.getAttribute("data-slot-id") ?? null;
-        if (hitSlotId && hitSlotId !== spec.sourceId) {
-          nextSlot = hitSlotId;
+        // Explicit section header / empty dropzone / receive-band takes priority for intuitive cross-section moves
+        const headerDropEl = el?.closest<HTMLElement>("[data-section-header-drop]");
+        const headerDropSecId = headerDropEl?.getAttribute("data-section-header-drop") ?? null;
+        if (headerDropSecId && headerDropSecId !== spec.sourceSectionId) {
+          nextSec = headerDropSecId;
         } else {
-          const secEl = el?.closest<HTMLElement>("[data-section-id]");
-          const hitSecId = secEl?.getAttribute("data-section-id") ?? null;
-          if (hitSecId && hitSecId !== spec.sourceSectionId) {
-            nextSec = hitSecId;
+          const slotEl = el?.closest<HTMLElement>("[data-slot-id]");
+          const hitSlotId = slotEl?.getAttribute("data-slot-id") ?? null;
+          if (hitSlotId && hitSlotId !== spec.sourceId) {
+            nextSlot = hitSlotId;
+          } else {
+            const secEl = el?.closest<HTMLElement>("[data-section-id]");
+            const hitSecId = secEl?.getAttribute("data-section-id") ?? null;
+            if (hitSecId && hitSecId !== spec.sourceSectionId) {
+              nextSec = hitSecId;
+            }
           }
         }
+        scheduleAutoExpand(nextSec);
       } else {
         const secEl = el?.closest<HTMLElement>("[data-section-id]");
         const hitSecId = secEl?.getAttribute("data-section-id") ?? null;
-        if (hitSecId && hitSecId !== spec.sourceId) {
+        if (secEl && hitSecId && hitSecId !== spec.sourceId) {
+          const rect = secEl.getBoundingClientRect();
           nextSec = hitSecId;
+          nextEdge = ev.clientY < rect.top + rect.height * 0.5 ? "before" : "after";
         }
       }
 
       curHoverSlot = nextSlot;
       curHoverSec = nextSec;
+      curHoverEdge = nextEdge;
       setPointerDrag({
         ...spec,
         x: ev.clientX,
@@ -261,28 +431,57 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
         shiftKey: ev.shiftKey,
         hoverSlotId: nextSlot,
         hoverSectionId: nextSec,
+        hoverSectionEdge: nextEdge,
       });
     };
 
-    const finish = (ev: PointerEvent, cancelled: boolean) => {
+    const finish = (ev: PointerEvent | null, cancelled: boolean) => {
+      if (finished) return;
+      finished = true;
+      const wasActive = active;
+      active = false;
+      activeDragCancelRef.current = null;
+
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onBlur);
+      clearAutoExpand();
+      if (autoScrollRaf !== null) {
+        window.cancelAnimationFrame(autoScrollRaf);
+        autoScrollRaf = null;
+      }
       setPointerDrag(null);
 
-      if (active && !cancelled) {
+      if (wasActive && !cancelled && ev) {
         if (spec.kind === "slot") {
           if (curHoverSlot) {
+            captureFlipSnapshot();
             onSwapOrCopySlotLyric(spec.sourceId, curHoverSlot, ev.shiftKey);
+            flashLanded("slot", [spec.sourceId, curHoverSlot]);
           } else if (curHoverSec) {
+            captureFlipSnapshot();
+            setCollapsedSections((prev) => {
+              if (!prev.has(curHoverSec!)) return prev;
+              const next = new Set(prev);
+              next.delete(curHoverSec!);
+              return next;
+            });
             onMoveSlotToSection(spec.sourceId, curHoverSec);
+            flashLanded("slot", [spec.sourceId]);
           }
         } else if (spec.kind === "section" && curHoverSec) {
-          onReorderSections(spec.sourceId, curHoverSec);
+          captureFlipSnapshot();
+          onReorderSections(spec.sourceId, curHoverSec, curHoverEdge ?? "before");
+          flashLanded("section", [spec.sourceId]);
         }
       }
-      if (active) {
-        window.setTimeout(() => {
+      if (wasActive) {
+        if (justDraggedTimerRef.current !== null) {
+          window.clearTimeout(justDraggedTimerRef.current);
+        }
+        justDraggedTimerRef.current = window.setTimeout(() => {
+          justDraggedTimerRef.current = null;
           justDraggedRef.current = false;
         }, 50);
       }
@@ -290,10 +489,13 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
 
     const onUp = (ev: PointerEvent) => finish(ev, false);
     const onCancel = (ev: PointerEvent) => finish(ev, true);
+    const onBlur = () => finish(null, true);
+    activeDragCancelRef.current = () => finish(null, true);
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onBlur);
   };
 
   const inputRefs = useRef<Map<string, HTMLInputElement>>(new Map());
@@ -499,7 +701,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
 
       {/* Draggable Section Groups & Phrase Slot Cards */}
       <div
-        className="slot-deck-scroll"
+        ref={scrollContainerRef}
+        className={`slot-deck-scroll ${pointerDrag ? `is-dragging-${pointerDrag.kind}` : ""}`}
         onScroll={() => {
           setLangPopover(null);
           setDeckSectionMenu(null);
@@ -508,28 +711,54 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
       >
         {groupedSections.map(({ section, slots: secSlots }, secGroupIdx) => {
           const isCollapsed = collapsedSections.has(section.id);
-          const isSecDropTarget = pointerDrag?.hoverSectionId === section.id;
+          const isDraggingThisSec =
+            pointerDrag?.kind === "section" && pointerDrag.sourceId === section.id;
+          const isSecReorderBefore =
+            pointerDrag?.kind === "section" &&
+            pointerDrag.hoverSectionId === section.id &&
+            pointerDrag.hoverSectionEdge === "before";
+          const isSecReorderAfter =
+            pointerDrag?.kind === "section" &&
+            pointerDrag.hoverSectionId === section.id &&
+            pointerDrag.hoverSectionEdge === "after";
+          const isSecReceiveSlot =
+            pointerDrag?.kind === "slot" && pointerDrag.hoverSectionId === section.id;
+          const isSecJustLanded =
+            justLanded?.kind === "section" && justLanded.ids.includes(section.id);
           const canMergeSec = secGroupIdx < groupedSections.length - 1;
           const canDeleteSec = groupedSections.length > 1;
 
           return (
             <div
               key={section.id}
+              ref={(el) => registerFlipNode(`sec:${section.id}`, el)}
               data-section-id={section.id}
-              className={`section-group ${isSecDropTarget ? "drop-target" : ""}`}
+              className={[
+                "section-group",
+                isDraggingThisSec ? "section-dragging" : "",
+                isSecReceiveSlot ? "drop-target" : "",
+                isSecJustLanded ? "just-landed" : "",
+              ]
+                .filter(Boolean)
+                .join(" ")}
               style={{ "--sec-color": section.color } as React.CSSProperties}
             >
+              {isSecReorderBefore && <div className="section-drop-line before" aria-hidden="true" />}
+
               {/* Draggable Section Header Strip */}
               <div
                 className="section-header-strip"
+                data-section-header-drop={section.id}
                 onPointerDown={(e) => {
                   if (editingSecId === section.id || e.button !== 0) return;
                   beginPointerDrag(e, {
                     kind: "section",
                     sourceId: section.id,
                     sourceSectionId: section.id,
+                    color: section.color,
                     badge: "段",
                     label: section.label,
+                    subCount: secSlots.length,
                   });
                 }}
                 onContextMenu={(e) => {
@@ -546,6 +775,9 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                 }}
               >
                 <div className="section-tag">
+                  <span className="section-grip" aria-hidden="true">
+                    <IconGrip size={11} />
+                  </span>
                   <button
                     className="icon-btn"
                     style={{ height: 18, minWidth: 18, padding: 0 }}
@@ -591,6 +823,9 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                       {section.label}
                     </span>
                   )}
+                  <span className="section-count-pill" data-tip={`本段包含 ${secSlots.length} 个乐句槽位`}>
+                    {secSlots.length}
+                  </span>
                 </div>
 
                 <div className="section-header-actions">
@@ -654,71 +889,104 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                 </div>
               </div>
 
-              {!isCollapsed &&
-                secSlots.map((sl) => {
-                  const rep = slotReports[sl.id];
-                  const isAct = sl.id === activeSlotId;
-                  const isEmpty = !sl.lyric_text.trim();
-                  const overflowCount = rep?.overflow_morae.length ?? 0;
-                  const noteCount = rep?.note_count ?? 0;
-                  const assignedCount = rep?.assigned_count ?? 0;
-                  const slotExact = overflowCount === 0 && noteCount > 0 && assignedCount === noteCount;
-                  const overflowIds = new Set((rep?.overflow_morae ?? []).map((m) => m.id));
-                  const singableMorae = (rep?.morae ?? []).filter((m) => m.kind !== "newline");
-                  const isDragging = pointerDrag?.kind === "slot" && pointerDrag.sourceId === sl.id;
-                  const isDropOver = pointerDrag?.hoverSlotId === sl.id;
-                  const globalIdx = orderedSlotIds.indexOf(sl.id);
-                  const effectiveSlotLang: LyricLanguage = sl.lyric_language || lyricLanguage;
-                  const isLangOverride = Boolean(sl.lyric_language);
-                  const isLangOpen = langPopover?.slotId === sl.id;
-                  const slotPlaceholder =
-                    effectiveSlotLang === "zh"
-                      ? "汉字 / 拼音"
-                      : effectiveSlotLang === "en"
-                        ? "English"
-                        : "かな / 漢字";
-
-                  return (
+              {!isCollapsed && (
+                <div className="section-slots-branch">
+                  {isSecReceiveSlot && (
                     <div
-                      key={sl.id}
-                      data-slot-id={sl.id}
-                      className={[
-                        "slot-card",
-                        isAct ? "active" : "",
-                        isEmpty ? "empty-slot" : "",
-                        isDragging ? "dragging" : "",
-                        isDropOver ? "drop-swap" : "",
-                      ]
-                        .filter(Boolean)
-                        .join(" ")}
-                      onPointerDown={(e) => {
-                        if (e.button !== 0) return;
-                        beginPointerDrag(e, {
-                          kind: "slot",
-                          sourceId: sl.id,
-                          sourceSectionId: section.id,
-                          badge: String(sl.index + 1).padStart(2, "0"),
-                          label: sl.lyric_text.trim() || "空白槽位",
-                        });
-                      }}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setLangPopover(null);
-                        setPillBubble(null);
-                        setDeckSectionMenu(null);
-                        onSelectSlot(sl.id, false);
-                        setDeckSlotMenu({
-                          x: Math.min(window.innerWidth - 196, Math.max(8, e.clientX + 4)),
-                          y: Math.min(window.innerHeight - 64, Math.max(8, e.clientY + 4)),
-                          slot: sl,
-                        });
-                      }}
-                      onClick={() => {
-                        if (justDraggedRef.current) return;
-                        onSelectSlot(sl.id, true);
-                      }}
+                      className="section-receive-band"
+                      data-section-header-drop={section.id}
                     >
+                      <span className="section-receive-dot" />
+                      <span>移入段落「{section.label}」</span>
+                    </div>
+                  )}
+
+                  {secSlots.length === 0 && !isSecReceiveSlot && (
+                    <div
+                      className="section-empty-dropzone"
+                      data-section-header-drop={section.id}
+                      onClick={() => onAddSlotInSection(section.id)}
+                      data-tip="点击追加空白槽位，或将其他乐句槽位拖入此段落"
+                    >
+                      <IconPlus size={11} />
+                    </div>
+                  )}
+
+                  {secSlots.map((sl) => {
+                    const rep = slotReports[sl.id];
+                    const isAct = sl.id === activeSlotId;
+                    const isEmpty = !sl.lyric_text.trim();
+                    const overflowCount = rep?.overflow_morae.length ?? 0;
+                    const noteCount = rep?.note_count ?? 0;
+                    const assignedCount = rep?.assigned_count ?? 0;
+                    const slotExact = overflowCount === 0 && noteCount > 0 && assignedCount === noteCount;
+                    const overflowIds = new Set((rep?.overflow_morae ?? []).map((m) => m.id));
+                    const singableMorae = (rep?.morae ?? []).filter((m) => m.kind !== "newline");
+                    const isDragging = pointerDrag?.kind === "slot" && pointerDrag.sourceId === sl.id;
+                    const isDropOver = pointerDrag?.hoverSlotId === sl.id;
+                    const isDropCopy = isDropOver && Boolean(pointerDrag?.shiftKey);
+                    const isSlotJustLanded =
+                      justLanded?.kind === "slot" && justLanded.ids.includes(sl.id);
+                    const globalIdx = orderedSlotIds.indexOf(sl.id);
+                    const effectiveSlotLang: LyricLanguage = sl.lyric_language || lyricLanguage;
+                    const isLangOverride = Boolean(sl.lyric_language);
+                    const isLangOpen = langPopover?.slotId === sl.id;
+                    const slotPlaceholder =
+                      effectiveSlotLang === "zh"
+                        ? "汉字 / 拼音"
+                        : effectiveSlotLang === "en"
+                          ? "English"
+                          : "かな / 漢字";
+
+                    return (
+                      <div
+                        key={sl.id}
+                        ref={(el) => registerFlipNode(`slot:${sl.id}`, el)}
+                        data-slot-id={sl.id}
+                        className={[
+                          "slot-card",
+                          isAct ? "active" : "",
+                          isEmpty ? "empty-slot" : "",
+                          isDragging ? "dragging" : "",
+                          isDropOver ? (isDropCopy ? "drop-copy" : "drop-swap") : "",
+                          isSlotJustLanded ? "just-landed" : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" ")}
+                        onPointerDown={(e) => {
+                          if (e.button !== 0) return;
+                          beginPointerDrag(e, {
+                            kind: "slot",
+                            sourceId: sl.id,
+                            sourceSectionId: section.id,
+                            color: section.color,
+                            badge: String(sl.index + 1).padStart(2, "0"),
+                            label: sl.lyric_text.trim() || "空白槽位",
+                          });
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setLangPopover(null);
+                          setPillBubble(null);
+                          setDeckSectionMenu(null);
+                          onSelectSlot(sl.id, false);
+                          setDeckSlotMenu({
+                            x: Math.min(window.innerWidth - 196, Math.max(8, e.clientX + 4)),
+                            y: Math.min(window.innerHeight - 64, Math.max(8, e.clientY + 4)),
+                            slot: sl,
+                          });
+                        }}
+                        onClick={() => {
+                          if (justDraggedRef.current) return;
+                          onSelectSlot(sl.id, true);
+                        }}
+                      >
+                        {isDropOver && (
+                          <span className={`slot-drop-badge ${isDropCopy ? "copy" : "swap"}`}>
+                            {isDropCopy ? "复制" : "交换"}
+                          </span>
+                        )}
                       {/* Top Row: Drag Grip + Index + Language Badge + Rhythm Dot Matrix + Ratio + Quick Actions */}
                       <div className="slot-card-top">
                         <span
@@ -776,6 +1044,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                                 key={nid}
                                 className={`rhythm-dot ${filled ? (n?.is_slur ? "slur" : "filled") : ""}`}
                                 style={{ width: w }}
+                                onMouseEnter={() => onHoverNoteId?.(nid)}
+                                onMouseLeave={() => onHoverNoteId?.(null)}
                               />
                             );
                           })}
@@ -961,7 +1231,11 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                                 ]
                                   .filter(Boolean)
                                   .join(" ")}
-                                data-tip={hasCand ? "点击切换多音字读音 / 滚轮调连音跨度" : "滚轮调整该字连音音符数"}
+                                data-tip={
+                                  hasCand
+                                    ? "点击切换多音字读音（悬浮高亮左侧音符）"
+                                    : "悬浮高亮左侧对应音符 / 点击选中试听"
+                                }
                                 onMouseEnter={() => onHoverMora(m.id)}
                                 onMouseLeave={() => onHoverMora(null)}
                                 onClick={(e) => {
@@ -977,16 +1251,6 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                                     });
                                   }
                                 }}
-                                onWheel={(e) => {
-                                  if (m.kind === "normal") {
-                                    e.preventDefault();
-                                    const next = Math.max(
-                                      0,
-                                      Math.min(8, extraSlur + (e.deltaY < 0 ? 1 : -1))
-                                    );
-                                    onChangeSlurSpan(sl.id, m.id, next);
-                                  }
-                                }}
                               >
                                 <span>{m.display}</span>
                                 {extraSlur > 0 && <span className="mora-slur-num">+{extraSlur}</span>}
@@ -998,6 +1262,10 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                     </div>
                   );
                 })}
+                </div>
+              )}
+
+              {isSecReorderAfter && <div className="section-drop-line after" aria-hidden="true" />}
             </div>
           );
         })}
@@ -1252,21 +1520,33 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
       {/* Floating Translucent Drag Preview Ghost */}
       {pointerDrag && (
         <div
-          className="drag-ghost-pill"
-          style={{ left: pointerDrag.x + 14, top: pointerDrag.y - 18 }}
+          className={`drag-ghost-pill ${pointerDrag.kind === "section" ? "is-section" : "is-slot"}`}
+          style={
+            {
+              left: pointerDrag.x + 14,
+              top: pointerDrag.y - 18,
+              "--ghost-color": pointerDrag.color,
+            } as React.CSSProperties
+          }
         >
+          <span className="drag-ghost-swatch" aria-hidden="true" />
           <span className="drag-ghost-badge">{pointerDrag.badge}</span>
           <span className="drag-ghost-text">{pointerDrag.label}</span>
+          {pointerDrag.kind === "section" && typeof pointerDrag.subCount === "number" && (
+            <span className="drag-ghost-count">{pointerDrag.subCount}</span>
+          )}
           {pointerDrag.kind === "slot" && pointerDrag.hoverSlotId && (
-            <span className="drag-ghost-action">
-              {pointerDrag.shiftKey ? "复制歌词" : "交换歌词"}
+            <span className={`drag-ghost-action ${pointerDrag.shiftKey ? "copy" : "swap"}`}>
+              {pointerDrag.shiftKey ? "复制" : "交换"}
             </span>
           )}
           {pointerDrag.kind === "slot" && pointerDrag.hoverSectionId && (
-            <span className="drag-ghost-action">移入该段</span>
+            <span className="drag-ghost-action move">移入该段</span>
           )}
           {pointerDrag.kind === "section" && pointerDrag.hoverSectionId && (
-            <span className="drag-ghost-action">重排段落</span>
+            <span className="drag-ghost-action move">
+              {pointerDrag.hoverSectionEdge === "after" ? "置于下方" : "置于上方"}
+            </span>
           )}
         </div>
       )}

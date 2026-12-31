@@ -18,6 +18,7 @@ import {
   type KanaOutputMode,
   type LoadedVoicebankInfo,
   type LyricLanguage,
+  type MetronomeTimbre,
   type SokuonStrategy,
   type TrackItem,
   type VocalRulesConfig,
@@ -68,6 +69,9 @@ interface MicroHeaderProps {
   bpm: number;
   gridTicks: number;
   metronome: boolean;
+  metronomeVolume: number;
+  metronomeTimbre: MetronomeTimbre;
+  metronomeAccent: boolean;
   rangeEnabled: boolean;
   loopEnabled: boolean;
   isPlaying: boolean;
@@ -111,6 +115,10 @@ interface MicroHeaderProps {
   onToggleRange: () => void;
   onToggleLoop: () => void;
   onToggleMetronome: () => void;
+  onChangeMetronomeVolume: (volume: number) => void;
+  onChangeMetronomeTimbre: (timbre: MetronomeTimbre) => void;
+  onToggleMetronomeAccent: () => void;
+  onPreviewMetronome: () => void;
   onSelectAuditionMode: (mode: AuditionMode) => void;
   onSelectLyricLanguage: (lang: LyricLanguage) => void;
   onSelectAiSinger: (singerId: number) => void;
@@ -169,6 +177,13 @@ const CHOON_OPTS: Array<{ v: ChoonStrategy; s: string; tip: string }> = [
   { v: "keep", s: "ー", tip: "保持原样长音棒" },
 ];
 
+const METRONOME_TIMBRES: Array<{ id: MetronomeTimbre; label: string; tip: string }> = [
+  { id: "woodblock", label: "木鱼", tip: "温润木质敲击共鸣（默认）" },
+  { id: "click", label: "清脆", tip: "短促高穿透电子点击" },
+  { id: "stick", label: "鼓棒", tip: "鼓棒敲击边击数拍" },
+  { id: "sine", label: "柔和", tip: "干净纯正弦滴答声" },
+];
+
 export const MicroHeader: React.FC<MicroHeaderProps> = ({
   projectName,
   tracks,
@@ -178,6 +193,9 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   bpm,
   gridTicks,
   metronome,
+  metronomeVolume,
+  metronomeTimbre,
+  metronomeAccent,
   rangeEnabled,
   loopEnabled,
   isPlaying,
@@ -221,6 +239,10 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   onToggleRange,
   onToggleLoop,
   onToggleMetronome,
+  onChangeMetronomeVolume,
+  onChangeMetronomeTimbre,
+  onToggleMetronomeAccent,
+  onPreviewMetronome,
   onSelectAuditionMode,
   onSelectLyricLanguage,
   onSelectAiSinger,
@@ -242,6 +264,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   const [rulesOpen, setRulesOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [engineOpen, setEngineOpen] = useState(false);
+  const [metroOpen, setMetroOpen] = useState(false);
   const [voiceSearch, setVoiceSearch] = useState("");
   const [voiceFilter, setVoiceFilter] = useState<VoiceFilterId>("all");
 
@@ -260,6 +283,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   const rulesRef = useRef<HTMLDivElement | null>(null);
   const voiceRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<HTMLDivElement | null>(null);
+  const metroRef = useRef<HTMLDivElement | null>(null);
   const bpmDragRef = useRef<{ startY: number; startBpm: number } | null>(null);
 
   useEffect(() => {
@@ -278,6 +302,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
       if (rulesRef.current && !rulesRef.current.contains(e.target as Node)) setRulesOpen(false);
       if (voiceRef.current && !voiceRef.current.contains(e.target as Node)) setVoiceOpen(false);
       if (engineRef.current && !engineRef.current.contains(e.target as Node)) setEngineOpen(false);
+      if (metroRef.current && !metroRef.current.contains(e.target as Node)) setMetroOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -287,6 +312,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
         setRulesOpen(false);
         setVoiceOpen(false);
         setEngineOpen(false);
+        setMetroOpen(false);
       }
     };
     window.addEventListener("mousedown", close);
@@ -715,9 +741,9 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                   ? "停止试听"
                   : rangeEnabled
                     ? loopEnabled
-                      ? "循环试听标尺选定区间"
-                      : "试听标尺选定区间"
-                    : "从播放头开始试听整曲"
+                      ? "循环试听当前选区"
+                      : "试听当前选区"
+                    : "从播放头开始播放"
             }
             data-kbd={keymap["transport.playPause"] ? formatShortcutLabel(keymap["transport.playPause"]) : undefined}
             onClick={onTogglePlay}
@@ -731,8 +757,8 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
             aria-pressed={rangeEnabled}
             data-tip={
               rangeEnabled
-                ? `区间播放已锁定（点击、按 ${keymap["transport.toggleRange"] ? formatShortcutLabel(keymap["transport.toggleRange"]) : "P"} 或点标尺 × 解除限制）`
-                : "当前整曲自由播放（点击开启可自由拖拽的区间播放限制）"
+                ? "取消播放选区（当前仅播放标尺选定区间）"
+                : "激活播放选区（标尺 Ctrl+左键设起点 / Alt+左键设终点 / Shift+拖拽划区）"
             }
             data-kbd={keymap["transport.toggleRange"] ? formatShortcutLabel(keymap["transport.toggleRange"]) : undefined}
             onClick={onToggleRange}
@@ -771,16 +797,15 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
           </button>
 
           <button
-            className={`icon-btn ${loopEnabled ? "active" : ""}`}
-            aria-label="Loop Slot"
+            className={`icon-btn ${rangeEnabled && loopEnabled ? "active" : ""}`}
+            aria-label="Loop Selection"
+            aria-pressed={rangeEnabled && loopEnabled}
             data-tip={
-              loopEnabled
-                ? rangeEnabled
-                  ? "区间循环已开启（点击改为单次播放）"
-                  : "整曲循环已开启（点击改为单次播放）"
+              rangeEnabled && loopEnabled
+                ? "选区循环已开启（点击关闭循环）"
                 : rangeEnabled
-                  ? "单次播放区间（点击开启区间循环）"
-                  : "单次播放整曲（点击开启循环播放）"
+                  ? "开启选区循环播放"
+                  : "激活选区并循环播放当前选区"
             }
             data-kbd={keymap["transport.toggleLoop"] ? formatShortcutLabel(keymap["transport.toggleLoop"]) : undefined}
             onClick={onToggleLoop}
@@ -788,15 +813,100 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
             <IconLoop />
           </button>
 
-          <button
-            className={`icon-btn ${metronome ? "active" : ""}`}
-            aria-label="Metronome"
-            data-tip="节拍器开关"
-            data-kbd={keymap["transport.toggleMetronome"] ? formatShortcutLabel(keymap["transport.toggleMetronome"]) : undefined}
-            onClick={onToggleMetronome}
-          >
-            <IconMetronome />
-          </button>
+          <div className="popover-anchor" ref={metroRef}>
+            <button
+              className={`icon-btn ${metronome ? "active" : ""} ${metroOpen ? "metro-menu-open" : ""}`}
+              aria-label="Metronome"
+              aria-pressed={metronome}
+              data-tip="节拍器开关（右键调整音量与音色）"
+              data-kbd={keymap["transport.toggleMetronome"] ? formatShortcutLabel(keymap["transport.toggleMetronome"]) : undefined}
+              onClick={onToggleMetronome}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setMetroOpen((v) => !v);
+              }}
+            >
+              <IconMetronome />
+            </button>
+
+            {metroOpen && (
+              <div
+                className="glass-popover metro-popover"
+                role="dialog"
+                aria-label="Metronome Settings"
+                onContextMenu={(e) => e.preventDefault()}
+              >
+                <div className="metro-popover-head">
+                  <span className="popover-caption" style={{ marginBottom: 0 }}>
+                    节拍器
+                  </span>
+                  <div className="metro-head-acts">
+                    <button
+                      type="button"
+                      className={`metro-accent-btn ${metronomeAccent ? "active" : ""}`}
+                      aria-pressed={metronomeAccent}
+                      data-tip={metronomeAccent ? "强拍重音已开启（每小节首拍高音强调）" : "强拍重音已关闭（每拍等重）"}
+                      onClick={() => {
+                        onToggleMetronomeAccent();
+                        onPreviewMetronome();
+                      }}
+                    >
+                      重拍
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      style={{ height: 22, minWidth: 22, padding: 0 }}
+                      aria-label="Preview Metronome"
+                      data-tip="试听当前音色与音量"
+                      onClick={onPreviewMetronome}
+                    >
+                      <IconPlay size={11} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="metro-vol-row">
+                  <input
+                    type="range"
+                    className="metro-vol-slider"
+                    aria-label="Metronome Volume"
+                    min={0}
+                    max={150}
+                    step={5}
+                    value={Math.round(metronomeVolume * 100)}
+                    data-tip={`节拍器音量 ${Math.round(metronomeVolume * 100)}%`}
+                    onChange={(e) => onChangeMetronomeVolume(Number(e.target.value) / 100)}
+                    onPointerUp={onPreviewMetronome}
+                  />
+                  <span className="metro-vol-val">{Math.round(metronomeVolume * 100)}%</span>
+                </div>
+
+                <div className="metro-timbre-grid" role="radiogroup" aria-label="Metronome Timbre">
+                  {METRONOME_TIMBRES.map((t) => {
+                    const isAct = metronomeTimbre === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={isAct}
+                        className={`metro-timbre-btn ${isAct ? "active" : ""}`}
+                        data-tip={t.tip}
+                        onClick={() => {
+                          onChangeMetronomeTimbre(t.id);
+                          onPreviewMetronome();
+                        }}
+                      >
+                        {t.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
 
           <span className="micro-sep" />
 

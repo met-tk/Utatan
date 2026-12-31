@@ -16,10 +16,12 @@ import type {
   AuditionMode,
   CurveChannelKey,
   CurvePoint,
+  MetronomeTimbre,
   NoteItem,
   PhonemeTimingOverride,
   PitchControlPoint,
   TempoPoint,
+  TimeSignaturePoint,
   TrackItem,
   TrackParams,
 } from "../types";
@@ -897,6 +899,7 @@ export interface PreviewPrewarmItem {
 export interface MultiTrackPlaybackParams {
   tracks: TrackItem[];
   tempos: TempoPoint[];
+  timeSignatures?: TimeSignaturePoint[];
   ticksPerBeat: number;
   fromTick: number;
   playRange?: { start: number; end: number } | null;
@@ -2901,19 +2904,195 @@ export class StudioAudioEngine {
     };
   }
 
-  private scheduleClick(ctx: AudioContext, when: number, accent: boolean): void {
+  private liveMetronomeConfig: {
+    volume: number;
+    timbre: MetronomeTimbre;
+    accent: boolean;
+  } = { volume: 0.8, timbre: "woodblock", accent: true };
+  private clickNoiseBuffer: AudioBuffer | null = null;
+
+  public setMetronomeConfig(cfg: {
+    volume: number;
+    timbre: MetronomeTimbre;
+    accent: boolean;
+  }): void {
+    this.liveMetronomeConfig = {
+      volume: Math.max(0, Math.min(1.5, Number.isFinite(cfg.volume) ? cfg.volume : 0.8)),
+      timbre: cfg.timbre,
+      accent: Boolean(cfg.accent),
+    };
+  }
+
+  public previewMetronomeClick(accent = true): void {
+    const ctx = this.ensureContext();
+    if (ctx.state === "closed") return;
+    if (ctx.state === "suspended") {
+      void ctx
+        .resume()
+        .then(() => {
+          if (ctx.state === "running") {
+            this.scheduleClick(ctx, ctx.currentTime + 0.008, accent);
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+    this.scheduleClick(ctx, ctx.currentTime + 0.008, accent);
+  }
+
+  private trackClickNodes(stopper: AudioScheduledSourceNode, nodes: AudioNode[]): void {
+    this.scheduledNodes.push(...nodes);
+    stopper.onended = () => {
+      for (const node of nodes) {
+        try {
+          node.disconnect();
+        } catch {
+          // already disconnected
+        }
+        const idx = this.scheduledNodes.indexOf(node);
+        if (idx >= 0) this.scheduledNodes.splice(idx, 1);
+      }
+    };
+  }
+
+  private getClickNoiseBuffer(ctx: AudioContext): AudioBuffer {
+    if (this.clickNoiseBuffer && this.clickNoiseBuffer.sampleRate === ctx.sampleRate) {
+      return this.clickNoiseBuffer;
+    }
+    const len = Math.max(128, Math.floor(ctx.sampleRate * 0.03));
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const ch = buf.getChannelData(0);
+    // Deterministic crisp percussion transient burst
+    let seed = 0x51a7b3c9;
+    for (let i = 0; i < len; i++) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      const white = (seed / 0xffffffff) * 2 - 1;
+      ch[i] = white * Math.exp(-i / (len * 0.22));
+    }
+    this.clickNoiseBuffer = buf;
+    return buf;
+  }
+
+  private scheduleClick(ctx: AudioContext, when: number, isDownbeat: boolean): void {
+    const cfg = this.liveMetronomeConfig;
+    const vol = Math.max(0, Math.min(1.5, cfg.volume));
+    if (vol <= 0.001) return;
+    const accent = isDownbeat && cfg.accent;
     const bus = this.getBusInput();
+
+    if (cfg.timbre === "woodblock") {
+      // Resonant wooden temple-block click: pitched woody body + subtle overtone knock
+      const osc1 = ctx.createOscillator();
+      const osc2 = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
+      const env = ctx.createGain();
+      const baseFreq = accent ? 1160 : 810;
+      osc1.type = "sine";
+      osc1.frequency.setValueAtTime(baseFreq * 1.16, when);
+      osc1.frequency.exponentialRampToValueAtTime(baseFreq, when + 0.018);
+      osc2.type = "triangle";
+      osc2.frequency.setValueAtTime(baseFreq * 2.45, when);
+      osc2.frequency.exponentialRampToValueAtTime(baseFreq * 1.9, when + 0.014);
+      filter.type = "bandpass";
+      filter.frequency.setValueAtTime(baseFreq * 1.25, when);
+      filter.Q.setValueAtTime(2.6, when);
+      const gain1 = ctx.createGain();
+      const gain2 = ctx.createGain();
+      gain1.gain.setValueAtTime(1.0, when);
+      gain2.gain.setValueAtTime(0.28, when);
+      const peak = (accent ? 0.34 : 0.2) * vol;
+      env.gain.setValueAtTime(0.0001, when);
+      env.gain.linearRampToValueAtTime(peak, when + 0.002);
+      env.gain.exponentialRampToValueAtTime(0.0001, when + 0.048);
+      osc1.connect(gain1);
+      osc2.connect(gain2);
+      gain1.connect(filter);
+      gain2.connect(filter);
+      filter.connect(env);
+      env.connect(bus);
+      osc1.start(when);
+      osc2.start(when);
+      osc1.stop(when + 0.054);
+      osc2.stop(when + 0.054);
+      this.trackClickNodes(osc1, [osc1, osc2, gain1, gain2, filter, env]);
+      return;
+    }
+
+    if (cfg.timbre === "click") {
+      // Ultra-crisp DAW digital click: high-transient noise burst + sharp triangle ping
+      const osc = ctx.createOscillator();
+      const oscEnv = ctx.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(accent ? 2280 : 1540, when);
+      osc.frequency.exponentialRampToValueAtTime(accent ? 1620 : 1080, when + 0.016);
+      oscEnv.gain.setValueAtTime((accent ? 0.24 : 0.14) * vol, when);
+      oscEnv.gain.exponentialRampToValueAtTime(0.0001, when + 0.02);
+      osc.connect(oscEnv);
+      oscEnv.connect(bus);
+      osc.start(when);
+      osc.stop(when + 0.024);
+
+      const noise = ctx.createBufferSource();
+      noise.buffer = this.getClickNoiseBuffer(ctx);
+      const hp = ctx.createBiquadFilter();
+      hp.type = "highpass";
+      hp.frequency.setValueAtTime(accent ? 3200 : 2400, when);
+      const nEnv = ctx.createGain();
+      nEnv.gain.setValueAtTime((accent ? 0.18 : 0.11) * vol, when);
+      nEnv.gain.exponentialRampToValueAtTime(0.0001, when + 0.014);
+      noise.connect(hp);
+      hp.connect(nEnv);
+      nEnv.connect(bus);
+      noise.start(when);
+      noise.stop(when + 0.018);
+      this.trackClickNodes(osc, [osc, oscEnv, noise, hp, nEnv]);
+      return;
+    }
+
+    if (cfg.timbre === "stick") {
+      // Drumstick / rimshot count-in crack
+      const noise = ctx.createBufferSource();
+      noise.buffer = this.getClickNoiseBuffer(ctx);
+      const bp = ctx.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.setValueAtTime(accent ? 2650 : 1850, when);
+      bp.Q.setValueAtTime(3.8, when);
+      const nEnv = ctx.createGain();
+      nEnv.gain.setValueAtTime((accent ? 0.42 : 0.26) * vol, when);
+      nEnv.gain.exponentialRampToValueAtTime(0.0001, when + 0.026);
+      noise.connect(bp);
+      bp.connect(nEnv);
+      nEnv.connect(bus);
+      noise.start(when);
+      noise.stop(when + 0.03);
+
+      const body = ctx.createOscillator();
+      const bEnv = ctx.createGain();
+      body.type = "sine";
+      body.frequency.setValueAtTime(accent ? 680 : 490, when);
+      body.frequency.exponentialRampToValueAtTime(accent ? 340 : 260, when + 0.022);
+      bEnv.gain.setValueAtTime((accent ? 0.16 : 0.1) * vol, when);
+      bEnv.gain.exponentialRampToValueAtTime(0.0001, when + 0.026);
+      body.connect(bEnv);
+      bEnv.connect(bus);
+      body.start(when);
+      body.stop(when + 0.03);
+      this.trackClickNodes(body, [noise, bp, nEnv, body, bEnv]);
+      return;
+    }
+
+    // "sine": soft clean studio tone
     const osc = ctx.createOscillator();
     const env = ctx.createGain();
     osc.type = "sine";
     osc.frequency.setValueAtTime(accent ? 1360 : 900, when);
-    env.gain.setValueAtTime(accent ? 0.16 : 0.08, when);
-    env.gain.exponentialRampToValueAtTime(0.0001, when + 0.032);
+    env.gain.setValueAtTime((accent ? 0.22 : 0.12) * vol, when);
+    env.gain.exponentialRampToValueAtTime(0.0001, when + 0.034);
     osc.connect(env);
     env.connect(bus);
     osc.start(when);
-    osc.stop(when + 0.036);
-    this.scheduledNodes.push(osc, env);
+    osc.stop(when + 0.038);
+    this.trackClickNodes(osc, [osc, env]);
   }
 
   private getCachedChunk(key: string): ChunkCacheEntry | null {
@@ -3458,13 +3637,18 @@ export class StudioAudioEngine {
       }
 
       if (params.metronome) {
+        const rawNum = params.timeSignatures?.[0]?.numerator;
+        const beatsPerBar =
+          typeof rawNum === "number" && Number.isFinite(rawNum) && rawNum >= 1
+            ? Math.round(rawNum)
+            : 4;
         const dynamicLastBeatIdx = Math.floor(timeline.secToTick(currentEndSec) / timeline.tpb);
         while (nextBeatIdx <= dynamicLastBeatIdx) {
           const beatSec = timeline.tickToSec(nextBeatIdx * timeline.tpb);
           if (beatSec > horizonSec) break;
           if (beatSec >= startSec - 0.005) {
             const when = Math.max(ctx.currentTime, this.startAudioTime + (beatSec - startSec));
-            this.scheduleClick(ctx, when, nextBeatIdx % 4 === 0);
+            this.scheduleClick(ctx, when, nextBeatIdx % beatsPerBar === 0);
           }
           nextBeatIdx++;
         }
@@ -3482,7 +3666,7 @@ export class StudioAudioEngine {
       const elapsedSec = Math.max(0, this.ctx.currentTime - this.startAudioTime);
       const curSongSec = this.startSec + elapsedSec;
       if (curSongSec >= this.activeEndSec) {
-        if (params.loop) {
+        if (params.loop && activeRange) {
           const loopStart = activeRange ? activeRange.start : 0;
           const liveMix = this.liveBackingMix;
           const liveOffsetMs = this.activeBackingOffsetMs;

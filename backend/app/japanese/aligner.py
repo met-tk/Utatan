@@ -654,32 +654,38 @@ def align_slots_to_notes(
     )
     sorted_sections = sorted(
         [s.model_copy(deep=True) for s in sections],
-        key=lambda s: (s.start_tick, s.index),
+        key=lambda s: (s.index, s.start_tick),
     )
     for idx, sec in enumerate(sorted_sections):
         sec.index = idx
 
+    valid_section_ids = {sec.id for sec in sorted_sections}
+    sections_by_tick = sorted(sorted_sections, key=lambda s: (s.start_tick, s.index))
     sorted_slots = sorted(
         [sl.model_copy(deep=True) for sl in slots],
         key=lambda sl: (sl.start_tick, sl.index),
     )
     for idx, sl in enumerate(sorted_slots):
         sl.index = idx
-        # Re-associate each slot cleanly to its containing section if present
+        # Preserve valid explicit user section assignment; only auto-associate orphan slots
+        if sl.section_id and sl.section_id in valid_section_ids:
+            continue
         matched_sec = None
-        for sec in sorted_sections:
+        for sec in sections_by_tick:
             if sec.start_tick <= sl.start_tick <= sec.end_tick:
                 matched_sec = sec.id
                 break
         if matched_sec is not None:
             sl.section_id = matched_sec
-        elif sorted_sections and not sl.section_id:
-            # Attach to nearest preceding section
-            nearest = sorted_sections[0]
-            for sec in sorted_sections:
+        elif sections_by_tick:
+            # Attach to nearest preceding section in chronological tick order
+            nearest = sections_by_tick[0]
+            for sec in sections_by_tick:
                 if sec.start_tick <= sl.start_tick:
                     nearest = sec
             sl.section_id = nearest.id
+        else:
+            sl.section_id = None
 
     # Partition notes uniquely into slots by note start_pos (note belongs to first matching slot)
     slot_note_buckets: dict[str, list[NoteItem]] = {sl.id: [] for sl in sorted_slots}

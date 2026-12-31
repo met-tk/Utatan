@@ -591,6 +591,7 @@ export type ThemePresetId =
   | "sakura";
 export type AuditionMode = "ai" | "diffsinger" | "utau" | "hybrid" | "vocal" | "piano";
 export type RenderDeviceMode = "auto" | "gpu" | "cpu";
+export type MetronomeTimbre = "woodblock" | "click" | "stick" | "sine";
 
 export interface AudioComputeStatus {
   mode: RenderDeviceMode;
@@ -652,6 +653,9 @@ export interface StudioSettings {
   auditionMode: AuditionMode;
   backingVolume: number; // 0 .. 1
   backingWaveHeight: number; // 28 .. 160 px
+  metronomeVolume: number; // 0 .. 1.5
+  metronomeTimbre: MetronomeTimbre;
+  metronomeAccent: boolean;
   aiSingerId: number;
   diffsingerBankId: string | null;
   diffsingerSpeaker: string | null;
@@ -676,6 +680,9 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   auditionMode: "ai",
   backingVolume: 0.45,
   backingWaveHeight: 44,
+  metronomeVolume: 0.8,
+  metronomeTimbre: "woodblock",
+  metronomeAccent: true,
   aiSingerId: 6000,
   diffsingerBankId: null,
   diffsingerSpeaker: null,

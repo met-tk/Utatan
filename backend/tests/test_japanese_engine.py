@@ -253,3 +253,38 @@ def test_inline_custom_lyric_and_locked_note_replace_in_place_without_shifting()
     assert rep_skip.notes[2].is_skipped is False
     assert len(rep_skip.overflow_morae) == 0
 
+
+def test_align_slots_preserves_explicit_section_membership_and_manual_section_order():
+    notes = _make_notes(9, step=480, length=480, gap_at={3: 480, 6: 1440})
+    sections, slots = auto_detect_structure(
+        notes, phrase_gap_ticks=360, section_gap_ticks=1200, preserve_lyrics=False
+    )
+    assert len(sections) == 2
+    assert len(slots) == 3
+
+    # Manually move slot[1] into section[1] even if section[0] still overlaps its ticks,
+    # and manually swap section indices (section[1] becomes index 0, section[0] becomes index 1).
+    sec0, sec1 = sections[0], sections[1]
+    slots[1].section_id = sec1.id
+    sec1.index = 0
+    sec0.index = 1
+
+    rep = align_slots_to_notes(notes, sections, slots, VocalRulesConfig(target_engine=EngineType.V4))
+    assert [s.id for s in rep.sections] == [sec1.id, sec0.id]
+    assert [s.index for s in rep.sections] == [0, 1]
+    slot_map = {sl.id: sl for sl in rep.slots}
+    assert slot_map[slots[1].id].section_id == sec1.id
+    assert slot_map[slots[0].id].section_id == sec0.id
+
+    # Orphan slot fallback must still resolve monotonically by tick even after manual section reorder
+    orphan_slots = [sl.model_copy(deep=True) for sl in rep.slots]
+    orphan_slots[0].section_id = "missing_section"
+    rep_orphan = align_slots_to_notes(notes, rep.sections, orphan_slots, VocalRulesConfig(target_engine=EngineType.V4))
+    orphan_map = {sl.id: sl for sl in rep_orphan.slots}
+    assert orphan_map[orphan_slots[0].id].section_id == sec0.id
+
+    # When sections is empty, invalid section_id is cleared to None
+    rep_empty_sec = align_slots_to_notes(notes, [], orphan_slots, VocalRulesConfig(target_engine=EngineType.V4))
+    assert all(sl.section_id is None for sl in rep_empty_sec.slots)
+
+

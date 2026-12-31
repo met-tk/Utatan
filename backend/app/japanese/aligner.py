@@ -300,6 +300,7 @@ def align_lyrics_to_notes(
         if n.custom_lyric is not None:
             n.lyric = n.custom_lyric
             n.is_slur = n.custom_lyric in ("-", "ー")
+            n.is_skipped = False
             note_eff_lang = n.lyric_language or rules.lyric_language
             if n.custom_phoneme is not None:
                 n.phoneme = n.custom_phoneme
@@ -389,15 +390,6 @@ def align_lyrics_to_notes(
     mora_to_note_ids: dict[str, list[str]] = {}
     assigned_count = 0
 
-    def advance_to_next_editable(start_idx: int) -> int:
-        idx = start_idx
-        while idx < len(sorted_notes) and (
-            sorted_notes[idx].locked or sorted_notes[idx].custom_lyric is not None
-        ):
-            apply_locked_or_custom(sorted_notes[idx], last_sung_kana)
-            idx += 1
-        return idx
-
     def find_next_phrase_start(curr_idx: int) -> int:
         if last_assigned_idx is None or curr_idx >= len(sorted_notes):
             return curr_idx
@@ -417,7 +409,16 @@ def align_lyrics_to_notes(
     for mora in analysis.morae:
         if mora.kind == "newline":
             if rules.newline_align_rest and last_assigned_idx is not None:
+                prev_cursor = note_cursor
                 note_cursor = find_next_phrase_start(note_cursor)
+                for skipped_idx in range(prev_cursor, note_cursor):
+                    skipped_note = sorted_notes[skipped_idx]
+                    if skipped_note.custom_lyric is not None or skipped_note.locked:
+                        apply_locked_or_custom(skipped_note, last_sung_kana)
+                        if skipped_note.lyric:
+                            assigned_count += 1
+                            if not skipped_note.is_slur and skipped_note.lyric not in ("っ", "br"):
+                                last_sung_kana = skipped_note.lyric
             continue
 
         if is_japanese and mora.kind == "sokuon":
@@ -433,14 +434,26 @@ def align_lyrics_to_notes(
                     mora_to_note_ids[mora.id] = [prev_note.id]
                 continue
 
-        note_cursor = advance_to_next_editable(note_cursor)
         if note_cursor >= len(sorted_notes):
             overflow.append(mora)
             continue
 
         target_note = sorted_notes[note_cursor]
+        is_protected = target_note.locked or target_note.custom_lyric is not None
 
         if mora.kind == "skip":
+            if is_protected:
+                apply_locked_or_custom(target_note, last_sung_kana)
+                target_note.mora_id = mora.id
+                target_note.token_id = mora.token_id
+                mora_to_note_ids[mora.id] = [target_note.id]
+                if target_note.lyric:
+                    assigned_count += 1
+                    last_assigned_idx = note_cursor
+                    if not target_note.is_slur and target_note.lyric not in ("っ", "br"):
+                        last_sung_kana = target_note.lyric
+                note_cursor += 1
+                continue
             target_note.is_skipped = True
             target_note.lyric = ""
             target_note.phoneme = None
@@ -450,107 +463,139 @@ def align_lyrics_to_notes(
             note_cursor += 1
             continue
 
-        is_slur_note = False
-        explicit_phoneme: Optional[str] = None
-        if is_japanese:
-            if mora.kind == "slur":
-                resolved_kana = slur_sym
-                is_slur_note = True
-            elif mora.kind == "choon":
-                if rules.choon_strategy == ChoonStrategy.SLUR:
+        if is_protected:
+            apply_locked_or_custom(target_note, last_sung_kana)
+            target_note.token_id = mora.token_id
+            target_note.mora_id = mora.id
+            target_note.surface = mora.surface
+            target_note.reading_candidates = (
+                [] if target_note.custom_lyric is not None else mora.reading_candidates
+            )
+            assigned_note_ids = [target_note.id]
+            last_assigned_idx = note_cursor
+            if target_note.lyric:
+                assigned_count += 1
+                if not target_note.is_slur and target_note.lyric not in ("っ", "br"):
+                    last_sung_kana = target_note.lyric
+            note_cursor += 1
+        else:
+            is_slur_note = False
+            explicit_phoneme: Optional[str] = None
+            if is_japanese:
+                if mora.kind == "slur":
                     resolved_kana = slur_sym
                     is_slur_note = True
-                elif rules.choon_strategy == ChoonStrategy.EXPAND_VOWEL:
-                    resolved_kana = trailing_vowel_hiragana(last_sung_kana or "あ")
+                elif mora.kind == "choon":
+                    if rules.choon_strategy == ChoonStrategy.SLUR:
+                        resolved_kana = slur_sym
+                        is_slur_note = True
+                    elif rules.choon_strategy == ChoonStrategy.EXPAND_VOWEL:
+                        resolved_kana = trailing_vowel_hiragana(last_sung_kana or "あ")
+                    else:
+                        resolved_kana = "ー"
+                elif mora.kind == "sokuon":
+                    resolved_kana = "っ"
+                    if rules.sokuon_strategy == SokuonStrategy.PHONEME_CL:
+                        explicit_phoneme = "cl"
+                elif mora.kind == "breath":
+                    resolved_kana = "br"
                 else:
-                    resolved_kana = "ー"
-            elif mora.kind == "sokuon":
-                resolved_kana = "っ"
-                if rules.sokuon_strategy == SokuonStrategy.PHONEME_CL:
-                    explicit_phoneme = "cl"
-            elif mora.kind == "breath":
-                resolved_kana = "br"
-            else:
-                resolved_kana = mora.kana
+                    resolved_kana = mora.kana
 
-            display_lyric = (
-                resolved_kana
-                if is_slur_note or resolved_kana in ("っ", "ー", "-", "br")
-                else _format_lyric(resolved_kana, rules.kana_mode, engine)
-            )
-            resolved_phoneme = (
-                explicit_phoneme
-                if explicit_phoneme is not None
-                else resolve_engine_phoneme(
-                    engine=engine,
-                    lyric=resolved_kana,
-                    prev_lyric=last_sung_kana,
-                    auto_fill=rules.auto_fill_phonemes,
-                )
-            )
-        else:
-            # Chinese ('zh') and English ('en'): clean 1-char / 1-syllable alignment
-            # without Japanese particle, sokuon, or choon vowel-expansion rules.
-            if mora.kind in ("slur", "choon"):
-                resolved_kana = slur_sym
-                display_lyric = slur_sym
-                is_slur_note = True
-                resolved_phoneme = "-" if rules.auto_fill_phonemes else None
-            elif mora.kind == "breath":
-                resolved_kana = "br"
-                display_lyric = "br"
-                resolved_phoneme = "br" if rules.auto_fill_phonemes else None
-            else:
-                resolved_kana = mora.kana
-                display_lyric = mora.display
-                is_explicit_reading = (
-                    mora.token_id in overridden_token_ids
-                    or token_pos_by_id.get(mora.token_id) in ("PHONEME", "RUBY", "LANG_PREFIX")
+                display_lyric = (
+                    resolved_kana
+                    if is_slur_note or resolved_kana in ("っ", "ー", "-", "br")
+                    else _format_lyric(resolved_kana, rules.kana_mode, engine)
                 )
                 resolved_phoneme = (
-                    (mora.kana or None)
-                    if (rules.auto_fill_phonemes or is_explicit_reading)
-                    else None
+                    explicit_phoneme
+                    if explicit_phoneme is not None
+                    else resolve_engine_phoneme(
+                        engine=engine,
+                        lyric=resolved_kana,
+                        prev_lyric=last_sung_kana,
+                        auto_fill=rules.auto_fill_phonemes,
+                    )
                 )
+            else:
+                # Chinese ('zh') and English ('en'): clean 1-char / 1-syllable alignment
+                # without Japanese particle, sokuon, or choon vowel-expansion rules.
+                if mora.kind in ("slur", "choon"):
+                    resolved_kana = slur_sym
+                    display_lyric = slur_sym
+                    is_slur_note = True
+                    resolved_phoneme = "-" if rules.auto_fill_phonemes else None
+                elif mora.kind == "breath":
+                    resolved_kana = "br"
+                    display_lyric = "br"
+                    resolved_phoneme = "br" if rules.auto_fill_phonemes else None
+                else:
+                    resolved_kana = mora.kana
+                    display_lyric = mora.display
+                    is_explicit_reading = (
+                        mora.token_id in overridden_token_ids
+                        or token_pos_by_id.get(mora.token_id) in ("PHONEME", "RUBY", "LANG_PREFIX")
+                    )
+                    resolved_phoneme = (
+                        (mora.kana or None)
+                        if (rules.auto_fill_phonemes or is_explicit_reading)
+                        else None
+                    )
 
-        target_note.lyric = display_lyric
-        target_note.is_slur = is_slur_note
-        if target_note.custom_phoneme is not None:
-            target_note.phoneme = target_note.custom_phoneme
-        elif (
-            target_note.lyric_language is not None
-            and target_note.lyric_language != rules.lyric_language
-        ):
-            target_note.phoneme = _derive_note_phoneme_for_language(
-                lyric=display_lyric,
-                note_lang=target_note.lyric_language,
-                rules=rules,
-                prev_kana=last_sung_kana,
-            )
-        else:
-            target_note.phoneme = resolved_phoneme
-        target_note.token_id = mora.token_id
-        target_note.mora_id = mora.id
-        target_note.surface = mora.surface
-        target_note.reading_candidates = mora.reading_candidates
+            target_note.lyric = display_lyric
+            target_note.is_slur = is_slur_note
+            target_note.is_skipped = False
+            if target_note.custom_phoneme is not None:
+                target_note.phoneme = target_note.custom_phoneme
+            elif (
+                target_note.lyric_language is not None
+                and target_note.lyric_language != rules.lyric_language
+            ):
+                target_note.phoneme = _derive_note_phoneme_for_language(
+                    lyric=display_lyric,
+                    note_lang=target_note.lyric_language,
+                    rules=rules,
+                    prev_kana=last_sung_kana,
+                )
+            else:
+                target_note.phoneme = resolved_phoneme
+            target_note.token_id = mora.token_id
+            target_note.mora_id = mora.id
+            target_note.surface = mora.surface
+            target_note.reading_candidates = mora.reading_candidates
 
-        assigned_note_ids = [target_note.id]
-        last_assigned_idx = note_cursor
-        if not is_slur_note and resolved_kana not in ("っ", "br"):
-            last_sung_kana = resolved_kana
-        assigned_count += 1
-        note_cursor += 1
+            assigned_note_ids = [target_note.id]
+            last_assigned_idx = note_cursor
+            if not is_slur_note and resolved_kana not in ("っ", "br"):
+                last_sung_kana = resolved_kana
+            assigned_count += 1
+            note_cursor += 1
 
         # Match slur_spans either by full namespaced mora.id or unprefixed base id
         base_mora_id = mora.id[len(id_prefix) + 1 :] if id_prefix and mora.id.startswith(id_prefix + "_") else mora.id
         extra_slurs = max(0, spans.get(mora.id, spans.get(base_mora_id, 0)))
         for _ in range(extra_slurs):
-            note_cursor = advance_to_next_editable(note_cursor)
             if note_cursor >= len(sorted_notes):
                 break
             slur_note = sorted_notes[note_cursor]
+            if slur_note.locked or slur_note.custom_lyric is not None:
+                apply_locked_or_custom(slur_note, last_sung_kana)
+                slur_note.token_id = mora.token_id
+                slur_note.mora_id = mora.id
+                slur_note.surface = mora.surface
+                if slur_note.custom_lyric is not None:
+                    slur_note.reading_candidates = []
+                assigned_note_ids.append(slur_note.id)
+                last_assigned_idx = note_cursor
+                if slur_note.lyric:
+                    assigned_count += 1
+                    if not slur_note.is_slur and slur_note.lyric not in ("っ", "br"):
+                        last_sung_kana = slur_note.lyric
+                note_cursor += 1
+                continue
             slur_note.lyric = slur_sym
             slur_note.is_slur = True
+            slur_note.is_skipped = False
             if slur_note.custom_phoneme is not None:
                 slur_note.phoneme = slur_note.custom_phoneme
             else:
@@ -573,8 +618,13 @@ def align_lyrics_to_notes(
 
     # Ensure any remaining trailing custom/locked notes keep their explicit lyric & language-derived phoneme
     for idx in range(note_cursor, len(sorted_notes)):
-        if apply_locked_or_custom(sorted_notes[idx], last_sung_kana):
-            assigned_count += 1
+        tail_note = sorted_notes[idx]
+        if tail_note.custom_lyric is not None or tail_note.locked:
+            apply_locked_or_custom(tail_note, last_sung_kana)
+            if tail_note.lyric:
+                assigned_count += 1
+                if not tail_note.is_slur and tail_note.lyric not in ("っ", "br"):
+                    last_sung_kana = tail_note.lyric
 
     unfilled = [n.id for n in sorted_notes[anchor:] if not n.lyric and not n.is_skipped]
     return AlignmentReport(
@@ -791,7 +841,7 @@ def distribute_bulk_lyrics_to_slots(
 
 def format_clipboard_text(notes: list[NoteItem], engine: EngineType, separator: str = " ") -> str:
     """Format aligned note lyrics for one-click batch pasting into target vocal editors."""
-    slur_sym = slur_symbol_for_engine(engine)
+    slur_sym = "+" if engine == EngineType.OPENUTAU else slur_symbol_for_engine(engine)
     items: list[str] = []
     for n in sorted(notes, key=lambda x: (x.start_pos, x.key_number)):
         if n.is_skipped or not n.lyric:

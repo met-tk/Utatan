@@ -433,6 +433,12 @@ export const IconChevron: React.FC<IconProps & { collapsed?: boolean }> = ({
   </svg>
 );
 
+export const IconChevronDown: React.FC<IconProps> = ({ size = 12, className }) => (
+  <svg {...base(size)} className={className}>
+    <path d="m6.5 9.5 5.5 5.5 5.5-5.5" />
+  </svg>
+);
+
 export const IconAudioTrack: React.FC<IconProps> = ({ size = 15, className }) => (
   <svg {...base(size)} className={className}>
     <path d="M9 18V6l11-2v12" />

@@ -407,10 +407,15 @@ export interface StructuredAlignmentReport {
   total_overflow: number;
 }
 
+export type EngineGroup = "vocal" | "score";
+
 export interface EngineMeta {
   id: EngineType;
   badge: string;
+  name: string;
   ext: string;
+  group: EngineGroup;
+  ruleTip: string;
   accent: string;
   accentSoft: string;
   glow: string;
@@ -418,70 +423,37 @@ export interface EngineMeta {
 }
 
 export const ENGINE_META: Record<EngineType, EngineMeta> = {
-  v4: {
-    id: "v4",
-    badge: "V4",
-    ext: ".vsqx",
-    accent: "#2DD4BF",
-    accentSoft: "rgba(45, 212, 191, 0.14)",
-    glow: "rgba(45, 212, 191, 0.42)",
-    primary: true,
-  },
   v6: {
     id: "v6",
     badge: "V6",
+    name: "VOCALOID 6",
     ext: ".vpr",
+    group: "vocal",
+    ruleTip: "延音 - · VOCALOID X-SAMPA 音素 · 缩前音促音",
     accent: "#38BDF8",
     accentSoft: "rgba(56, 189, 248, 0.14)",
     glow: "rgba(56, 189, 248, 0.42)",
     primary: true,
   },
-  cevio: {
-    id: "cevio",
-    badge: "CeV",
-    ext: ".ccs",
-    accent: "#A78BFA",
-    accentSoft: "rgba(167, 139, 250, 0.14)",
-    glow: "rgba(167, 139, 250, 0.42)",
-    primary: true,
-  },
   synthv: {
     id: "synthv",
     badge: "SV",
+    name: "Synthesizer V",
     ext: ".svp",
+    group: "vocal",
+    ruleTip: "延音 - · SynthV AI 自动音素 · 原生促音",
     accent: "#34D399",
     accentSoft: "rgba(52, 211, 153, 0.14)",
     glow: "rgba(52, 211, 153, 0.42)",
     primary: true,
   },
-  voisona: {
-    id: "voisona",
-    badge: "VSn",
-    ext: ".tssln",
-    accent: "#C084FC",
-    accentSoft: "rgba(192, 132, 252, 0.14)",
-    glow: "rgba(192, 132, 252, 0.42)",
-  },
-  openutau: {
-    id: "openutau",
-    badge: "OU",
-    ext: ".ustx",
-    accent: "#60A5FA",
-    accentSoft: "rgba(96, 165, 250, 0.14)",
-    glow: "rgba(96, 165, 250, 0.42)",
-  },
-  utau: {
-    id: "utau",
-    badge: "UT",
-    ext: ".ust",
-    accent: "#818CF8",
-    accentSoft: "rgba(129, 140, 248, 0.14)",
-    glow: "rgba(129, 140, 248, 0.42)",
-  },
   ace: {
     id: "ace",
     badge: "ACE",
+    name: "ACE Studio",
     ext: ".acep",
+    group: "vocal",
+    ruleTip: "延音 - · ACE AI 自动音素 · 原生促音",
     accent: "#FB7185",
     accentSoft: "rgba(251, 113, 133, 0.14)",
     glow: "rgba(251, 113, 133, 0.42)",
@@ -489,42 +461,114 @@ export const ENGINE_META: Record<EngineType, EngineMeta> = {
   diffsinger: {
     id: "diffsinger",
     badge: "DS",
+    name: "DiffSinger",
     ext: ".ds",
+    group: "vocal",
+    ruleTip: "延音 - · DiffSinger 多语 AI 音素 · 原生促音",
     accent: "#F472B6",
     accentSoft: "rgba(244, 114, 182, 0.14)",
     glow: "rgba(244, 114, 182, 0.42)",
   },
-  midi: {
-    id: "midi",
-    badge: "MID",
-    ext: ".mid",
-    accent: "#FBBF24",
-    accentSoft: "rgba(251, 191, 36, 0.14)",
-    glow: "rgba(251, 191, 36, 0.42)",
+  voisona: {
+    id: "voisona",
+    badge: "VSn",
+    name: "VoiSona",
+    ext: ".tssln",
+    group: "vocal",
+    ruleTip: "延音 ー · VoiSona AI 自动音素 · 原生促音",
+    accent: "#C084FC",
+    accentSoft: "rgba(192, 132, 252, 0.14)",
+    glow: "rgba(192, 132, 252, 0.42)",
+  },
+  openutau: {
+    id: "openutau",
+    badge: "OU",
+    name: "OpenUtau",
+    ext: ".ustx",
+    group: "vocal",
+    ruleTip: "延音 + · OpenUtau 音素器 · 原生促音",
+    accent: "#60A5FA",
+    accentSoft: "rgba(96, 165, 250, 0.14)",
+    glow: "rgba(96, 165, 250, 0.42)",
+  },
+  cevio: {
+    id: "cevio",
+    badge: "CeV",
+    name: "CeVIO AI",
+    ext: ".ccs",
+    group: "vocal",
+    ruleTip: "延音 ー · CeVIO AI 自动音素 · 原生促音",
+    accent: "#A78BFA",
+    accentSoft: "rgba(167, 139, 250, 0.14)",
+    glow: "rgba(167, 139, 250, 0.42)",
+    primary: true,
+  },
+  v4: {
+    id: "v4",
+    badge: "V4",
+    name: "VOCALOID 4",
+    ext: ".vsqx",
+    group: "vocal",
+    ruleTip: "延音 - · VOCALOID X-SAMPA 音素 · 缩前音促音",
+    accent: "#2DD4BF",
+    accentSoft: "rgba(45, 212, 191, 0.14)",
+    glow: "rgba(45, 212, 191, 0.42)",
+    primary: true,
+  },
+  utau: {
+    id: "utau",
+    badge: "UT",
+    name: "UTAU",
+    ext: ".ust",
+    group: "vocal",
+    ruleTip: "延音 - · UTAU 假名 / VCV 音素 · 缩前音促音",
+    accent: "#818CF8",
+    accentSoft: "rgba(129, 140, 248, 0.14)",
+    glow: "rgba(129, 140, 248, 0.42)",
   },
   musicxml: {
     id: "musicxml",
     badge: "XML",
+    name: "MusicXML",
     ext: ".musicxml",
+    group: "score",
+    ruleTip: "延音 - · 标准 MusicXML 乐谱歌词",
     accent: "#94A3B8",
     accentSoft: "rgba(148, 163, 184, 0.14)",
     glow: "rgba(148, 163, 184, 0.42)",
   },
+  midi: {
+    id: "midi",
+    badge: "MID",
+    name: "MIDI",
+    ext: ".mid",
+    group: "score",
+    ruleTip: "延音 - · 标准 SMF MIDI 歌词事件",
+    accent: "#FBBF24",
+    accentSoft: "rgba(251, 191, 36, 0.14)",
+    glow: "rgba(251, 191, 36, 0.42)",
+  },
 };
 
-export const PRIMARY_ENGINES: EngineType[] = ["v4", "v6", "cevio", "synthv"];
-export const ALL_EXPORT_ENGINES: EngineType[] = [
-  "v4",
+export const VOCAL_ENGINES: EngineType[] = [
   "v6",
-  "cevio",
   "synthv",
-  "voisona",
-  "openutau",
   "ace",
   "diffsinger",
-  "midi",
-  "musicxml",
+  "voisona",
+  "openutau",
+  "cevio",
+  "v4",
   "utau",
+];
+
+export const SCORE_ENGINES: EngineType[] = ["musicxml", "midi"];
+
+export const PRIMARY_ENGINES: EngineType[] = ["v6", "synthv", "cevio", "v4"];
+
+export const ALL_EXPORT_ENGINES: EngineType[] = [
+  ...VOCAL_ENGINES,
+  ...SCORE_ENGINES,
 ];
 
 export const SECTION_COLORS = [

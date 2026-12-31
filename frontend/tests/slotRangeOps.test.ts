@@ -516,9 +516,9 @@ test("regroupNotesIntoSlot preserves full Kanji token and falls back to kana whe
   assert.equal(res.slots[1].lyric_text, "めの扉");
 });
 
-test("regroupNotesIntoSlot keeps leading slash for skipped notes, ignores locked/custom notes, and absorbs fully enclosed slots", () => {
+test("regroupNotesIntoSlot keeps leading slash for skipped notes, reserves positional slash for locked/custom notes, and absorbs fully enclosed slots", () => {
   const sec = makeSection("sec_1", 0, 2000);
-  const s1 = makeSlot("s1", 0, 720, "/あ");
+  const s1 = makeSlot("s1", 0, 720, "/あ/");
   const s2 = makeSlot("s2", 720, 1440, "いう");
   const notes = [
     makeNote("n0", 0, 240, { slot_id: "s1", lyric: "", is_skipped: true }),
@@ -538,7 +538,7 @@ test("regroupNotesIntoSlot keeps leading slash for skipped notes, ignores locked
 
   assert.equal(res.slots.length, 1);
   assert.equal(res.slots[0].id, res.createdSlotId);
-  assert.equal(res.slots[0].lyric_text, "/あいう");
+  assert.equal(res.slots[0].lyric_text, "/あ/いう");
 });
 
 test("regroupNotesIntoSlot reuses existing filled slot when wrapping exact note set", () => {
@@ -562,4 +562,60 @@ test("regroupNotesIntoSlot reuses existing filled slot when wrapping exact note 
   assert.equal(res.createdSlotId, "sl_filled");
   assert.equal(res.slots[0].start_tick, 480);
   assert.equal(res.slots[0].lyric_text, "さくら");
+});
+
+test("clearLyricsForSelectedNotes keeps positional alignment with inline custom_lyric notes", () => {
+  const sl = makeSlot("sl_1", 0, 1200, "あいうえ");
+  const notes = [
+    makeNote("n0", 0, 240, { slot_id: "sl_1", lyric: "あ" }),
+    makeNote("n1", 240, 240, { slot_id: "sl_1", lyric: "え", custom_lyric: "え" }),
+    makeNote("n2", 480, 240, { slot_id: "sl_1", lyric: "う" }),
+    makeNote("n3", 720, 240, { slot_id: "sl_1", lyric: "え" }),
+  ];
+
+  // Clear n2 in the middle -> n1 emits positional '/' placeholder so n3 stays aligned
+  const midCleared = clearLyricsForSelectedNotes(notes, [sl], new Set(["n2"]));
+  assert.equal(midCleared.slots[0].lyric_text, "あ//え");
+
+  // Clear n3 at the tail -> keeps placeholder before n2 without trailing slash
+  const tailCleared = clearLyricsForSelectedNotes(notes, [sl], new Set(["n3"]));
+  assert.equal(tailCleared.slots[0].lyric_text, "あ/う");
+
+  // Clear n2 and n3 -> trailing protected n1 does not leave trailing slashes
+  const tailBothCleared = clearLyricsForSelectedNotes(notes, [sl], new Set(["n2", "n3"]));
+  assert.equal(tailBothCleared.slots[0].lyric_text, "あ");
+});
+
+test("clearLyricsForSelectedNotes preserves multi-mora Kanji token when an inner note has custom_lyric", () => {
+  const sl = makeSlot("sl_1", 0, 1200, "運命の");
+  const report: SlotAlignmentDetail = {
+    slot_id: "sl_1",
+    note_ids: ["n0", "n1", "n2", "n3"],
+    note_count: 4,
+    assigned_count: 4,
+    tokens: [
+      makeToken("sl_1_t0", "運命", 0, 2),
+      makeToken("sl_1_t1", "の", 2, 3),
+    ],
+    morae: [],
+    overflow_morae: [],
+    unfilled_note_ids: [],
+    mora_to_note_ids: {},
+    rhythm_weights: [],
+  };
+  const notes = [
+    makeNote("n0", 0, 240, { slot_id: "sl_1", lyric: "う", token_id: "sl_1_t0" }),
+    makeNote("n1", 240, 240, {
+      slot_id: "sl_1",
+      lyric: "X",
+      custom_lyric: "X",
+      token_id: "sl_1_t0",
+    }),
+    makeNote("n2", 480, 240, { slot_id: "sl_1", lyric: "め", token_id: "sl_1_t0" }),
+    makeNote("n3", 720, 240, { slot_id: "sl_1", lyric: "の", token_id: "sl_1_t1" }),
+  ];
+
+  // Clear trailing 'の' -> intact 運命 run (including custom inner note) preserves raw Kanji slice
+  const res = clearLyricsForSelectedNotes(notes, [sl], new Set(["n3"]), { sl_1: report });
+  assert.equal(res.slots[0].lyric_text, "運命");
 });

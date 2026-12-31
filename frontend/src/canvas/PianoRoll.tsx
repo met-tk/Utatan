@@ -7208,7 +7208,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                       gap: 3,
                       borderColor: `${m.color}66`,
                     }}
-                    title={`${m.name} (${m.enName})`}
+                    data-tip={`${m.name} (${m.enName})`}
                   >
                     <span
                       style={{
@@ -7224,6 +7224,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                       <button
                         type="button"
                         aria-label="Close Lane"
+                        data-tip="收起该泳道"
                         style={{
                           border: "none",
                           background: "transparent",
@@ -7250,7 +7251,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 <select
                   className="expr-chip"
                   aria-label="Timbre Morph Speaker"
-                  title="音色融合目标声线 (Timbre Morph Target)"
+                  data-tip="音色融合目标声线 (Timbre Morph Target)"
                   value={normalizedTrackParams.morph_target_speaker ?? ""}
                   onChange={(e) => {
                     const cur = normalizeTrackParams(liveTrackParamsRef.current);
@@ -7397,7 +7398,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                   <div
                     key={laneKey}
                     className={`expr-lane-btn ${isPrimary ? "primary active" : isOpen ? "active" : ""} ${hasData ? "has-data" : ""}`}
-                    title={fullTitle}
+                    data-tip={fullTitle}
                     style={{
                       display: "flex",
                       alignItems: "center",
@@ -7431,7 +7432,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                     <button
                       type="button"
                       aria-label={isOpen ? "Remove Parallel Lane" : "Add Parallel Lane"}
-                      title={isOpen ? "收起该泳道" : "叠加并行泳道 (最多3轨)"}
+                      data-tip={isOpen ? "收起该泳道" : "叠加并行泳道 (最多3轨)"}
                       style={{
                         border: "none",
                         background: "transparent",

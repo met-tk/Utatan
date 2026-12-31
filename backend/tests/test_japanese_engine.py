@@ -121,6 +121,11 @@ def test_choon_expand_vowel_and_slur_span_reflow():
     assert rep_slur.notes[2].is_slur is True
     assert format_clipboard_text(rep_slur.notes, EngineType.CEVIO) == "そ ー ー ら"
     assert format_clipboard_text(rep_slur.notes, EngineType.V4) == "そ - - ら"
+    assert format_clipboard_text(rep_slur.notes, EngineType.OPENUTAU) == "そ + + ら"
+
+    from app.japanese.phonemes import slur_symbol_for_engine
+
+    assert slur_symbol_for_engine(EngineType.OPENUTAU) == "-"
 
 
 def test_newline_rest_alignment():
@@ -171,7 +176,80 @@ def test_structured_sections_slots_isolation_and_custom_inline_override():
     assert [n.lyric for n in rep.notes[0:3]] == ["あ", "い", "う"]
     assert [n.lyric for n in rep.notes[3:6]] == ["", "", ""]  # Zero bleed!
     assert rep.notes[6].lyric == "さ"
-    assert rep.notes[7].lyric == "にゃ"  # Inline custom override preserved!
+    assert rep.notes[7].lyric == "にゃ"  # Inline custom override preserved in-place!
     assert rep.notes[7].phoneme == "J a"
-    assert rep.notes[8].lyric == "し"
+    assert rep.notes[8].lyric == "す"  # Subsequent note stays aligned without shifting!
+    assert len(rep.slot_reports[slots[2].id].overflow_morae) == 0
+
+
+def test_inline_custom_lyric_and_locked_note_replace_in_place_without_shifting():
+    # 1. Inline custom_lyric replaces note 1 in-place; clearing it restores original mora
+    notes = _make_notes(4)
+    rules = VocalRulesConfig(target_engine=EngineType.V4)
+    notes[1].custom_lyric = "え"
+    rep_custom = align_lyrics_to_notes(notes, "あいして", rules)
+    assert [n.lyric for n in rep_custom.notes] == ["あ", "え", "し", "て"]
+    assert len(rep_custom.overflow_morae) == 0
+
+    cleared = [n.model_copy(deep=True) for n in rep_custom.notes]
+    cleared[1].custom_lyric = None
+    rep_restored = align_lyrics_to_notes(cleared, "あいして", rules)
+    assert [n.lyric for n in rep_restored.notes] == ["あ", "い", "し", "て"]
+
+    # 2. Locked note preserves its lyric in-place when slot text is updated
+    locked_notes = _make_notes(4)
+    locked_notes[1].lyric = "お"
+    locked_notes[1].locked = True
+    rep_lock1 = align_lyrics_to_notes(locked_notes, "あいして", rules)
+    assert [n.lyric for n in rep_lock1.notes] == ["あ", "お", "し", "て"]
+    assert len(rep_lock1.overflow_morae) == 0
+
+    rep_lock2 = align_lyrics_to_notes(rep_lock1.notes, "かきくけ", rules)
+    assert [n.lyric for n in rep_lock2.notes] == ["か", "お", "く", "け"]
+    assert len(rep_lock2.overflow_morae) == 0
+
+    # 3. custom_lyric cooperates cleanly with slur_spans (on head note or slur note)
+    slur_seed = align_lyrics_to_notes(_make_notes(4), "あい", rules)
+    first_mora_id = slur_seed.morae[0].id
+    head_custom = _make_notes(4)
+    head_custom[0].custom_lyric = "お"
+    rep_head_slur = align_lyrics_to_notes(
+        head_custom,
+        "あい",
+        rules,
+        slur_spans={first_mora_id: 1},
+    )
+    assert [n.lyric for n in rep_head_slur.notes] == ["お", "-", "い", ""]
+
+    body_custom = _make_notes(4)
+    body_custom[1].custom_lyric = "え"
+    rep_body_slur = align_lyrics_to_notes(
+        body_custom,
+        "あい",
+        rules,
+        slur_spans={first_mora_id: 1},
+    )
+    assert [n.lyric for n in rep_body_slur.notes] == ["あ", "え", "い", ""]
+
+    # 4. custom_lyric vowel propagates to following choon under EXPAND_VOWEL
+    vowel_notes = _make_notes(3)
+    vowel_notes[0].custom_lyric = "こ"
+    vowel_rules = VocalRulesConfig(
+        target_engine=EngineType.V4,
+        choon_strategy=ChoonStrategy.EXPAND_VOWEL,
+    )
+    rep_vowel = align_lyrics_to_notes(vowel_notes, "あーい", vowel_rules)
+    assert [n.lyric for n in rep_vowel.notes] == ["こ", "お", "い"]
+
+    # 5. Protected notes consume '/' skip placeholders in-place and clear is_skipped
+    skip_notes = _make_notes(5)
+    skip_notes[0].custom_lyric = "ん"
+    skip_notes[0].is_skipped = True
+    skip_notes[2].custom_lyric = "え"
+    skip_notes[2].is_skipped = True
+    rep_skip = align_lyrics_to_notes(skip_notes, "/あ/いう", rules)
+    assert [n.lyric for n in rep_skip.notes] == ["ん", "あ", "え", "い", "う"]
+    assert rep_skip.notes[0].is_skipped is False
+    assert rep_skip.notes[2].is_skipped is False
+    assert len(rep_skip.overflow_morae) == 0
 

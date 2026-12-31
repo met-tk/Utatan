@@ -5,7 +5,8 @@ import {
   ALL_EXPORT_ENGINES,
   ENGINE_META,
   LYRIC_LANGUAGE_LABELS,
-  PRIMARY_ENGINES,
+  SCORE_ENGINES,
+  VOCAL_ENGINES,
   formatLangShort,
   getSupportedLyricLanguages,
   type AuditionMode,
@@ -25,6 +26,7 @@ import {
   IconAiStudio,
   IconAudioTrack,
   IconCheck,
+  IconChevronDown,
   IconClipboard,
   IconDownload,
   IconExport,
@@ -239,8 +241,11 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   const [tracksOpen, setTracksOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const [engineOpen, setEngineOpen] = useState(false);
   const [voiceSearch, setVoiceSearch] = useState("");
   const [voiceFilter, setVoiceFilter] = useState<VoiceFilterId>("all");
+
+  const activeEngineMeta = ENGINE_META[rules.target_engine] ?? ENGINE_META.v4;
 
   const effAuditionMode: AuditionMode = effectiveAuditionMode ?? auditionMode;
   const effAiSingerId: number = effectiveAiSingerId ?? aiSingerId;
@@ -254,6 +259,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   const tracksRef = useRef<HTMLDivElement | null>(null);
   const rulesRef = useRef<HTMLDivElement | null>(null);
   const voiceRef = useRef<HTMLDivElement | null>(null);
+  const engineRef = useRef<HTMLDivElement | null>(null);
   const bpmDragRef = useRef<{ startY: number; startBpm: number } | null>(null);
 
   useEffect(() => {
@@ -271,9 +277,24 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
       if (tracksRef.current && !tracksRef.current.contains(e.target as Node)) setTracksOpen(false);
       if (rulesRef.current && !rulesRef.current.contains(e.target as Node)) setRulesOpen(false);
       if (voiceRef.current && !voiceRef.current.contains(e.target as Node)) setVoiceOpen(false);
+      if (engineRef.current && !engineRef.current.contains(e.target as Node)) setEngineOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setExportOpen(false);
+        setShowMoreFormats(false);
+        setTracksOpen(false);
+        setRulesOpen(false);
+        setVoiceOpen(false);
+        setEngineOpen(false);
+      }
     };
     window.addEventListener("mousedown", close);
-    return () => window.removeEventListener("mousedown", close);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, []);
 
   const activeAiSinger =
@@ -529,6 +550,19 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
             {exportOpen && (
               <div className="glass-popover export-grid">
                 <div className="popover-caption">导出目标歌姬工程</div>
+                <button
+                  className="export-tile"
+                  style={{ "--tile-color": "#14b8a6" } as React.CSSProperties}
+                  data-tip="Utatan 原生无损工程 (.utatan)"
+                  onClick={() => {
+                    setExportOpen(false);
+                    setShowMoreFormats(false);
+                    onSaveKroll();
+                  }}
+                >
+                  <span className="export-tile-badge">UTN</span>
+                  <span className="export-tile-ext">.utatan</span>
+                </button>
                 {ALL_EXPORT_ENGINES.map((eng) => {
                   const meta = ENGINE_META[eng];
                   return (
@@ -536,6 +570,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                       key={eng}
                       className="export-tile"
                       style={{ "--tile-color": meta.accent } as React.CSSProperties}
+                      data-tip={`${meta.name} (${meta.ext})`}
                       onClick={() => {
                         setExportOpen(false);
                         setShowMoreFormats(false);
@@ -547,18 +582,6 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                     </button>
                   );
                 })}
-                <button
-                  className="export-tile"
-                  style={{ "--tile-color": "#14b8a6" } as React.CSSProperties}
-                  onClick={() => {
-                    setExportOpen(false);
-                    setShowMoreFormats(false);
-                    onSaveKroll();
-                  }}
-                >
-                  <span className="export-tile-badge">UTN</span>
-                  <span className="export-tile-ext">.utatan</span>
-                </button>
 
                 {extendedFormats.length > 0 && (
                   <button
@@ -1030,22 +1053,91 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
       <div className="header-right pywebview-drag-region">
         <div className="window-drag-spacer pywebview-drag-region" />
 
-        <div className="glass-capsule" aria-label="Target Engine" data-tip="切换目标虚拟歌姬引擎与发音规则">
-          {PRIMARY_ENGINES.map((eng) => {
-            const meta = ENGINE_META[eng];
-            const isAct = rules.target_engine === eng;
-            return (
-              <button
-                key={eng}
-                className={`engine-pill ${isAct ? "active" : ""}`}
-                style={{ "--pill-color": meta.accent } as React.CSSProperties}
-                onClick={() => onEngineChange(eng)}
-              >
-                <span className="engine-dot" />
-                <span>{meta.badge}</span>
-              </button>
-            );
-          })}
+        <div className="popover-anchor" ref={engineRef}>
+          <button
+            type="button"
+            className={`engine-trigger-capsule ${engineOpen ? "open" : ""}`}
+            style={{ "--pill-color": activeEngineMeta.accent } as React.CSSProperties}
+            aria-label="Target Engine"
+            aria-haspopup="listbox"
+            aria-expanded={engineOpen}
+            data-tip={`目标引擎：${activeEngineMeta.name} (${activeEngineMeta.ext})，点击切换填词与发音规则`}
+            onClick={() => setEngineOpen((v) => !v)}
+          >
+            <span className="engine-dot" />
+            <span className="engine-trigger-badge">{activeEngineMeta.badge}</span>
+            <IconChevronDown size={11} className="engine-trigger-caret" />
+          </button>
+
+          {engineOpen && (
+            <div className="glass-popover engine-popover" role="listbox" aria-label="Target Engine">
+              <div className="engine-popover-scroll">
+                <div className="popover-caption engine-group-caption">虚拟歌姬引擎</div>
+                <div className="engine-list">
+                  {VOCAL_ENGINES.map((eng) => {
+                    const meta = ENGINE_META[eng];
+                    const isAct = rules.target_engine === eng;
+                    return (
+                      <button
+                        key={eng}
+                        type="button"
+                        role="option"
+                        aria-selected={isAct}
+                        className={`engine-option ${isAct ? "active" : ""}`}
+                        style={{ "--pill-color": meta.accent } as React.CSSProperties}
+                        data-tip={meta.ruleTip}
+                        onClick={() => {
+                          onEngineChange(eng);
+                          setEngineOpen(false);
+                        }}
+                      >
+                        <span className="engine-dot" />
+                        <span className="engine-option-badge">{meta.badge}</span>
+                        <span className="engine-option-name">{meta.name}</span>
+                        <span className="engine-option-ext">{meta.ext}</span>
+                        <span className="engine-option-check" aria-hidden="true">
+                          {isAct && <IconCheck size={13} />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="engine-group-divider" />
+
+                <div className="popover-caption engine-group-caption">通用乐谱</div>
+                <div className="engine-list">
+                  {SCORE_ENGINES.map((eng) => {
+                    const meta = ENGINE_META[eng];
+                    const isAct = rules.target_engine === eng;
+                    return (
+                      <button
+                        key={eng}
+                        type="button"
+                        role="option"
+                        aria-selected={isAct}
+                        className={`engine-option ${isAct ? "active" : ""}`}
+                        style={{ "--pill-color": meta.accent } as React.CSSProperties}
+                        data-tip={meta.ruleTip}
+                        onClick={() => {
+                          onEngineChange(eng);
+                          setEngineOpen(false);
+                        }}
+                      >
+                        <span className="engine-dot" />
+                        <span className="engine-option-badge">{meta.badge}</span>
+                        <span className="engine-option-name">{meta.name}</span>
+                        <span className="engine-option-ext">{meta.ext}</span>
+                        <span className="engine-option-check" aria-hidden="true">
+                          {isAct && <IconCheck size={13} />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="glass-capsule">

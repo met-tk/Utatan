@@ -356,3 +356,200 @@ def test_universal_virtual_instrument_formats_roundtrip():
     # Read-only plugin (vshp) refuses export cleanly with ValueError
     with pytest.raises(ValueError):
         export_project_to_bytes(demo, EngineType.V4, target_plugin="vshp")
+
+
+def test_multi_bpm_roundtrip_and_vsqx_xvsq_edge_cases():
+    from app.core.models import TempoPoint
+
+    proj = create_empty_project()
+    proj.name = "MultiBpmSong"
+    proj.tempos = [TempoPoint(position=0, bpm=120.0), TempoPoint(position=1920, bpm=140.0)]
+    proj.tracks[0].notes = [
+        NoteItem(id="mb_0", start_pos=480, length=480, original_length=480, key_number=64, lyric="あ"),
+        NoteItem(id="mb_1", start_pos=960, length=480, original_length=480, key_number=67, lyric="い"),
+        NoteItem(id="mb_2", start_pos=1920, length=480, original_length=480, key_number=69, lyric="う"),
+    ]
+
+    # 1. VSQX XML must write <t>0</t> and <t>3840</t> (1920 + 1920 preMeasure) and roundtrip to [(0, 120.0), (1920, 140.0)]
+    vsqx_raw, vsqx_name = export_project_to_bytes(proj, EngineType.V4)
+    vsqx_root = etree.fromstring(vsqx_raw)
+    tempo_ticks = [
+        el.text
+        for el in vsqx_root.xpath(".//*[local-name()='masterTrack']/*[local-name()='tempo']/*[local-name()='t']")
+    ]
+    assert tempo_ticks == ["0", "3840"]
+    vsqx_reimp = import_project_from_bytes(vsqx_name, vsqx_raw)
+    assert [(t.position, round(t.bpm, 1)) for t in vsqx_reimp.tempos] == [(0, 120.0), (1920, 140.0)]
+
+    # 2. Exact multi-BPM roundtrip across primary and shifted extended plugins
+    for pid in (
+        "vsqx",
+        "vpr",
+        "ccs",
+        "svp",
+        "acep",
+        "ustx",
+        "tssln",
+        "tsmsln",
+        "ufdata",
+        "s5p",
+        "svip3",
+        "tlp",
+        "tlpx",
+        "vspx",
+        "mtp",
+        "vsq",
+        "musicxml",
+        "mid",
+    ):
+        raw, fname = export_project_to_bytes(proj, EngineType.V4, target_plugin=pid)
+        reimp = import_project_from_bytes(fname, raw)
+        got = [(t.position, round(t.bpm, 1)) for t in reimp.tempos]
+        assert got == [(0, 120.0), (1920, 140.0)], f"Unexpected multi-BPM roundtrip for {pid}: {got}"
+
+    # 3. Cadencii (.xvsq) snaps non-half-bar tempos cleanly without Pydantic ValidationError
+    proj_xvsq = create_empty_project()
+    proj_xvsq.tempos = [
+        TempoPoint(position=0, bpm=120.0),
+        TempoPoint(position=480, bpm=132.0),
+        TempoPoint(position=1000, bpm=145.0),
+        TempoPoint(position=2500, bpm=155.0),
+    ]
+    proj_xvsq.tracks[0].notes = [
+        NoteItem(id="xv_0", start_pos=480, length=480, original_length=480, key_number=64, lyric="あ"),
+    ]
+    xvsq_raw, xvsq_name = export_project_to_bytes(proj_xvsq, EngineType.V4, target_plugin="xvsq")
+    xvsq_root = etree.fromstring(xvsq_raw)
+    clocks = [
+        el.text
+        for el in xvsq_root.xpath(".//*[local-name()='TempoTableEntry']/*[local-name()='Clock']")
+    ]
+    times = [
+        el.text
+        for el in xvsq_root.xpath(".//*[local-name()='TempoTableEntry']/*[local-name()='Time']")
+    ]
+    assert clocks == ["0", "960", "2880"]
+    assert times == ["0", "1", "3"]
+    xvsq_reimp = import_project_from_bytes(xvsq_name, xvsq_raw)
+    assert len(xvsq_reimp.tracks[0].notes) == 1
+
+
+def test_vsq_pitch_curve_roundtrip_no_duplicate_option_error():
+    from app.core.models import CurvePoint, TempoPoint, TrackParams
+
+    proj = create_empty_project()
+    proj.tempos = [TempoPoint(position=0, bpm=120.0), TempoPoint(position=1920, bpm=140.0)]
+    proj.tracks[0].notes = [
+        NoteItem(id="vp_0", start_pos=0, length=480, original_length=480, key_number=60, lyric="あ"),
+        NoteItem(id="vp_1", start_pos=1200, length=480, original_length=480, key_number=64, lyric="い"),
+        NoteItem(id="vp_2", start_pos=2400, length=480, original_length=480, key_number=67, lyric="う"),
+    ]
+    proj.tracks[0].params = TrackParams(
+        pitch_mode="offset",
+        curves={
+            "pitch_dev": [
+                CurvePoint(tick=0, value=60.0),
+                CurvePoint(tick=240, value=520.0),
+                CurvePoint(tick=480, value=-80.0),
+                CurvePoint(tick=1200, value=90.0),
+                CurvePoint(tick=1680, value=-90.0),
+                CurvePoint(tick=2400, value=480.0),
+                CurvePoint(tick=2880, value=0.0),
+            ]
+        },
+    )
+
+    vsq_raw, vsq_name = export_project_to_bytes(proj, EngineType.V4, target_plugin="vsq")
+    reimp = import_project_from_bytes(vsq_name, vsq_raw)
+    assert len(reimp.tracks[0].notes) == 3
+    assert [(t.position, round(t.bpm, 1)) for t in reimp.tempos] == [(0, 120.0), (1920, 140.0)]
+    assert reimp.tracks[0].params is not None
+    assert "pitch_dev" in reimp.tracks[0].params.curves
+
+
+def test_ustx_trilingual_lyrics_and_vvproj_slur_preservation():
+    # 1. OpenUtau (.ustx): preserve Chinese Hanzi & English words without phoneme overwrite, honor custom_phoneme, slur -> '+'
+    proj_ou = create_empty_project()
+    proj_ou.rules = VocalRulesConfig(target_engine=EngineType.OPENUTAU, lyric_language="ja")
+    proj_ou.tracks[0].notes = [
+        NoteItem(id="ou_0", start_pos=480, length=480, original_length=480, key_number=64, lyric="月", phoneme="yue", lyric_language="zh"),
+        NoteItem(id="ou_1", start_pos=960, length=480, original_length=480, key_number=65, lyric="光", phoneme="guang", lyric_language="zh"),
+        NoteItem(id="ou_2", start_pos=1440, length=480, original_length=480, key_number=67, lyric="star", phoneme="s t aa r", lyric_language="en"),
+        NoteItem(id="ou_3", start_pos=1920, length=480, original_length=480, key_number=69, lyric="light", phoneme="l ay t", custom_phoneme="l ay t", lyric_language="en"),
+        NoteItem(id="ou_4", start_pos=2400, length=480, original_length=480, key_number=71, lyric="そ", lyric_language="ja"),
+        NoteItem(id="ou_5", start_pos=2880, length=480, original_length=480, key_number=71, lyric="-", is_slur=True, lyric_language="ja"),
+    ]
+    ustx_raw, ustx_name = export_project_to_bytes(proj_ou, EngineType.OPENUTAU)
+    ustx_text = ustx_raw.decode("utf-8")
+    lyric_lines = [line.strip() for line in ustx_text.splitlines() if line.strip().startswith("lyric:")]
+    assert lyric_lines == [
+        "lyric: 月",
+        "lyric: 光",
+        "lyric: star",
+        "lyric: l ay t",
+        "lyric: そ",
+        "lyric: +",
+    ]
+    re_ou = import_project_from_bytes(ustx_name, ustx_raw)
+    assert [n.lyric for n in re_ou.tracks[0].notes[:3]] == ["月", "光", "star"]
+    assert re_ou.tracks[0].notes[4].lyric == "そ"
+    assert re_ou.tracks[0].notes[5].lyric in ("+", "-")
+
+    # 2. VOICEVOX (.vvproj): Japanese slur exported as 'ー' instead of fallback 'ラ'
+    proj_vv = create_empty_project()
+    proj_vv.tracks[0].notes = [
+        NoteItem(id="vv_0", start_pos=480, length=480, original_length=480, key_number=64, lyric="そ"),
+        NoteItem(id="vv_1", start_pos=960, length=480, original_length=480, key_number=64, lyric="-", is_slur=True),
+        NoteItem(id="vv_2", start_pos=1440, length=480, original_length=480, key_number=67, lyric="ら"),
+    ]
+    vv_raw, vv_name = export_project_to_bytes(proj_vv, EngineType.V4, target_plugin="vvproj")
+    re_vv = import_project_from_bytes(vv_name, vv_raw)
+    assert [n.lyric for n in re_vv.tracks[0].notes] == ["そ", "ー", "ら"]
+
+
+def test_format_catalog_ordered_newest_to_oldest():
+    from app.adapters.format_hub import list_extended_formats, list_supported_formats
+
+    supported = list_supported_formats()
+    assert [item["engine"] for item in supported] == [
+        "v6",
+        "synthv",
+        "ace",
+        "diffsinger",
+        "voisona",
+        "openutau",
+        "cevio",
+        "v4",
+        "utau",
+        "musicxml",
+        "midi",
+    ]
+
+    extended = list_extended_formats()
+    expected_prefix = [
+        "vprx",
+        "dspx",
+        "tlpx",
+        "tsmsln",
+        "vvproj",
+        "svip3",
+        "y77",
+        "vxf",
+        "vfp",
+        "aisp",
+        "ufdata",
+        "json",
+        "tlp",
+        "ace",
+        "vog",
+        "svip",
+        "dv",
+        "s5p",
+        "ppsf",
+        "vspx",
+        "mtp",
+        "nn",
+        "xvsq",
+        "vsq",
+    ]
+    assert [item["plugin"] for item in extended[: len(expected_prefix)]] == expected_prefix

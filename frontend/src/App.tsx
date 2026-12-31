@@ -3648,7 +3648,12 @@ export const App: React.FC = () => {
         ...project.rules,
         target_engine: engine,
         sokuon_strategy:
-          engine === "cevio" || engine === "synthv" || engine === "voisona"
+          engine === "cevio" ||
+          engine === "synthv" ||
+          engine === "voisona" ||
+          engine === "ace" ||
+          engine === "diffsinger" ||
+          engine === "openutau"
             ? "native"
             : "shorten_prev",
       };

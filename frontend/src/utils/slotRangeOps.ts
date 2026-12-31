@@ -123,6 +123,10 @@ function clearNoteLyricFields(n: NoteItem): NoteItem {
   };
 }
 
+function isProtectedNote(n: NoteItem): boolean {
+  return n.locked || n.custom_lyric !== null;
+}
+
 function buildReconstructedText(
   slot: PhraseSlot,
   orderedFlowNotes: NoteItem[],
@@ -134,7 +138,12 @@ function buildReconstructedText(
   let lastFilledIdx = -1;
   for (let i = 0; i < orderedFlowNotes.length; i++) {
     const n = orderedFlowNotes[i];
-    if (!clearedNoteIds.has(n.id) && Boolean((n.lyric || "").trim()) && !n.is_skipped) {
+    if (
+      !clearedNoteIds.has(n.id) &&
+      !isProtectedNote(n) &&
+      !n.is_skipped &&
+      (n.is_slur || Boolean((n.lyric || "").trim()))
+    ) {
       lastFilledIdx = i;
     }
   }
@@ -143,7 +152,12 @@ function buildReconstructedText(
   // Track how many kept notes appear per token in orderedFlowNotes
   const keptCountByToken = new Map<string, number>();
   for (const n of orderedFlowNotes) {
-    if (!n.token_id || clearedNoteIds.has(n.id) || n.is_skipped || !(n.lyric || "").trim()) {
+    if (
+      !n.token_id ||
+      clearedNoteIds.has(n.id) ||
+      n.is_skipped ||
+      (!n.is_slur && !(n.lyric || "").trim())
+    ) {
       continue;
     }
     keptCountByToken.set(n.token_id, (keptCountByToken.get(n.token_id) ?? 0) + 1);
@@ -153,13 +167,13 @@ function buildReconstructedText(
   let i = 0;
   while (i <= lastFilledIdx) {
     const n = orderedFlowNotes[i];
-    if (clearedNoteIds.has(n.id) || n.is_skipped || !(n.lyric || "").trim()) {
+    if (clearedNoteIds.has(n.id) || n.is_skipped || (!n.is_slur && !(n.lyric || "").trim())) {
       parts.push("/");
       i++;
       continue;
     }
     if (n.is_slur) {
-      parts.push("-");
+      parts.push(isProtectedNote(n) ? "/" : "-");
       i++;
       continue;
     }
@@ -174,7 +188,11 @@ function buildReconstructedText(
       let sawBaseAfterSlur = false;
       while (runEnd + 1 < orderedFlowNotes.length && orderedFlowNotes[runEnd + 1].token_id === tid) {
         const nextNote = orderedFlowNotes[runEnd + 1];
-        if (clearedNoteIds.has(nextNote.id) || nextNote.is_skipped || !(nextNote.lyric || "").trim()) {
+        if (
+          clearedNoteIds.has(nextNote.id) ||
+          nextNote.is_skipped ||
+          (!nextNote.is_slur && !(nextNote.lyric || "").trim())
+        ) {
           runAllKept = false;
           break;
         }
@@ -192,14 +210,14 @@ function buildReconstructedText(
           : "";
 
       if (runAllKept && !hasOverride && rawSlice && expectedTotal > 0 && keptTotal === expectedTotal) {
-        // Count trailing slur notes (stretched slur tails) at the end of the token run
+        // Count trailing non-protected slur notes (stretched slur tails) at the end of the token run
         let scan = runEnd;
-        while (scan > i && orderedFlowNotes[scan].is_slur) {
+        while (scan > i && orderedFlowNotes[scan].is_slur && !isProtectedNote(orderedFlowNotes[scan])) {
           trailingSlurs++;
           scan--;
         }
         for (let k = i; k <= scan; k++) {
-          if (orderedFlowNotes[k].is_slur) {
+          if (orderedFlowNotes[k].is_slur && !isProtectedNote(orderedFlowNotes[k])) {
             sawBaseAfterSlur = true;
             break;
           }
@@ -213,6 +231,12 @@ function buildReconstructedText(
           continue;
         }
       }
+    }
+
+    if (isProtectedNote(n)) {
+      parts.push("/");
+      i++;
+      continue;
     }
 
     parts.push((n.lyric || "").trim());
@@ -235,7 +259,7 @@ function buildTokenLookup(slotReport?: SlotAlignmentDetail): Map<string, LyricTo
 function countFlowTokens(flowNotes: NoteItem[]): Map<string, number> {
   const counts = new Map<string, number>();
   for (const n of flowNotes) {
-    if (!n.token_id || n.is_skipped || !(n.lyric || "").trim()) continue;
+    if (!n.token_id || n.is_skipped || (!n.is_slur && !(n.lyric || "").trim())) continue;
     counts.set(n.token_id, (counts.get(n.token_id) ?? 0) + 1);
   }
   return counts;
@@ -253,16 +277,12 @@ export function reconstructSlotLyricFromNotes(
   slotReport?: SlotAlignmentDetail
 ): { lyricText: string; slurSpans: Record<string, number>; readingOverrides: Record<string, string> } {
   const ordered = sortNotesByStart(slotNotes);
-  const flowNotes = ordered.filter(
-    (n) => clearedNoteIds.has(n.id) || (!n.locked && n.custom_lyric === null)
-  );
-  const originalFlowNotes = ordered.filter((n) => !n.locked && n.custom_lyric === null);
   const tokenById = buildTokenLookup(slotReport);
-  const allTokenCounts = countFlowTokens(originalFlowNotes);
+  const allTokenCounts = countFlowTokens(ordered);
 
   const lyricText = buildReconstructedText(
     slot,
-    flowNotes,
+    ordered,
     allTokenCounts,
     clearedNoteIds,
     tokenById
@@ -282,14 +302,13 @@ function extractSubRangeText(
   slotReport?: SlotAlignmentDetail
 ): string {
   const ordered = sortNotesByStart(allSlotNotes);
-  const originalFlowNotes = ordered.filter((n) => !n.locked && n.custom_lyric === null);
-  const keptFlowNotes = originalFlowNotes.filter((n) => keepNoteIds.has(n.id));
+  const keptNotes = ordered.filter((n) => keepNoteIds.has(n.id));
   const tokenById = buildTokenLookup(slotReport);
-  const allTokenCounts = countFlowTokens(originalFlowNotes);
+  const allTokenCounts = countFlowTokens(ordered);
 
   return buildReconstructedText(
     slot,
-    keptFlowNotes,
+    keptNotes,
     allTokenCounts,
     new Set<string>(),
     tokenById
@@ -391,15 +410,19 @@ function buildGroupedRangeLyric(
   const insideNotes = sortNotesByStart(
     notes.filter((n) => n.start_pos >= selStart && n.start_pos < selEnd)
   );
-  // Match aligner.py semantics: locked and custom_lyric notes do not consume slot lyric_text
-  const flowNotes = insideNotes.filter((n) => !n.locked && n.custom_lyric === null);
+  // Match aligner.py in-place semantics: every note occupies its positional mora slot
+  const flowNotes = insideNotes;
   const insideFlowIds = new Set(flowNotes.map((n) => n.id));
   const insideAllIds = new Set(insideNotes.map((n) => n.id));
 
   let lastFilledIdx = -1;
   for (let i = 0; i < flowNotes.length; i++) {
     const n = flowNotes[i];
-    if (!n.is_skipped && (n.is_slur || Boolean((n.lyric || "").trim()))) {
+    if (
+      !isProtectedNote(n) &&
+      !n.is_skipped &&
+      (n.is_slur || Boolean((n.lyric || "").trim()))
+    ) {
       lastFilledIdx = i;
     }
   }
@@ -407,10 +430,9 @@ function buildGroupedRangeLyric(
   const slotById = new Map<string, PhraseSlot>();
   for (const sl of orderedSlots) slotById.set(sl.id, sl);
 
-  // Determine exact token -> all flow note IDs within each source slot
+  // Determine exact token -> all positional note IDs within each source slot
   const slotFlowNotesById = new Map<string, NoteItem[]>();
   for (const n of notes) {
-    if (n.locked || n.custom_lyric !== null) continue;
     const sid = resolveSlotIdForNote(n, orderedSlots);
     if (!sid) continue;
     let bucket = slotFlowNotesById.get(sid);
@@ -469,7 +491,7 @@ function buildGroupedRangeLyric(
       continue;
     }
     if (n.is_slur) {
-      parts.push("-");
+      parts.push(isProtectedNote(n) ? "/" : "-");
       i++;
       continue;
     }
@@ -533,13 +555,13 @@ function buildGroupedRangeLyric(
       if (allTokenNotesInside && !hasOverride && rawSlice) {
         let trailingSlurs = 0;
         let scan = runEnd;
-        while (scan > i && flowNotes[scan].is_slur) {
+        while (scan > i && flowNotes[scan].is_slur && !isProtectedNote(flowNotes[scan])) {
           trailingSlurs++;
           scan--;
         }
         let sawBaseAfterSlur = false;
         for (let k = i; k <= scan; k++) {
-          if (flowNotes[k].is_slur) {
+          if (flowNotes[k].is_slur && !isProtectedNote(flowNotes[k])) {
             sawBaseAfterSlur = true;
             break;
           }
@@ -553,6 +575,12 @@ function buildGroupedRangeLyric(
           continue;
         }
       }
+    }
+
+    if (isProtectedNote(n)) {
+      parts.push("/");
+      i++;
+      continue;
     }
 
     parts.push((n.lyric || "").trim());

@@ -359,10 +359,10 @@ def _write_manifests(dist_dir: Path, version: str, setup_path: Path, zip_path: P
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     notes = (
         f"Utatan {version} 正式发行版\n\n"
-        "- 优化主工作台顶栏 AI 按钮运行态动效：替换原先旋转歪斜矩形边框为方案 A“圆角边框流光追迹 + 内核星芒呼吸”（基于 `@property --ai-beam-angle`、`conic-gradient` 与 `mask-composite: exclude` 沿 `6px` 圆角边线顺滑流转，零越界且完整适配浅色/深色主题与 `prefers-reduced-motion`）\n"
-        "- 增强 `set_pitch_control_points` 与 `edit_expression_curve` 参数容错：兼容 `[tick, value]` 二/三/四元组简写、常见键别名（`t`/`v`/`pos`/`val`/`cents` 等）、单点对象及安全长度上限内的 JSON 字符串化参数，消除 AI 自动调音时的格式校验重试\n"
-        "- 彻底折叠 AGY 懒加载 `read_file` 工具定义并强化 MCP 调用提示：修复 `_merge_tool_records` 丢弃 `internal_schema` 分类的问题，首条运行事件即识别 `mcp/utatan/<tool>.json` 路径并收敛进“加载工具定义 (N)”；强化 ACP/MCP `call_mcp_tool` 参数大小写模板并在漏填 `ToolName` 的历史重试记录中展示清晰中文说明\n"
-        "- 优化乐句槽位与曲式段落播放按钮（含 `Alt+Space` 与右键菜单播放）：改为直接跳转定位至对应起始位置并顺序播放，不再自动锁定播放区间或开启循环"
+        "- 修复单音符行内改歌词或锁定音符导致后续音符错位的问题：对齐引擎改为原地覆盖/原地锁定（不顺延消耗后续音节），并同步更新清除歌词、切分与重划歌词块时的原地占位重建逻辑\n"
+        "- 优化全站悬浮提示（Tooltip）交互与样式统一：实现热切换免重新计时（首次悬停 `220ms`，显示中或离场 `320ms` 宽限期内切换目标 `0ms` 秒切且取消重复淡入）；将底部参数曲线栏残留的原生 `title` 全部统一接入 `StudioTooltip` 并向右避让弹出\n"
+        "- 重构顶栏引擎切换器并按新旧年代重排全部格式：顶栏引擎切换改为点击展开的分组玻璃态下拉菜单，补齐全部 11 个主引擎（9 个虚拟歌姬引擎 + 2 个通用乐谱）并联动促音策略与 OpenUtau `+` 剪贴板延音；导出弹窗主区与 24 种扩展格式全面改为新格式靠前、老格式靠后\n"
+        "- 修复 36 种工程格式全量实测检出的 3 项导出/回读问题：修正 10+ 种格式中途变速（多 BPM）1 小节时间轴偏移（含 `.vsqx` `preMeasure`、`.musicxml` 小节序与 `.xvsq` 半小节吸附）、修复 `.vsq` 带音高曲线重复 tick 导致的 `DuplicateOptionError`、修复 `OpenUtau (.ustx)` 中英歌词被音素覆盖及 `VOICEVOX (.vvproj)` 延音降级问题"
     )
     manifest = {
         "tag_name": tag,

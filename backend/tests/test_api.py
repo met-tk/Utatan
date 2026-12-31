@@ -52,8 +52,24 @@ def test_health_formats_new_project_align_export_and_utatan_roundtrip():
 
     r_fmt = client.get("/api/formats", headers=AUTH_HEADERS)
     assert r_fmt.status_code == 200
-    engines = {item["engine"] for item in r_fmt.json()["formats"]}
-    assert {"v4", "v6", "cevio", "synthv", "midi"}.issubset(engines)
+    fmt_payload = r_fmt.json()
+    ordered_engines = [item["engine"] for item in fmt_payload["formats"]]
+    assert ordered_engines == [
+        "v6",
+        "synthv",
+        "ace",
+        "diffsinger",
+        "voisona",
+        "openutau",
+        "cevio",
+        "v4",
+        "utau",
+        "musicxml",
+        "midi",
+    ]
+    ordered_ext_plugins = [item["plugin"] for item in fmt_payload["extended_formats"]]
+    assert ordered_ext_plugins[:5] == ["vprx", "dspx", "tlpx", "tsmsln", "vvproj"]
+    assert ordered_ext_plugins[-2:] == ["xvsq", "vsq"]
 
     # /api/project/new returns a clean empty project (no built-in demo lyrics)
     r_new = client.post("/api/project/new", headers=AUTH_HEADERS)
@@ -95,6 +111,14 @@ def test_health_formats_new_project_align_export_and_utatan_roundtrip():
     )
     assert r_clip.status_code == 200
     assert "きょ" in r_clip.json()["text"]
+
+    r_clip_ou = client.post(
+        "/api/lyrics/clipboard",
+        headers=AUTH_HEADERS,
+        json={"notes": bulk_data["notes"], "engine": "openutau"},
+    )
+    assert r_clip_ou.status_code == 200
+    assert "ら +" in r_clip_ou.json()["text"]
 
     r_exp = client.post(
         "/api/project/export",
@@ -1569,11 +1593,11 @@ def test_align_slots_endpoint_mixed_slot_and_note_languages(monkeypatch):
     assert aligned_notes[0]["lyric_language"] == "ja"
     assert aligned_notes[0]["phoneme"] == "つき"
     assert [n["phoneme"] for n in aligned_notes[1:4]] == ["guang", "sa", "zai"]
-    # Slot 1 (ja) with note 4 custom_lyric='月' overridden to zh; notes 5,6 receive さ, く
+    # Slot 1 (ja) with note 4 custom_lyric='月' overridden to zh; notes 5,6 receive く, ら in-place without shifting
     assert aligned_notes[4]["lyric"] == "月"
     assert aligned_notes[4]["lyric_language"] == "zh"
     assert aligned_notes[4]["phoneme"] == "yue"
-    assert [n["lyric"] for n in aligned_notes[5:7]] == ["さ", "く"]
+    assert [n["lyric"] for n in aligned_notes[5:7]] == ["く", "ら"]
     # Slot 2 (en)
     assert [n["lyric"] for n in aligned_notes[7:9]] == ["star", "light"]
     assert [n["phoneme"] for n in aligned_notes[7:9]] == ["s t aa r", "l ay t"]

@@ -665,6 +665,59 @@
   line-height: 1.62;
   word-break: break-word;
   user-select: text;
+  -webkit-user-select: text;
+}
+
+.ai-msg-list,
+.ai-msg-row,
+.ai-user-bubble,
+.ai-user-bubble *,
+.ai-assistant-body *,
+.ai-md-codeblock,
+.ai-md-inline-code,
+.ai-error-banner,
+.ai-error-banner *,
+.ai-thinking-content,
+.ai-tool-row,
+.ai-tool-row *,
+.ai-change-card,
+.ai-change-card *,
+.ai-stream-status,
+.ai-mcp-pre {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.ai-msg-list button,
+.ai-msg-list button *,
+.ai-thinking-toggle,
+.ai-thinking-toggle * {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.ai-chat-shell ::selection {
+  background: color-mix(in srgb, var(--accent) 32%, transparent);
+  color: var(--text-primary);
+}
+
+.ai-selection-copy-menu {
+  position: absolute;
+  z-index: 260;
+  padding: 4px;
+  border-radius: 9px;
+  background: var(--bg-glass-strong);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.42);
+  display: inline-flex;
+  align-items: center;
+}
+
+[data-theme-mode="light"] .ai-selection-copy-menu {
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.16);
 }
 
 .ai-md-p {

@@ -826,7 +826,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const [sectionInlineEdit, setSectionInlineEdit] = useState<SectionInlineEditState | null>(null);
   const sectionInlineComposingRef = useRef<boolean>(false);
   const [rangeMenu, setRangeMenu] = useState<RangeContextState | null>(null);
-  const [hoveredRangeClose, setHoveredRangeClose] = useState<boolean>(false);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const [hoveredGhost, setHoveredGhost] = useState<{ trackIndex: number; noteId: string } | null>(null);
   const [selectedPointIds, setSelectedPointIds] = useState<Set<string>>(() => new Set());
@@ -1031,7 +1030,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
   useEffect(() => {
     if (!effectivePlayRange) {
-      setHoveredRangeClose(false);
       setRangeMenu(null);
     }
   }, [effectivePlayRange]);
@@ -1313,6 +1311,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     drawerCanvasW,
     drawerLanesAreaH,
     accent: engineMeta.accent,
+    engineId: engineMeta.id,
     isLight: themePalette.isLight,
     noteRadius,
     activeNotes,
@@ -1329,6 +1328,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     drawerCanvasW,
     drawerLanesAreaH,
     accent: engineMeta.accent,
+    engineId: engineMeta.id,
     isLight: themePalette.isLight,
     noteRadius,
     activeNotes,
@@ -1394,19 +1394,50 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           }
         }
 
+        // Playhead color clearly distinguishes live playback vs parked/paused state
+        const useAltLive = st.engineId === "ace" || st.engineId === "diffsinger";
+        const playheadLineColor = playing
+          ? useAltLive
+            ? st.isLight
+              ? "#059669"
+              : "#34d399"
+            : st.isLight
+              ? "#e11d48"
+              : "#fb7185"
+          : st.isLight
+            ? "#64748b"
+            : "#94a3b8";
+        const playheadCapColor = playing
+          ? playheadLineColor
+          : st.isLight
+            ? "#475569"
+            : "#cbd5e1";
+        const playheadAuraColor = useAltLive
+          ? "rgba(16, 185, 129, 0.24)"
+          : "rgba(244, 63, 94, 0.24)";
+
         // Playhead vertical laser line (sweeps through waveform lane & roll) + ruler cap
         if (phX >= KEY_WIDTH && phX <= W) {
-          ctx.strokeStyle = st.accent;
-          ctx.lineWidth = 1.6;
+          if (playing) {
+            ctx.strokeStyle = playheadAuraColor;
+            ctx.lineWidth = 5;
+            ctx.beginPath();
+            ctx.moveTo(phX, HEADER_H);
+            ctx.lineTo(phX, st.rollBottom);
+            ctx.stroke();
+          }
+          ctx.strokeStyle = playheadLineColor;
+          ctx.lineWidth = playing ? 1.9 : 1.4;
           ctx.beginPath();
           ctx.moveTo(phX, HEADER_H);
           ctx.lineTo(phX, st.rollBottom);
           ctx.stroke();
 
-          ctx.fillStyle = st.accent;
+          ctx.fillStyle = playheadCapColor;
+          const capHalf = playing ? 5.5 : 4.8;
           ctx.beginPath();
-          ctx.moveTo(phX - 5, RULER_H - 9);
-          ctx.lineTo(phX + 5, RULER_H - 9);
+          ctx.moveTo(phX - capHalf, RULER_H - 9);
+          ctx.lineTo(phX + capHalf, RULER_H - 9);
           ctx.lineTo(phX, RULER_H);
           ctx.closePath();
           ctx.fill();
@@ -1433,9 +1464,31 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         dctx.clearRect(0, 0, dw, dh);
         const lx = Math.round(tick * st.pxPerTick - st.scrollX) + 0.5;
         if (lx >= 0 && lx <= dw) {
-          dctx.strokeStyle = st.accent;
-          dctx.lineWidth = 1.4;
-          dctx.globalAlpha = 0.85;
+          const useAltLive = st.engineId === "ace" || st.engineId === "diffsinger";
+          const drawerPlayheadColor = playing
+            ? useAltLive
+              ? st.isLight
+                ? "#059669"
+                : "#34d399"
+              : st.isLight
+                ? "#e11d48"
+                : "#fb7185"
+            : st.isLight
+              ? "#64748b"
+              : "#94a3b8";
+          if (playing) {
+            dctx.strokeStyle = useAltLive
+              ? "rgba(16, 185, 129, 0.22)"
+              : "rgba(244, 63, 94, 0.22)";
+            dctx.lineWidth = 4.5;
+            dctx.beginPath();
+            dctx.moveTo(lx, 0);
+            dctx.lineTo(lx, dh);
+            dctx.stroke();
+          }
+          dctx.strokeStyle = drawerPlayheadColor;
+          dctx.lineWidth = playing ? 1.7 : 1.3;
+          dctx.globalAlpha = playing ? 0.96 : 0.72;
           dctx.beginPath();
           dctx.moveTo(lx, 0);
           dctx.lineTo(lx, dh);
@@ -1481,6 +1534,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     drawerCanvasW,
     drawerLanesAreaH,
     engineMeta.accent,
+    engineMeta.id,
     themePalette.isLight,
     drawPlayheadOverlay,
   ]);
@@ -1597,61 +1651,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     [activeSections, tickToX]
   );
 
-  const getPlayRangeCloseRect = useCallback(() => {
-    if (
-      !onClearPlayRange ||
-      previewRange !== null ||
-      !effectivePlayRange ||
-      effectivePlayRange.end <= effectivePlayRange.start
-    ) {
-      return null;
-    }
-    const W = viewport.width;
-    const lx0 = tickToX(effectivePlayRange.start);
-    const lx1 = tickToX(effectivePlayRange.end);
-    if (lx1 < KEY_WIDTH || lx0 > W) return null;
-
-    const rw = lx1 - lx0;
-    const w = 16;
-    const h = 14;
-    const y = 4.5;
-
-    let x: number;
-    if (rw < 56) {
-      x = lx1 + 4;
-      if (x + w > W - 2) {
-        const leftAlt = lx0 - 4 - w;
-        x = leftAlt >= KEY_WIDTH + 2 ? leftAlt : Math.max(KEY_WIDTH + 2, W - w - 2);
-      }
-    } else if (lx1 > W - 2) {
-      x = W - w - 6;
-      if (x < Math.max(KEY_WIDTH + 4, lx0 + 10)) {
-        return null;
-      }
-    } else {
-      x = lx1 - 9 - w;
-      if (x < KEY_WIDTH + 2) {
-        x = lx1 + 4;
-      }
-    }
-
-    if (x + w <= KEY_WIDTH || x >= W) return null;
-    return { x: Math.round(x), y, w, h };
-  }, [onClearPlayRange, previewRange, effectivePlayRange, viewport.width, tickToX]);
-
   const hitTestPlayRange = useCallback(
     (x: number, y: number) => {
       if (!effectivePlayRange || x < KEY_WIDTH || y < 0 || y > RULER_H) return null;
-      const closeRect = getPlayRangeCloseRect();
-      if (
-        closeRect &&
-        x >= closeRect.x &&
-        x <= closeRect.x + closeRect.w &&
-        y >= closeRect.y &&
-        y <= closeRect.y + closeRect.h
-      ) {
-        return "close" as const;
-      }
       const lx0 = tickToX(effectivePlayRange.start);
       const lx1 = tickToX(effectivePlayRange.end);
       if (Math.abs(x - lx0) <= 7) return "left" as const;
@@ -1659,7 +1661,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       if (x > lx0 + 7 && x < lx1 - 7 && y <= 11) return "body" as const;
       return null;
     },
-    [effectivePlayRange, tickToX, getPlayRangeCloseRect]
+    [effectivePlayRange, tickToX]
   );
 
   const hitTestKeyboardPitch = useCallback(
@@ -1739,7 +1741,18 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       ctx.stroke();
     }
 
-    // Active Playback Range Boundary Shading (clearly distinguishes active [L, R] when range lock is ON)
+    // Active Playback Range Boundary Shading (distinct warm cycle palette when Loop is ON)
+    const isRangeLoop = Boolean(loopEnabled && effectivePlayRange && effectivePlayRange.end > effectivePlayRange.start);
+    const loopAccent =
+      engineMeta.id === "midi"
+        ? isLight
+          ? "#7c3aed"
+          : "#a78bfa"
+        : isLight
+          ? "#d97706"
+          : "#f59e0b";
+    const rangeColor = isRangeLoop ? loopAccent : accent;
+
     if (effectivePlayRange && effectivePlayRange.end > effectivePlayRange.start) {
       const rx0 = tickToX(effectivePlayRange.start);
       const rx1 = tickToX(effectivePlayRange.end);
@@ -1751,10 +1764,25 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       if (rx1 < W) {
         ctx.fillRect(Math.max(KEY_WIDTH, rx1), effectiveHeaderH, W - Math.max(KEY_WIDTH, rx1), rollBottom - effectiveHeaderH);
       }
+      if (isRangeLoop && rx1 > KEY_WIDTH && rx0 < W) {
+        const innerL = Math.max(KEY_WIDTH, rx0);
+        const innerR = Math.min(W, rx1);
+        ctx.fillStyle =
+          engineMeta.id === "midi"
+            ? isLight
+              ? "rgba(124,58,237,0.075)"
+              : "rgba(167,139,250,0.085)"
+            : isLight
+              ? "rgba(245,158,11,0.085)"
+              : "rgba(245,158,11,0.095)";
+        ctx.fillRect(innerL, effectiveHeaderH, innerR - innerL, rollBottom - effectiveHeaderH);
+      }
       ctx.save();
-      ctx.strokeStyle = `${accent}70`;
-      ctx.lineWidth = 1.2;
-      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = isRangeLoop ? `${rangeColor}c4` : `${rangeColor}70`;
+      ctx.lineWidth = isRangeLoop ? 1.6 : 1.2;
+      if (!isRangeLoop) {
+        ctx.setLineDash([4, 4]);
+      }
       if (rx0 >= KEY_WIDTH && rx0 <= W) {
         ctx.beginPath();
         ctx.moveTo(Math.round(rx0) + 0.5, effectiveHeaderH);
@@ -2365,34 +2393,62 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const lx0 = tickToX(effectivePlayRange.start);
       const lx1 = tickToX(effectivePlayRange.end);
       const rw = Math.max(4, lx1 - lx0);
-      // Translucent range track + top solid accent bar
-      ctx.fillStyle = `${accent}24`;
+      // Translucent range track + top solid bar (shifts to distinct vivid cycle color when Loop is ON)
+      ctx.fillStyle = isRangeLoop
+        ? engineMeta.id === "midi"
+          ? isLight
+            ? "rgba(124,58,237,0.22)"
+            : "rgba(167,139,250,0.26)"
+          : isLight
+            ? "rgba(245,158,11,0.26)"
+            : "rgba(245,158,11,0.28)"
+        : `${rangeColor}24`;
       ctx.fillRect(lx0, 0, rw, RULER_H);
-      ctx.fillStyle = accent;
-      ctx.fillRect(lx0, 0, rw, 3);
+      ctx.fillStyle = rangeColor;
+      ctx.fillRect(lx0, 0, rw, isRangeLoop ? 3.5 : 3);
+      if (isRangeLoop) {
+        // Subtle bottom hairline & crisp diagonal cycle sheen to unmistakably distinguish Loop ON
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(Math.max(KEY_WIDTH, lx0), 3.5, Math.max(0, Math.min(W, lx1) - Math.max(KEY_WIDTH, lx0)), RULER_H - 3.5);
+        ctx.clip();
+        ctx.strokeStyle = isLight ? `${rangeColor}28` : `${rangeColor}2e`;
+        ctx.lineWidth = 1.25;
+        const stripeStart = Math.floor((Math.max(KEY_WIDTH, lx0) - RULER_H) / 10) * 10;
+        const stripeEnd = Math.min(W, lx1) + RULER_H;
+        for (let sx = stripeStart; sx < stripeEnd; sx += 10) {
+          ctx.beginPath();
+          ctx.moveTo(sx, RULER_H);
+          ctx.lineTo(sx + RULER_H * 0.72, 3.5);
+          ctx.stroke();
+        }
+        ctx.restore();
+        ctx.fillStyle = `${rangeColor}b8`;
+        ctx.fillRect(lx0, RULER_H - 1.5, rw, 1.5);
+      }
 
       // Left Locator flag (L) pointing right
       if (lx0 >= KEY_WIDTH - 8 && lx0 <= W + 8) {
-        ctx.fillStyle = accent;
+        ctx.fillStyle = rangeColor;
         ctx.beginPath();
         ctx.moveTo(lx0, 0);
         ctx.lineTo(lx0 + 8, 0);
         ctx.lineTo(lx0, 10);
         ctx.closePath();
         ctx.fill();
-        ctx.fillRect(Math.round(lx0), 0, 1.5, RULER_H);
+        ctx.fillRect(Math.round(lx0), 0, isRangeLoop ? 2 : 1.5, RULER_H);
       }
 
       // Right Locator flag (R) pointing left
       if (lx1 >= KEY_WIDTH - 8 && lx1 <= W + 8) {
-        ctx.fillStyle = accent;
+        ctx.fillStyle = rangeColor;
         ctx.beginPath();
         ctx.moveTo(lx1, 0);
         ctx.lineTo(lx1 - 8, 0);
         ctx.lineTo(lx1, 10);
         ctx.closePath();
         ctx.fill();
-        ctx.fillRect(Math.round(lx1) - 1.5, 0, 1.5, RULER_H);
+        ctx.fillRect(Math.round(lx1) - (isRangeLoop ? 2 : 1.5), 0, isRangeLoop ? 2 : 1.5, RULER_H);
       }
     }
 
@@ -2421,47 +2477,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       ctx.fillText(String(b + 1), bx + 4, RULER_H / 2 + 0.5);
-    }
-
-    // Embedded minimal linear close capsule on active playback range bar
-    const rangeCloseRect = getPlayRangeCloseRect();
-    if (rangeCloseRect) {
-      const { x: cx0, y: cy0, w: cw, h: ch } = rangeCloseRect;
-      ctx.save();
-      ctx.beginPath();
-      ctx.roundRect(cx0 + 0.5, cy0 + 0.5, cw - 1, ch - 1, 4);
-      if (hoveredRangeClose) {
-        ctx.fillStyle = isLight ? "rgba(225, 29, 72, 0.18)" : "rgba(244, 63, 94, 0.30)";
-        ctx.fill();
-        ctx.strokeStyle = isLight ? "rgba(225, 29, 72, 0.78)" : "rgba(251, 113, 133, 0.85)";
-        ctx.lineWidth = 1;
-        ctx.stroke();
-      } else {
-        ctx.fillStyle = isLight ? "rgba(255, 255, 255, 0.86)" : "rgba(13, 14, 18, 0.76)";
-        ctx.fill();
-        ctx.strokeStyle = isLight ? `${accent}78` : `${accent}66`;
-        ctx.lineWidth = 1;
-        ctx.stroke();
-      }
-      const midX = cx0 + cw * 0.5;
-      const midY = cy0 + ch * 0.5;
-      const arm = 3.1;
-      ctx.strokeStyle = hoveredRangeClose
-        ? isLight
-          ? "#e11d48"
-          : "#ffe4e6"
-        : isLight
-          ? "#334155"
-          : "#cbd5e1";
-      ctx.lineWidth = hoveredRangeClose ? 1.65 : 1.45;
-      ctx.lineCap = "round";
-      ctx.beginPath();
-      ctx.moveTo(midX - arm, midY - arm);
-      ctx.lineTo(midX + arm, midY + arm);
-      ctx.moveTo(midX + arm, midY - arm);
-      ctx.lineTo(midX - arm, midY + arm);
-      ctx.stroke();
-      ctx.restore();
     }
 
     // 4b. Sticky Section Lane (22..44px)
@@ -3127,8 +3142,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     drawerPaneH,
     spotlight,
     effectivePlayRange,
-    getPlayRangeCloseRect,
-    hoveredRangeClose,
+    loopEnabled,
     pressedKey,
     hoveredGhost,
     hoveredNoteIds,
@@ -4537,7 +4551,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
       if (e.shiftKey || (modCtrl && modAlt)) {
         e.preventDefault();
-        setHoveredRangeClose(false);
         const anchor = Math.max(0, quantize(xToTick(x), minStep));
         dragRef.current = { kind: "range_create", anchorTick: anchor };
         setPreviewRangeSynced({ start: anchor, end: anchor + Math.max(minStep, 240) });
@@ -4545,7 +4558,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
       if (modCtrl) {
         e.preventDefault();
-        setHoveredRangeClose(false);
         const leftTick = Math.max(0, quantize(xToTick(x), minStep));
         let nextRange: { start: number; end: number };
         if (effectivePlayRange && leftTick < effectivePlayRange.end) {
@@ -4563,7 +4575,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
       if (modAlt) {
         e.preventDefault();
-        setHoveredRangeClose(false);
         const rightTick = Math.max(minStep, quantize(xToTick(x), minStep));
         let nextRange: { start: number; end: number };
         if (effectivePlayRange && rightTick > effectivePlayRange.start) {
@@ -4585,25 +4596,15 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         return;
       }
       const rangeHit = hitTestPlayRange(x, y);
-      if (rangeHit === "close") {
-        e.stopPropagation();
-        setHoveredRangeClose(false);
-        setPreviewRangeSynced(null);
-        onClearPlayRange?.();
-        return;
-      }
       if (rangeHit === "left" && effectivePlayRange) {
-        setHoveredRangeClose(false);
         dragRef.current = { kind: "range_left", originEnd: effectivePlayRange.end };
         return;
       }
       if (rangeHit === "right" && effectivePlayRange) {
-        setHoveredRangeClose(false);
         dragRef.current = { kind: "range_right", originStart: effectivePlayRange.start };
         return;
       }
       if (rangeHit === "body" && effectivePlayRange) {
-        setHoveredRangeClose(false);
         dragRef.current = {
           kind: "range_move",
           offsetTick: xToTick(x) - effectivePlayRange.start,
@@ -5108,10 +5109,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     const drag = dragRef.current;
     if (drag.kind === "none") {
       const hitRange = hitTestPlayRange(x, y);
-      const nextHoverRangeClose = hitRange === "close";
-      setHoveredRangeClose((prev) =>
-        prev === nextHoverRangeClose ? prev : nextHoverRangeClose
-      );
 
       const onWaveResize = hasBackingWave && Math.abs(y - effectiveHeaderH) <= 4;
       if (onWaveResize) {
@@ -5165,9 +5162,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         const hitSl = hitTestSlot(x, y);
         const hitSec = hitTestSection(x, y);
         const inWaveLane = hasBackingWave && x >= KEY_WIDTH && y >= HEADER_H && y < effectiveHeaderH;
-        if (hitRange === "close") {
-          canvasRef.current.style.cursor = "pointer";
-        } else if (hitRange === "left" || hitRange === "right") {
+        if (hitRange === "left" || hitRange === "right") {
           canvasRef.current.style.cursor = "ew-resize";
         } else if (hitRange === "body") {
           canvasRef.current.style.cursor = "grab";
@@ -6148,7 +6143,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       setAnchorMenu(null);
       setRangeMenu(null);
       setInlineEdit(null);
-      setHoveredRangeClose(false);
     };
 
     // 1. Top measure ruler playback range context menu
@@ -6293,7 +6287,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     ) {
       const clickTick = xToTick(x);
       if (clickTick >= effectivePlayRange.start && clickTick <= effectivePlayRange.end) {
-        setHoveredRangeClose(false);
         setPreviewRangeSynced(null);
         setRangeMenu(null);
         onClearPlayRange?.();
@@ -7216,7 +7209,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           if (e.button === 1) e.preventDefault();
         }}
         onPointerLeave={() => {
-          setHoveredRangeClose((prev) => (prev ? false : prev));
           if (dragRef.current.kind === "none") {
             onHoverNote(null);
             setHoveredGhost(null);
@@ -8797,51 +8789,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         />
       )}
 
-      {/* Hover Tooltip for Ruler Play-Range Close Hotzone */}
-      {(() => {
-        if (
-          !hoveredRangeClose ||
-          rangeMenu ||
-          bubble ||
-          canvasMenu ||
-          slotMenu ||
-          sectionMenu ||
-          anchorMenu
-        ) {
-          return null;
-        }
-        const closeRect = getPlayRangeCloseRect();
-        if (!closeRect) return null;
-        const rangeKey = getShortcutBadge("transport.toggleRange") ?? "P";
-        const centerX = closeRect.x + closeRect.w * 0.5;
-        const nearRight = centerX > viewport.width - 160;
-        const nearLeft = centerX < KEY_WIDTH + 140;
-        const tipStyle: React.CSSProperties = nearRight
-          ? {
-              position: "absolute",
-              top: closeRect.y + closeRect.h + 6,
-              right: Math.max(8, viewport.width - (closeRect.x + closeRect.w + 8)),
-              left: "auto",
-            }
-          : nearLeft
-            ? {
-                position: "absolute",
-                top: closeRect.y + closeRect.h + 6,
-                left: Math.max(KEY_WIDTH + 4, closeRect.x),
-              }
-            : {
-                position: "absolute",
-                top: closeRect.y + closeRect.h + 6,
-                left: centerX,
-                transform: "translateX(-50%)",
-              };
-        return (
-          <div className="studio-tooltip placement-below" style={tipStyle}>
-            <span>{`点击取消播放选区（或双击选区条 / 按 ${rangeKey}）`}</span>
-          </div>
-        );
-      })()}
-
       {/* Right-Click Ruler Playback Range Micro Menu */}
       {rangeMenu && effectivePlayRange && (
         <div
@@ -8860,7 +8807,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               data-kbd={getShortcutBadge("transport.toggleRange")}
               onClick={() => {
                 setRangeMenu(null);
-                setHoveredRangeClose(false);
                 setPreviewRangeSynced(null);
                 onClearPlayRange?.();
               }}

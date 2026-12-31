@@ -964,6 +964,8 @@ export const App: React.FC = () => {
   const [aiBusyLabel, setAiBusyLabel] = useState<string>("");
   const [updateState, setUpdateState] = useState<UpdateState | null>(null);
   const [updateDialogOpen, setUpdateDialogOpen] = useState<boolean>(false);
+  const [newProjectConfirmOpen, setNewProjectConfirmOpen] = useState<boolean>(false);
+  const [newProjectSaving, setNewProjectSaving] = useState<boolean>(false);
   const [isSynthesizing, setIsSynthesizing] = useState<boolean>(false);
   const [loadedUtau, setLoadedUtau] = useState<LoadedVoicebankInfo | null>(null);
   const [backingMeta, setBackingMeta] = useState<BackingAudioMeta | null>(null);
@@ -5418,33 +5420,29 @@ export const App: React.FC = () => {
       ...activeTrack.notes.map((n) => n.start_pos + n.length),
       1920
     );
-    const nextIdx = activeTrack.sections.length;
+    const nextIdx = activeTrack.sections.reduce(
+      (maxI, s) => Math.max(maxI, (s.index ?? 0) + 1),
+      activeTrack.sections.length
+    );
+    const labelIdx = activeTrack.sections.length;
     const newSec: SectionItem = {
-      id: `sec_${Date.now().toString(36)}`,
+      id: `sec_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
       index: nextIdx,
-      label: ROMAN[nextIdx] ?? `S${nextIdx + 1}`,
-      color: SECTION_COLORS[nextIdx % SECTION_COLORS.length],
+      label: ROMAN[labelIdx] ?? `S${labelIdx + 1}`,
+      color: SECTION_COLORS[labelIdx % SECTION_COLORS.length],
       start_tick: maxEnd + 480,
       end_tick: maxEnd + 480 + 1920,
     };
-    const newSlot: PhraseSlot = {
-      id: `slot_${Date.now().toString(36)}`,
-      section_id: newSec.id,
-      index: activeTrack.slots.length,
-      start_tick: newSec.start_tick,
-      end_tick: newSec.end_tick,
-      lyric_text: "",
-      slur_spans: {},
-      reading_overrides: {},
-    };
-    mutateTrack((t) => ({
-      ...t,
-      sections: [...t.sections, newSec],
-      slots: [...t.slots, newSlot],
-    }));
-    setActiveSlotId(newSlot.id);
-    setFocusTickTrigger((prev) => ({ tick: newSlot.start_tick, seq: (prev?.seq ?? 0) + 1 }));
-  }, [activeTrack, mutateTrack]);
+    mutateTrack(
+      (t) => ({
+        ...t,
+        sections: [...t.sections, newSec],
+      }),
+      false
+    );
+    setFocusTickTrigger((prev) => ({ tick: newSec.start_tick, seq: (prev?.seq ?? 0) + 1 }));
+    showToast(`已新增曲式段落「${newSec.label}」`, "ok");
+  }, [activeTrack, mutateTrack, showToast]);
 
   const handleAddSlotInSection = useCallback(
     (sectionId: string) => {
@@ -6051,8 +6049,8 @@ export const App: React.FC = () => {
     [buildProjectSnapshot, project, showToast, triggerFlash]
   );
 
-  const handleSaveInPlace = useCallback(async () => {
-    if (!project || !project.can_in_place_patch) return;
+  const handleSaveInPlace = useCallback(async (): Promise<boolean> => {
+    if (!project || !project.can_in_place_patch) return false;
     try {
       const snap = buildProjectSnapshot(project);
       const res = await saveInPlaceApi(snap, project.active_track_index, true, true);
@@ -6066,14 +6064,16 @@ export const App: React.FC = () => {
       triggerFlash("patch", true);
       const countText = res.patched_tracks && res.patched_tracks > 1 ? `（已同步 ${res.patched_tracks} 轨）` : "";
       showToast(`已原位无损回写原工程${countText}`, "ok");
+      return true;
     } catch (err) {
       triggerFlash("patch", false);
       showToast(`原位回写失败：${err instanceof Error ? err.message : "写入受阻"}`, "error");
+      return false;
     }
   }, [activeNotepadPageId, buildProjectSnapshot, notepadPages, project, showToast, triggerFlash]);
 
-  const handleSaveKroll = useCallback(async () => {
-    if (!project) return;
+  const handleSaveKroll = useCallback(async (): Promise<boolean> => {
+    if (!project) return false;
     try {
       const snap = buildProjectSnapshot(project);
       let outputPath: string | undefined;
@@ -6090,7 +6090,7 @@ export const App: React.FC = () => {
             `${project.name || "Untitled"}.utatan`,
             ".utatan"
           );
-          if (!chosen) return;
+          if (!chosen) return false;
           outputPath = chosen;
         }
       }
@@ -6110,11 +6110,75 @@ export const App: React.FC = () => {
       }
       triggerFlash("kroll", true);
       showToast("已保存 Utatan 原生工程（.utatan）", "ok");
+      return true;
     } catch (err) {
       triggerFlash("kroll", false);
       showToast(`保存工程失败：${err instanceof Error ? err.message : "写入失败"}`, "error");
+      return false;
     }
   }, [buildProjectSnapshot, project, showToast, triggerFlash]);
+
+  const projectHasUserContent = useCallback((): boolean => {
+    if (!project) return false;
+    if (project.source_path || project.tracks.length > 1 || undoStack.length > 0) return true;
+    if (backingMeta) return true;
+    if (notepadPages.some((p) => p.content.trim().length > 0)) return true;
+    return project.tracks.some(
+      (trk) =>
+        trk.notes.length > 0 ||
+        trk.slots.some((sl) => sl.lyric_text.trim().length > 0) ||
+        hasActiveTrackParams(trk.params)
+    );
+  }, [project, undoStack.length, backingMeta, notepadPages]);
+
+  const handleRequestNewBlankProject = useCallback(() => {
+    if (!projectHasUserContent()) {
+      if (audioEngine.isCurrentlyPlaying()) {
+        audioEngine.stop();
+        setIsPlaying(false);
+      }
+      void loadNewBlankProject(true);
+      return;
+    }
+    setNewProjectConfirmOpen(true);
+  }, [projectHasUserContent, loadNewBlankProject]);
+
+  const handleConfirmNewProject = useCallback(
+    async (mode: "discard" | "utatan" | "in_place") => {
+      if (newProjectSaving) return;
+      setNewProjectSaving(true);
+      try {
+        if (mode === "in_place") {
+          const ok = await handleSaveInPlace();
+          if (!ok) return;
+        } else if (mode === "utatan") {
+          const ok = await handleSaveKroll();
+          if (!ok) return;
+        }
+        setNewProjectConfirmOpen(false);
+        if (audioEngine.isCurrentlyPlaying()) {
+          audioEngine.stop();
+          setIsPlaying(false);
+        }
+        await loadNewBlankProject(true);
+      } finally {
+        setNewProjectSaving(false);
+      }
+    },
+    [newProjectSaving, handleSaveInPlace, handleSaveKroll, loadNewBlankProject]
+  );
+
+  useEffect(() => {
+    if (!newProjectConfirmOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !newProjectSaving) {
+        e.preventDefault();
+        setNewProjectConfirmOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [newProjectConfirmOpen, newProjectSaving]);
 
   const handleCopyClipboard = useCallback(async () => {
     if (!project || !activeTrack) return;
@@ -7395,7 +7459,7 @@ export const App: React.FC = () => {
       // Never intercept keys while IME is actively composing characters
       if (e.isComposing || e.keyCode === 229) return;
       // Pause workbench shortcuts while Settings, Voicebank Hub, or Update modal is open
-      if (settingsOpen || updateDialogOpen || voicebankHubOpen) return;
+      if (settingsOpen || updateDialogOpen || voicebankHubOpen || newProjectConfirmOpen) return;
 
       const targetEl = e.target as HTMLElement | null;
       const tag = targetEl?.tagName;
@@ -7404,6 +7468,24 @@ export const App: React.FC = () => {
         tag === "INPUT" ||
         tag === "SELECT" ||
         Boolean(targetEl?.isContentEditable);
+
+      // Never hijack text selection / copy / select-all inside the embedded AI floating window or active DOM selection
+      const inAiShell = Boolean(targetEl?.closest?.(".ai-chat-shell"));
+      const activeSelection = window.getSelection();
+      const hasTextSelection = Boolean(
+        activeSelection && !activeSelection.isCollapsed && activeSelection.toString().length > 0
+      );
+      if (inAiShell) {
+        return;
+      }
+      if (
+        hasTextSelection &&
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        e.key.toLowerCase() === "c"
+      ) {
+        return;
+      }
 
       // Escape: prioritize clearing note selection when no popover/menu/inline editor is active
       if (
@@ -7464,6 +7546,7 @@ export const App: React.FC = () => {
     settingsOpen,
     updateDialogOpen,
     voicebankHubOpen,
+    newProjectConfirmOpen,
     keymap,
     project?.can_in_place_patch,
     selectedNoteIds,
@@ -7669,7 +7752,7 @@ export const App: React.FC = () => {
         onExportPlugin={(fmt) => void handleExportPlugin(fmt)}
         onSelectTrack={handleSelectTrack}
         onCopyClipboard={() => void handleCopyClipboard()}
-        onNewProject={() => void loadNewBlankProject(true)}
+        onNewProject={handleRequestNewBlankProject}
         onTogglePlay={handleTogglePlay}
         onToggleRange={handleToggleRange}
         onToggleLoop={handleToggleLoop}
@@ -8267,6 +8350,103 @@ export const App: React.FC = () => {
           }}
           onClose={() => setUpdateDialogOpen(false)}
         />
+      )}
+
+      {newProjectConfirmOpen && project && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={() => {
+            if (!newProjectSaving) setNewProjectConfirmOpen(false);
+          }}
+        >
+          <div
+            className="settings-modal confirm-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Confirm New Blank Project"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="settings-header">
+              <span className="settings-label" style={{ fontSize: 13 }}>
+                新建空白工程前是否保存当前工程？
+              </span>
+              <button
+                className="icon-btn"
+                aria-label="Close Confirm Dialog"
+                disabled={newProjectSaving}
+                onClick={() => setNewProjectConfirmOpen(false)}
+              >
+                <IconWinClose size={14} />
+              </button>
+            </div>
+
+            <div className="settings-body">
+              <div className="settings-hint" style={{ lineHeight: 1.6 }}>
+                {(() => {
+                  const totalN = project.tracks.reduce((sum, t) => sum + t.notes.length, 0);
+                  const noteInfo =
+                    totalN > 0
+                      ? `（${project.tracks.length} 轨，共 ${totalN} 个音符）`
+                      : project.tracks.length > 1
+                        ? `（${project.tracks.length} 轨）`
+                        : "";
+                  return `当前工程「${project.name || "Untitled"}」${noteInfo}。直接新建空白工程将清空当前工作区与自动恢复草稿，建议先保存。`;
+                })()}
+              </div>
+
+              <div className="confirm-dialog-actions">
+                <button
+                  type="button"
+                  className="action-pill danger-ghost"
+                  disabled={newProjectSaving}
+                  onClick={() => void handleConfirmNewProject("discard")}
+                >
+                  不保存，直接新建
+                </button>
+
+                <div className="confirm-dialog-right">
+                  <button
+                    type="button"
+                    className="action-pill"
+                    disabled={newProjectSaving}
+                    onClick={() => setNewProjectConfirmOpen(false)}
+                  >
+                    取消
+                  </button>
+                  {project.can_in_place_patch ? (
+                    <>
+                      <button
+                        type="button"
+                        className="action-pill"
+                        disabled={newProjectSaving}
+                        onClick={() => void handleConfirmNewProject("utatan")}
+                      >
+                        存为 .utatan 并新建
+                      </button>
+                      <button
+                        type="button"
+                        className="action-pill primary"
+                        disabled={newProjectSaving}
+                        onClick={() => void handleConfirmNewProject("in_place")}
+                      >
+                        {newProjectSaving ? "保存中..." : "原位保存并新建"}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="action-pill primary"
+                      disabled={newProjectSaving}
+                      onClick={() => void handleConfirmNewProject("utatan")}
+                    >
+                      {newProjectSaving ? "保存中..." : "保存并新建"}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {toast && (

@@ -622,6 +622,43 @@ body,
 }
 
 /* Metronome Right-Click Settings Popover */
+.icon-btn.loop-active {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.56);
+  color: #f59e0b;
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.22), 0 0 10px -2px rgba(245, 158, 11, 0.35);
+}
+
+.icon-btn.loop-active:hover {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fbbf24;
+}
+
+[data-theme-mode="light"] .icon-btn.loop-active {
+  background: rgba(245, 158, 11, 0.15);
+  border-color: rgba(217, 119, 6, 0.58);
+  color: #b45309;
+  box-shadow: 0 0 0 1px rgba(217, 119, 6, 0.2);
+}
+
+[data-theme-mode="light"] .icon-btn.loop-active:hover {
+  background: rgba(245, 158, 11, 0.22);
+  color: #92400e;
+}
+
+.icon-btn.loop-active-alt {
+  background: rgba(167, 139, 250, 0.16);
+  border-color: rgba(167, 139, 250, 0.56);
+  color: #a78bfa;
+  box-shadow: 0 0 0 1px rgba(167, 139, 250, 0.22), 0 0 10px -2px rgba(167, 139, 250, 0.35);
+}
+
+[data-theme-mode="light"] .icon-btn.loop-active-alt {
+  background: rgba(124, 58, 237, 0.13);
+  border-color: rgba(124, 58, 237, 0.52);
+  color: #6d28d9;
+}
+
 .icon-btn.metro-menu-open {
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--accent) 52%, transparent);
@@ -2803,6 +2840,51 @@ body,
 /* GitHub Dual-Channel Update Dialog & Progress Bar */
 .update-dialog {
   width: 456px;
+}
+
+.confirm-dialog {
+  width: 468px;
+  max-width: calc(100vw - 32px);
+}
+
+.confirm-dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.confirm-dialog-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.action-pill.danger-ghost {
+  color: #fb7185;
+  border-color: rgba(244, 63, 94, 0.34);
+  background: rgba(244, 63, 94, 0.08);
+}
+
+.action-pill.danger-ghost:hover:not(:disabled) {
+  color: #ffe4e6;
+  border-color: rgba(244, 63, 94, 0.62);
+  background: rgba(244, 63, 94, 0.22);
+}
+
+[data-theme-mode="light"] .action-pill.danger-ghost {
+  color: #e11d48;
+  border-color: rgba(225, 29, 72, 0.32);
+  background: rgba(225, 29, 72, 0.06);
+}
+
+[data-theme-mode="light"] .action-pill.danger-ghost:hover:not(:disabled) {
+  color: #be123c;
+  border-color: rgba(225, 29, 72, 0.56);
+  background: rgba(225, 29, 72, 0.14);
 }
 
 .update-notes-box {

@@ -1099,6 +1099,13 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
   const [checkpointPromptTxId, setCheckpointPromptTxId] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [selectionCopyMenu, setSelectionCopyMenu] = useState<{
+    x: number;
+    y: number;
+    text: string;
+  } | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const shellRef = useRef<HTMLDivElement | null>(null);
 
   // Config form local drafts
   const [cfgDriver, setCfgDriver] = useState<AiDriverId>("api");
@@ -2372,18 +2379,73 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
     [config, applyLoadedConfig]
   );
 
-  const handleCopyText = useCallback(async (key: string, text: string) => {
-    if (!text) return;
+  const copyTextToClipboard = useCallback(async (text: string): Promise<boolean> => {
+    if (!text) return false;
     try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      window.setTimeout(() => {
-        setCopiedKey((cur) => (cur === key ? null : cur));
-      }, 1200);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
     } catch {
-      // Clipboard unavailable
+      // Fall through to legacy textarea copy fallback
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "true");
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      ta.style.top = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
     }
   }, []);
+
+  const handleCopyText = useCallback(
+    async (key: string, text: string) => {
+      if (!text) return;
+      const ok = await copyTextToClipboard(text);
+      if (!ok) return;
+      setCopiedKey(key);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedKey((cur) => (cur === key ? null : cur));
+      }, 1200);
+    },
+    [copyTextToClipboard]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!selectionCopyMenu) return;
+    const dismiss = () => setSelectionCopyMenu(null);
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setSelectionCopyMenu(null);
+    };
+    window.addEventListener("pointerdown", dismiss);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("blur", dismiss);
+    return () => {
+      window.removeEventListener("pointerdown", dismiss);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("blur", dismiss);
+    };
+  }, [selectionCopyMenu]);
 
   // Window chrome controls
   const handleToggleOnTop = useCallback(() => {
@@ -2656,11 +2718,37 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
 
   return (
     <div
+      ref={shellRef}
       className={shellClasses}
       style={embeddedStyle}
       aria-label="Utatan AI Assistant"
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
+      onContextMenu={(e) => {
+        const targetEl = e.target as HTMLElement | null;
+        const tag = targetEl?.tagName;
+        if (tag === "TEXTAREA" || tag === "INPUT") {
+          setSelectionCopyMenu(null);
+          return;
+        }
+        const selected = window.getSelection()?.toString() ?? "";
+        if (!selected.trim()) {
+          setSelectionCopyMenu(null);
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        const rect = shellRef.current?.getBoundingClientRect();
+        const relX = rect ? e.clientX - rect.left : e.clientX;
+        const relY = rect ? e.clientY - rect.top : e.clientY;
+        const maxW = rect ? rect.width : window.innerWidth;
+        const maxH = rect ? rect.height : window.innerHeight;
+        setSelectionCopyMenu({
+          x: Math.min(maxW - 44, Math.max(8, relX + 4)),
+          y: Math.min(maxH - 40, Math.max(8, relY + 4)),
+          text: selected,
+        });
+      }}
     >
       <div
         className={`ai-ribbon${isRunning ? " is-running" : ""}${legacyDragClass}`}
@@ -4173,6 +4261,32 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
             }}
           />
         ))}
+
+      {selectionCopyMenu && (
+        <div
+          className="ai-selection-copy-menu"
+          style={{ left: selectionCopyMenu.x, top: selectionCopyMenu.y }}
+          role="menu"
+          aria-label="Copy Selected Text"
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Copy Selected Text"
+            data-tip="复制选中内容"
+            data-kbd="Ctrl+C"
+            onClick={() => {
+              const txt = selectionCopyMenu.text;
+              setSelectionCopyMenu(null);
+              void handleCopyText("selection", txt);
+            }}
+          >
+            <IconClipboard size={13.5} />
+          </button>
+        </div>
+      )}
 
       {!embedded && <StudioTooltip enabled={themeState.show_tooltips !== false} />}
     </div>

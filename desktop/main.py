@@ -2167,6 +2167,7 @@ class DesktopBridge:
                     shadow=True,
                     on_top=on_top,
                     focus=True,
+                    text_select=True,
                     js_api=notepad_bridge,
                 )
             except Exception:
@@ -2460,6 +2461,7 @@ class DesktopBridge:
                     shadow=True,
                     on_top=on_top,
                     focus=True,
+                    text_select=True,
                     js_api=ai_bridge,
                 )
             except Exception:
@@ -3060,6 +3062,7 @@ def main() -> None:
         frameless=True,
         easy_drag=False,
         resizable=True,
+        text_select=True,
         js_api=bridge,
     )
     bridge.attach(window, base_url=base_url)

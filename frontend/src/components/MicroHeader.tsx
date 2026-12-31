@@ -797,7 +797,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
           </button>
 
           <button
-            className={`icon-btn ${rangeEnabled && loopEnabled ? "active" : ""}`}
+            className={`icon-btn ${rangeEnabled && loopEnabled ? (rules.target_engine === "midi" ? "loop-active-alt" : "loop-active") : ""}`}
             aria-label="Loop Selection"
             aria-pressed={rangeEnabled && loopEnabled}
             data-tip={

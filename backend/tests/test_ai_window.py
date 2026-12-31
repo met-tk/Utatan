@@ -386,6 +386,7 @@ def test_desktop_bridge_standalone_ai_window_lifecycle_visibility_and_shutdown()
     assert kw["resizable"] is True
     assert kw["shadow"] is True
     assert kw["on_top"] is True
+    assert kw["text_select"] is True
     assert kw["background_color"] == "#101218"
     assert kw["min_size"] == (320, 260)
 

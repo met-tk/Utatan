@@ -8140,7 +8140,30 @@ export const App: React.FC = () => {
             onPlaySlotLoop={handlePlaySlotLoop}
             onSelectNotes={setSelectedNoteIds}
             onHoverNote={(n) => setHoveredNoteMoraId(n?.mora_id ?? null)}
-            onSeekPlayhead={(tick) => {
+            onSeekPlayhead={(tick, opts) => {
+              if (opts?.scrub) {
+                if (isPlaying || audioEngine.isCurrentlyPlaying()) {
+                  playSeqRef.current++;
+                  setIsSynthesizing(false);
+                  audioEngine.stop(false);
+                  setIsPlaying(false);
+                }
+                audioEngine.setCurrentTick(tick);
+                setPlayheadTick(tick);
+                maybeAdvanceExprFocusTick(tick);
+                return;
+              }
+              if (opts?.resume) {
+                audioEngine.setCurrentTick(tick);
+                setPlayheadTick(tick);
+                maybeAdvanceExprFocusTick(tick);
+                const keepRange =
+                  activePlayRange && tick >= activePlayRange.start && tick < activePlayRange.end
+                    ? activePlayRange
+                    : null;
+                void startAudition(tick, keepRange, Boolean(keepRange && loopEnabled));
+                return;
+              }
               setPlayheadTick(tick);
               audioEngine.setCurrentTick(tick);
               maybeAdvanceExprFocusTick(tick);

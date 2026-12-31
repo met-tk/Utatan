@@ -130,7 +130,7 @@ interface PianoRollProps {
   onPlaySlotLoop: (slot: PhraseSlot) => void;
   onSelectNotes: (ids: Set<string>) => void;
   onHoverNote: (note: NoteItem | null) => void;
-  onSeekPlayhead: (tick: number) => void;
+  onSeekPlayhead: (tick: number, opts?: { scrub?: boolean; resume?: boolean }) => void;
   onChangePlayRange: (range: { start: number; end: number }, enableRange?: boolean) => void;
   onClearPlayRange?: () => void;
   onToggleLoop?: () => void;
@@ -224,6 +224,64 @@ const DRAWER_TOOLBAR_H = 26;
 const MIN_PITCH = 36;
 const MAX_PITCH = 96;
 const BLACK_KEYS = new Set([1, 3, 6, 8, 10]);
+
+const EDGE_SCROLL_ZONE = 48;
+const EDGE_SCROLL_MAX_OUTSIDE = 120;
+const EDGE_SCROLL_MIN_SPEED = 120;
+const EDGE_SCROLL_MID_SPEED = 480;
+const EDGE_SCROLL_MAX_SPEED = 960;
+
+type EdgeScrollAxes = { h: boolean; v: boolean; fullHeader: boolean };
+
+function getEdgeScrollAxes(kind: DragMode["kind"]): EdgeScrollAxes | null {
+  switch (kind) {
+    case "ruler":
+    case "range_left":
+    case "range_right":
+    case "range_move":
+    case "range_create":
+    case "slot_edge":
+    case "section_edge":
+      return { h: true, v: false, fullHeader: true };
+    case "resize_left":
+    case "resize_right":
+    case "draw":
+    case "slur":
+      return { h: true, v: false, fullHeader: false };
+    case "move":
+    case "marquee":
+      return { h: true, v: true, fullHeader: false };
+    default:
+      return null;
+  }
+}
+
+function computeEdgeScrollSpeed(pos: number, minEdge: number, maxEdge: number): number {
+  if (maxEdge - minEdge < EDGE_SCROLL_ZONE * 2) return 0;
+  if (pos < minEdge + EDGE_SCROLL_ZONE) {
+    const depth = minEdge + EDGE_SCROLL_ZONE - pos;
+    if (depth <= EDGE_SCROLL_ZONE) {
+      return -(
+        EDGE_SCROLL_MIN_SPEED +
+        (depth / EDGE_SCROLL_ZONE) * (EDGE_SCROLL_MID_SPEED - EDGE_SCROLL_MIN_SPEED)
+      );
+    }
+    const over = Math.min(1, (depth - EDGE_SCROLL_ZONE) / EDGE_SCROLL_MAX_OUTSIDE);
+    return -(EDGE_SCROLL_MID_SPEED + over * (EDGE_SCROLL_MAX_SPEED - EDGE_SCROLL_MID_SPEED));
+  }
+  if (pos > maxEdge - EDGE_SCROLL_ZONE) {
+    const depth = pos - (maxEdge - EDGE_SCROLL_ZONE);
+    if (depth <= EDGE_SCROLL_ZONE) {
+      return (
+        EDGE_SCROLL_MIN_SPEED +
+        (depth / EDGE_SCROLL_ZONE) * (EDGE_SCROLL_MID_SPEED - EDGE_SCROLL_MIN_SPEED)
+      );
+    }
+    const over = Math.min(1, (depth - EDGE_SCROLL_ZONE) / EDGE_SCROLL_MAX_OUTSIDE);
+    return EDGE_SCROLL_MID_SPEED + over * (EDGE_SCROLL_MAX_SPEED - EDGE_SCROLL_MID_SPEED);
+  }
+  return 0;
+}
 
 // Crisp custom studio stylus SVG cursors (hotspot pinned precisely to nib tip)
 const DRAW_PEN_CURSOR = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M2 22L4.6 14.4L16.3 2.7C17.2 1.8 18.7 1.8 19.6 2.7L21.3 4.4C22.2 5.3 22.2 6.8 21.3 7.7L9.6 19.4L2 22Z' fill='%23ffffff' stroke='%230f172a' stroke-width='1.6' stroke-linejoin='round'/%3E%3Cpath d='M13.8 5.2L18.8 10.2' stroke='%230f172a' stroke-width='1.5'/%3E%3Cpath d='M4.6 14.4L9.6 19.4' stroke='%230f172a' stroke-width='1.4'/%3E%3Cpath d='M2 22L4.9 15.2L8.8 19.1L2 22Z' fill='%232dd4bf'/%3E%3C/svg%3E") 2 22, crosshair`;
@@ -437,7 +495,15 @@ type DrawerDragMode =
 
 type DragMode =
   | { kind: "none" }
-  | { kind: "ruler" }
+  | {
+      kind: "ruler";
+      resumeAfterScrub: boolean;
+      lastSeekTick: number;
+      lastClientX: number;
+      lastClientY: number;
+      lastX: number;
+      lastY: number;
+    }
   | {
       kind: "pan";
       startClientX: number;
@@ -454,6 +520,8 @@ type DragMode =
       anchorNoteId: string;
       startClientX: number;
       startClientY: number;
+      originScrollX: number;
+      originScrollY: number;
       originNotes: Map<string, { start_pos: number; key_number: number }>;
       lastPreviewPitch: number;
       lastClientX: number;
@@ -465,6 +533,7 @@ type DragMode =
       kind: "resize_right";
       noteId: string;
       startClientX: number;
+      originScrollX: number;
       originStart: number;
       originLength: number;
       maxEndTick: number | null;
@@ -477,6 +546,7 @@ type DragMode =
       kind: "resize_left";
       noteId: string;
       startClientX: number;
+      originScrollX: number;
       originStart: number;
       originEnd: number;
       minStartTick: number;
@@ -535,6 +605,8 @@ type DragMode =
       y0: number;
       x1: number;
       y1: number;
+      originScrollX: number;
+      originScrollY: number;
     }
   | {
       kind: "slot_edge";
@@ -1088,6 +1160,22 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const [previewDrawerH, setPreviewDrawerH] = useState<number | null>(null);
 
   const dragRef = useRef<DragMode>({ kind: "none" });
+  const dragPointerIdRef = useRef<number | null>(null);
+  const edgeScrollRafRef = useRef<number | null>(null);
+  const edgeScrollLastTimeRef = useRef<number>(0);
+  const edgeScrollPointerRef = useRef<{
+    clientX: number;
+    clientY: number;
+    x: number;
+    y: number;
+    shiftKey: boolean;
+    freeDragKey: boolean;
+  } | null>(null);
+  const edgeScrollStateRef = useRef<{ vx: number; vy: number; fullHeader: boolean }>({
+    vx: 0,
+    vy: 0,
+    fullHeader: false,
+  });
   const drawerDragRef = useRef<DrawerDragMode>({ kind: "none" });
   const drawerHoverRef = useRef<{ x: number; y: number; laneIdx: number } | null>(null);
   const normalizedTrackParams = useMemo(() => normalizeTrackParams(trackParams), [trackParams]);
@@ -1172,8 +1260,14 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           drawDrawerRef.current();
         }
         if (runOverlay) {
-          const t = isPlayingRef.current ? audioEngine.getCurrentTick() : playheadTickRef.current;
-          drawPlayheadOverlayRef.current(t, isPlayingRef.current);
+          const d = dragRef.current;
+          const t =
+            d.kind === "ruler"
+              ? d.lastSeekTick
+              : isPlayingRef.current
+                ? audioEngine.getCurrentTick()
+                : playheadTickRef.current;
+          drawPlayheadOverlayRef.current(t, d.kind === "ruler" ? false : isPlayingRef.current);
         }
         if (pendingPreviewParamsRef.current) {
           const next = pendingPreviewParamsRef.current;
@@ -1259,6 +1353,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         window.cancelAnimationFrame(renderRafRef.current);
         renderRafRef.current = null;
       }
+      if (edgeScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(edgeScrollRafRef.current);
+        edgeScrollRafRef.current = null;
+      }
+      edgeScrollPointerRef.current = null;
+      edgeScrollStateRef.current = { vx: 0, vy: 0, fullHeader: false };
       releaseBakedPortrait();
       portraitSourceRef.current = null;
       if (sustainActiveRef.current) {
@@ -2050,14 +2150,16 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             }
           }
 
-          // Marquee selection rectangle
+          // Marquee selection rectangle (anchored to drag origin scroll so edge auto-scroll sweeps accurately)
           if (drag.kind === "marquee") {
-            const { x0, y0, x1, y1 } = drag;
+            const sx0 = drag.x0 - (curScrollX - drag.originScrollX);
+            const sy0 = drag.y0 - (curScrollY - drag.originScrollY);
+            const { x1, y1 } = drag;
             ctx.fillStyle = `${st.accent}1c`;
             ctx.strokeStyle = st.accent;
             ctx.lineWidth = 1;
-            ctx.fillRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
-            ctx.strokeRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
+            ctx.fillRect(Math.min(sx0, x1), Math.min(sy0, y1), Math.abs(x1 - sx0), Math.abs(y1 - sy0));
+            ctx.strokeRect(Math.min(sx0, x1), Math.min(sy0, y1), Math.abs(x1 - sx0), Math.abs(y1 - sy0));
           }
 
           ctx.restore();
@@ -2129,6 +2231,57 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           ctx.closePath();
           ctx.fill();
         }
+
+        // 6. Subtle translucent edge-scroll direction indicator (zero text, zero DOM)
+        const es = edgeScrollStateRef.current;
+        if (drag.kind !== "none" && (es.vx !== 0 || es.vy !== 0)) {
+          const glowSpan = 20;
+          const intensity = (speed: number) =>
+            Math.min(1, Math.max(0, Math.abs(speed) / EDGE_SCROLL_MAX_SPEED));
+          const hexAlpha = (a: number) =>
+            Math.round(Math.max(0, Math.min(1, a)) * 255)
+              .toString(16)
+              .padStart(2, "0");
+          const col = st.accent;
+          const topY = es.fullHeader ? 0 : st.effectiveHeaderH;
+
+          if (es.vx < 0) {
+            const a = 0.08 + intensity(es.vx) * 0.22;
+            const g = ctx.createLinearGradient(KEY_WIDTH, 0, KEY_WIDTH + glowSpan, 0);
+            g.addColorStop(0, `${col}${hexAlpha(a)}`);
+            g.addColorStop(1, `${col}00`);
+            ctx.fillStyle = g;
+            ctx.fillRect(KEY_WIDTH, topY, glowSpan, st.rollBottom - topY);
+          } else if (es.vx > 0) {
+            const a = 0.08 + intensity(es.vx) * 0.22;
+            const g = ctx.createLinearGradient(W, 0, W - glowSpan, 0);
+            g.addColorStop(0, `${col}${hexAlpha(a)}`);
+            g.addColorStop(1, `${col}00`);
+            ctx.fillStyle = g;
+            ctx.fillRect(W - glowSpan, topY, glowSpan, st.rollBottom - topY);
+          }
+
+          if (es.vy < 0) {
+            const a = 0.08 + intensity(es.vy) * 0.22;
+            const g = ctx.createLinearGradient(
+              0,
+              st.effectiveHeaderH,
+              0,
+              st.effectiveHeaderH + glowSpan
+            );
+            g.addColorStop(0, `${col}${hexAlpha(a)}`);
+            g.addColorStop(1, `${col}00`);
+            ctx.fillStyle = g;
+            ctx.fillRect(KEY_WIDTH, st.effectiveHeaderH, W - KEY_WIDTH, glowSpan);
+          } else if (es.vy > 0) {
+            const a = 0.08 + intensity(es.vy) * 0.22;
+            const g = ctx.createLinearGradient(0, st.rollBottom, 0, st.rollBottom - glowSpan);
+            g.addColorStop(0, `${col}${hexAlpha(a)}`);
+            g.addColorStop(1, `${col}00`);
+            ctx.fillStyle = g;
+            ctx.fillRect(KEY_WIDTH, st.rollBottom - glowSpan, W - KEY_WIDTH, glowSpan);
+          }
+        }
         ctx.restore();
       }
     }
@@ -2190,17 +2343,17 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   // Subscribe directly to audioEngine 60fps playhead pub/sub (zero React state updates during playback!)
   useEffect(() => {
     const unsub = audioEngine.subscribePlayhead((tick, playing) => {
+      if (dragRef.current.kind === "ruler") return;
       drawPlayheadOverlay(tick, playing);
-      if (playing) {
+      if (playing && dragRef.current.kind === "none") {
         const st = overlayStateRef.current;
+        const availW = Math.max(120, st.viewport.width - KEY_WIDTH);
         const x = KEY_WIDTH + tick * st.pxPerTick - liveScrollXRef.current;
-        if (x > st.viewport.width - 110) {
-          setCameraScroll(
-            liveScrollXRef.current + (st.viewport.width - KEY_WIDTH) * 0.55,
-            liveScrollYRef.current
-          );
+        if (x > st.viewport.width - 72) {
+          const leadInPx = Math.min(availW * 0.14, 140);
+          setCameraScroll(Math.max(0, tick * st.pxPerTick - leadInPx), liveScrollYRef.current);
         } else if (x < KEY_WIDTH) {
-          setCameraScroll(Math.max(0, tick * st.pxPerTick - 80), liveScrollYRef.current);
+          setCameraScroll(Math.max(0, tick * st.pxPerTick - 64), liveScrollYRef.current);
         }
       }
     });
@@ -5196,8 +5349,20 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         };
         return;
       }
-      onSeekPlayhead(quantize(xToTick(x), gridTicks || 120));
-      dragRef.current = { kind: "ruler" };
+      const step = gridTicks || 120;
+      const initTick = Math.max(0, quantize(xToTick(x), step));
+      const wasPlaying = isPlayingRef.current || audioEngine.isCurrentlyPlaying();
+      dragRef.current = {
+        kind: "ruler",
+        resumeAfterScrub: wasPlaying,
+        lastSeekTick: initTick,
+        lastClientX: e.clientX,
+        lastClientY: e.clientY,
+        lastX: x,
+        lastY: y,
+      };
+      onSeekPlayhead(initTick, { scrub: true });
+      drawPlayheadOverlayRef.current(initTick, false);
       return;
     }
 
@@ -5594,6 +5759,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           kind: "resize_right",
           noteId: hit.note.id,
           startClientX: e.clientX,
+          originScrollX: liveScrollXRef.current,
           originStart: hit.note.start_pos,
           originLength: hit.note.length,
           maxEndTick,
@@ -5618,6 +5784,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           kind: "resize_left",
           noteId: hit.note.id,
           startClientX: e.clientX,
+          originScrollX: liveScrollXRef.current,
           originStart: hit.note.start_pos,
           originEnd: hit.note.start_pos + hit.note.length,
           minStartTick: Math.min(prevMaxEnd, hit.note.start_pos),
@@ -5656,6 +5823,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         anchorNoteId: hit.note.id,
         startClientX: e.clientX,
         startClientY: e.clientY,
+        originScrollX: liveScrollXRef.current,
+        originScrollY: liveScrollYRef.current,
         originNotes: origins,
         lastPreviewPitch: hit.note.key_number,
         lastClientX: e.clientX,
@@ -5677,19 +5846,146 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     onSelectNotes(new Set());
-    dragRef.current = { kind: "marquee", x0: x, y0: y, x1: x, y1: y };
+    dragRef.current = {
+      kind: "marquee",
+      x0: x,
+      y0: y,
+      x1: x,
+      y1: y,
+      originScrollX: liveScrollXRef.current,
+      originScrollY: liveScrollYRef.current,
+    };
   };
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const prevKind = dragRef.current.kind;
     handleCanvasPointerDownInner(e);
     if (dragRef.current.kind !== prevKind) {
+      if (prevKind === "none" && dragRef.current.kind !== "none") {
+        try {
+          if (!e.currentTarget.hasPointerCapture(e.pointerId)) {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          }
+          dragPointerIdRef.current = e.pointerId;
+        } catch {
+          // ignore synthetic pointer capture failures
+        }
+      }
       lastOverlayHoverKeyRef.current = "";
       scheduleRender({ overlay: true });
     }
   };
 
+  const stopEdgeAutoScroll = useCallback(() => {
+    if (edgeScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(edgeScrollRafRef.current);
+      edgeScrollRafRef.current = null;
+    }
+    const prev = edgeScrollStateRef.current;
+    edgeScrollStateRef.current = { vx: 0, vy: 0, fullHeader: false };
+    if (prev.vx !== 0 || prev.vy !== 0) {
+      scheduleRender({ overlay: true });
+    }
+  }, [scheduleRender]);
+
+  const computeEffectiveEdgeVelocity = useCallback((x: number, y: number, kind: DragMode["kind"]) => {
+    const axes = getEdgeScrollAxes(kind);
+    if (!axes) return { vx: 0, vy: 0, fullHeader: false };
+    const lay = latestLayoutRef.current;
+    let vx = axes.h ? computeEdgeScrollSpeed(x, KEY_WIDTH, lay.viewportW) : 0;
+    let vy = axes.v ? computeEdgeScrollSpeed(y, lay.effectiveHeaderH, lay.rollBottom) : 0;
+    if (vx < 0 && liveScrollXRef.current <= 0) vx = 0;
+    const totalRows = MAX_PITCH - MIN_PITCH + 1;
+    const maxScrollY = Math.max(
+      0,
+      totalRows * liveRowHeightRef.current - (lay.rollBottom - lay.effectiveHeaderH)
+    );
+    if (vy < 0 && liveScrollYRef.current <= 0) vy = 0;
+    if (vy > 0 && liveScrollYRef.current >= maxScrollY) vy = 0;
+    return { vx, vy, fullHeader: axes.fullHeader };
+  }, []);
+
+  const syncEdgeAutoScroll = useCallback(() => {
+    const drag = dragRef.current;
+    const ptr = edgeScrollPointerRef.current;
+    if (drag.kind === "none" || !ptr) {
+      stopEdgeAutoScroll();
+      return;
+    }
+    const vel = computeEffectiveEdgeVelocity(ptr.x, ptr.y, drag.kind);
+    if (vel.vx === 0 && vel.vy === 0) {
+      stopEdgeAutoScroll();
+      return;
+    }
+    edgeScrollStateRef.current = vel;
+    if (edgeScrollRafRef.current !== null) return;
+    edgeScrollLastTimeRef.current = performance.now();
+    const stepEdgeScroll = (now: number) => {
+      edgeScrollRafRef.current = null;
+      const curDrag = dragRef.current;
+      const curPtr = edgeScrollPointerRef.current;
+      if (curDrag.kind === "none" || !curPtr) {
+        stopEdgeAutoScroll();
+        return;
+      }
+      const nextVel = computeEffectiveEdgeVelocity(curPtr.x, curPtr.y, curDrag.kind);
+      if (nextVel.vx === 0 && nextVel.vy === 0) {
+        stopEdgeAutoScroll();
+        return;
+      }
+      const dt = Math.min(0.05, Math.max(0, (now - edgeScrollLastTimeRef.current) / 1000));
+      edgeScrollLastTimeRef.current = now;
+      edgeScrollStateRef.current = nextVel;
+      const prevX = liveScrollXRef.current;
+      const prevY = liveScrollYRef.current;
+      if (dt > 0) {
+        setCameraScroll(prevX + nextVel.vx * dt, prevY + nextVel.vy * dt);
+        if (liveScrollXRef.current === prevX && liveScrollYRef.current === prevY) {
+          stopEdgeAutoScroll();
+          return;
+        }
+        pointerMoveHandlerRef.current(
+          curPtr.clientX,
+          curPtr.clientY,
+          curPtr.x,
+          curPtr.y,
+          curPtr.shiftKey,
+          curPtr.freeDragKey,
+          true
+        );
+      }
+      edgeScrollRafRef.current = window.requestAnimationFrame(stepEdgeScroll);
+    };
+    edgeScrollRafRef.current = window.requestAnimationFrame(stepEdgeScroll);
+  }, [computeEffectiveEdgeVelocity, setCameraScroll, stopEdgeAutoScroll]);
+
   const processPointerMove = (
+    clientX: number,
+    clientY: number,
+    x: number,
+    y: number,
+    shiftKey: boolean,
+    freeDragKey: boolean,
+    fromAutoScroll = false
+  ) => {
+    hoverPosRef.current = { x, y };
+    if (dragRef.current.kind !== "none") {
+      edgeScrollPointerRef.current = {
+        clientX,
+        clientY,
+        x,
+        y,
+        shiftKey,
+        freeDragKey,
+      };
+      if (!fromAutoScroll) {
+        syncEdgeAutoScroll();
+      }
+    }
+    applyPointerMove(clientX, clientY, x, y, shiftKey, freeDragKey);
+  };
+
+  const applyPointerMove = (
     clientX: number,
     clientY: number,
     x: number,
@@ -5697,7 +5993,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     _shiftKey: boolean,
     freeDragKey: boolean
   ) => {
-    hoverPosRef.current = { x, y };
 
     const drag = dragRef.current;
     if (drag.kind === "none") {
@@ -6096,7 +6391,19 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     if (drag.kind === "ruler") {
-      onSeekPlayhead(quantize(xToTick(x), gridTicks || 120));
+      drag.lastClientX = clientX;
+      drag.lastClientY = clientY;
+      drag.lastX = x;
+      drag.lastY = y;
+      const step = gridTicks || 120;
+      const nextTick = freeDragKey
+        ? Math.max(0, Math.round(xToTick(x)))
+        : Math.max(0, quantize(xToTick(x), step));
+      drawPlayheadOverlayRef.current(nextTick, false);
+      if (nextTick !== drag.lastSeekTick) {
+        drag.lastSeekTick = nextTick;
+        onSeekPlayhead(nextTick, { scrub: true });
+      }
       return;
     }
 
@@ -6161,9 +6468,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       drag.lastClientY = clientY;
       drag.lastX = x;
       drag.lastY = y;
-      const dtRaw = (clientX - drag.startClientX) / pxPerTick;
+      const dtRaw =
+        (clientX - drag.startClientX + (liveScrollXRef.current - drag.originScrollX)) / pxPerTick;
       const dt = !freeDragKey && gridTicks > 0 ? Math.round(dtRaw / gridTicks) * gridTicks : Math.round(dtRaw);
-      const dp = -Math.round((clientY - drag.startClientY) / rowHeight);
+      const dp = -Math.round(
+        (clientY - drag.startClientY + (liveScrollYRef.current - drag.originScrollY)) / rowHeight
+      );
 
       const anchorOrigin = drag.originNotes.get(drag.anchorNoteId);
       if (anchorOrigin) {
@@ -6204,7 +6514,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       drag.lastClientY = clientY;
       drag.lastX = x;
       drag.lastY = y;
-      const dtRaw = (clientX - drag.startClientX) / pxPerTick;
+      const dtRaw =
+        (clientX - drag.startClientX + (liveScrollXRef.current - drag.originScrollX)) / pxPerTick;
       const useGrid = !freeDragKey && gridTicks > 0;
       const minLen = useGrid ? Math.min(gridTicks, 60) : MIN_NOTE_TICKS;
       const rawLen = useGrid
@@ -6225,7 +6536,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       drag.lastClientY = clientY;
       drag.lastX = x;
       drag.lastY = y;
-      const dtRaw = (clientX - drag.startClientX) / pxPerTick;
+      const dtRaw =
+        (clientX - drag.startClientX + (liveScrollXRef.current - drag.originScrollX)) / pxPerTick;
       const useGrid = !freeDragKey && gridTicks > 0;
       const minLen = useGrid ? Math.min(gridTicks, 60) : MIN_NOTE_TICKS;
       const effectiveMinLen = Math.max(MIN_NOTE_TICKS, Math.min(minLen, drag.originEnd - drag.originStart));
@@ -6314,10 +6626,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       drag.x1 = x;
       drag.y1 = y;
       scheduleRender({ overlay: true });
-      const minX = Math.min(drag.x0, drag.x1);
-      const maxX = Math.max(drag.x0, drag.x1);
-      const minY = Math.min(drag.y0, drag.y1);
-      const maxY = Math.max(drag.y0, drag.y1);
+      const sx0 = drag.x0 - (liveScrollXRef.current - drag.originScrollX);
+      const sy0 = drag.y0 - (liveScrollYRef.current - drag.originScrollY);
+      const minX = Math.min(sx0, drag.x1);
+      const maxX = Math.max(sx0, drag.x1);
+      const minY = Math.min(sy0, drag.y1);
+      const maxY = Math.max(sy0, drag.y1);
       const inside = new Set<string>();
       for (const n of notes) {
         const nx = tickToX(n.start_pos);
@@ -6457,9 +6771,11 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     processPointerMove(e.clientX, e.clientY, x, y, e.shiftKey, e.ctrlKey || e.metaKey);
   };
 
-  const finishInteraction = () => {
+  const finishInteraction = (aborted = false) => {
     setPressedKey(null);
     stopSustainSafely();
+    stopEdgeAutoScroll();
+    edgeScrollPointerRef.current = null;
 
     const drag = dragRef.current;
     if (drag.kind === "none") return;
@@ -6467,17 +6783,32 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     lastOverlayHoverKeyRef.current = "";
     scheduleRender({ overlay: true });
 
+    const capturedId =
+      dragPointerIdRef.current !== null
+        ? dragPointerIdRef.current
+        : "pointerId" in drag && typeof drag.pointerId === "number"
+          ? drag.pointerId
+          : null;
+    dragPointerIdRef.current = null;
+
     if (canvasRef.current) {
       canvasRef.current.style.cursor = defaultCursorForTool(tool);
-      if ("pointerId" in drag && typeof drag.pointerId === "number") {
+      if (capturedId !== null) {
         try {
-          if (canvasRef.current.hasPointerCapture(drag.pointerId)) {
-            canvasRef.current.releasePointerCapture(drag.pointerId);
+          if (canvasRef.current.hasPointerCapture(capturedId)) {
+            canvasRef.current.releasePointerCapture(capturedId);
           }
         } catch {
           // ignore
         }
       }
+    }
+
+    if (drag.kind === "ruler") {
+      if (!aborted && drag.resumeAfterScrub) {
+        onSeekPlayhead(drag.lastSeekTick, { resume: true });
+      }
+      return;
     }
 
     if (drag.kind === "pitch_pen") {
@@ -6677,6 +7008,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     const onWindowKeyChange = (ev: KeyboardEvent) => {
       const d = dragRef.current;
       if (
+        d.kind !== "ruler" &&
         d.kind !== "wave_offset" &&
         d.kind !== "move" &&
         d.kind !== "resize_right" &&
@@ -6698,7 +7030,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     };
     const onWindowPointerUp = () => {
       if (dragRef.current.kind !== "none" || sustainActiveRef.current) {
-        finishInteractionRef.current();
+        finishInteractionRef.current(false);
       }
       if (drawerDragRef.current.kind !== "none") {
         finishDrawerRef.current();
@@ -6706,7 +7038,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     };
     const onWindowBlur = () => {
       if (dragRef.current.kind !== "none" || sustainActiveRef.current) {
-        finishInteractionRef.current();
+        finishInteractionRef.current(true);
       }
       if (drawerDragRef.current.kind !== "none") {
         finishDrawerRef.current();
@@ -7829,9 +8161,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         style={{ touchAction: "none" }}
         onPointerDown={handleCanvasPointerDown}
         onPointerMove={handleCanvasPointerMove}
-        onPointerUp={finishInteraction}
-        onPointerCancel={finishInteraction}
-        onLostPointerCapture={finishInteraction}
+        onPointerUp={() => finishInteraction(false)}
+        onPointerCancel={() => finishInteraction(true)}
+        onLostPointerCapture={() => finishInteraction(true)}
         onAuxClick={(e) => {
           if (e.button === 1) e.preventDefault();
         }}

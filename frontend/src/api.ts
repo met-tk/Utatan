@@ -805,12 +805,34 @@ export async function updateAudioComputeApi(req: {
 const MAX_AUTH_IMAGE_CACHE = 24;
 const authImageBlobCache = new Map<string, string>();
 
+export function invalidateAuthorizedImageBlobUrl(url: string): void {
+  const key = (url || "").trim();
+  if (!key) return;
+  const cached = authImageBlobCache.get(key);
+  if (cached) {
+    authImageBlobCache.delete(key);
+    try {
+      URL.revokeObjectURL(cached);
+    } catch {
+      // ignore revoke errors
+    }
+  }
+}
+
 export async function fetchAuthorizedImageBlobUrl(
   url: string,
   signal?: AbortSignal
 ): Promise<string | null> {
   const key = (url || "").trim();
   if (!key) return null;
+  try {
+    const parsed = new URL(key, window.location.origin);
+    if (parsed.origin !== window.location.origin || !parsed.pathname.startsWith("/api/")) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
 
   const cached = authImageBlobCache.get(key);
   if (cached) {
@@ -836,7 +858,7 @@ export async function fetchAuthorizedImageBlobUrl(
       return null;
     }
     const effectiveType = (blob.type || contentType).toLowerCase();
-    if (effectiveType && !effectiveType.startsWith("image/")) {
+    if (!effectiveType || !effectiveType.startsWith("image/") || effectiveType.includes("svg")) {
       return null;
     }
     const existing = authImageBlobCache.get(key);

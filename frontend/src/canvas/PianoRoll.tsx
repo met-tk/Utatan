@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { fetchAuthorizedImageBlobUrl } from "../api";
+import { fetchAuthorizedImageBlobUrl, invalidateAuthorizedImageBlobUrl } from "../api";
 import { audioEngine, TempoTimeline, type BackingAudioMeta } from "../audio/synth";
 import {
   IconAutoStructure,
@@ -695,6 +695,142 @@ function cursorForBoxHandle(handle: BoxHandle): string {
   return "nesw-resize";
 }
 
+interface BakedVoicePortrait {
+  url: string;
+  canvas: HTMLCanvasElement;
+  width: number;
+  height: number;
+  kind: "portrait" | "avatar";
+  isLight: boolean;
+  dpr: number;
+}
+
+const PORTRAIT_MAX_BACKING_PX = 1024;
+
+function computeVoicePortraitSize(
+  img: HTMLImageElement,
+  kind: "portrait" | "avatar",
+  customHeight: number | null,
+  rollH: number,
+  viewportW: number
+): { width: number; height: number } | null {
+  const maxW = Math.max(0, Math.min(Math.round(viewportW * 0.36), viewportW - KEY_WIDTH - 24));
+  if (maxW < 64) return null;
+
+  if (kind === "avatar") {
+    if (rollH < 72) return null;
+    const size = Math.round(Math.min(120, Math.max(64, rollH * 0.52)));
+    return size >= 48 ? { width: size, height: size } : null;
+  }
+
+  if (rollH < 80) return null;
+  const autoH = Math.min(Math.max(220, rollH * 0.72), 480);
+  const targetH = Math.round(
+    Math.min(
+      rollH * 0.94,
+      customHeight && customHeight > 0
+        ? Math.max(180, Math.min(customHeight, Math.max(autoH, 520)))
+        : autoH
+    )
+  );
+  if (targetH < 64) return null;
+
+  const natW = Math.max(1, img.naturalWidth);
+  const natH = Math.max(1, img.naturalHeight);
+  const aspect = natW / natH;
+  let drawH = targetH;
+  let drawW = drawH * aspect;
+  if (drawW > maxW) {
+    drawW = maxW;
+    drawH = drawW / aspect;
+  }
+  const width = Math.max(1, Math.round(drawW));
+  const height = Math.max(1, Math.round(drawH));
+  return width >= 24 && height >= 48 ? { width, height } : null;
+}
+
+/**
+ * Pre-bake the decoded voice portrait once at exact display resolution (<=1024px backing store)
+ * with subtle light-theme toning and bottom alpha fade baked into pixels. Eliminates multi-megapixel
+ * live texture resampling, CSS filter RenderPasses, and DOM layer sandwiching during 60/120fps scroll.
+ */
+function bakeVoicePortraitCanvas(
+  url: string,
+  img: HTMLImageElement,
+  kind: "portrait" | "avatar",
+  customHeight: number | null,
+  rollH: number,
+  viewportW: number,
+  isLight: boolean,
+  dpr: number
+): BakedVoicePortrait | null {
+  const dims = computeVoicePortraitSize(img, kind, customHeight, rollH, viewportW);
+  if (!dims) return null;
+  const { width, height } = dims;
+  const safeDpr = Math.max(1, Math.min(3, dpr || 1));
+  const scale = Math.min(safeDpr, PORTRAIT_MAX_BACKING_PX / Math.max(width, height));
+  const physW = Math.max(1, Math.round(width * scale));
+  const physH = Math.max(1, Math.round(height * scale));
+
+  const off = document.createElement("canvas");
+  off.width = physW;
+  off.height = physH;
+  const octx = off.getContext("2d");
+  if (!octx) return null;
+
+  octx.save();
+  octx.setTransform(physW / width, 0, 0, physH / height, 0, 0);
+  octx.imageSmoothingEnabled = true;
+  octx.imageSmoothingQuality = "high";
+
+  if (kind === "avatar") {
+    octx.beginPath();
+    octx.roundRect(0.5, 0.5, width - 1, height - 1, 15);
+    octx.fillStyle = isLight ? "rgba(255, 255, 255, 0.72)" : "rgba(18, 22, 30, 0.62)";
+    octx.fill();
+
+    const inset = 3;
+    const innerW = Math.max(1, width - inset * 2);
+    const innerH = Math.max(1, height - inset * 2);
+    octx.save();
+    octx.beginPath();
+    octx.roundRect(inset, inset, innerW, innerH, 12);
+    octx.clip();
+    const natW = Math.max(1, img.naturalWidth);
+    const natH = Math.max(1, img.naturalHeight);
+    const coverScale = Math.max(innerW / natW, innerH / natH);
+    const sw = natW * coverScale;
+    const sh = natH * coverScale;
+    octx.drawImage(img, inset + (innerW - sw) * 0.5, inset + (innerH - sh) * 0.5, sw, sh);
+    octx.restore();
+
+    octx.beginPath();
+    octx.roundRect(0.5, 0.5, width - 1, height - 1, 15);
+    octx.strokeStyle = isLight ? "rgba(15, 23, 42, 0.16)" : "rgba(255, 255, 255, 0.18)";
+    octx.lineWidth = 1;
+    octx.stroke();
+  } else {
+    if (isLight && "filter" in octx) {
+      octx.filter = "saturate(0.94) contrast(0.97)";
+    }
+    octx.drawImage(img, 0, 0, width, height);
+    if ("filter" in octx) {
+      octx.filter = "none";
+    }
+    octx.globalCompositeOperation = "destination-in";
+    const maskGrad = octx.createLinearGradient(0, 0, 0, height);
+    maskGrad.addColorStop(0, "rgba(0,0,0,1)");
+    maskGrad.addColorStop(0.84, "rgba(0,0,0,1)");
+    maskGrad.addColorStop(1, "rgba(0,0,0,0)");
+    octx.fillStyle = maskGrad;
+    octx.fillRect(0, 0, width, height);
+    octx.globalCompositeOperation = "source-over";
+  }
+
+  octx.restore();
+  return { url, canvas: off, width, height, kind, isLight, dpr: safeDpr };
+}
+
 export const PianoRoll: React.FC<PianoRollProps> = ({
   notes,
   ghostTracks = [],
@@ -810,10 +946,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const drawerCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const drawerPlayheadRef = useRef<HTMLCanvasElement | null>(null);
 
-  const [scrollX, setScrollX] = useState(0);
-  const [scrollY, setScrollY] = useState((MAX_PITCH - 76) * rowHeight);
   const [viewport, setViewport] = useState({ width: 980, height: 640 });
-  const [hoverPos, setHoverPos] = useState<{ x: number; y: number } | null>(null);
   const [previewNotes, setPreviewNotes] = useState<NoteItem[] | null>(null);
   const [previewSlots, setPreviewSlots] = useState<PhraseSlot[] | null>(null);
   const [previewSections, setPreviewSections] = useState<SectionItem[] | null>(null);
@@ -832,117 +965,59 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const [rangeMenu, setRangeMenu] = useState<RangeContextState | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const [hoveredGhost, setHoveredGhost] = useState<{ trackIndex: number; noteId: string } | null>(null);
-  const [renderedPortrait, setRenderedPortrait] = useState<{
-    url: string;
-    blobUrl: string;
-    opacity: number;
-    height: number | null;
-    kind: "portrait" | "avatar";
-    name: string;
-  } | null>(null);
-  const [portraitVisible, setPortraitVisible] = useState<boolean>(false);
+  const hoverPosRef = useRef<{ x: number; y: number } | null>(null);
+  const lastHoveredNoteIdRef = useRef<string | null>(null);
+  const lastOverlayHoverKeyRef = useRef<string>("");
+
+  // L0 Pre-baked offscreen voice portrait state (zero React state / zero DOM compositor layer)
   const voicePortraitRef = useRef<VoicePortraitInfo | null>(voicePortrait);
   voicePortraitRef.current = voicePortrait;
-  const portraitClearTimerRef = useRef<number | null>(null);
-  const portraitFadeRafRef = useRef<number | null>(null);
+  const portraitSourceRef = useRef<{
+    url: string;
+    img: HTMLImageElement;
+    kind: "portrait" | "avatar";
+    customHeight: number | null;
+  } | null>(null);
+  const portraitBakedRef = useRef<BakedVoicePortrait | null>(null);
+  const portraitFadeRef = useRef<{
+    alpha: number;
+    startAlpha: number;
+    target: number;
+    startTime: number;
+    durationMs: number;
+    animating: boolean;
+    clearOnZero: boolean;
+  }>({
+    alpha: 0,
+    startAlpha: 0,
+    target: 0,
+    startTime: 0,
+    durationMs: 180,
+    animating: false,
+    clearOnZero: false,
+  });
   const voicePortraitUrl = voicePortrait?.url ?? "";
 
-  useEffect(() => {
-    if (portraitClearTimerRef.current !== null) {
-      window.clearTimeout(portraitClearTimerRef.current);
-      portraitClearTimerRef.current = null;
-    }
-    if (portraitFadeRafRef.current !== null) {
-      window.cancelAnimationFrame(portraitFadeRafRef.current);
-      portraitFadeRafRef.current = null;
-    }
-
-    if (!voicePortraitUrl) {
-      setPortraitVisible(false);
-      portraitClearTimerRef.current = window.setTimeout(() => {
-        portraitClearTimerRef.current = null;
-        setRenderedPortrait(null);
-      }, 200);
-      return () => {
-        if (portraitClearTimerRef.current !== null) {
-          window.clearTimeout(portraitClearTimerRef.current);
-          portraitClearTimerRef.current = null;
-        }
-      };
-    }
-
-    let cancelled = false;
-    const controller = new AbortController();
-    setPortraitVisible(false);
-
-    void (async () => {
-      const blobUrl = await fetchAuthorizedImageBlobUrl(voicePortraitUrl, controller.signal);
-      if (cancelled) return;
-      if (!blobUrl) {
-        portraitClearTimerRef.current = window.setTimeout(() => {
-          portraitClearTimerRef.current = null;
-          if (!cancelled) setRenderedPortrait(null);
-        }, 200);
-        return;
-      }
-
-      const ok = await new Promise<boolean>((resolve) => {
-        let done = false;
-        const finish = (val: boolean) => {
-          if (done) return;
-          done = true;
-          resolve(val);
-        };
-        const probe = new Image();
-        probe.onload = () => finish(probe.naturalWidth > 0 && probe.naturalHeight > 0);
-        probe.onerror = () => finish(false);
-        probe.src = blobUrl;
-        if (probe.complete) {
-          finish(probe.naturalWidth > 0 && probe.naturalHeight > 0);
-        }
-      });
-      if (cancelled) return;
-      if (!ok) {
-        portraitClearTimerRef.current = window.setTimeout(() => {
-          portraitClearTimerRef.current = null;
-          if (!cancelled) setRenderedPortrait(null);
-        }, 200);
-        return;
-      }
-
-      const latest = voicePortraitRef.current;
-      setRenderedPortrait({
-        url: voicePortraitUrl,
-        blobUrl,
-        opacity: latest?.opacity ?? 0.5,
-        height: latest?.height ?? null,
-        kind: latest?.kind === "avatar" ? "avatar" : "portrait",
-        name: latest?.name ?? "",
-      });
-
-      portraitFadeRafRef.current = window.requestAnimationFrame(() => {
-        portraitFadeRafRef.current = window.requestAnimationFrame(() => {
-          portraitFadeRafRef.current = null;
-          if (!cancelled) {
-            setPortraitVisible(true);
-          }
-        });
-      });
-    })();
-
-    return () => {
-      cancelled = true;
-      controller.abort();
-      if (portraitClearTimerRef.current !== null) {
-        window.clearTimeout(portraitClearTimerRef.current);
-        portraitClearTimerRef.current = null;
-      }
-      if (portraitFadeRafRef.current !== null) {
-        window.cancelAnimationFrame(portraitFadeRafRef.current);
-        portraitFadeRafRef.current = null;
-      }
-    };
-  }, [voicePortraitUrl]);
+  // Unified L1 dirty-flag rAF scheduler (coalesces camera pan/wheel, curve paint, hover overlay & portrait fade)
+  const dirtyRef = useRef({ base: false, curve: false, drawer: false, overlay: false });
+  const renderRafRef = useRef<number | null>(null);
+  const viewportNotifyTimerRef = useRef<number | null>(null);
+  const onViewportChangeRef = useRef(onViewportChange);
+  onViewportChangeRef.current = onViewportChange;
+  const onPreviewTrackParamsRef = useRef(onPreviewTrackParams);
+  onPreviewTrackParamsRef.current = onPreviewTrackParams;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const playheadTickRef = useRef(playheadTick);
+  playheadTickRef.current = playheadTick;
+  const drawBaseCanvasRef = useRef<() => void>(() => {});
+  const drawPitchOverlayRef = useRef<() => void>(() => {});
+  const drawDrawerRef = useRef<() => void>(() => {});
+  const drawPlayheadOverlayRef = useRef<(tick: number, playing: boolean) => void>(() => {});
+  const hitTestNoteRef = useRef<(x: number, y: number) => { note: NoteItem; index: number; zone: string } | null>(
+    () => null
+  );
+  const hitTestKeyboardPitchRef = useRef<(x: number, y: number) => number | null>(() => null);
   const [selectedPointIds, setSelectedPointIds] = useState<Set<string>>(() => new Set());
   const [anchorMenu, setAnchorMenu] = useState<AnchorMenuState | null>(null);
   const [bubbleConsonantDraft, setBubbleConsonantDraft] = useState<number | null>(null);
@@ -1017,7 +1092,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const drawerHoverRef = useRef<{ x: number; y: number; laneIdx: number } | null>(null);
   const normalizedTrackParams = useMemo(() => normalizeTrackParams(trackParams), [trackParams]);
   const liveTrackParamsRef = useRef<TrackParams>(normalizedTrackParams);
-  const curveRafRef = useRef<number | null>(null);
   const pendingPreviewParamsRef = useRef<TrackParams | null>(null);
   const sustainActiveRef = useRef<boolean>(false);
   const latestPreviewNotesRef = useRef<NoteItem[] | null>(null);
@@ -1026,12 +1100,123 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const latestPreviewSectionsRef = useRef<SectionItem[] | null>(null);
   const liveZoomXRef = useRef<number>(zoomX);
   const liveRowHeightRef = useRef<number>(rowHeight);
-  const liveScrollXRef = useRef<number>(scrollX);
-  const liveScrollYRef = useRef<number>(scrollY);
+  const liveScrollXRef = useRef<number>(0);
+  const liveScrollYRef = useRef<number>((MAX_PITCH - 76) * rowHeight);
   const lastFocusSeqRef = useRef<number>(-1);
   const lastWavePreviewTimeRef = useRef<number>(0);
   const lastWavePreviewMsRef = useRef<number | null>(null);
   const wavePreviewTimerRef = useRef<number | null>(null);
+
+  const releaseBakedPortrait = useCallback(() => {
+    const cur = portraitBakedRef.current;
+    if (cur) {
+      cur.canvas.width = 0;
+      cur.canvas.height = 0;
+      portraitBakedRef.current = null;
+    }
+  }, []);
+
+  const onStopSustainRef = useRef(onStopSustain);
+  onStopSustainRef.current = onStopSustain;
+
+  const scheduleRender = useCallback(
+    (flags: { base?: boolean; curve?: boolean; drawer?: boolean; overlay?: boolean }) => {
+      const d = dirtyRef.current;
+      if (flags.base) d.base = true;
+      if (flags.curve) d.curve = true;
+      if (flags.drawer) d.drawer = true;
+      if (flags.overlay) d.overlay = true;
+      if (renderRafRef.current !== null) return;
+
+      const flushFrame = (now: number) => {
+        renderRafRef.current = null;
+        const pf = portraitFadeRef.current;
+        if (pf.animating) {
+          const t = pf.durationMs > 0 ? Math.min(1, Math.max(0, (now - pf.startTime) / pf.durationMs)) : 1;
+          const ease = 1 - Math.pow(1 - t, 3);
+          pf.alpha = pf.startAlpha + (pf.target - pf.startAlpha) * ease;
+          dirtyRef.current.base = true;
+          if (t >= 1) {
+            pf.alpha = pf.target;
+            pf.animating = false;
+            if (pf.clearOnZero && pf.target <= 0) {
+              releaseBakedPortrait();
+              portraitSourceRef.current = null;
+              wrapRef.current?.setAttribute("data-portrait-ready", "0");
+            }
+          }
+        }
+
+        const cur = dirtyRef.current;
+        const runBase = cur.base;
+        const runCurve = cur.curve;
+        const runDrawer = cur.drawer;
+        const runOverlay = cur.overlay;
+        cur.base = false;
+        cur.curve = false;
+        cur.drawer = false;
+        cur.overlay = false;
+
+        if (runBase) {
+          const wrap = wrapRef.current;
+          if (wrap) {
+            wrap.setAttribute("data-scroll-x", String(Math.round(liveScrollXRef.current)));
+            wrap.setAttribute("data-scroll-y", String(Math.round(liveScrollYRef.current)));
+          }
+          drawBaseCanvasRef.current();
+        }
+        if (runCurve) {
+          drawPitchOverlayRef.current();
+        }
+        if (runDrawer) {
+          drawDrawerRef.current();
+        }
+        if (runOverlay) {
+          const t = isPlayingRef.current ? audioEngine.getCurrentTick() : playheadTickRef.current;
+          drawPlayheadOverlayRef.current(t, isPlayingRef.current);
+        }
+        if (pendingPreviewParamsRef.current) {
+          const next = pendingPreviewParamsRef.current;
+          pendingPreviewParamsRef.current = null;
+          onPreviewTrackParamsRef.current?.(next);
+        }
+        if (
+          portraitFadeRef.current.animating ||
+          cur.base ||
+          cur.curve ||
+          cur.drawer ||
+          cur.overlay
+        ) {
+          renderRafRef.current = window.requestAnimationFrame(flushFrame);
+        }
+      };
+
+      renderRafRef.current = window.requestAnimationFrame(flushFrame);
+    },
+    [releaseBakedPortrait]
+  );
+
+  const startPortraitFade = useCallback(
+    (target: number, clearOnZero = false) => {
+      const pf = portraitFadeRef.current;
+      pf.startAlpha = pf.alpha;
+      pf.target = target;
+      pf.startTime = performance.now();
+      pf.durationMs = 180;
+      pf.animating = Math.abs(pf.target - pf.alpha) > 0.002;
+      pf.clearOnZero = clearOnZero;
+      if (!pf.animating) {
+        pf.alpha = target;
+        if (clearOnZero && target <= 0) {
+          releaseBakedPortrait();
+          portraitSourceRef.current = null;
+          wrapRef.current?.setAttribute("data-portrait-ready", "0");
+        }
+      }
+      scheduleRender({ base: true });
+    },
+    [scheduleRender, releaseBakedPortrait]
+  );
 
   const setPreviewNotesSynced = useCallback((next: NoteItem[] | null) => {
     latestPreviewNotesRef.current = next;
@@ -1056,9 +1241,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const stopSustainSafely = useCallback(() => {
     if (sustainActiveRef.current) {
       sustainActiveRef.current = false;
-      onStopSustain?.();
+      onStopSustainRef.current?.();
     }
-  }, [onStopSustain]);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -1066,16 +1251,22 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         window.clearTimeout(wavePreviewTimerRef.current);
         wavePreviewTimerRef.current = null;
       }
-      if (curveRafRef.current !== null) {
-        window.cancelAnimationFrame(curveRafRef.current);
-        curveRafRef.current = null;
+      if (viewportNotifyTimerRef.current !== null) {
+        window.clearTimeout(viewportNotifyTimerRef.current);
+        viewportNotifyTimerRef.current = null;
       }
+      if (renderRafRef.current !== null) {
+        window.cancelAnimationFrame(renderRafRef.current);
+        renderRafRef.current = null;
+      }
+      releaseBakedPortrait();
+      portraitSourceRef.current = null;
       if (sustainActiveRef.current) {
         sustainActiveRef.current = false;
-        onStopSustain?.();
+        onStopSustainRef.current?.();
       }
     };
-  }, [onStopSustain]);
+  }, [releaseBakedPortrait]);
 
   useEffect(() => {
     liveZoomXRef.current = zoomX;
@@ -1083,12 +1274,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   useEffect(() => {
     liveRowHeightRef.current = rowHeight;
   }, [rowHeight]);
-  useEffect(() => {
-    liveScrollXRef.current = scrollX;
-  }, [scrollX]);
-  useEffect(() => {
-    liveScrollYRef.current = scrollY;
-  }, [scrollY]);
 
   useEffect(() => {
     if (canvasRef.current && dragRef.current.kind === "none") {
@@ -1176,43 +1361,242 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const pxPerTick = 0.16 * zoomX;
   const rollBottom = Math.max(effectiveHeaderH + 40, viewport.height - drawerPaneH);
 
-  const latestLayoutRef = useRef({ pxPerTick, rowHeight, rollBottom, effectiveHeaderH });
-  latestLayoutRef.current = { pxPerTick, rowHeight, rollBottom, effectiveHeaderH };
+  const latestLayoutRef = useRef({
+    pxPerTick,
+    rowHeight,
+    rollBottom,
+    effectiveHeaderH,
+    viewportW: viewport.width,
+    isLight: themePalette.isLight,
+  });
+  latestLayoutRef.current = {
+    pxPerTick,
+    rowHeight,
+    rollBottom,
+    effectiveHeaderH,
+    viewportW: viewport.width,
+    isLight: themePalette.isLight,
+  };
+
+  // Re-bake portrait offscreen bitmap ONLY when source image, display dimensions, theme mode, or DPR changes
+  const rebakeCurrentPortrait = useCallback(() => {
+    const src = portraitSourceRef.current;
+    if (!src) {
+      releaseBakedPortrait();
+      wrapRef.current?.setAttribute("data-portrait-ready", "0");
+      return false;
+    }
+    const lay = latestLayoutRef.current;
+    const rollH = Math.max(0, lay.rollBottom - lay.effectiveHeaderH);
+    const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+    const dims = computeVoicePortraitSize(src.img, src.kind, src.customHeight, rollH, lay.viewportW);
+    if (!dims) {
+      releaseBakedPortrait();
+      wrapRef.current?.setAttribute("data-portrait-ready", "0");
+      return false;
+    }
+    const cur = portraitBakedRef.current;
+    if (
+      cur &&
+      cur.url === src.url &&
+      cur.width === dims.width &&
+      cur.height === dims.height &&
+      cur.kind === src.kind &&
+      cur.isLight === lay.isLight &&
+      cur.dpr === dpr
+    ) {
+      return true;
+    }
+    const baked = bakeVoicePortraitCanvas(
+      src.url,
+      src.img,
+      src.kind,
+      src.customHeight,
+      rollH,
+      lay.viewportW,
+      lay.isLight,
+      dpr
+    );
+    releaseBakedPortrait();
+    portraitBakedRef.current = baked;
+    wrapRef.current?.setAttribute("data-portrait-ready", baked ? "1" : "0");
+    return Boolean(baked);
+  }, [releaseBakedPortrait]);
+
+  // Load & pre-bake voice portrait asynchronously when voicePortraitUrl changes (zero React re-renders)
+  useEffect(() => {
+    if (!voicePortraitUrl) {
+      startPortraitFade(0, true);
+      return;
+    }
+
+    let cancelled = false;
+    let activeProbe: HTMLImageElement | null = null;
+    const controller = new AbortController();
+    startPortraitFade(0, false);
+
+    void (async () => {
+      const blobUrl = await fetchAuthorizedImageBlobUrl(voicePortraitUrl, controller.signal);
+      if (cancelled) return;
+      if (!blobUrl) {
+        startPortraitFade(0, true);
+        return;
+      }
+
+      const loadedImg = await new Promise<HTMLImageElement | null>((resolve) => {
+        let done = false;
+        const finish = (val: HTMLImageElement | null) => {
+          if (done) return;
+          done = true;
+          resolve(val);
+        };
+        const probe = new Image();
+        activeProbe = probe;
+        probe.onload = () =>
+          finish(probe.naturalWidth > 0 && probe.naturalHeight > 0 ? probe : null);
+        probe.onerror = () => finish(null);
+        probe.src = blobUrl;
+        if (probe.complete) {
+          finish(probe.naturalWidth > 0 && probe.naturalHeight > 0 ? probe : null);
+        }
+      });
+      activeProbe = null;
+      if (cancelled) return;
+      if (!loadedImg) {
+        invalidateAuthorizedImageBlobUrl(voicePortraitUrl);
+        startPortraitFade(0, true);
+        return;
+      }
+
+      const latest = voicePortraitRef.current;
+      portraitSourceRef.current = {
+        url: voicePortraitUrl,
+        img: loadedImg,
+        kind: latest?.kind === "avatar" ? "avatar" : "portrait",
+        customHeight: latest?.height ?? null,
+      };
+      const ok = rebakeCurrentPortrait();
+      if (ok) {
+        startPortraitFade(1, false);
+      } else {
+        startPortraitFade(0, false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (activeProbe) {
+        activeProbe.onload = null;
+        activeProbe.onerror = null;
+        activeProbe = null;
+      }
+    };
+  }, [voicePortraitUrl, rebakeCurrentPortrait, startPortraitFade]);
+
+  // Re-bake portrait bitmap when viewport/drawer height/theme light-mode/kind/custom height changes
+  // (skip re-baking during live drawer/wave resize preview drags; reuse existing baked bitmap until release)
+  useEffect(() => {
+    const src = portraitSourceRef.current;
+    if (!src) return;
+    if (voicePortrait && src.url === voicePortrait.url) {
+      src.kind = voicePortrait.kind === "avatar" ? "avatar" : "portrait";
+      src.customHeight = voicePortrait.height ?? null;
+    }
+    if (previewDrawerH !== null || previewWaveH !== null) {
+      scheduleRender({ base: true });
+      return;
+    }
+    const ok = rebakeCurrentPortrait();
+    if (ok && voicePortrait && src.url === voicePortrait.url && portraitFadeRef.current.target < 1) {
+      startPortraitFade(1, false);
+    } else {
+      scheduleRender({ base: true });
+    }
+  }, [
+    viewport.width,
+    rollBottom,
+    effectiveHeaderH,
+    themePalette.isLight,
+    previewDrawerH,
+    previewWaveH,
+    voicePortrait?.kind,
+    voicePortrait?.height,
+    voicePortrait?.url,
+    rebakeCurrentPortrait,
+    startPortraitFade,
+    scheduleRender,
+  ]);
+
+  // Repaint base canvas immediately when user adjusts portrait opacity slider (zero re-bake!)
+  useEffect(() => {
+    if (portraitBakedRef.current) {
+      scheduleRender({ base: true });
+    }
+  }, [voicePortrait?.opacity, scheduleRender]);
+
+  // Imperative L1 camera setter: zero React re-renders during middle-mouse pan, Shift+Wheel, or playback page-turn
+  const setCameraScroll = useCallback(
+    (nextX: number, nextY: number, notify = true) => {
+      const lay = latestLayoutRef.current;
+      const totalRows = MAX_PITCH - MIN_PITCH + 1;
+      const maxScrollY = Math.max(0, totalRows * liveRowHeightRef.current - (lay.rollBottom - lay.effectiveHeaderH));
+      const clampedX = Math.max(0, Number.isFinite(nextX) ? nextX : 0);
+      const clampedY = Math.max(0, Math.min(maxScrollY, Number.isFinite(nextY) ? nextY : 0));
+      if (clampedX === liveScrollXRef.current && clampedY === liveScrollYRef.current) return;
+      liveScrollXRef.current = clampedX;
+      liveScrollYRef.current = clampedY;
+      scheduleRender({ base: true, curve: true, drawer: true, overlay: true });
+      if (notify && onViewportChangeRef.current) {
+        if (viewportNotifyTimerRef.current !== null) {
+          window.clearTimeout(viewportNotifyTimerRef.current);
+        }
+        viewportNotifyTimerRef.current = window.setTimeout(() => {
+          viewportNotifyTimerRef.current = null;
+          onViewportChangeRef.current?.({
+            scrollX: liveScrollXRef.current,
+            scrollY: liveScrollYRef.current,
+          });
+        }, 250);
+      }
+    },
+    [scheduleRender]
+  );
 
   const tickToX = useCallback(
-    (tick: number) => KEY_WIDTH + tick * pxPerTick - scrollX,
-    [pxPerTick, scrollX]
+    (tick: number) => KEY_WIDTH + tick * pxPerTick - liveScrollXRef.current,
+    [pxPerTick]
   );
 
   const xToTick = useCallback(
-    (x: number) => Math.max(0, (x - KEY_WIDTH + scrollX) / pxPerTick),
-    [pxPerTick, scrollX]
+    (x: number) => Math.max(0, (x - KEY_WIDTH + liveScrollXRef.current) / pxPerTick),
+    [pxPerTick]
   );
 
   const pitchToY = useCallback(
-    (pitch: number) => effectiveHeaderH + (MAX_PITCH - pitch) * rowHeight - scrollY,
-    [effectiveHeaderH, rowHeight, scrollY]
+    (pitch: number) => effectiveHeaderH + (MAX_PITCH - pitch) * rowHeight - liveScrollYRef.current,
+    [effectiveHeaderH, rowHeight]
   );
 
   const yToPitch = useCallback(
     (y: number) => {
-      const row = Math.floor((y - effectiveHeaderH + scrollY) / rowHeight);
+      const row = Math.floor((y - effectiveHeaderH + liveScrollYRef.current) / rowHeight);
       return Math.max(MIN_PITCH, Math.min(MAX_PITCH, MAX_PITCH - row));
     },
-    [effectiveHeaderH, rowHeight, scrollY]
+    [effectiveHeaderH, rowHeight]
   );
 
   const centsToY = useCallback(
-    (cents: number) => effectiveHeaderH + (MAX_PITCH - cents / 100 + 0.5) * rowHeight - scrollY,
-    [effectiveHeaderH, rowHeight, scrollY]
+    (cents: number) => effectiveHeaderH + (MAX_PITCH - cents / 100 + 0.5) * rowHeight - liveScrollYRef.current,
+    [effectiveHeaderH, rowHeight]
   );
 
   const yToCents = useCallback(
     (y: number) => {
-      const raw = (MAX_PITCH + 0.5 - (y - effectiveHeaderH + scrollY) / rowHeight) * 100;
+      const raw = (MAX_PITCH + 0.5 - (y - effectiveHeaderH + liveScrollYRef.current) / rowHeight) * 100;
       return Math.max(2400, Math.min(10800, raw));
     },
-    [effectiveHeaderH, rowHeight, scrollY]
+    [effectiveHeaderH, rowHeight]
   );
 
   const getBasePitchAtTick = useCallback(
@@ -1368,56 +1752,41 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     } = latestLayoutRef.current;
     const totalRows = MAX_PITCH - MIN_PITCH + 1;
     const maxScrollY = Math.max(0, totalRows * curRowH - (curRollBottom - curHeaderH));
+    let nextX = liveScrollXRef.current;
+    let nextY = liveScrollYRef.current;
     if (typeof focusTickTrigger.scrollX === "number") {
-      const nextX = Math.max(0, focusTickTrigger.scrollX);
-      liveScrollXRef.current = nextX;
-      setScrollX(nextX);
+      nextX = Math.max(0, focusTickTrigger.scrollX);
     } else if (typeof focusTickTrigger.tick === "number") {
       const targetX = focusTickTrigger.tick * curPxPerTick;
-      const nextX = Math.max(0, targetX - 96);
-      liveScrollXRef.current = nextX;
-      setScrollX(nextX);
+      nextX = Math.max(0, targetX - 96);
     }
     if (typeof focusTickTrigger.scrollY === "number") {
-      const nextY = Math.max(0, Math.min(maxScrollY, focusTickTrigger.scrollY));
-      liveScrollYRef.current = nextY;
-      setScrollY(nextY);
+      nextY = Math.max(0, Math.min(maxScrollY, focusTickTrigger.scrollY));
     } else if (typeof focusTickTrigger.pitch === "number") {
       const centerPitch = Math.min(MAX_PITCH - 4, Math.max(MIN_PITCH + 6, Math.round(focusTickTrigger.pitch + 3)));
-      const nextY = Math.max(
+      nextY = Math.max(
         0,
         Math.min(maxScrollY, (MAX_PITCH - centerPitch) * curRowH - (curRollBottom - curHeaderH) * 0.28)
       );
-      liveScrollYRef.current = nextY;
-      setScrollY(nextY);
     }
-  }, [focusTickTrigger]);
+    setCameraScroll(nextX, nextY);
+  }, [focusTickTrigger, setCameraScroll]);
 
   // Clamp scrollY gently when viewport height, backing lane, or velocity lane visibility shrinks scrollable bounds
   useEffect(() => {
     const totalRows = MAX_PITCH - MIN_PITCH + 1;
     const maxScrollY = Math.max(0, totalRows * rowHeight - (rollBottom - effectiveHeaderH));
-    setScrollY((prev) => {
-      const clamped = Math.max(0, Math.min(maxScrollY, prev));
-      if (clamped !== prev) liveScrollYRef.current = clamped;
-      return clamped;
-    });
-  }, [rollBottom, rowHeight, effectiveHeaderH]);
+    const curY = liveScrollYRef.current;
+    const clamped = Math.max(0, Math.min(maxScrollY, curY));
+    if (clamped !== curY) {
+      liveScrollYRef.current = clamped;
+      scheduleRender({ base: true, curve: true, drawer: true, overlay: true });
+    }
+  }, [rollBottom, rowHeight, effectiveHeaderH, scheduleRender]);
 
-  // Report viewport scroll position for .utatan / autosave editor_state persistence
-  useEffect(() => {
-    if (!onViewportChange) return;
-    const timer = window.setTimeout(() => {
-      onViewportChange({ scrollX, scrollY });
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [scrollX, scrollY, onViewportChange]);
-
-  // Keep latest layout/theme/note refs for zero-re-render 60fps playhead overlay canvas
+  // Keep latest layout/theme/note refs for zero-re-render 60fps overlay canvas (playhead + transient hover/drag guides)
   const overlayStateRef = useRef({
     viewport,
-    scrollX,
-    scrollY,
     pxPerTick,
     rowHeight,
     rollBottom,
@@ -1430,11 +1799,13 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     isLight: themePalette.isLight,
     noteRadius,
     activeNotes,
+    tool,
+    gridTicks,
+    hasBackingWave,
+    pressedKey,
   });
   overlayStateRef.current = {
     viewport,
-    scrollX,
-    scrollY,
     pxPerTick,
     rowHeight,
     rollBottom,
@@ -1447,12 +1818,20 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     isLight: themePalette.isLight,
     noteRadius,
     activeNotes,
+    tool,
+    gridTicks,
+    hasBackingWave,
+    pressedKey,
   };
 
   const drawPlayheadOverlay = useCallback((tick: number, playing: boolean) => {
     const ov = overlayCanvasRef.current;
     const st = overlayStateRef.current;
     const dpr = window.devicePixelRatio || 1;
+    const curScrollX = liveScrollXRef.current;
+    const curScrollY = liveScrollYRef.current;
+    const hover = hoverPosRef.current;
+    const drag = dragRef.current;
 
     if (ov) {
       const targetW = Math.floor(st.viewport.width * dpr);
@@ -1469,23 +1848,31 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         const H = st.viewport.height;
         ctx.clearRect(0, 0, W, H);
 
-        const phX = Math.round(KEY_WIDTH + tick * st.pxPerTick - st.scrollX) + 0.5;
+        const ovTickToX = (tk: number) => KEY_WIDTH + tk * st.pxPerTick - curScrollX;
+        const ovXToTick = (px: number) => Math.max(0, (px - KEY_WIDTH + curScrollX) / st.pxPerTick);
+        const ovPitchToY = (p: number) => st.effectiveHeaderH + (MAX_PITCH - p) * st.rowHeight - curScrollY;
+        const ovYToPitch = (py: number) => {
+          const row = Math.floor((py - st.effectiveHeaderH + curScrollY) / st.rowHeight);
+          return Math.max(MIN_PITCH, Math.min(MAX_PITCH, MAX_PITCH - row));
+        };
 
-        // Highlight active sounding notes & piano key lightly during playback
+        const phX = Math.round(ovTickToX(tick)) + 0.5;
+        let soundingPitch: number | null = null;
+
+        // 1. Highlight active sounding notes & piano key lightly during playback
         if (playing) {
           ctx.save();
           ctx.beginPath();
           ctx.rect(KEY_WIDTH, st.effectiveHeaderH, W - KEY_WIDTH, st.rollBottom - st.effectiveHeaderH);
           ctx.clip();
-          let soundingPitch: number | null = null;
           for (let i = 0; i < st.activeNotes.length; i++) {
             const n = st.activeNotes[i];
             if (n.is_skipped) continue;
             if (tick < n.start_pos || tick > n.start_pos + n.length) continue;
             if (soundingPitch === null) soundingPitch = n.key_number;
-            const nx = KEY_WIDTH + n.start_pos * st.pxPerTick - st.scrollX;
+            const nx = ovTickToX(n.start_pos);
             const nw = Math.max(10, n.length * st.pxPerTick);
-            const ny = st.effectiveHeaderH + (MAX_PITCH - n.key_number) * st.rowHeight - st.scrollY + 1.5;
+            const ny = ovPitchToY(n.key_number) + 1.5;
             const nh = st.rowHeight - 3;
             if (nx + nw < KEY_WIDTH || nx > W || ny + nh < st.effectiveHeaderH || ny > st.rollBottom) continue;
             ctx.fillStyle = st.isLight ? "rgba(255,255,255,0.34)" : "rgba(255,255,255,0.28)";
@@ -1499,7 +1886,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           ctx.restore();
 
           if (soundingPitch !== null) {
-            const ky = st.effectiveHeaderH + (MAX_PITCH - soundingPitch) * st.rowHeight - st.scrollY;
+            const ky = ovPitchToY(soundingPitch);
             const clampedTop = Math.max(st.effectiveHeaderH, ky);
             const clampedBot = Math.min(st.rollBottom, ky + st.rowHeight);
             if (clampedBot > clampedTop) {
@@ -1509,7 +1896,192 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           }
         }
 
-        // Playhead color clearly distinguishes live playback vs parked/paused state
+        // 2. Subtle hovered piano key feedback (decoupled from base canvas; strictly clamped to canvas bounds)
+        const hoverInBounds =
+          hover !== null && hover.x >= 0 && hover.x <= W && hover.y >= 0 && hover.y <= H;
+        const onWaveDivider =
+          st.hasBackingWave && hoverInBounds && Math.abs(hover!.y - st.effectiveHeaderH) <= 4;
+        if (
+          !playing &&
+          st.pressedKey === null &&
+          drag.kind === "none" &&
+          hoverInBounds &&
+          hover!.y >= st.effectiveHeaderH &&
+          hover!.y <= st.rollBottom &&
+          !onWaveDivider
+        ) {
+          const hovPitch =
+            hover!.x < KEY_WIDTH ? hitTestKeyboardPitchRef.current(hover!.x, hover!.y) : ovYToPitch(hover!.y);
+          if (hovPitch !== null) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(0, st.effectiveHeaderH, KEY_WIDTH - 1, st.rollBottom - st.effectiveHeaderH);
+            ctx.clip();
+            const isBlack = BLACK_KEYS.has(((hovPitch % 12) + 12) % 12);
+            if (isBlack) {
+              const bkY = ovPitchToY(hovPitch) + 0.5;
+              const bkH = Math.max(3, st.rowHeight - 1);
+              ctx.fillStyle = `${st.accent}34`;
+              ctx.beginPath();
+              ctx.roundRect(0, bkY, BLACK_KEY_W, bkH, [0, 3, 3, 0]);
+              ctx.fill();
+            } else {
+              const [topY, botY] = getWhiteKeyBounds(hovPitch, ovPitchToY, st.rowHeight);
+              ctx.fillStyle = `${st.accent}22`;
+              ctx.fillRect(0, topY, KEY_WIDTH - 1, botY - topY);
+            }
+            ctx.restore();
+          }
+        }
+
+        // 3. Transient hover tool guides, marquee box & slur drag arc (zero base/curve canvas redraws!)
+        const needRollOverlay =
+          drag.kind === "marquee" ||
+          drag.kind === "slur" ||
+          (drag.kind === "none" &&
+            hoverInBounds &&
+            hover!.x >= KEY_WIDTH &&
+            hover!.y >= st.effectiveHeaderH &&
+            hover!.y <= st.rollBottom &&
+            !onWaveDivider &&
+            (st.tool === "draw" ||
+              st.tool === "split" ||
+              st.tool === "slot_slice" ||
+              st.tool === "pitch_smooth" ||
+              st.tool === "pitch_eraser"));
+
+        if (needRollOverlay) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(KEY_WIDTH, st.effectiveHeaderH, W - KEY_WIDTH, st.rollBottom - st.effectiveHeaderH);
+          ctx.clip();
+
+          // Draw-mode hover quantization ghost preview box
+          if (st.tool === "draw" && drag.kind === "none" && hover) {
+            const step = st.gridTicks > 0 ? st.gridTicks : 120;
+            const snapTick = quantizeFloor(ovXToTick(hover.x), step);
+            const snapPitch = ovYToPitch(hover.y);
+            const gx = ovTickToX(snapTick);
+            const gw = Math.max(10, step * st.pxPerTick);
+            const gy = ovPitchToY(snapPitch) + (st.rowHeight >= 10 ? 1.5 : 0.5);
+            const gh = Math.max(2, st.rowHeight - (st.rowHeight >= 10 ? 3 : 1));
+            if (gx + gw >= KEY_WIDTH && gx <= W && gy + gh >= st.effectiveHeaderH && gy <= st.rollBottom) {
+              ctx.fillStyle = st.isLight ? `${st.accent}28` : `${st.accent}22`;
+              ctx.strokeStyle = `${st.accent}b8`;
+              ctx.lineWidth = 1.25;
+              ctx.setLineDash([4, 3]);
+              ctx.beginPath();
+              ctx.roundRect(gx, gy, gw, gh, st.noteRadius);
+              ctx.fill();
+              ctx.stroke();
+              ctx.setLineDash([]);
+              ctx.fillStyle = st.accent;
+              ctx.fillRect(gx + 1, gy + 2, 2.5, Math.max(2, gh - 4));
+            }
+          }
+
+          // Split laser guide
+          if (st.tool === "split" && drag.kind === "none" && hover) {
+            const hit = hitTestNoteRef.current(hover.x, hover.y);
+            if (hit) {
+              const splitTk = quantize(ovXToTick(hover.x), st.gridTicks || 60);
+              if (splitTk > hit.note.start_pos + 30 && splitTk < hit.note.start_pos + hit.note.length - 30) {
+                const sx = Math.round(ovTickToX(splitTk)) + 0.5;
+                const sy = ovPitchToY(hit.note.key_number);
+                ctx.strokeStyle = st.isLight ? "#0f172a" : "#ffffff";
+                ctx.lineWidth = 1.5;
+                ctx.setLineDash([3, 2]);
+                ctx.beginPath();
+                ctx.moveTo(sx, sy);
+                ctx.lineTo(sx, sy + st.rowHeight);
+                ctx.stroke();
+                ctx.setLineDash([]);
+              }
+            }
+          }
+
+          // Slot-slice vertical laser across full roll height
+          if (st.tool === "slot_slice" && drag.kind === "none" && hover) {
+            const sliceTk = quantize(ovXToTick(hover.x), st.gridTicks || 120);
+            const sx = Math.round(ovTickToX(sliceTk)) + 0.5;
+            ctx.strokeStyle = st.accent;
+            ctx.lineWidth = 1.4;
+            ctx.setLineDash([4, 4]);
+            ctx.beginPath();
+            ctx.moveTo(sx, st.effectiveHeaderH);
+            ctx.lineTo(sx, st.rollBottom);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+
+          // Pitch smooth / pitch eraser hover brush halo
+          if (drag.kind === "none" && hover && (st.tool === "pitch_smooth" || st.tool === "pitch_eraser")) {
+            const r = st.tool === "pitch_smooth" ? 30 : 22;
+            const col = st.tool === "pitch_smooth" ? "#38bdf8" : "#fb7185";
+            ctx.fillStyle = `${col}18`;
+            ctx.strokeStyle = `${col}b8`;
+            ctx.lineWidth = 1.25;
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            ctx.arc(hover.x, hover.y, r, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+
+          // Active drag slur preview arc
+          if (drag.kind === "slur") {
+            const head = st.activeNotes[drag.sourceIndex];
+            const targetIdx = Math.min(st.activeNotes.length - 1, drag.sourceIndex + drag.previewSpan);
+            if (head && targetIdx > drag.sourceIndex) {
+              const tail = st.activeNotes[targetIdx];
+              const x1 = ovTickToX(head.start_pos) + 12;
+              const y1 = ovPitchToY(head.key_number);
+              const x2 = ovTickToX(tail.start_pos + tail.length * 0.6);
+              const y2 = ovPitchToY(tail.key_number);
+              ctx.strokeStyle = st.isLight ? "#0f172a" : "#ffffff";
+              ctx.lineWidth = 1.8;
+              ctx.setLineDash([4, 3]);
+              ctx.beginPath();
+              ctx.moveTo(x1, y1);
+              ctx.quadraticCurveTo((x1 + x2) / 2, Math.min(y1, y2) - 20, x2, y2);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            }
+          }
+
+          // Marquee selection rectangle
+          if (drag.kind === "marquee") {
+            const { x0, y0, x1, y1 } = drag;
+            ctx.fillStyle = `${st.accent}1c`;
+            ctx.strokeStyle = st.accent;
+            ctx.lineWidth = 1;
+            ctx.fillRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
+            ctx.strokeRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
+          }
+
+          ctx.restore();
+        }
+
+        // 4. Backing waveform resize divider hover highlight (decoupled from base canvas!)
+        if (onWaveDivider && drag.kind === "none") {
+          const dividerY = Math.round(st.effectiveHeaderH) - 0.5;
+          const handleCenterX = KEY_WIDTH + (W - KEY_WIDTH) / 2;
+          ctx.fillStyle = `${st.accent}16`;
+          ctx.fillRect(0, dividerY - 1.5, W, 3);
+          ctx.strokeStyle = `${st.accent}a8`;
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.moveTo(0, dividerY);
+          ctx.lineTo(W, dividerY);
+          ctx.stroke();
+          ctx.fillStyle = st.accent;
+          ctx.beginPath();
+          ctx.roundRect(handleCenterX - 14, dividerY - 1.5, 28, 3, 1.5);
+          ctx.fill();
+        }
+
+        // 5. Playhead color clearly distinguishes live playback vs parked/paused state
         const useAltLive = st.engineId === "ace" || st.engineId === "diffsinger";
         const playheadLineColor = playing
           ? useAltLive
@@ -1577,7 +2149,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         dctx.save();
         dctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         dctx.clearRect(0, 0, dw, dh);
-        const lx = Math.round(tick * st.pxPerTick - st.scrollX) + 0.5;
+        const lx = Math.round(tick * st.pxPerTick - curScrollX) + 0.5;
         if (lx >= 0 && lx <= dw) {
           const useAltLive = st.engineId === "ace" || st.engineId === "diffsinger";
           const drawerPlayheadColor = playing
@@ -1613,6 +2185,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
     }
   }, []);
+  drawPlayheadOverlayRef.current = drawPlayheadOverlay;
 
   // Subscribe directly to audioEngine 60fps playhead pub/sub (zero React state updates during playback!)
   useEffect(() => {
@@ -1620,27 +2193,27 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       drawPlayheadOverlay(tick, playing);
       if (playing) {
         const st = overlayStateRef.current;
-        const x = KEY_WIDTH + tick * st.pxPerTick - st.scrollX;
+        const x = KEY_WIDTH + tick * st.pxPerTick - liveScrollXRef.current;
         if (x > st.viewport.width - 110) {
-          setScrollX((prev) => prev + (st.viewport.width - KEY_WIDTH) * 0.55);
+          setCameraScroll(
+            liveScrollXRef.current + (st.viewport.width - KEY_WIDTH) * 0.55,
+            liveScrollYRef.current
+          );
         } else if (x < KEY_WIDTH) {
-          setScrollX(Math.max(0, tick * st.pxPerTick - 80));
+          setCameraScroll(Math.max(0, tick * st.pxPerTick - 80), liveScrollYRef.current);
         }
       }
     });
     return unsub;
-  }, [drawPlayheadOverlay]);
+  }, [drawPlayheadOverlay, setCameraScroll]);
 
-  // Redraw playhead overlay whenever static playheadTick, scroll, zoom, or viewport changes
+  // Redraw playhead overlay whenever static playheadTick, zoom, tool, or viewport changes
   useEffect(() => {
-    const t = isPlaying ? audioEngine.getCurrentTick() : playheadTick;
-    drawPlayheadOverlay(t, isPlaying);
+    scheduleRender({ overlay: true });
   }, [
     playheadTick,
     isPlaying,
     viewport,
-    scrollX,
-    scrollY,
     pxPerTick,
     rowHeight,
     rollBottom,
@@ -1651,7 +2224,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     engineMeta.accent,
     engineMeta.id,
     themePalette.isLight,
-    drawPlayheadOverlay,
+    tool,
+    gridTicks,
+    hasBackingWave,
+    pressedKey,
+    activeNotes,
+    scheduleRender,
   ]);
 
   // Observe container resize
@@ -1708,6 +2286,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     },
     [activeNotes, effectiveHeaderH, tickToX, pxPerTick, pitchToY, rowHeight, rollBottom, selectedNoteIds]
   );
+  hitTestNoteRef.current = hitTestNote;
 
   // Hit-test translucent ghost notes from other visible tracks (click to switch track)
   const hitTestGhostNote = useCallback(
@@ -1797,9 +2376,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     },
     [effectiveHeaderH, rollBottom, yToPitch, pitchToY, rowHeight]
   );
+  hitTestKeyboardPitchRef.current = hitTestKeyboardPitch;
 
-  // Static High-DPI Studio Base Layer (NEVER re-runs on 60fps playhead ticks!)
-  useEffect(() => {
+  // Static High-DPI Studio Base Layer (rAF-scheduled; NEVER re-runs on playhead ticks or mouse hover!)
+  const drawBaseCanvas = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const dpr = window.devicePixelRatio || 1;
@@ -1973,6 +2553,38 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       ctx.stroke();
     }
 
+    // L0 Pre-baked Voice Character Portrait (sits cleanly ABOVE grid, BELOW notes & lyrics — zero DOM/filter overhead)
+    const bakedPortrait = portraitBakedRef.current;
+    const fadeAlpha = portraitFadeRef.current.alpha;
+    if (bakedPortrait && fadeAlpha > 0.005) {
+      const targetOp =
+        voicePortraitRef.current && voicePortraitRef.current.url === bakedPortrait.url
+          ? voicePortraitRef.current.opacity
+          : 0.55;
+      const finalAlpha = Math.max(0, Math.min(1, targetOp * fadeAlpha));
+      const src = portraitSourceRef.current;
+      const liveDims =
+        src && src.url === bakedPortrait.url
+          ? computeVoicePortraitSize(
+              src.img,
+              bakedPortrait.kind,
+              src.customHeight,
+              Math.max(0, rollBottom - effectiveHeaderH),
+              W
+            )
+          : { width: bakedPortrait.width, height: bakedPortrait.height };
+      if (finalAlpha > 0.005 && liveDims) {
+        const destX = Math.round(W - 12 - liveDims.width);
+        const destY = Math.round(
+          rollBottom - liveDims.height - (bakedPortrait.kind === "avatar" ? 12 : 0)
+        );
+        ctx.save();
+        ctx.globalAlpha = finalAlpha;
+        ctx.drawImage(bakedPortrait.canvas, destX, destY, liveDims.width, liveDims.height);
+        ctx.restore();
+      }
+    }
+
     // Slur connecting Bezier arcs
     let idx = 0;
     while (idx < activeNotes.length) {
@@ -2006,29 +2618,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         idx = endIdx + 1;
       } else {
         idx++;
-      }
-    }
-
-    // Active drag slur preview arc
-    if (dragRef.current.kind === "slur") {
-      const { sourceIndex, previewSpan } = dragRef.current;
-      const head = activeNotes[sourceIndex];
-      const targetIdx = Math.min(activeNotes.length - 1, sourceIndex + previewSpan);
-      if (head && targetIdx > sourceIndex) {
-        const tail = activeNotes[targetIdx];
-        const x1 = tickToX(head.start_pos) + 12;
-        const y1 = pitchToY(head.key_number);
-        const x2 = tickToX(tail.start_pos + tail.length * 0.6);
-        const y2 = pitchToY(tail.key_number);
-        ctx.save();
-        ctx.strokeStyle = "#ffffff";
-        ctx.lineWidth = 1.8;
-        ctx.setLineDash([4, 3]);
-        ctx.beginPath();
-        ctx.moveTo(x1, y1);
-        ctx.quadraticCurveTo((x1 + x2) / 2, Math.min(y1, y2) - 20, x2, y2);
-        ctx.stroke();
-        ctx.restore();
       }
     }
 
@@ -2405,85 +2994,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         ctx.fillText(over[k].display, gx + gw / 2, gy + gh / 2 + 0.5);
         ctx.restore();
       }
-    }
-
-    // Draw-mode hover quantization ghost preview box (100% WYSIWYG floor-snapped target cell)
-    if (
-      tool === "draw" &&
-      dragRef.current.kind === "none" &&
-      hoverPos &&
-      hoverPos.x >= KEY_WIDTH &&
-      hoverPos.y >= effectiveHeaderH &&
-      hoverPos.y <= rollBottom &&
-      !(hasBackingWave && Math.abs(hoverPos.y - effectiveHeaderH) <= 4)
-    ) {
-      const step = gridTicks > 0 ? gridTicks : 120;
-      const snapTick = quantizeFloor(xToTick(hoverPos.x), step);
-      const snapPitch = yToPitch(hoverPos.y);
-      const gx = tickToX(snapTick);
-      const gw = Math.max(10, step * pxPerTick);
-      const gy = pitchToY(snapPitch) + (rowHeight >= 10 ? 1.5 : 0.5);
-      const gh = Math.max(2, rowHeight - (rowHeight >= 10 ? 3 : 1));
-      if (gx + gw >= KEY_WIDTH && gx <= W && gy + gh >= effectiveHeaderH && gy <= rollBottom) {
-        ctx.save();
-        ctx.fillStyle = isLight ? `${accent}28` : `${accent}22`;
-        ctx.strokeStyle = `${accent}b8`;
-        ctx.lineWidth = 1.25;
-        ctx.setLineDash([4, 3]);
-        ctx.beginPath();
-        ctx.roundRect(gx, gy, gw, gh, noteRadius);
-        ctx.fill();
-        ctx.stroke();
-        ctx.setLineDash([]);
-        // Crisp left landing edge anchor bar
-        ctx.fillStyle = accent;
-        ctx.fillRect(gx + 1, gy + 2, 2.5, Math.max(2, gh - 4));
-        ctx.restore();
-      }
-    }
-
-    // Split laser guide
-    if (tool === "split" && hoverPos) {
-      const hit = hitTestNote(hoverPos.x, hoverPos.y);
-      if (hit) {
-        const st = quantize(xToTick(hoverPos.x), gridTicks || 60);
-        if (st > hit.note.start_pos + 30 && st < hit.note.start_pos + hit.note.length - 30) {
-          const sx = Math.round(tickToX(st)) + 0.5;
-          const sy = pitchToY(hit.note.key_number);
-          ctx.strokeStyle = isLight ? "#0f172a" : "#ffffff";
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([3, 2]);
-          ctx.beginPath();
-          ctx.moveTo(sx, sy);
-          ctx.lineTo(sx, sy + rowHeight);
-          ctx.stroke();
-          ctx.setLineDash([]);
-        }
-      }
-    }
-
-    // Slot-slice vertical laser across full roll height
-    if (tool === "slot_slice" && hoverPos && hoverPos.x >= KEY_WIDTH) {
-      const st = quantize(xToTick(hoverPos.x), gridTicks || 120);
-      const sx = Math.round(tickToX(st)) + 0.5;
-      ctx.strokeStyle = accent;
-      ctx.lineWidth = 1.4;
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.moveTo(sx, effectiveHeaderH);
-      ctx.lineTo(sx, rollBottom);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
-
-    // Marquee selection rectangle
-    if (dragRef.current.kind === "marquee") {
-      const { x0, y0, x1, y1 } = dragRef.current;
-      ctx.fillStyle = `${accent}1c`;
-      ctx.strokeStyle = accent;
-      ctx.lineWidth = 1;
-      ctx.fillRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
-      ctx.strokeRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
     }
 
     ctx.restore(); // End main roll clip
@@ -2913,18 +3423,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     ctx.fillStyle = themePalette.laneBlack;
     ctx.fillRect(0, effectiveHeaderH, KEY_WIDTH, rollBottom - effectiveHeaderH);
 
-    // Determine currently hovered pitch for subtle keyboard key feedback (live playback highlight is on overlay canvas)
-    let highlightedPitch: number | null = pressedKey;
-    if (
-      highlightedPitch === null &&
-      hoverPos &&
-      hoverPos.y >= effectiveHeaderH &&
-      hoverPos.y <= rollBottom &&
-      !(hasBackingWave && Math.abs(hoverPos.y - effectiveHeaderH) <= 4)
-    ) {
-      highlightedPitch =
-        hoverPos.x < KEY_WIDTH ? hitTestKeyboardPitch(hoverPos.x, hoverPos.y) : yToPitch(hoverPos.y);
-    }
+    // Pressed piano key highlight (ambient hover & live playback highlights live on overlay canvas)
+    const highlightedPitch: number | null = pressedKey;
 
     // Pass A: Full real-piano white keys (1.5x height for C/E/F/B, 2.0x height for D/G/A)
     for (let p = MIN_PITCH; p <= MAX_PITCH; p++) {
@@ -3153,23 +3653,18 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       ctx.restore();
     }
 
-    // Bottom resize divider for backing waveform lane (ambient grip at rest; accent hairline + 28px pill on hover/drag)
+    // Bottom resize divider for backing waveform lane (hover state drawn on overlay canvas)
     if (backingMeta && waveLaneH > 0) {
       const isWaveResizeDragging = dragRef.current.kind === "wave_height";
-      const isWaveResizeHovered =
-        !isWaveResizeDragging &&
-        dragRef.current.kind === "none" &&
-        hoverPos !== null &&
-        Math.abs(hoverPos.y - effectiveHeaderH) <= 4;
       const dividerY = Math.round(effectiveHeaderH) - 0.5;
       const handleCenterX = KEY_WIDTH + (W - KEY_WIDTH) / 2;
 
       ctx.save();
-      if (isWaveResizeDragging || isWaveResizeHovered) {
-        ctx.fillStyle = `${accent}${isWaveResizeDragging ? "26" : "16"}`;
+      if (isWaveResizeDragging) {
+        ctx.fillStyle = `${accent}26`;
         ctx.fillRect(0, dividerY - 1.5, W, 3);
 
-        ctx.strokeStyle = `${accent}${isWaveResizeDragging ? "e8" : "a8"}`;
+        ctx.strokeStyle = `${accent}e8`;
         ctx.lineWidth = 1.4;
         ctx.beginPath();
         ctx.moveTo(0, dividerY);
@@ -3262,19 +3757,18 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     hoveredGhost,
     hoveredNoteIds,
     selectedNoteIds,
-    scrollX,
-    scrollY,
     pxPerTick,
     rowHeight,
     rollBottom,
     tickToX,
     xToTick,
     pitchToY,
-    yToPitch,
-    hoverPos,
-    hitTestNote,
-    hitTestKeyboardPitch,
   ]);
+  drawBaseCanvasRef.current = drawBaseCanvas;
+
+  useEffect(() => {
+    scheduleRender({ base: true });
+  }, [drawBaseCanvas, scheduleRender]);
 
   // Helper: map value <-> Y inside a specific stacked lane in the expression drawer
   const getDrawerLaneRect = useCallback(
@@ -3411,7 +3905,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       ctx.fill();
 
       // Highlight note intersections at the exact cursor tick inside the piano roll
-      const guideTick = (guide.x + scrollX) / pxPerTick;
+      const guideTick = (guide.x + liveScrollXRef.current) / pxPerTick;
       ctx.beginPath();
       ctx.rect(KEY_WIDTH, effectiveHeaderH, W - KEY_WIDTH, rollBottom - effectiveHeaderH);
       ctx.clip();
@@ -3811,18 +4305,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       brushHalo = { x: drag.cursorX, y: drag.cursorY, r: 22, color: "#fb7185" };
     } else if (drag.kind === "pitch_pen" && drag.lastErase) {
       brushHalo = { x: drag.hudX, y: drag.hudY, r: 20, color: "#fb7185" };
-    } else if (
-      drag.kind === "none" &&
-      hoverPos &&
-      hoverPos.x >= KEY_WIDTH &&
-      hoverPos.y >= effectiveHeaderH &&
-      hoverPos.y <= rollBottom
-    ) {
-      if (tool === "pitch_smooth") {
-        brushHalo = { x: hoverPos.x, y: hoverPos.y, r: 30, color: "#38bdf8" };
-      } else if (tool === "pitch_eraser") {
-        brushHalo = { x: hoverPos.x, y: hoverPos.y, r: 22, color: "#fb7185" };
-      }
     }
     if (brushHalo) {
       ctx.save();
@@ -3885,7 +4367,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     showVelocity,
     rollBottom,
     effectiveHeaderH,
-    scrollX,
     themePalette.isLight,
     themePalette.laneWhite,
     themePalette.laneBlack,
@@ -3908,7 +4389,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     getControlPointScreenPos,
     getSelectedControlPointsScreenBox,
     selectedPointIds,
-    hoverPos,
     tool,
     resolveDrawerGuide,
   ]);
@@ -3943,15 +4423,16 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     ctx.fillRect(0, 0, W, H);
 
     // Continuous vertical bar & beat grid lines strictly aligned to Piano Roll above (adaptive stride at extreme zoom-out)
+    const curScrollX = liveScrollXRef.current;
     let drawerGridStep = Math.max(1, ticksPerBeat);
     if (drawerGridStep * pxPerTick < 8) drawerGridStep = Math.max(1, ticksPerBar);
     if (Number.isFinite(pxPerTick) && pxPerTick > 0 && Number.isFinite(drawerGridStep)) {
       while (drawerGridStep * pxPerTick < 10) drawerGridStep *= 2;
     }
-    const visStartTick = Math.max(0, Math.floor(scrollX / pxPerTick / drawerGridStep) * drawerGridStep);
-    const visEndTick = (scrollX + W) / pxPerTick + drawerGridStep;
+    const visStartTick = Math.max(0, Math.floor(curScrollX / pxPerTick / drawerGridStep) * drawerGridStep);
+    const visEndTick = (curScrollX + W) / pxPerTick + drawerGridStep;
     for (let t = visStartTick; t <= visEndTick; t += drawerGridStep) {
-      const lx = Math.round(t * pxPerTick - scrollX) + 0.5;
+      const lx = Math.round(t * pxPerTick - curScrollX) + 0.5;
       if (lx < 0 || lx > W) continue;
       const isBar = t % ticksPerBar === 0;
       ctx.strokeStyle = isBar
@@ -3965,8 +4446,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     // Build shared viewport sample ticks once for all curve lanes
-    const laneStartTick = Math.max(0, scrollX / pxPerTick);
-    const laneEndTick = (scrollX + W) / pxPerTick;
+    const laneStartTick = Math.max(0, curScrollX / pxPerTick);
+    const laneEndTick = (curScrollX + W) / pxPerTick;
     const sampleCount = Math.max(2, Math.min(520, Math.ceil(W / 2)));
     const sampleTicks = new Float64Array(sampleCount);
     const dtTick = (laneEndTick - laneStartTick) / (sampleCount - 1);
@@ -4019,7 +4500,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       if (laneKey === "note_velocity") {
         // Upgraded note velocity stems aligned pixel-for-pixel with notes
         for (const n of activeNotes) {
-          const vx = Math.round(n.start_pos * pxPerTick - scrollX) + 5;
+          const vx = Math.round(n.start_pos * pxPerTick - curScrollX) + 5;
           if (vx < -6 || vx > W + 6) continue;
           const topY = valToDrawerLaneY(laneIdx, "note_velocity", n.velocity || 88);
           const baseY = yBot - rect.padBot;
@@ -4065,7 +4546,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           for (let i = 0; i < sampleCount; i++) {
             const v = evaluateSampledSeries(baseVarSeries, sampleTicks[i]);
             if (v === null) continue;
-            const sx = sampleTicks[i] * pxPerTick - scrollX;
+            const sx = sampleTicks[i] * pxPerTick - curScrollX;
             const sy = valToDrawerLaneY(laneIdx, ch, v);
             if (!started) {
               ctx.moveTo(sx, sy);
@@ -4097,11 +4578,11 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           fillGrad.addColorStop(1, `${meta.color}42`);
           ctx.fillStyle = fillGrad;
           ctx.beginPath();
-          ctx.moveTo(sampleTicks[0] * pxPerTick - scrollX, refY);
+          ctx.moveTo(sampleTicks[0] * pxPerTick - curScrollX, refY);
           for (let i = 0; i < sampleCount; i++) {
-            ctx.lineTo(sampleTicks[i] * pxPerTick - scrollX, valToDrawerLaneY(laneIdx, ch, vals[i]));
+            ctx.lineTo(sampleTicks[i] * pxPerTick - curScrollX, valToDrawerLaneY(laneIdx, ch, vals[i]));
           }
-          ctx.lineTo(sampleTicks[sampleCount - 1] * pxPerTick - scrollX, refY);
+          ctx.lineTo(sampleTicks[sampleCount - 1] * pxPerTick - curScrollX, refY);
           ctx.closePath();
           ctx.fill();
 
@@ -4112,7 +4593,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           ctx.lineJoin = "round";
           ctx.beginPath();
           for (let i = 0; i < sampleCount; i++) {
-            const sx = sampleTicks[i] * pxPerTick - scrollX;
+            const sx = sampleTicks[i] * pxPerTick - curScrollX;
             const sy = valToDrawerLaneY(laneIdx, ch, vals[i]);
             if (i === 0) ctx.moveTo(sx, sy);
             else ctx.lineTo(sx, sy);
@@ -4129,7 +4610,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           if (matchMode) {
             ctx.save();
             for (const pt of params.pitch_points) {
-              const px = pt.tick * pxPerTick - scrollX;
+              const px = pt.tick * pxPerTick - curScrollX;
               if (px < -6 || px > W + 6) continue;
               const py = valToDrawerLaneY(laneIdx, ch, pt.value);
               ctx.fillStyle = selectedPointIds.has(pt.id) ? "#ffffff" : meta.color;
@@ -4281,7 +4762,6 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     themePalette,
     ticksPerBeat,
     engineMeta.accent,
-    scrollX,
     pxPerTick,
     effectiveActiveLanes,
     getDrawerLaneRect,
@@ -4297,39 +4777,28 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     resolveDrawerGuide,
   ]);
 
-  const drawPitchOverlayRef = useRef(drawPitchOverlayCanvas);
   drawPitchOverlayRef.current = drawPitchOverlayCanvas;
-  const drawDrawerRef = useRef(drawExpressionDrawerCanvas);
   drawDrawerRef.current = drawExpressionDrawerCanvas;
-  const onPreviewTrackParamsRef = useRef(onPreviewTrackParams);
-  onPreviewTrackParamsRef.current = onPreviewTrackParams;
 
-  // Coalesce 120Hz-500Hz stylus samples into locked 60fps rAF repaints
-  const scheduleCurveRedraw = useCallback((previewParams?: TrackParams) => {
-    if (previewParams) {
-      pendingPreviewParamsRef.current = previewParams;
-    }
-    if (curveRafRef.current !== null) return;
-    curveRafRef.current = window.requestAnimationFrame(() => {
-      curveRafRef.current = null;
-      drawPitchOverlayRef.current();
-      drawDrawerRef.current();
-      if (pendingPreviewParamsRef.current) {
-        const next = pendingPreviewParamsRef.current;
-        pendingPreviewParamsRef.current = null;
-        onPreviewTrackParamsRef.current?.(next);
+  // Coalesce 120Hz-500Hz stylus samples into the unified rAF frame scheduler
+  const scheduleCurveRedraw = useCallback(
+    (previewParams?: TrackParams) => {
+      if (previewParams) {
+        pendingPreviewParamsRef.current = previewParams;
       }
-    });
-  }, []);
+      scheduleRender({ curve: true, drawer: true });
+    },
+    [scheduleRender]
+  );
 
   // Redraw pitch overlay & drawer canvases whenever relevant props/view state change
   useEffect(() => {
-    drawPitchOverlayCanvas();
-  }, [drawPitchOverlayCanvas, normalizedTrackParams]);
+    scheduleRender({ curve: true });
+  }, [drawPitchOverlayCanvas, normalizedTrackParams, scheduleRender]);
 
   useEffect(() => {
-    drawExpressionDrawerCanvas();
-  }, [drawExpressionDrawerCanvas, normalizedTrackParams]);
+    scheduleRender({ drawer: true });
+  }, [drawExpressionDrawerCanvas, normalizedTrackParams, scheduleRender]);
 
   // Delete / Backspace removes selected PCHIP control points; Escape clears selection
   useEffect(() => {
@@ -4425,7 +4894,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       );
       let changed = false;
       const next = baseNotes.map((n) => {
-        const vx = n.start_pos * pxPerTick - scrollX + 5;
+        const vx = n.start_pos * pxPerTick - liveScrollXRef.current + 5;
         if (Math.abs(laneX - vx) <= 14) {
           changed = true;
           return { ...n, velocity: newVel };
@@ -4434,7 +4903,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       });
       return changed ? next : baseNotes;
     },
-    [drawerLaneYToVal, pxPerTick, scrollX]
+    [drawerLaneYToVal, pxPerTick]
   );
 
   const samplePitchPenAt = useCallback(
@@ -4541,7 +5010,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     [onCommitTrackParams, scheduleCurveRedraw]
   );
 
-  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handleCanvasPointerDownInner = (e: React.PointerEvent<HTMLCanvasElement>) => {
     setBubble(null);
     setCanvasMenu(null);
     setSlotMenu(null);
@@ -4567,8 +5036,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         kind: "pan",
         startClientX: e.clientX,
         startClientY: e.clientY,
-        originScrollX: scrollX,
-        originScrollY: scrollY,
+        originScrollX: liveScrollXRef.current,
+        originScrollY: liveScrollYRef.current,
       };
       if (canvasRef.current) canvasRef.current.style.cursor = "grabbing";
       return;
@@ -4595,7 +5064,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     // Backing Audio Waveform Lane direct drag alignment (left mouse button)
     if (hasBackingWave && y >= HEADER_H && y < effectiveHeaderH && x >= KEY_WIDTH) {
       if (e.button === 0) {
-        const rawTick = (x - KEY_WIDTH + scrollX) / pxPerTick;
+        const rawTick = (x - KEY_WIDTH + liveScrollXRef.current) / pxPerTick;
         const anchorSec = tickToSecSigned(rawTick);
         if (wavePreviewTimerRef.current !== null) {
           window.clearTimeout(wavePreviewTimerRef.current);
@@ -5211,6 +5680,15 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     dragRef.current = { kind: "marquee", x0: x, y0: y, x1: x, y1: y };
   };
 
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const prevKind = dragRef.current.kind;
+    handleCanvasPointerDownInner(e);
+    if (dragRef.current.kind !== prevKind) {
+      lastOverlayHoverKeyRef.current = "";
+      scheduleRender({ overlay: true });
+    }
+  };
+
   const processPointerMove = (
     clientX: number,
     clientY: number,
@@ -5219,15 +5697,42 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     _shiftKey: boolean,
     freeDragKey: boolean
   ) => {
-    setHoverPos({ x, y });
+    hoverPosRef.current = { x, y };
 
     const drag = dragRef.current;
     if (drag.kind === "none") {
       const hitRange = hitTestPlayRange(x, y);
-
       const onWaveResize = hasBackingWave && Math.abs(y - effectiveHeaderH) <= 4;
+
+      // Only schedule a lightweight overlay repaint when transient hover visuals actually change
+      const inRollY = y >= effectiveHeaderH && y <= rollBottom;
+      let nextOverlayKey = "";
       if (onWaveResize) {
-        onHoverNote(null);
+        nextOverlayKey = "wave";
+      } else if (
+        x >= KEY_WIDTH &&
+        inRollY &&
+        (tool === "draw" ||
+          tool === "split" ||
+          tool === "slot_slice" ||
+          tool === "pitch_smooth" ||
+          tool === "pitch_eraser")
+      ) {
+        nextOverlayKey = `${tool}:${Math.round(x)}:${Math.round(y)}`;
+      } else if (inRollY && !isPlayingRef.current && pressedKey === null) {
+        const hp = x < KEY_WIDTH ? hitTestKeyboardPitch(x, y) : yToPitch(y);
+        nextOverlayKey = hp !== null ? `k:${hp}` : "";
+      }
+      if (nextOverlayKey !== lastOverlayHoverKeyRef.current) {
+        lastOverlayHoverKeyRef.current = nextOverlayKey;
+        scheduleRender({ overlay: true });
+      }
+
+      if (onWaveResize) {
+        if (lastHoveredNoteIdRef.current !== null) {
+          lastHoveredNoteIdRef.current = null;
+          onHoverNote(null);
+        }
         setHoveredGhost((prev) => (prev ? null : prev));
         if (canvasRef.current) {
           canvasRef.current.style.cursor = "ns-resize";
@@ -5235,8 +5740,11 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         return;
       }
 
-      if (isPitchTool(tool) && x >= KEY_WIDTH && y >= effectiveHeaderH && y <= rollBottom) {
-        onHoverNote(null);
+      if (isPitchTool(tool) && x >= KEY_WIDTH && inRollY) {
+        if (lastHoveredNoteIdRef.current !== null) {
+          lastHoveredNoteIdRef.current = null;
+          onHoverNote(null);
+        }
         setHoveredGhost((prev) => (prev ? null : prev));
         if (canvasRef.current) {
           if (tool === "pitch_anchor") {
@@ -5256,14 +5764,15 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             canvasRef.current.style.cursor = defaultCursorForTool(tool);
           }
         }
-        if (tool === "pitch_smooth" || tool === "pitch_eraser") {
-          scheduleCurveRedraw();
-        }
         return;
       }
 
       const hit = hitTestNote(x, y);
-      onHoverNote(hit ? hit.note : null);
+      const nextHovId = hit ? hit.note.id : null;
+      if (nextHovId !== lastHoveredNoteIdRef.current) {
+        lastHoveredNoteIdRef.current = nextHovId;
+        onHoverNote(hit ? hit.note : null);
+      }
       const ghostHit =
         !hit && tool !== "draw" && tool !== "slot_slice" && onSelectGhostTrack
           ? hitTestGhostNote(x, y)
@@ -5480,14 +5989,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     if (drag.kind === "pan") {
       const dx = clientX - drag.startClientX;
       const dy = clientY - drag.startClientY;
-      const totalRows = MAX_PITCH - MIN_PITCH + 1;
-      const maxScrollY = Math.max(0, totalRows * rowHeight - (rollBottom - effectiveHeaderH));
-      const nextX = Math.max(0, drag.originScrollX - dx);
-      const nextY = Math.max(0, Math.min(maxScrollY, drag.originScrollY - dy));
-      liveScrollXRef.current = nextX;
-      liveScrollYRef.current = nextY;
-      setScrollX(nextX);
-      setScrollY(nextY);
+      setCameraScroll(drag.originScrollX - dx, drag.originScrollY - dy);
       if (canvasRef.current) canvasRef.current.style.cursor = "grabbing";
       return;
     }
@@ -5498,7 +6000,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       drag.lastX = x;
       drag.lastY = y;
 
-      const rawTick = (x - KEY_WIDTH + scrollX) / pxPerTick;
+      const rawTick = (x - KEY_WIDTH + liveScrollXRef.current) / pxPerTick;
       const curSec = tickToSecSigned(rawTick);
       const rawMs = drag.originOffsetMs + (curSec - drag.anchorSec) * 1000;
       let nextMs: number;
@@ -5756,7 +6258,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         }
       }
       drag.previewSpan = span;
-      setHoverPos({ x, y });
+      scheduleRender({ overlay: true });
       return;
     }
 
@@ -5811,6 +6313,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     if (drag.kind === "marquee") {
       drag.x1 = x;
       drag.y1 = y;
+      scheduleRender({ overlay: true });
       const minX = Math.min(drag.x0, drag.x1);
       const maxX = Math.max(drag.x0, drag.x1);
       const minY = Math.min(drag.y0, drag.y1);
@@ -5824,7 +6327,18 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           inside.add(n.id);
         }
       }
-      onSelectNotes(inside);
+      let selChanged = inside.size !== selectedNoteIds.size;
+      if (!selChanged) {
+        for (const id of inside) {
+          if (!selectedNoteIds.has(id)) {
+            selChanged = true;
+            break;
+          }
+        }
+      }
+      if (selChanged) {
+        onSelectNotes(inside);
+      }
     }
   };
 
@@ -5875,6 +6389,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         drag.hudX = lastX;
         drag.hudY = lastY;
         drag.hudText = isErase ? "ERASE" : formatChannelValue(drag.channel, lastVal);
+        hoverPosRef.current = { x: lastX, y: lastY };
         if (canvasRef.current) {
           canvasRef.current.style.cursor = isErase ? PITCH_ERASER_CURSOR : PITCH_PEN_CURSOR;
         }
@@ -5895,6 +6410,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         }
         drag.cursorX = lastX;
         drag.cursorY = lastY;
+        hoverPosRef.current = { x: lastX, y: lastY };
         const nextParams = applyPitchSmoothToParams(
           drag.originParams,
           drag.samples,
@@ -5923,6 +6439,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         }
         drag.cursorX = lastX;
         drag.cursorY = lastY;
+        hoverPosRef.current = { x: lastX, y: lastY };
         const nextParams = applyPitchEraseToParams(
           drag.originParams,
           drag.minTick,
@@ -5947,6 +6464,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     const drag = dragRef.current;
     if (drag.kind === "none") return;
     dragRef.current = { kind: "none" };
+    lastOverlayHoverKeyRef.current = "";
+    scheduleRender({ overlay: true });
 
     if (canvasRef.current) {
       canvasRef.current.style.cursor = defaultCursorForTool(tool);
@@ -6098,9 +6617,15 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
 
     if (drag.kind === "slur") {
+      scheduleRender({ overlay: true });
       if (drag.previewSpan !== drag.originSpan) {
         onChangeSlotSlurSpan(drag.slotId, drag.moraId, drag.previewSpan);
       }
+      return;
+    }
+
+    if (drag.kind === "marquee") {
+      scheduleRender({ overlay: true });
       return;
     }
 
@@ -6218,27 +6743,25 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
       liveZoomXRef.current = nextZoom;
       onZoomXChange(nextZoom);
-      liveScrollXRef.current = nextScrollX;
-      setScrollX(nextScrollX);
 
       const inRangeNotes = activeNotes.filter(
         (n) => n.start_pos + n.length > range.start && n.start_pos < range.end
       );
+      let nextScrollY = liveScrollYRef.current;
       if (inRangeNotes.length > 0) {
         const avgPitch =
           inRangeNotes.reduce((sum, n) => sum + n.key_number, 0) / inRangeNotes.length;
         const totalRows = MAX_PITCH - MIN_PITCH + 1;
         const rollH = Math.max(80, rollBottom - effectiveHeaderH);
         const maxScrollY = Math.max(0, totalRows * rowHeight - rollH);
-        const nextScrollY = Math.max(
+        nextScrollY = Math.max(
           0,
           Math.min(maxScrollY, (MAX_PITCH - avgPitch) * rowHeight - rollH * 0.45)
         );
-        liveScrollYRef.current = nextScrollY;
-        setScrollY(nextScrollY);
       }
+      setCameraScroll(nextScrollX, nextScrollY);
     },
-    [viewport.width, onZoomXChange, activeNotes, rollBottom, effectiveHeaderH, rowHeight]
+    [viewport.width, onZoomXChange, activeNotes, rollBottom, effectiveHeaderH, rowHeight, setCameraScroll]
   );
 
   const handleCanvasContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -6586,8 +7109,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         const maxScrollY = Math.max(0, totalRows * nextH - (rollBottom - effectiveHeaderH));
         const nextScrollY = Math.max(0, Math.min(maxScrollY, pitchRowFloat * nextH - relY));
         liveRowHeightRef.current = nextH;
-        liveScrollYRef.current = nextScrollY;
-        setScrollY(nextScrollY);
+        setCameraScroll(liveScrollXRef.current, nextScrollY);
         onRowHeightChange(nextH);
       }
       return;
@@ -6606,29 +7128,21 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         const anchorTick = (relX + curScrollX) / (0.16 * curZoom);
         const nextScrollX = Math.max(0, anchorTick * (0.16 * nextZoom) - relX);
         liveZoomXRef.current = nextZoom;
-        liveScrollXRef.current = nextScrollX;
-        setScrollX(nextScrollX);
+        setCameraScroll(nextScrollX, liveScrollYRef.current);
         onZoomXChange(nextZoom);
       }
       return;
     }
 
-    // 3. Horizontal scroll: Shift + Wheel or horizontal trackpad swipe
+    // 3. Horizontal scroll: Shift + Wheel or horizontal trackpad swipe (zero React re-renders!)
     if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
       const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-      const nextX = Math.max(0, liveScrollXRef.current + delta);
-      liveScrollXRef.current = nextX;
-      setScrollX(nextX);
+      setCameraScroll(liveScrollXRef.current + delta, liveScrollYRef.current);
       return;
     }
 
-    // 4. Vertical pitch scroll: standard Wheel
-    const curH = liveRowHeightRef.current;
-    const totalRows = MAX_PITCH - MIN_PITCH + 1;
-    const maxScrollY = Math.max(0, totalRows * curH - (rollBottom - effectiveHeaderH));
-    const nextY = Math.max(0, Math.min(maxScrollY, liveScrollYRef.current + e.deltaY * 0.65));
-    liveScrollYRef.current = nextY;
-    setScrollY(nextY);
+    // 4. Vertical pitch scroll: standard Wheel (zero React re-renders!)
+    setCameraScroll(liveScrollXRef.current, liveScrollYRef.current + e.deltaY * 0.65);
   };
 
   useEffect(() => {
@@ -6658,20 +7172,17 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           const anchorTick = (relX + curScrollX) / (0.16 * curZoom);
           const nextScrollX = Math.max(0, anchorTick * (0.16 * nextZoom) - relX);
           liveZoomXRef.current = nextZoom;
-          liveScrollXRef.current = nextScrollX;
-          setScrollX(nextScrollX);
+          setCameraScroll(nextScrollX, liveScrollYRef.current);
           onZoomXChange(nextZoom);
         }
         return;
       }
       const delta = Math.abs(ev.deltaX) > Math.abs(ev.deltaY) ? ev.deltaX : ev.deltaY;
-      const nextX = Math.max(0, liveScrollXRef.current + delta);
-      liveScrollXRef.current = nextX;
-      setScrollX(nextX);
+      setCameraScroll(liveScrollXRef.current + delta, liveScrollYRef.current);
     };
     el.addEventListener("wheel", listener, { passive: false });
     return () => el.removeEventListener("wheel", listener);
-  }, [showVelocity, onZoomXChange]);
+  }, [showVelocity, onZoomXChange, setCameraScroll]);
 
   // =========================================================================
   // Multi-Channel Expression Drawer Interactions (Silky Stylus + Mouse Paint)
@@ -6803,7 +7314,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
     const channel: CurveChannelKey = laneKey;
     const originParams = normalizeTrackParams(liveTrackParamsRef.current);
-    const tick = Math.max(0, Math.round((x + scrollX) / pxPerTick));
+    const tick = Math.max(0, Math.round((x + liveScrollXRef.current) / pxPerTick));
 
     if (tool === "pitch_smooth" && e.button === 0 && !e.altKey) {
       const radiusTicks = Math.max(45, Math.min(360, Math.round(24 / pxPerTick)));
@@ -6945,7 +7456,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         const ce = evList[i];
         const cx = Math.max(0, Math.min(rect.width, ce.clientX - rect.left));
         const cy = Math.max(0, Math.min(rect.height, ce.clientY - rect.top));
-        const tk = Math.max(0, Math.round((cx + scrollX) / pxPerTick));
+        const tk = Math.max(0, Math.round((cx + liveScrollXRef.current) / pxPerTick));
         const v = drawerLaneYToVal(dDrag.laneIdx, dDrag.channel, cy);
         dDrag.samples.push({ tick: tk, value: v });
         lastX = cx;
@@ -6981,7 +7492,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         const ce = evList[i];
         const cx = Math.max(0, Math.min(rect.width, ce.clientX - rect.left));
         const cy = Math.max(0, Math.min(rect.height, ce.clientY - rect.top));
-        const tk = Math.max(0, Math.round((cx + scrollX) / pxPerTick));
+        const tk = Math.max(0, Math.round((cx + liveScrollXRef.current) / pxPerTick));
         dDrag.samples.push({ tick: tk, value: 0 });
         lastX = cx;
         lastY = cy;
@@ -7013,7 +7524,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         const ce = evList[i];
         const cx = Math.max(0, Math.min(rect.width, ce.clientX - rect.left));
         const cy = Math.max(0, Math.min(rect.height, ce.clientY - rect.top));
-        const tk = Math.max(0, Math.round((cx + scrollX) / pxPerTick));
+        const tk = Math.max(0, Math.round((cx + liveScrollXRef.current) / pxPerTick));
         dDrag.minTick = Math.min(dDrag.minTick, Math.max(0, tk - padTick));
         dDrag.maxTick = Math.max(dDrag.maxTick, tk + padTick);
         lastX = cx;
@@ -7297,58 +7808,19 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     return list[list.length - 1];
   }, [normalizedTrackParams.retake_regions, retakeRange]);
 
-  const portraitRollH = Math.max(0, rollBottom - effectiveHeaderH);
-  const portraitMatchesCurrent = Boolean(
-    voicePortrait && renderedPortrait && renderedPortrait.url === voicePortrait.url
-  );
-  const activePortraitOpacity =
-    portraitMatchesCurrent && voicePortrait
-      ? voicePortrait.opacity
-      : (renderedPortrait?.opacity ?? 0);
-  const activePortraitKind: "portrait" | "avatar" =
-    (portraitMatchesCurrent && voicePortrait ? voicePortrait.kind : renderedPortrait?.kind) ===
-    "avatar"
-      ? "avatar"
-      : "portrait";
-  const activePortraitCustomH =
-    portraitMatchesCurrent && voicePortrait
-      ? (voicePortrait.height ?? null)
-      : (renderedPortrait?.height ?? null);
-  const autoPortraitH = Math.min(Math.max(220, portraitRollH * 0.72), 480);
-  const portraitHeightPx =
-    portraitRollH < 80
-      ? 0
-      : Math.round(
-          Math.min(
-            portraitRollH * 0.94,
-            activePortraitCustomH && activePortraitCustomH > 0
-              ? Math.max(180, Math.min(activePortraitCustomH, Math.max(autoPortraitH, 520)))
-              : autoPortraitH
-          )
-        );
-  const avatarSizePx =
-    portraitRollH < 72 ? 0 : Math.round(Math.min(120, Math.max(64, portraitRollH * 0.52)));
-  const maxPortraitW = Math.max(
-    0,
-    Math.min(Math.round(viewport.width * 0.36), viewport.width - KEY_WIDTH - 24)
-  );
-  const portraitStageVisible =
-    Boolean(renderedPortrait) &&
-    (activePortraitKind === "avatar" ? avatarSizePx : portraitHeightPx) > 0 &&
-    maxPortraitW >= 64;
-
   return (
     <div
       ref={wrapRef}
       className="piano-roll-wrap"
       data-row-height={rowHeight}
       data-zoom-x={zoomX.toFixed(2)}
-      data-scroll-x={Math.round(scrollX)}
-      data-scroll-y={Math.round(scrollY)}
+      data-scroll-x={Math.round(liveScrollXRef.current)}
+      data-scroll-y={Math.round(liveScrollYRef.current)}
       data-header-h={effectiveHeaderH}
       data-wave-height={waveLaneH}
       data-backing-offset-ms={Math.round(effectiveBackingOffsetMs)}
       data-drawer-height={showVelocity ? drawerPaneH : 0}
+      data-portrait-ready={portraitBakedRef.current ? "1" : "0"}
       onContextMenu={(e) => e.preventDefault()}
     >
       <canvas
@@ -7365,49 +7837,21 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         }}
         onPointerLeave={() => {
           if (dragRef.current.kind === "none") {
-            onHoverNote(null);
+            if (lastHoveredNoteIdRef.current !== null) {
+              lastHoveredNoteIdRef.current = null;
+              onHoverNote(null);
+            }
             setHoveredGhost(null);
-            setHoverPos(null);
-            if (tool === "pitch_smooth" || tool === "pitch_eraser") {
-              scheduleCurveRedraw();
+            hoverPosRef.current = null;
+            if (lastOverlayHoverKeyRef.current !== "") {
+              lastOverlayHoverKeyRef.current = "";
+              scheduleRender({ overlay: true });
             }
           }
         }}
         onContextMenu={handleCanvasContextMenu}
         onDoubleClick={handleDoubleClick}
       />
-      {portraitStageVisible && renderedPortrait && (
-        <div
-          className="voice-portrait-stage"
-          aria-hidden="true"
-          style={{
-            top: effectiveHeaderH,
-            bottom: showVelocity ? drawerPaneH : 0,
-          }}
-        >
-          <div
-            className={`voice-portrait-figure ${activePortraitKind === "avatar" ? "is-avatar" : ""}`}
-            style={{
-              height: activePortraitKind === "avatar" ? avatarSizePx : portraitHeightPx,
-              width: activePortraitKind === "avatar" ? avatarSizePx : undefined,
-              maxWidth: maxPortraitW,
-              opacity: portraitVisible ? activePortraitOpacity : 0,
-              transform: portraitVisible ? "translate3d(0, 0, 0)" : "translate3d(0, 8px, 0)",
-            }}
-          >
-            <img
-              className="voice-portrait-img"
-              src={renderedPortrait.blobUrl}
-              alt=""
-              draggable={false}
-              onError={() => {
-                setPortraitVisible(false);
-                setRenderedPortrait(null);
-              }}
-            />
-          </div>
-        </div>
-      )}
       <canvas
         ref={pitchCanvasRef}
         className="piano-roll-pitch-canvas"

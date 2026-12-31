@@ -43,6 +43,48 @@ const DEFAULT_EXPANDED_HEIGHT = 420;
 const OPACITY_TRANSLUCENT_IDLE = 0.62;
 const OPACITY_TRANSLUCENT_FOCUSED = 0.8;
 const OPACITY_TRANSLUCENT_HOVER = 0.96;
+const STORAGE_KEY = "utatan_sticky_note_v1";
+const MIN_FONT_SIZE = 10;
+const MAX_FONT_SIZE = 28;
+const DEFAULT_FONT_SIZE = 13;
+const FONT_SIZE_STEP = 1;
+const FONT_HUD_DURATION_MS = 900;
+
+function clampFontSize(val: number): number {
+  return Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, Math.round(val)));
+}
+
+function normalizeFontSize(val: unknown, fallback = DEFAULT_FONT_SIZE): number {
+  if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
+  return clampFontSize(val);
+}
+
+function loadStoredFontSize(): number {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return DEFAULT_FONT_SIZE;
+    const parsed = JSON.parse(raw) as Partial<StickyNotePrefs>;
+    return normalizeFontSize(parsed?.fontSize, DEFAULT_FONT_SIZE);
+  } catch {
+    return DEFAULT_FONT_SIZE;
+  }
+}
+
+function persistLocalFontSize(nextSize: number): void {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      window.localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ ...parsed, fontSize: nextSize })
+      );
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function isProjectSaveCombo(e: React.KeyboardEvent | KeyboardEvent): boolean {
   return (
@@ -50,6 +92,15 @@ function isProjectSaveCombo(e: React.KeyboardEvent | KeyboardEvent): boolean {
     !e.altKey &&
     !e.shiftKey &&
     (e.code === "KeyS" || e.key.toLowerCase() === "s")
+  );
+}
+
+function isResetFontSizeCombo(e: React.KeyboardEvent | KeyboardEvent): boolean {
+  return (
+    (e.ctrlKey || e.metaKey) &&
+    !e.altKey &&
+    !e.shiftKey &&
+    (e.key === "0" || e.code === "Digit0" || e.code === "Numpad0")
   );
 }
 
@@ -181,6 +232,8 @@ export const StandaloneNotepadApp: React.FC = () => {
   const [onTop, setOnTop] = useState<boolean>(true);
   const [translucent, setTranslucent] = useState<boolean>(false);
   const [collapsed, setCollapsed] = useState<boolean>(false);
+  const [fontSize, setFontSize] = useState<number>(() => loadStoredFontSize());
+  const [fontHudVisible, setFontHudVisible] = useState<boolean>(false);
   const [isHovered, setIsHovered] = useState<boolean>(false);
   const [isFocused, setIsFocused] = useState<boolean>(true);
   const [nativeShell, setNativeShell] = useState<boolean>(() => isStandaloneNotepadShell());
@@ -193,6 +246,10 @@ export const StandaloneNotepadApp: React.FC = () => {
   const expandedHeightRef = useRef<number>(DEFAULT_EXPANDED_HEIGHT);
   const hydratedFlagsRef = useRef<boolean>(false);
   const dragSyncPendingRef = useRef<boolean>(false);
+  const emitPrefsSeqRef = useRef<number>(0);
+  const lastHydratedRemoteFontSizeRef = useRef<number | null>(null);
+  const fontHudTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const lastTopbarDownRef = useRef<{
     time: number;
     clientX: number;
@@ -209,8 +266,11 @@ export const StandaloneNotepadApp: React.FC = () => {
   translucentRef.current = translucent;
   const collapsedRef = useRef<boolean>(collapsed);
   collapsedRef.current = collapsed;
+  const fontSizeRef = useRef<number>(fontSize);
+  fontSizeRef.current = fontSize;
 
   const tabsRef = useRef<HTMLDivElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const pages = syncState.pages.length > 0 ? syncState.pages : INITIAL_SYNC_STATE.pages;
@@ -265,6 +325,7 @@ export const StandaloneNotepadApp: React.FC = () => {
 
   const emitPrefsToMain = useCallback(async (override?: Partial<StickyNotePrefs>) => {
     if (!hydratedFlagsRef.current && !override) return;
+    const seq = ++emitPrefsSeqRef.current;
     let x = override?.x ?? 120;
     let y = override?.y ?? 120;
     let width = override?.width ?? Math.max(240, window.innerWidth || 340);
@@ -291,6 +352,8 @@ export const StandaloneNotepadApp: React.FC = () => {
       height = window.innerHeight;
     }
 
+    if (seq !== emitPrefsSeqRef.current) return;
+
     const nextPrefs: StickyNotePrefs = {
       x: Math.round(override?.x ?? x),
       y: Math.round(override?.y ?? y),
@@ -299,6 +362,7 @@ export const StandaloneNotepadApp: React.FC = () => {
       collapsed: override?.collapsed ?? collapsedRef.current,
       translucent: override?.translucent ?? translucentRef.current,
       onTop: override?.onTop ?? onTopRef.current,
+      fontSize: normalizeFontSize(override?.fontSize ?? fontSizeRef.current, DEFAULT_FONT_SIZE),
     };
 
     const json = JSON.stringify(nextPrefs);
@@ -330,6 +394,13 @@ export const StandaloneNotepadApp: React.FC = () => {
     }
 
     const epochAdvanced = incomingEpoch > prevEpoch;
+    const isStaleRevision =
+      !epochAdvanced &&
+      incomingEpoch === prevEpoch &&
+      Boolean(prevState.project_id) &&
+      Boolean(incoming.project_id) &&
+      prevState.project_id === incoming.project_id &&
+      prevState.revision > incoming.revision;
     const projectChanged =
       epochAdvanced ||
       (Boolean(incoming.project_id) && prevState.project_id !== incoming.project_id);
@@ -367,6 +438,7 @@ export const StandaloneNotepadApp: React.FC = () => {
         prev.accent === incoming.accent &&
         prev.is_light === incoming.is_light &&
         prev.show_tooltips === incoming.show_tooltips &&
+        prev.sticky_prefs?.fontSize === incoming.sticky_prefs?.fontSize &&
         JSON.stringify(prev.pages) === JSON.stringify(normalizedPages)
       ) {
         return prev;
@@ -401,6 +473,28 @@ export const StandaloneNotepadApp: React.FC = () => {
       }
       if (typeof sp.collapsed === "boolean") {
         setCollapsed(sp.collapsed);
+      }
+      if (typeof sp.fontSize === "number" && Number.isFinite(sp.fontSize)) {
+        const nextSize = clampFontSize(sp.fontSize);
+        lastHydratedRemoteFontSizeRef.current = nextSize;
+        fontSizeRef.current = nextSize;
+        setFontSize(nextSize);
+        persistLocalFontSize(nextSize);
+      }
+    } else if (
+      !isStaleRevision &&
+      incoming.sticky_prefs &&
+      typeof incoming.sticky_prefs.fontSize === "number" &&
+      Number.isFinite(incoming.sticky_prefs.fontSize)
+    ) {
+      const incomingSize = clampFontSize(incoming.sticky_prefs.fontSize);
+      if (incomingSize !== lastHydratedRemoteFontSizeRef.current) {
+        lastHydratedRemoteFontSizeRef.current = incomingSize;
+        if (incomingSize !== fontSizeRef.current) {
+          fontSizeRef.current = incomingSize;
+          setFontSize(incomingSize);
+          persistLocalFontSize(incomingSize);
+        }
       }
     }
   }, []);
@@ -482,6 +576,19 @@ export const StandaloneNotepadApp: React.FC = () => {
         lastChannelActivityRef.current = Date.now();
         if (msg.type === "state_push" && msg.state) {
           applyIncomingState(msg.state);
+        } else if (
+          msg.type === "prefs_update" &&
+          msg.prefs &&
+          typeof msg.prefs.fontSize === "number" &&
+          Number.isFinite(msg.prefs.fontSize)
+        ) {
+          const incomingSize = clampFontSize(msg.prefs.fontSize);
+          lastHydratedRemoteFontSizeRef.current = incomingSize;
+          if (incomingSize !== fontSizeRef.current) {
+            fontSizeRef.current = incomingSize;
+            setFontSize(incomingSize);
+            persistLocalFontSize(incomingSize);
+          }
         }
       };
       ch.postMessage({
@@ -512,12 +619,82 @@ export const StandaloneNotepadApp: React.FC = () => {
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
       }
+      if (fontHudTimerRef.current !== null) {
+        window.clearTimeout(fontHudTimerRef.current);
+      }
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
       if (ch) {
         ch.close();
       }
       channelRef.current = null;
     };
   }, [applyIncomingState]);
+
+  const showFontHud = useCallback(() => {
+    setFontHudVisible(true);
+    if (fontHudTimerRef.current !== null) {
+      window.clearTimeout(fontHudTimerRef.current);
+    }
+    fontHudTimerRef.current = window.setTimeout(() => {
+      fontHudTimerRef.current = null;
+      setFontHudVisible(false);
+    }, FONT_HUD_DURATION_MS);
+  }, []);
+
+  const applyFontSize = useCallback(
+    (nextRaw: number) => {
+      const nextSize = normalizeFontSize(nextRaw, DEFAULT_FONT_SIZE);
+      showFontHud();
+      if (nextSize === fontSizeRef.current) return;
+      fontSizeRef.current = nextSize;
+      lastHydratedRemoteFontSizeRef.current = nextSize;
+      setFontSize(nextSize);
+      persistLocalFontSize(nextSize);
+      void emitPrefsToMain({ fontSize: nextSize });
+
+      const cur = syncStateRef.current;
+      const nextStickyPrefs: StickyNotePrefs = cur.sticky_prefs
+        ? { ...cur.sticky_prefs, fontSize: nextSize }
+        : {
+            x: 120,
+            y: 120,
+            width: Math.max(240, Math.round(window.innerWidth || 340)),
+            height: Math.round(expandedHeightRef.current),
+            collapsed: collapsedRef.current,
+            translucent: translucentRef.current,
+            onTop: onTopRef.current,
+            fontSize: nextSize,
+          };
+      pushLocalState({
+        ...cur,
+        sticky_prefs: nextStickyPrefs,
+        revision: (cur.revision || 0) + 1,
+      });
+    },
+    [showFontHud, emitPrefsToMain, pushLocalState]
+  );
+
+  // Non-passive wheel listener to zoom editor font size with Ctrl/Cmd + Wheel without zooming WebView2 page
+  useEffect(() => {
+    if (collapsed) return;
+    const bodyEl = bodyRef.current;
+    if (!bodyEl) return;
+    const handleWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.deltaY === 0) return;
+      const step = e.deltaY < 0 ? FONT_SIZE_STEP : -FONT_SIZE_STEP;
+      applyFontSize(fontSizeRef.current + step);
+    };
+    const listenerOpts: AddEventListenerOptions = { passive: false, capture: true };
+    bodyEl.addEventListener("wheel", handleWheel, listenerOpts);
+    return () => {
+      bodyEl.removeEventListener("wheel", handleWheel, listenerOpts);
+    };
+  }, [collapsed, applyFontSize]);
 
   // Track window focus/blur and persist OS window position & size on move/resize
   useEffect(() => {
@@ -688,7 +865,13 @@ export const StandaloneNotepadApp: React.FC = () => {
     try {
       await navigator.clipboard.writeText(activePage.content);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1100);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1100);
     } catch {
       // Clipboard unavailable
     }
@@ -750,6 +933,12 @@ export const StandaloneNotepadApp: React.FC = () => {
 
   const handleTextareaKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (isResetFontSizeCombo(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        applyFontSize(DEFAULT_FONT_SIZE);
+        return;
+      }
       if (isProjectSaveCombo(e)) {
         e.preventDefault();
         channelRef.current?.postMessage({
@@ -784,7 +973,7 @@ export const StandaloneNotepadApp: React.FC = () => {
         }
       }
     },
-    [activePage, handleChangeContent]
+    [activePage, handleChangeContent, applyFontSize]
   );
 
   const handleNativeDragMouseDown = useCallback(
@@ -1054,11 +1243,12 @@ export const StandaloneNotepadApp: React.FC = () => {
             </span>
           </div>
 
-          <div className="sticky-note-body">
+          <div ref={bodyRef} className="sticky-note-body">
             {activePage && (
               <textarea
                 ref={textareaRef}
                 className="sticky-note-textarea"
+                style={{ fontSize: `${fontSize}px` }}
                 spellCheck={false}
                 readOnly={!isStateHydrated}
                 value={activePage.content}
@@ -1070,6 +1260,13 @@ export const StandaloneNotepadApp: React.FC = () => {
                 onKeyDown={handleTextareaKeyDown}
               />
             )}
+            <div
+              className={`sticky-note-font-hud ${fontHudVisible ? "is-visible" : ""}`}
+              aria-live="polite"
+              aria-hidden={!fontHudVisible}
+            >
+              {fontSize}px
+            </div>
           </div>
 
           <div

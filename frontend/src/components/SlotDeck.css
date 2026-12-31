@@ -1,0 +1,96 @@
+/* SlotDeck Two-Step Unlock Interaction & Theme Refinements */
+
+.slot-card {
+  cursor: default;
+}
+
+.slot-deck-scroll.is-dragging-slot .slot-card,
+.slot-deck-scroll.is-dragging-slot .slot-card:not(.active) .slot-input-display,
+.slot-deck-scroll.is-dragging-section .slot-card,
+.slot-deck-scroll.is-dragging-section .slot-card:not(.active) .slot-input-display {
+  cursor: grabbing;
+}
+
+/* Inactive card lyric display: identical visual footprint, locked against cursor change & editing */
+.slot-card:not(.active) .slot-input-display {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  padding: 0 2px;
+  font-family: var(--font-ui);
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  cursor: default;
+  user-select: none;
+  overflow: hidden;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    padding 120ms ease;
+}
+
+.slot-input-text {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  user-select: none;
+}
+
+.slot-input-placeholder {
+  color: rgba(255, 255, 255, 0.2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.18em;
+}
+
+/* Active card unlocked lyric input: explicit text cursor & subtle tactile affordance */
+.slot-card.active .slot-input {
+  cursor: text;
+  user-select: text;
+}
+
+.slot-card.active .slot-input:hover:not(:focus) {
+  background: rgba(0, 0, 0, 0.4);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.slot-card.active .slot-input:focus {
+  border-color: color-mix(in srgb, var(--accent) 54%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+/* Daylight / Light Theme Overrides (All 4 Light Palettes: daylight, paper, mist, sakura) */
+[data-theme-mode="light"] .slot-card:not(.active) .slot-input-display {
+  color: var(--text-primary);
+}
+
+[data-theme-mode="light"] .slot-input-placeholder {
+  color: rgba(15, 23, 42, 0.28);
+}
+
+[data-theme-mode="light"] .slot-card.active .slot-input {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: var(--text-primary);
+}
+
+[data-theme-mode="light"] .slot-card.active .slot-input:hover:not(:focus) {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.28);
+}
+
+[data-theme-mode="light"] .slot-card.active .slot-input:focus {
+  background: #ffffff;
+  border-color: color-mix(in srgb, var(--accent) 56%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent);
+}

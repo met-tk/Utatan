@@ -125,7 +125,7 @@ export const SHORTCUT_ACTIONS: readonly ShortcutActionDef[] = [
   { id: "transport.toggleMetronome", category: "transport", label: "节拍器开关", defaultKey: "K" },
 
   // Project & History
-  { id: "project.save", category: "project", label: "原位回写 / 保存工程", defaultKey: "Ctrl+S", allowInTextInput: true },
+  { id: "project.save", category: "project", label: "保存 Utatan 工程 (.utatan)", defaultKey: "Ctrl+S", allowInTextInput: true },
   { id: "project.undo", category: "project", label: "撤销", defaultKey: "Ctrl+Z" },
   { id: "project.redo", category: "project", label: "重做", defaultKey: "Ctrl+Shift+Z" },
 

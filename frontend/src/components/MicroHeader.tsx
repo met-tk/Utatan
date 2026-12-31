@@ -42,7 +42,6 @@ import {
   IconPlay,
   IconRangeLock,
   IconSaveDisk,
-  IconSavePatch,
   IconSettings,
   IconSidebar,
   IconSliders,
@@ -58,7 +57,7 @@ import {
   type HubLangFilter,
 } from "./VoicebankHubModal";
 
-export type FlashKey = "patch" | "export" | "copy" | "kroll" | "import" | null;
+export type FlashKey = "export" | "copy" | "kroll" | "import" | null;
 
 interface MicroHeaderProps {
   projectName: string;
@@ -99,13 +98,11 @@ interface MicroHeaderProps {
   loadedUtau: LoadedVoicebankInfo | null;
   backingName: string | null;
   backingOffsetMs: number;
-  canInPlacePatch: boolean;
   flash: { key: FlashKey; ok: boolean } | null;
   keymap: ResolvedKeymap;
   onImportClick: () => void;
   onImportBackingClick: () => void;
   onSaveKroll: () => void;
-  onSaveInPlace: () => void;
   onExportEngine: (engine: EngineType) => void;
   onExportPlugin: (fmt: ExtendedFormatInfo) => void;
   onSelectTrack: (trackIndex: number) => void;
@@ -223,13 +220,11 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   loadedUtau,
   backingName,
   backingOffsetMs,
-  canInPlacePatch,
   flash,
   keymap,
   onImportClick,
   onImportBackingClick,
   onSaveKroll,
-  onSaveInPlace,
   onExportEngine,
   onExportPlugin,
   onSelectTrack,
@@ -552,17 +547,6 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
             <IconAudioTrack />
           </button>
 
-          <button
-            className={`icon-btn ${canInPlacePatch ? "patch-ready" : ""} ${flashClass("patch")}`}
-            aria-label="In-Place Patch"
-            data-tip={canInPlacePatch ? "原位无损回写原工程（自动 .bak 备份）" : "仅打开本地 V4/V6/CeVIO/SV 工程后可用原位回写"}
-            data-kbd={keymap["project.save"] ? formatShortcutLabel(keymap["project.save"]) : undefined}
-            disabled={!canInPlacePatch}
-            onClick={onSaveInPlace}
-          >
-            {flash?.key === "patch" && flash.ok ? <IconCheck /> : <IconSavePatch />}
-          </button>
-
           <div className="popover-anchor" ref={exportRef}>
             <button
               className={`icon-btn ${exportOpen ? "active" : ""} ${flashClass("export")}`}
@@ -648,8 +632,8 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
           <button
             className={`icon-btn ${flashClass("kroll")}`}
-            aria-label="Save Draft"
-            data-tip="保存工作区草稿 (.utatan)"
+            aria-label="Save Project"
+            data-tip="保存 Utatan 工程 (.utatan)"
             data-kbd={keymap["project.save"] ? formatShortcutLabel(keymap["project.save"]) : undefined}
             onClick={onSaveKroll}
           >

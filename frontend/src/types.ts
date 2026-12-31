@@ -630,6 +630,7 @@ export interface StickyNotePrefs {
   collapsed: boolean;
   translucent: boolean;
   onTop?: boolean;
+  fontSize?: number;
 }
 
 export interface AiWindowPrefs {
@@ -650,6 +651,8 @@ export interface StudioSettings {
   spotlightDim: number; // 0.2 .. 0.75
   noteRadius: number; // 2 .. 7 px
   showTooltips: boolean;
+  showVoicePortrait: boolean;
+  voicePortraitOpacity: number; // 0.15 .. 1.0 multiplier
   auditionMode: AuditionMode;
   backingVolume: number; // 0 .. 1
   backingWaveHeight: number; // 28 .. 160 px
@@ -677,6 +680,8 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   spotlightDim: 0.34,
   noteRadius: 5.5,
   showTooltips: true,
+  showVoicePortrait: true,
+  voicePortraitOpacity: 0.85,
   auditionMode: "ai",
   backingVolume: 0.45,
   backingWaveHeight: 44,
@@ -835,10 +840,23 @@ export const THEME_PALETTES: Record<ThemePresetId, ThemePalette> = {
   },
 };
 
+export interface VoicePortraitInfo {
+  url: string;
+  opacity: number;
+  height?: number | null;
+  kind?: "portrait" | "avatar" | null;
+  name: string;
+}
+
 export interface LoadedVoicebankInfo {
   voicebank_id: string;
   name: string;
   entry_count: number;
+  has_portrait?: boolean;
+  portrait_url?: string | null;
+  portrait_opacity?: number;
+  portrait_height?: number | null;
+  portrait_kind?: "portrait" | "avatar" | null;
 }
 
 export interface BuiltinSingerInfo {
@@ -849,6 +867,8 @@ export interface BuiltinSingerInfo {
   kind: "sing" | "frame_decode";
   credit: string;
   languages?: string[];
+  has_portrait?: boolean;
+  portrait_url?: string | null;
 }
 
 export interface BuiltinSingerStatus {
@@ -920,6 +940,11 @@ export interface InstalledDiffSingerBank {
   vocoder_ready?: boolean;
   is_local?: boolean;
   size_bytes?: number;
+  has_portrait?: boolean;
+  portrait_url?: string | null;
+  portrait_opacity?: number;
+  portrait_height?: number | null;
+  portrait_kind?: "portrait" | "avatar" | null;
 }
 
 export interface VoicebankDownloadTask {

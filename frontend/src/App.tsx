@@ -34,7 +34,6 @@ import {
   renderDiffSingerWavWithMetaApi,
   renderUtauWavApi,
   saveAutosaveApi,
-  saveInPlaceApi,
   saveNotepadSyncStateApi,
   savePreferencesApi,
   saveProjectCompanionNotepadApi,
@@ -172,6 +171,7 @@ import {
   type UpdateState,
   type VocalRulesConfig,
   type VoicebankCatalogState,
+  type VoicePortraitInfo,
 } from "./types";
 
 const GRID_STEPS = [480, 240, 120, 60, 0];
@@ -667,7 +667,7 @@ function normalizeStickyNotePrefs(raw: unknown): StickyNotePrefs | null {
   ) {
     return null;
   }
-  return {
+  const out: StickyNotePrefs = {
     x: Math.round(r.x),
     y: Math.round(r.y),
     width: Math.round(r.width),
@@ -676,6 +676,10 @@ function normalizeStickyNotePrefs(raw: unknown): StickyNotePrefs | null {
     translucent: typeof r.translucent === "boolean" ? r.translucent : false,
     onTop: typeof r.onTop === "boolean" ? r.onTop : true,
   };
+  if (typeof r.fontSize === "number" && Number.isFinite(r.fontSize)) {
+    out.fontSize = Math.max(10, Math.min(28, Math.round(r.fontSize)));
+  }
+  return out;
 }
 
 function normalizeStudioSettings(raw: unknown): StudioSettings {
@@ -740,6 +744,16 @@ function normalizeStudioSettings(raw: unknown): StudioSettings {
       typeof parsed.showTooltips === "boolean"
         ? parsed.showTooltips
         : DEFAULT_STUDIO_SETTINGS.showTooltips,
+    showVoicePortrait:
+      typeof parsed.showVoicePortrait === "boolean"
+        ? parsed.showVoicePortrait
+        : DEFAULT_STUDIO_SETTINGS.showVoicePortrait,
+    voicePortraitOpacity: numInRange(
+      parsed.voicePortraitOpacity,
+      0.15,
+      1.0,
+      DEFAULT_STUDIO_SETTINGS.voicePortraitOpacity
+    ),
     auditionMode: migratedMode,
     backingVolume: numInRange(parsed.backingVolume, 0, 1, DEFAULT_STUDIO_SETTINGS.backingVolume),
     backingWaveHeight: Math.round(
@@ -1593,6 +1607,7 @@ export const App: React.FC = () => {
         accent: effNextAccent,
         is_light: nextPalette.isLight,
         show_tooltips: curSettings.showTooltips,
+        sticky_font_size: curSettings.stickyNote?.fontSize ?? 13,
       });
       notepadChannelRef.current?.postMessage({
         type: "state_push",
@@ -2747,6 +2762,93 @@ export const App: React.FC = () => {
     builtinStatus?.singers,
     loadedUtau,
     resolveTrackVoice,
+  ]);
+
+  const activeVoicePortrait = useMemo<VoicePortraitInfo | null>(() => {
+    if (!settings.showVoicePortrait) return null;
+    const userOpacity = Math.max(0.15, Math.min(1.0, settings.voicePortraitOpacity));
+
+    if (
+      effectiveActiveVoice.effectiveAuditionMode === "diffsinger" &&
+      effectiveActiveVoice.effectiveDiffsingerBankId
+    ) {
+      const bank = installedDiffSingerMap.get(effectiveActiveVoice.effectiveDiffsingerBankId);
+      if (bank?.has_portrait && bank.portrait_url) {
+        let url = bank.portrait_url;
+        const spk = effectiveActiveVoice.effectiveDiffsingerSpeaker;
+        if (spk && spk.trim()) {
+          const sep = url.includes("?") ? "&" : "?";
+          url = `${url}${sep}speaker=${encodeURIComponent(spk)}`;
+        }
+        const baseOpacity =
+          typeof bank.portrait_opacity === "number" && Number.isFinite(bank.portrait_opacity)
+            ? Math.max(0.1, Math.min(1.0, bank.portrait_opacity))
+            : 0.55;
+        return {
+          url,
+          opacity: Math.max(0.06, Math.min(1.0, baseOpacity * userOpacity)),
+          height:
+            typeof bank.portrait_height === "number" && bank.portrait_height > 0
+              ? bank.portrait_height
+              : null,
+          kind: bank.portrait_kind ?? "portrait",
+          name: bank.name,
+        };
+      }
+      return null;
+    }
+
+    if (effectiveActiveVoice.effectiveAuditionMode === "utau") {
+      if (loadedUtau?.has_portrait && loadedUtau.portrait_url) {
+        const baseOpacity =
+          typeof loadedUtau.portrait_opacity === "number" &&
+          Number.isFinite(loadedUtau.portrait_opacity)
+            ? Math.max(0.1, Math.min(1.0, loadedUtau.portrait_opacity))
+            : 0.55;
+        return {
+          url: loadedUtau.portrait_url,
+          opacity: Math.max(0.06, Math.min(1.0, baseOpacity * userOpacity)),
+          height:
+            typeof loadedUtau.portrait_height === "number" && loadedUtau.portrait_height > 0
+              ? loadedUtau.portrait_height
+              : null,
+          kind: loadedUtau.portrait_kind ?? "portrait",
+          name: loadedUtau.name,
+        };
+      }
+      return null;
+    }
+
+    if (
+      effectiveActiveVoice.effectiveAuditionMode === "ai" &&
+      typeof effectiveActiveVoice.effectiveAiSingerId === "number" &&
+      Number.isFinite(effectiveActiveVoice.effectiveAiSingerId)
+    ) {
+      const singerId = Math.round(effectiveActiveVoice.effectiveAiSingerId);
+      const matchedVv = builtinStatus?.singers.find((s) => s.id === singerId);
+      if (matchedVv?.has_portrait && matchedVv.portrait_url) {
+        return {
+          url: matchedVv.portrait_url,
+          opacity: Math.max(0.06, Math.min(1.0, 0.55 * userOpacity)),
+          height: null,
+          kind: "portrait",
+          name: matchedVv.character || matchedVv.name || `Singer ${singerId}`,
+        };
+      }
+      return null;
+    }
+
+    return null;
+  }, [
+    settings.showVoicePortrait,
+    settings.voicePortraitOpacity,
+    effectiveActiveVoice.effectiveAuditionMode,
+    effectiveActiveVoice.effectiveDiffsingerBankId,
+    effectiveActiveVoice.effectiveDiffsingerSpeaker,
+    effectiveActiveVoice.effectiveAiSingerId,
+    installedDiffSingerMap,
+    loadedUtau,
+    builtinStatus?.singers,
   ]);
 
   // Identify when a track explicitly targets an installed DiffSinger bank that lacks a ready vocoder
@@ -5077,21 +5179,29 @@ export const App: React.FC = () => {
   }, []);
 
   const handleStickyPrefsChange = useCallback((next: StickyNotePrefs) => {
+    const normalizedFontSize =
+      typeof next.fontSize === "number" && Number.isFinite(next.fontSize)
+        ? Math.max(10, Math.min(28, Math.round(next.fontSize)))
+        : undefined;
+    const { fontSize: _rawFontSize, ...rest } = next;
+    const sanitized: StickyNotePrefs =
+      normalizedFontSize !== undefined ? { ...rest, fontSize: normalizedFontSize } : rest;
     setSettings((prev) => {
       const cur = prev.stickyNote;
       if (
         cur &&
-        cur.x === next.x &&
-        cur.y === next.y &&
-        cur.width === next.width &&
-        cur.height === next.height &&
-        cur.collapsed === next.collapsed &&
-        cur.translucent === next.translucent &&
-        (cur.onTop ?? true) === (next.onTop ?? true)
+        cur.x === sanitized.x &&
+        cur.y === sanitized.y &&
+        cur.width === sanitized.width &&
+        cur.height === sanitized.height &&
+        cur.collapsed === sanitized.collapsed &&
+        cur.translucent === sanitized.translucent &&
+        (cur.onTop ?? true) === (sanitized.onTop ?? true) &&
+        (cur.fontSize ?? 13) === (sanitized.fontSize ?? 13)
       ) {
         return prev;
       }
-      return { ...prev, stickyNote: next };
+      return { ...prev, stickyNote: sanitized };
     });
   }, []);
 
@@ -5187,6 +5297,7 @@ export const App: React.FC = () => {
             accent: curState.accent,
             is_light: curState.is_light,
             show_tooltips: curState.show_tooltips,
+            sticky_font_size: curState.sticky_prefs?.fontSize ?? 13,
           });
           if (projectRef.current && projectRef.current.project_id === curState.project_id) {
             projectRef.current = { ...projectRef.current, notepad_pages: incomingPages };
@@ -5286,6 +5397,7 @@ export const App: React.FC = () => {
       accent: engineMeta.accent,
       is_light: themePalette.isLight,
       show_tooltips: settings.showTooltips,
+      sticky_font_size: settings.stickyNote?.fontSize ?? 13,
     });
     if (syncKey === notepadLastSyncKeyRef.current) return;
     notepadLastSyncKeyRef.current = syncKey;
@@ -5314,6 +5426,7 @@ export const App: React.FC = () => {
     activeNotepadPageId,
     settings.theme,
     settings.showTooltips,
+    settings.stickyNote?.fontSize,
     engineMeta.accent,
     themePalette.isLight,
     buildCurrentNotepadSyncState,
@@ -6049,29 +6162,6 @@ export const App: React.FC = () => {
     [buildProjectSnapshot, project, showToast, triggerFlash]
   );
 
-  const handleSaveInPlace = useCallback(async (): Promise<boolean> => {
-    if (!project || !project.can_in_place_patch) return false;
-    try {
-      const snap = buildProjectSnapshot(project);
-      const res = await saveInPlaceApi(snap, project.active_track_index, true, true);
-      if (snap.source_path) {
-        lastSavedCompanionKeyRef.current = makeCompanionNotepadKey(
-          snap.source_path,
-          notepadPages,
-          activeNotepadPageId
-        );
-      }
-      triggerFlash("patch", true);
-      const countText = res.patched_tracks && res.patched_tracks > 1 ? `（已同步 ${res.patched_tracks} 轨）` : "";
-      showToast(`已原位无损回写原工程${countText}`, "ok");
-      return true;
-    } catch (err) {
-      triggerFlash("patch", false);
-      showToast(`原位回写失败：${err instanceof Error ? err.message : "写入受阻"}`, "error");
-      return false;
-    }
-  }, [activeNotepadPageId, buildProjectSnapshot, notepadPages, project, showToast, triggerFlash]);
-
   const handleSaveKroll = useCallback(async (): Promise<boolean> => {
     if (!project) return false;
     try {
@@ -6104,6 +6194,7 @@ export const App: React.FC = () => {
                 ...prev,
                 source_path: res.savedPath ?? prev.source_path,
                 source_format: "utatan",
+                can_in_place_patch: false,
               }
             : prev
         );
@@ -6144,14 +6235,11 @@ export const App: React.FC = () => {
   }, [projectHasUserContent, loadNewBlankProject]);
 
   const handleConfirmNewProject = useCallback(
-    async (mode: "discard" | "utatan" | "in_place") => {
+    async (mode: "discard" | "utatan") => {
       if (newProjectSaving) return;
       setNewProjectSaving(true);
       try {
-        if (mode === "in_place") {
-          const ok = await handleSaveInPlace();
-          if (!ok) return;
-        } else if (mode === "utatan") {
+        if (mode === "utatan") {
           const ok = await handleSaveKroll();
           if (!ok) return;
         }
@@ -6165,7 +6253,7 @@ export const App: React.FC = () => {
         setNewProjectSaving(false);
       }
     },
-    [newProjectSaving, handleSaveInPlace, handleSaveKroll, loadNewBlankProject]
+    [newProjectSaving, handleSaveKroll, loadNewBlankProject]
   );
 
   useEffect(() => {
@@ -7074,8 +7162,6 @@ export const App: React.FC = () => {
           suggestedEngineRaw && suggestedEngineRaw in ENGINE_META
             ? (suggestedEngineRaw as EngineType)
             : null;
-        const curProj = projectRef.current;
-        const canPatch = Boolean(curProj?.can_in_place_patch);
 
         if (saveKind === "export" && suggestedEngine) {
           const meta = ENGINE_META[suggestedEngine];
@@ -7083,18 +7169,10 @@ export const App: React.FC = () => {
             label: `确认导出 ${meta.badge}`,
             onClick: () => void handleExportEngine(suggestedEngine),
           });
-        } else if (saveKind === "in_place" && canPatch) {
-          showToast(reason, "info", {
-            label: "确认原位回写",
-            onClick: () => void handleSaveInPlace(),
-          });
         } else {
           showToast(reason, "info", {
-            label: canPatch && saveKind !== "utatan" ? "确认原位回写" : "保存 .utatan",
-            onClick: () => {
-              if (canPatch && saveKind !== "utatan") void handleSaveInPlace();
-              else void handleSaveKroll();
-            },
+            label: "保存 .utatan",
+            onClick: () => void handleSaveKroll(),
           });
         }
       }
@@ -7108,7 +7186,6 @@ export const App: React.FC = () => {
       handleActiveCurveLanesChange,
       showToast,
       handleExportEngine,
-      handleSaveInPlace,
       handleSaveKroll,
     ]
   );
@@ -7348,16 +7425,14 @@ export const App: React.FC = () => {
   );
 
   notepadSaveActionRef.current = () => {
-    if (project?.can_in_place_patch) void handleSaveInPlace();
-    else void handleSaveKroll();
+    void handleSaveKroll();
   };
 
   // Extensible registry-driven DAW keyboard shortcut engine (IME-safe, user-customizable)
   useEffect(() => {
     const handlers: Record<ShortcutActionId, () => void> = {
       "project.save": () => {
-        if (project?.can_in_place_patch) void handleSaveInPlace();
-        else void handleSaveKroll();
+        void handleSaveKroll();
       },
       "project.undo": () => handleUndo(),
       "project.redo": () => handleRedo(),
@@ -7548,13 +7623,11 @@ export const App: React.FC = () => {
     voicebankHubOpen,
     newProjectConfirmOpen,
     keymap,
-    project?.can_in_place_patch,
     selectedNoteIds,
     rangeEnabled,
     gridTicks,
     handleUndo,
     handleRedo,
-    handleSaveInPlace,
     handleSaveKroll,
     handleTogglePlay,
     handleToggleLoop,
@@ -7741,13 +7814,11 @@ export const App: React.FC = () => {
         loadedUtau={loadedUtau}
         backingName={backingName}
         backingOffsetMs={backingOffsetMs}
-        canInPlacePatch={Boolean(project?.can_in_place_patch)}
         flash={flash}
         keymap={keymap}
         onImportClick={() => void handleImportClick()}
         onImportBackingClick={handleImportBackingClick}
         onSaveKroll={() => void handleSaveKroll()}
-        onSaveInPlace={() => void handleSaveInPlace()}
         onExportEngine={(eng) => void handleExportEngine(eng)}
         onExportPlugin={(fmt) => void handleExportPlugin(fmt)}
         onSelectTrack={handleSelectTrack}
@@ -8030,6 +8101,7 @@ export const App: React.FC = () => {
             gridOpacity={settings.gridOpacity}
             spotlightDim={settings.spotlightDim}
             noteRadius={settings.noteRadius}
+            voicePortrait={activeVoicePortrait}
             lyricLanguage={effectiveActiveVoice.effectiveLanguage}
             tool={tool}
             gridTicks={gridTicks}
@@ -8413,35 +8485,14 @@ export const App: React.FC = () => {
                   >
                     取消
                   </button>
-                  {project.can_in_place_patch ? (
-                    <>
-                      <button
-                        type="button"
-                        className="action-pill"
-                        disabled={newProjectSaving}
-                        onClick={() => void handleConfirmNewProject("utatan")}
-                      >
-                        存为 .utatan 并新建
-                      </button>
-                      <button
-                        type="button"
-                        className="action-pill primary"
-                        disabled={newProjectSaving}
-                        onClick={() => void handleConfirmNewProject("in_place")}
-                      >
-                        {newProjectSaving ? "保存中..." : "原位保存并新建"}
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      className="action-pill primary"
-                      disabled={newProjectSaving}
-                      onClick={() => void handleConfirmNewProject("utatan")}
-                    >
-                      {newProjectSaving ? "保存中..." : "保存并新建"}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="action-pill primary"
+                    disabled={newProjectSaving}
+                    onClick={() => void handleConfirmNewProject("utatan")}
+                  >
+                    {newProjectSaving ? "保存中..." : "保存并新建（.utatan）"}
+                  </button>
                 </div>
               </div>
             </div>

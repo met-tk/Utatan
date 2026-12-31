@@ -16,14 +16,15 @@ import {
   IconCheck,
   IconChevron,
   IconDuplicate,
-  IconGlue,
   IconGrip,
   IconLyricClear,
+  IconMergeDown,
   IconPen,
   IconPlay,
   IconPlus,
   IconTrash,
 } from "./Icons";
+import "./SlotDeck.css";
 
 interface SlotDeckProps {
   sections: SectionItem[];
@@ -498,8 +499,31 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
     window.addEventListener("blur", onBlur);
   };
 
+  useEffect(() => {
+    if (composingSlotRef.current && composingSlotRef.current !== activeSlotId) {
+      composingSlotRef.current = null;
+      setComposingDraft(null);
+    }
+  }, [activeSlotId]);
+
   const inputRefs = useRef<Map<string, HTMLInputElement>>(new Map());
+  const pendingFocusSlotIdRef = useRef<string | null>(null);
+  const focusTriggerSelectedSeqRef = useRef<number>(-1);
   const lastFocusSlotInputSeqRef = useRef<number>(-1);
+
+  useEffect(() => {
+    const targetId = pendingFocusSlotIdRef.current;
+    if (!targetId || activeSlotId !== targetId) return;
+    pendingFocusSlotIdRef.current = null;
+    const raf = window.requestAnimationFrame(() => {
+      const el = inputRefs.current.get(targetId);
+      if (el) {
+        el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        el.focus();
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeSlotId, collapsedSections]);
 
   useEffect(() => {
     if (!focusSlotInputTrigger || focusSlotInputTrigger.seq === lastFocusSlotInputSeqRef.current) {
@@ -519,6 +543,14 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
 
     const seq = focusSlotInputTrigger.seq;
     const slotId = focusSlotInputTrigger.slotId;
+    if (activeSlotId !== slotId) {
+      if (focusTriggerSelectedSeqRef.current !== seq) {
+        focusTriggerSelectedSeqRef.current = seq;
+        onSelectSlot(slotId, false);
+      }
+      return;
+    }
+
     const timer = window.setTimeout(() => {
       const el = inputRefs.current.get(slotId);
       if (el) {
@@ -529,7 +561,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
       }
     }, 45);
     return () => window.clearTimeout(timer);
-  }, [focusSlotInputTrigger, slots]);
+  }, [focusSlotInputTrigger, slots, activeSlotId, onSelectSlot]);
 
   const noteById = useMemo(() => {
     const map = new Map<string, NoteItem>();
@@ -574,10 +606,21 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
     if (idx < 0) return;
     const nextIdx = Math.max(0, Math.min(orderedSlotIds.length - 1, idx + delta));
     const nextId = orderedSlotIds[nextIdx];
-    onSelectSlot(nextId, true);
-    window.setTimeout(() => {
+    if (nextId === currentId) {
       inputRefs.current.get(nextId)?.focus();
-    }, 20);
+      return;
+    }
+    const targetSlot = slots.find((s) => s.id === nextId);
+    if (targetSlot?.section_id) {
+      setCollapsedSections((prev) => {
+        if (!prev.has(targetSlot.section_id!)) return prev;
+        const next = new Set(prev);
+        next.delete(targetSlot.section_id!);
+        return next;
+      });
+    }
+    pendingFocusSlotIdRef.current = nextId;
+    onSelectSlot(nextId, true);
   };
 
   const toggleCollapse = (secId: string) => {
@@ -857,7 +900,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                         onMergeSectionWithNext(section.id);
                       }}
                     >
-                      <IconGlue size={11.5} />
+                      <IconMergeDown size={12} />
                     </button>
                   )}
                   {onDeleteSection && (
@@ -979,6 +1022,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                         }}
                         onClick={() => {
                           if (justDraggedRef.current) return;
+                          pendingFocusSlotIdRef.current = null;
                           onSelectSlot(sl.id, true);
                         }}
                       >
@@ -1105,7 +1149,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                                 onMergeSlotWithNext(sl.id);
                               }}
                             >
-                              <IconGlue size={11} />
+                              <IconMergeDown size={12} />
                             </button>
                           )}
 
@@ -1126,90 +1170,104 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                         </div>
                       </div>
 
-                      {/* Phrase Slot Lyric Input */}
-                      <input
-                        ref={(el) => {
-                          if (el) inputRefs.current.set(sl.id, el);
-                          else inputRefs.current.delete(sl.id);
-                        }}
-                        className="slot-input"
-                        value={
-                          composingDraft && composingDraft.slotId === sl.id
-                            ? composingDraft.value
-                            : sl.lyric_text
-                        }
-                        placeholder={slotPlaceholder}
-                        spellCheck={false}
-                        onFocus={() => onSelectSlot(sl.id, true)}
-                        onCompositionStart={(e) => {
-                          composingSlotRef.current = sl.id;
-                          lastCompositionCommitRef.current = null;
-                          setComposingDraft({ slotId: sl.id, value: e.currentTarget.value });
-                        }}
-                        onCompositionEnd={(e) => {
-                          const finalVal = e.currentTarget.value;
-                          composingSlotRef.current = null;
-                          setComposingDraft((prev) => (prev?.slotId === sl.id ? null : prev));
-                          const commitToken = { slotId: sl.id, value: finalVal };
-                          lastCompositionCommitRef.current = commitToken;
-                          queueMicrotask(() => {
-                            if (lastCompositionCommitRef.current === commitToken) {
-                              lastCompositionCommitRef.current = null;
-                            }
-                          });
-                          if (finalVal !== sl.lyric_text) {
-                            onUpdateSlotLyric(sl.id, finalVal);
+                      {/* Phrase Slot Lyric Area: locked display until active, unlocked input once active */}
+                      {isAct ? (
+                        <input
+                          ref={(el) => {
+                            if (el) inputRefs.current.set(sl.id, el);
+                            else inputRefs.current.delete(sl.id);
+                          }}
+                          className="slot-input"
+                          value={
+                            composingDraft && composingDraft.slotId === sl.id
+                              ? composingDraft.value
+                              : sl.lyric_text
                           }
-                        }}
-                        onBlur={(e) => {
-                          if (composingSlotRef.current === sl.id) {
+                          placeholder={slotPlaceholder}
+                          spellCheck={false}
+                          onClick={(e) => e.stopPropagation()}
+                          onFocus={() => onSelectSlot(sl.id, true)}
+                          onCompositionStart={(e) => {
+                            composingSlotRef.current = sl.id;
+                            lastCompositionCommitRef.current = null;
+                            setComposingDraft({ slotId: sl.id, value: e.currentTarget.value });
+                          }}
+                          onCompositionEnd={(e) => {
                             const finalVal = e.currentTarget.value;
                             composingSlotRef.current = null;
                             setComposingDraft((prev) => (prev?.slotId === sl.id ? null : prev));
+                            const commitToken = { slotId: sl.id, value: finalVal };
+                            lastCompositionCommitRef.current = commitToken;
+                            queueMicrotask(() => {
+                              if (lastCompositionCommitRef.current === commitToken) {
+                                lastCompositionCommitRef.current = null;
+                              }
+                            });
                             if (finalVal !== sl.lyric_text) {
                               onUpdateSlotLyric(sl.id, finalVal);
                             }
-                          }
-                        }}
-                        onChange={(e) => {
-                          const nextVal = e.target.value;
-                          const nativeEv = e.nativeEvent as InputEvent;
-                          if (composingSlotRef.current === sl.id || nativeEv.isComposing) {
-                            composingSlotRef.current = sl.id;
-                            setComposingDraft({ slotId: sl.id, value: nextVal });
-                            return;
-                          }
-                          const lastCommit = lastCompositionCommitRef.current;
-                          if (
-                            lastCommit &&
-                            lastCommit.slotId === sl.id &&
-                            lastCommit.value === nextVal
-                          ) {
+                          }}
+                          onBlur={(e) => {
+                            if (composingSlotRef.current === sl.id) {
+                              const finalVal = e.currentTarget.value;
+                              composingSlotRef.current = null;
+                              setComposingDraft((prev) => (prev?.slotId === sl.id ? null : prev));
+                              if (finalVal !== sl.lyric_text) {
+                                onUpdateSlotLyric(sl.id, finalVal);
+                              }
+                            }
+                          }}
+                          onChange={(e) => {
+                            const nextVal = e.target.value;
+                            const nativeEv = e.nativeEvent as InputEvent;
+                            if (composingSlotRef.current === sl.id || nativeEv.isComposing) {
+                              composingSlotRef.current = sl.id;
+                              setComposingDraft({ slotId: sl.id, value: nextVal });
+                              return;
+                            }
+                            const lastCommit = lastCompositionCommitRef.current;
+                            if (
+                              lastCommit &&
+                              lastCommit.slotId === sl.id &&
+                              lastCommit.value === nextVal
+                            ) {
+                              lastCompositionCommitRef.current = null;
+                              return;
+                            }
                             lastCompositionCommitRef.current = null;
-                            return;
-                          }
-                          lastCompositionCommitRef.current = null;
-                          if (nextVal !== sl.lyric_text) {
-                            onUpdateSlotLyric(sl.id, nextVal);
-                          }
-                        }}
-                        onKeyDown={(e) => {
-                          if (
-                            e.nativeEvent.isComposing ||
-                            e.keyCode === 229 ||
-                            composingSlotRef.current === sl.id
-                          ) {
-                            return;
-                          }
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            focusRelativeSlot(sl.id, e.shiftKey ? -1 : 1);
-                          } else if (e.altKey && e.code === "Space") {
-                            e.preventDefault();
-                            onPlaySlotLoop(sl);
-                          }
-                        }}
-                      />
+                            if (nextVal !== sl.lyric_text) {
+                              onUpdateSlotLyric(sl.id, nextVal);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (
+                              e.nativeEvent.isComposing ||
+                              e.keyCode === 229 ||
+                              composingSlotRef.current === sl.id
+                            ) {
+                              return;
+                            }
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              focusRelativeSlot(sl.id, e.shiftKey ? -1 : 1);
+                            } else if (e.altKey && e.code === "Space") {
+                              e.preventDefault();
+                              onPlaySlotLoop(sl);
+                            }
+                          }}
+                        />
+                      ) : (
+                        <div
+                          className="slot-input slot-input-display"
+                          data-slot-input-locked="true"
+                        >
+                          <span
+                            className={`slot-input-text ${sl.lyric_text.length === 0 ? "slot-input-placeholder" : ""}`}
+                          >
+                            {sl.lyric_text.length === 0 ? slotPlaceholder : sl.lyric_text}
+                          </span>
+                        </div>
+                      )}
 
                       {/* Active Slot Interactive Mora Keycaps */}
                       {isAct && singableMorae.length > 0 && (
@@ -1395,7 +1453,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                       setDeckSectionMenu(null);
                     }}
                   >
-                    <IconGlue size={14} />
+                    <IconMergeDown size={14} />
                   </button>
                 );
               })()}
@@ -1492,13 +1550,17 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
               type="button"
               className="icon-btn"
               aria-label="Merge Slot"
+              disabled={
+                orderedSlotIds.indexOf(deckSlotMenu.slot.id) < 0 ||
+                orderedSlotIds.indexOf(deckSlotMenu.slot.id) >= orderedSlotIds.length - 1
+              }
               data-tip="与下一槽位合并"
               onClick={() => {
                 onMergeSlotWithNext(deckSlotMenu.slot.id);
                 setDeckSlotMenu(null);
               }}
             >
-              <IconGlue size={14} />
+              <IconMergeDown size={14} />
             </button>
             <button
               type="button"

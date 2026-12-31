@@ -202,6 +202,15 @@ export const IconGlue: React.FC<IconProps> = ({ size = 15, className }) => (
   </svg>
 );
 
+export const IconMergeDown: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...base(size)} className={className}>
+    <rect x="4" y="3" width="16" height="4.5" rx="1.4" />
+    <path d="M12 7.5v6.4" />
+    <path d="m9.1 11.3 2.9 2.9 2.9-2.9" />
+    <rect x="4" y="16.5" width="16" height="4.5" rx="1.4" />
+  </svg>
+);
+
 export const IconPen: React.FC<IconProps> = ({ size = 15, className }) => (
   <svg {...base(size)} className={className}>
     <path d="m14.5 5.5 4 4L8.5 19.5H4.5v-4l10-10Z" />

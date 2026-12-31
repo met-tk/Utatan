@@ -42,7 +42,12 @@ from app.audio.compute_config import (
     get_compute_config,
     set_compute_config,
 )
-from app.audio.diffsinger_catalog import validate_bank_id, voicebank_manager
+from app.audio.diffsinger_catalog import (
+    read_safe_portrait_file,
+    validate_bank_id,
+    validate_portrait_file_quick,
+    voicebank_manager,
+)
 from app.audio.diffsinger_engine import diffsinger_engine
 from app.audio.embedded_singer import embedded_singer
 from app.audio.utau_voicebank import UtauVoicebank, load_utau_voicebank, render_utau_audition_wav
@@ -65,7 +70,7 @@ from app.core.models import (
     TrackParams,
     VocalRulesConfig,
 )
-from app.core.runtime_paths import get_session_data_dir, get_version
+from app.core.runtime_paths import get_session_data_dir, get_version, get_voicebanks_dir
 from app.core.security import (
     INSTANCE_ID,
     MAX_UPLOAD_BYTES,
@@ -1260,10 +1265,113 @@ async def update_audio_compute_config(req: AudioComputeUpdateRequest) -> dict[st
     return _build_compute_status()
 
 
+_BUILTIN_PORTRAIT_EXTS: tuple[str, ...] = (".png", ".webp", ".jpg", ".jpeg", ".bmp")
+
+
+def _portrait_response(content: bytes, media_type: str) -> Response:
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=3600",
+        },
+    )
+
+
+def _get_builtin_voicevox_portrait_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+    candidates: list[Optional[Path]] = []
+    vb_root = get_voicebanks_dir(create=False)
+    if vb_root is not None:
+        candidates.append(vb_root.parent / "portraits" / "voicevox")
+    session_dir = get_session_data_dir()
+    if session_dir is not None:
+        candidates.append(session_dir / "portraits" / "voicevox")
+    for cand in candidates:
+        if cand is None or not os.path.lexists(cand):
+            continue
+        if not _has_safe_existing_ancestors(cand) or not _is_safe_dir(cand):
+            continue
+        try:
+            res = cand.resolve()
+        except OSError:
+            continue
+        if res not in seen:
+            seen.add(res)
+            dirs.append(res)
+    return dirs
+
+
+def _find_builtin_voicevox_portrait(
+    singer_id: int,
+    vv_dirs: Optional[list[Path]] = None,
+) -> Optional[tuple[Path, Path, int]]:
+    if type(singer_id) is not int or singer_id < 0 or singer_id > 999_999:
+        return None
+    dirs = vv_dirs if vv_dirs is not None else _get_builtin_voicevox_portrait_dirs()
+    for vv_dir in dirs:
+        for ext in _BUILTIN_PORTRAIT_EXTS:
+            cand = vv_dir / f"{singer_id}{ext}"
+            if not os.path.lexists(cand):
+                continue
+            quick = validate_portrait_file_quick(cand, vv_dir)
+            if quick is not None:
+                return quick[0], vv_dir, quick[2]
+    return None
+
+
 @router.get("/voicebank/builtin/status")
 def get_builtin_singer_status() -> dict[str, object]:
     """Return embedded in-process AI Japanese singing engine status and available singers."""
-    return embedded_singer.get_status(block_if_unloaded=True)
+    raw_status = embedded_singer.get_status(block_if_unloaded=True)
+    if not isinstance(raw_status, dict):
+        return raw_status
+    status = dict(raw_status)
+    raw_singers = status.get("singers")
+    if isinstance(raw_singers, list):
+        vv_dirs = _get_builtin_voicevox_portrait_dirs()
+        enriched: list[object] = []
+        for singer in raw_singers:
+            if not isinstance(singer, dict):
+                enriched.append(singer)
+                continue
+            item = dict(singer)
+            sid = item.get("id")
+            hit = _find_builtin_voicevox_portrait(sid, vv_dirs) if (vv_dirs and type(sid) is int) else None
+            if hit is not None:
+                item["has_portrait"] = True
+                item["portrait_url"] = f"/api/voicebank/builtin/{sid}/portrait?v={hit[2]}"
+            else:
+                item["has_portrait"] = False
+                item["portrait_url"] = None
+            enriched.append(item)
+        status["singers"] = enriched
+    return status
+
+
+@router.get("/voicebank/builtin/{singer_id}/portrait")
+async def get_builtin_singer_portrait(singer_id: int) -> Response:
+    """Serve optional user-supplied local custom portrait for a built-in VOICEVOX singer."""
+    if singer_id < 0 or singer_id > 999_999:
+        raise HTTPException(status_code=400, detail="内置歌姬标识无效")
+
+    def _load_custom() -> Optional[tuple[bytes, str]]:
+        for vv_dir in _get_builtin_voicevox_portrait_dirs():
+            for ext in _BUILTIN_PORTRAIT_EXTS:
+                cand = vv_dir / f"{singer_id}{ext}"
+                if not os.path.lexists(cand):
+                    continue
+                loaded = read_safe_portrait_file(cand, vv_dir)
+                if loaded is not None:
+                    return loaded[0], loaded[1]
+        return None
+
+    result = await anyio.to_thread.run_sync(_load_custom)
+    if result is None:
+        raise HTTPException(status_code=404, detail="内置歌姬未配置自定义立绘")
+    return _portrait_response(result[0], result[1])
 
 
 @router.post("/voicebank/builtin/render")
@@ -1537,6 +1645,31 @@ async def trigger_ai_retake(req: AiRetakeRequest) -> dict[str, Any]:
     }
 
 
+@router.get("/voicebank/diffsinger/{bank_id}/portrait")
+async def get_diffsinger_portrait(
+    bank_id: str,
+    speaker: Optional[str] = None,
+) -> Response:
+    """Serve validated standalone portrait (with optional speaker variant) for an installed DiffSinger bank."""
+    try:
+        clean_id = validate_bank_id(bank_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    clean_speaker = speaker.strip() if isinstance(speaker, str) and speaker.strip() else None
+    if clean_speaker is not None and len(clean_speaker) > 128:
+        clean_speaker = None
+
+    result = await anyio.to_thread.run_sync(
+        voicebank_manager.load_bank_portrait_bytes,
+        clean_id,
+        clean_speaker,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="该声库暂无可用立绘")
+    return _portrait_response(result[0], result[1])
+
+
 @router.delete("/voicebank/{bank_id}")
 async def uninstall_voicebank(bank_id: str) -> dict[str, Any]:
     """Validate bank_id, uninstall the DiffSinger voicebank or vocoder, and evict engine caches."""
@@ -1588,11 +1721,38 @@ def load_utau_bank(req: UtauLoadRequest) -> dict[str, object]:
         if len(_LOADED_VOICEBANKS) >= 16 and vb_id not in _LOADED_VOICEBANKS:
             _LOADED_VOICEBANKS.pop(next(iter(_LOADED_VOICEBANKS)))
         _LOADED_VOICEBANKS[vb_id] = vb
+    has_portrait = vb.portrait_path is not None and vb.portrait_mtime_ns is not None
+    portrait_url = (
+        f"/api/voicebank/utau/{vb_id}/portrait?v={vb.portrait_mtime_ns}"
+        if has_portrait
+        else None
+    )
     return {
         "voicebank_id": vb_id,
         "name": vb.name,
         "entry_count": vb.entry_count,
+        "has_portrait": has_portrait,
+        "portrait_url": portrait_url,
+        "portrait_opacity": vb.portrait_opacity,
+        "portrait_height": vb.portrait_height,
+        "portrait_kind": vb.portrait_kind if has_portrait else None,
     }
+
+
+@router.get("/voicebank/utau/{voicebank_id}/portrait")
+async def get_utau_portrait(voicebank_id: str) -> Response:
+    """Serve validated standalone portrait or avatar for a loaded UTAU voicebank."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", voicebank_id or ""):
+        raise HTTPException(status_code=400, detail="UTAU 声库标识格式无效")
+    with _VOICEBANK_LOCK:
+        vb = _LOADED_VOICEBANKS.get(voicebank_id)
+    if vb is None or vb.portrait_path is None:
+        raise HTTPException(status_code=404, detail="该 UTAU 声库暂无可用立绘")
+
+    loaded = await anyio.to_thread.run_sync(read_safe_portrait_file, vb.portrait_path, vb.root_dir)
+    if loaded is None:
+        raise HTTPException(status_code=404, detail="UTAU 声库立绘文件不可用或校验未通过")
+    return _portrait_response(loaded[0], loaded[1])
 
 
 @router.post("/voicebank/utau/render")

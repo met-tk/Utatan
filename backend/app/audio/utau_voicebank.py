@@ -11,6 +11,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from app.audio.diffsinger_catalog import (
+    DEFAULT_PORTRAIT_OPACITY,
+    resolve_voicebank_portrait,
+)
 from app.core.models import NoteItem, TempoPoint
 from app.japanese.phonemes import (
     kana_to_romaji,
@@ -57,6 +61,11 @@ class UtauVoicebank:
     name: str
     entries_by_alias: dict[str, OtoEntry]
     entry_count: int
+    portrait_path: Optional[Path] = None
+    portrait_opacity: float = DEFAULT_PORTRAIT_OPACITY
+    portrait_height: Optional[int] = None
+    portrait_kind: Optional[str] = None
+    portrait_mtime_ns: Optional[int] = None
 
 
 def _decode_text_best_effort(raw: bytes) -> str:
@@ -155,11 +164,21 @@ def load_utau_voicebank(root_dir: Path) -> UtauVoicebank:
                 overlap_ms=10.0,
             )
 
+    portrait_meta = resolve_voicebank_portrait(root_resolved)
+    portrait_path = portrait_meta.get("path") if isinstance(portrait_meta.get("path"), Path) else None
+    portrait_mtime_ns = portrait_meta.get("mtime_ns") if isinstance(portrait_meta.get("mtime_ns"), int) else None
+    has_valid_portrait = portrait_path is not None and portrait_mtime_ns is not None
+
     return UtauVoicebank(
         root_dir=root_resolved,
         name=_read_character_name(root_resolved),
         entries_by_alias=entries,
         entry_count=len(entries),
+        portrait_path=portrait_path if has_valid_portrait else None,
+        portrait_opacity=float(portrait_meta.get("portrait_opacity", DEFAULT_PORTRAIT_OPACITY)),
+        portrait_height=portrait_meta.get("portrait_height"),
+        portrait_kind=portrait_meta.get("portrait_kind") if has_valid_portrait else None,
+        portrait_mtime_ns=portrait_mtime_ns if has_valid_portrait else None,
     )
 
 

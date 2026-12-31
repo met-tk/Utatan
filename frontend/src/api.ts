@@ -801,3 +801,63 @@ export async function updateAudioComputeApi(req: {
   });
   return handleJson<AudioComputeStatus>(res);
 }
+
+const MAX_AUTH_IMAGE_CACHE = 24;
+const authImageBlobCache = new Map<string, string>();
+
+export async function fetchAuthorizedImageBlobUrl(
+  url: string,
+  signal?: AbortSignal
+): Promise<string | null> {
+  const key = (url || "").trim();
+  if (!key) return null;
+
+  const cached = authImageBlobCache.get(key);
+  if (cached) {
+    authImageBlobCache.delete(key);
+    authImageBlobCache.set(key, cached);
+    return cached;
+  }
+
+  if (signal?.aborted) return null;
+
+  try {
+    const res = await fetch(key, {
+      method: "GET",
+      headers: await authHeaders(),
+      signal,
+    });
+    if (!res.ok) {
+      return null;
+    }
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+    const blob = await res.blob();
+    if (signal?.aborted || !blob || blob.size === 0) {
+      return null;
+    }
+    const effectiveType = (blob.type || contentType).toLowerCase();
+    if (effectiveType && !effectiveType.startsWith("image/")) {
+      return null;
+    }
+    const existing = authImageBlobCache.get(key);
+    if (existing) {
+      authImageBlobCache.delete(key);
+      authImageBlobCache.set(key, existing);
+      return existing;
+    }
+    const objectUrl = URL.createObjectURL(blob);
+    authImageBlobCache.set(key, objectUrl);
+    while (authImageBlobCache.size > MAX_AUTH_IMAGE_CACHE) {
+      const oldestKey = authImageBlobCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldestUrl = authImageBlobCache.get(oldestKey);
+      authImageBlobCache.delete(oldestKey);
+      if (oldestUrl) {
+        URL.revokeObjectURL(oldestUrl);
+      }
+    }
+    return objectUrl;
+  } catch {
+    return null;
+  }
+}

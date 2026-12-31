@@ -39,10 +39,20 @@ const DEFAULT_HEIGHT = 380;
 const COLLAPSED_HEIGHT = 38;
 const VIEWPORT_MARGIN = 12;
 const TOP_SAFE_MARGIN = 44;
+const MIN_FONT_SIZE = 10;
+const MAX_FONT_SIZE = 28;
+const DEFAULT_FONT_SIZE = 13;
+const FONT_SIZE_STEP = 1;
+const FONT_HUD_DURATION_MS = 900;
 
 function clamp(val: number, min: number, max: number): number {
   if (max < min) return min;
   return Math.max(min, Math.min(max, val));
+}
+
+function normalizeFontSize(val: unknown, fallback = DEFAULT_FONT_SIZE): number {
+  if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
+  return clamp(Math.round(val), MIN_FONT_SIZE, MAX_FONT_SIZE);
 }
 
 function getViewportSize(): { vw: number; vh: number } {
@@ -92,6 +102,7 @@ function computeDefaultState(): StickyNoteState {
     height: DEFAULT_HEIGHT,
     collapsed: false,
     translucent: false,
+    fontSize: DEFAULT_FONT_SIZE,
   };
   return clampGeometry(initial, vw, vh);
 }
@@ -113,6 +124,15 @@ function normalizeStickyPrefs(
         : fallback.height,
     collapsed: typeof raw?.collapsed === "boolean" ? raw.collapsed : fallback.collapsed,
     translucent: typeof raw?.translucent === "boolean" ? raw.translucent : fallback.translucent,
+    fontSize: normalizeFontSize(
+      raw?.fontSize,
+      normalizeFontSize(fallback.fontSize, DEFAULT_FONT_SIZE)
+    ),
+    ...(typeof raw?.onTop === "boolean"
+      ? { onTop: raw.onTop }
+      : typeof fallback.onTop === "boolean"
+        ? { onTop: fallback.onTop }
+        : {}),
   };
   const { vw, vh } = getViewportSize();
   return clampGeometry(merged, vw, vh);
@@ -147,6 +167,15 @@ function isProjectSaveCombo(e: React.KeyboardEvent): boolean {
     !e.altKey &&
     !e.shiftKey &&
     (e.code === "KeyS" || e.key.toLowerCase() === "s")
+  );
+}
+
+function isResetFontSizeCombo(e: React.KeyboardEvent | KeyboardEvent): boolean {
+  return (
+    (e.ctrlKey || e.metaKey) &&
+    !e.altKey &&
+    !e.shiftKey &&
+    (e.key === "0" || e.code === "Digit0" || e.code === "Numpad0")
   );
 }
 
@@ -244,6 +273,7 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState<string>("");
   const [copied, setCopied] = useState<boolean>(false);
+  const [fontHudVisible, setFontHudVisible] = useState<boolean>(false);
 
   const stateRef = useRef<StickyNoteState>(winState);
   stateRef.current = winState;
@@ -252,9 +282,11 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
   const onStickyPrefsChangeRef = useRef(onStickyPrefsChange);
   onStickyPrefsChangeRef.current = onStickyPrefsChange;
 
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const tabsRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const fontHudTimerRef = useRef<number | null>(null);
   const activeCleanupRef = useRef<(() => void) | null>(null);
 
   // Sync external sticky note preferences (e.g. after backend hydration) clamped within viewport
@@ -268,7 +300,9 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
         prev.width === clamped.width &&
         prev.height === clamped.height &&
         prev.collapsed === clamped.collapsed &&
-        prev.translucent === clamped.translucent
+        prev.translucent === clamped.translucent &&
+        normalizeFontSize(prev.fontSize, DEFAULT_FONT_SIZE) ===
+          normalizeFontSize(clamped.fontSize, DEFAULT_FONT_SIZE)
       ) {
         return prev;
       }
@@ -283,6 +317,7 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
     stickyPrefs?.height,
     stickyPrefs?.collapsed,
     stickyPrefs?.translucent,
+    stickyPrefs?.fontSize,
   ]);
 
   const activePage = useMemo(
@@ -300,9 +335,58 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
       activeCleanupRef.current?.();
       activeCleanupRef.current = null;
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (fontHudTimerRef.current !== null) window.clearTimeout(fontHudTimerRef.current);
       persistStickyState(stateRef.current);
     };
   }, []);
+
+  const showFontHud = useCallback(() => {
+    setFontHudVisible(true);
+    if (fontHudTimerRef.current !== null) {
+      window.clearTimeout(fontHudTimerRef.current);
+    }
+    fontHudTimerRef.current = window.setTimeout(() => {
+      fontHudTimerRef.current = null;
+      setFontHudVisible(false);
+    }, FONT_HUD_DURATION_MS);
+  }, []);
+
+  const applyFontSize = useCallback(
+    (nextRaw: number) => {
+      const nextSize = normalizeFontSize(nextRaw, DEFAULT_FONT_SIZE);
+      showFontHud();
+      const prev = stateRef.current;
+      const prevSize = normalizeFontSize(prev.fontSize, DEFAULT_FONT_SIZE);
+      if (nextSize === prevSize && prev.fontSize === nextSize) return;
+      const next: StickyNoteState = { ...prev, fontSize: nextSize };
+      stateRef.current = next;
+      setWinState(next);
+      persistStickyState(next);
+      onStickyPrefsChangeRef.current?.(next);
+    },
+    [showFontHud]
+  );
+
+  // Non-passive wheel listener to zoom editor font size with Ctrl/Cmd + Wheel without zooming host page
+  useEffect(() => {
+    if (winState.collapsed) return;
+    const bodyEl = bodyRef.current;
+    if (!bodyEl) return;
+    const handleWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.deltaY === 0) return;
+      const step = e.deltaY < 0 ? FONT_SIZE_STEP : -FONT_SIZE_STEP;
+      const curSize = normalizeFontSize(stateRef.current.fontSize, DEFAULT_FONT_SIZE);
+      applyFontSize(curSize + step);
+    };
+    const listenerOpts: AddEventListenerOptions = { passive: false, capture: true };
+    bodyEl.addEventListener("wheel", handleWheel, listenerOpts);
+    return () => {
+      bodyEl.removeEventListener("wheel", handleWheel, listenerOpts);
+    };
+  }, [winState.collapsed, applyFontSize]);
 
   // Re-clamp floating window inside viewport whenever host window resizes
   useEffect(() => {
@@ -569,6 +653,13 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
   };
 
   const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isResetFontSizeCombo(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.nativeEvent.stopPropagation();
+      applyFontSize(DEFAULT_FONT_SIZE);
+      return;
+    }
     if (!isProjectSaveCombo(e)) {
       e.stopPropagation();
       e.nativeEvent.stopPropagation();
@@ -600,6 +691,7 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
 
   const activeTitleDisplay =
     activePage?.title || String(Math.max(0, activePageIndex) + 1).padStart(2, "0");
+  const fontSize = normalizeFontSize(winState.fontSize, DEFAULT_FONT_SIZE);
 
   const windowClass = [
     "sticky-note-window",
@@ -790,11 +882,12 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
             </span>
           </div>
 
-          <div className="sticky-note-body">
+          <div ref={bodyRef} className="sticky-note-body">
             {activePage && (
               <textarea
                 ref={textareaRef}
                 className="sticky-note-textarea"
+                style={{ fontSize: `${fontSize}px` }}
                 spellCheck={false}
                 value={activePage.content}
                 placeholder="..."
@@ -802,6 +895,13 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
                 onKeyDown={handleTextareaKeyDown}
               />
             )}
+            <div
+              className={`sticky-note-font-hud ${fontHudVisible ? "is-visible" : ""}`}
+              aria-live="polite"
+              aria-hidden={!fontHudVisible}
+            >
+              {fontSize}px
+            </div>
           </div>
 
           <div

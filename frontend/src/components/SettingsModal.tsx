@@ -308,6 +308,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
               </div>
             </div>
+
+            <div className="settings-section">
+              <div className="settings-row-head">
+                <span className="settings-label">编辑器右下角角色立绘</span>
+                <button
+                  type="button"
+                  aria-label="Toggle Voice Portrait"
+                  aria-pressed={settings.showVoicePortrait}
+                  className={`toggle-pill ${settings.showVoicePortrait ? "on" : ""}`}
+                  onClick={() =>
+                    onChange({ ...settings, showVoicePortrait: !settings.showVoicePortrait })
+                  }
+                >
+                  <span className="toggle-knob" />
+                </button>
+              </div>
+
+              <div
+                className="slider-row"
+                style={{ opacity: settings.showVoicePortrait ? 1 : 0.48 }}
+              >
+                <span className="settings-label">立绘不透明度</span>
+                <input
+                  type="range"
+                  min={0.15}
+                  max={1.0}
+                  step={0.05}
+                  disabled={!settings.showVoicePortrait}
+                  value={settings.voicePortraitOpacity}
+                  onChange={(e) =>
+                    onChange({ ...settings, voicePortraitOpacity: Number(e.target.value) })
+                  }
+                />
+                <span className="slider-val">
+                  {Math.round(settings.voicePortraitOpacity * 100)}%
+                </span>
+              </div>
+            </div>
           </div>
         ) : tab === "audio" ? (
           <div className="settings-body">

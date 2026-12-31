@@ -11,6 +11,7 @@ import re
 import shutil
 import socket
 import stat
+import struct
 import threading
 import time
 import urllib.error
@@ -46,6 +47,9 @@ MAX_TEXT_META_BYTES = 2 * 1024 * 1024  # 2 MiB bounded text metadata read
 MAX_YAML_BYTES = 4 * 1024 * 1024  # 4 MiB bounded YAML read
 MAX_DOWNLOAD_BYTES = 1536 * 1024 * 1024  # 1.5 GiB per archive
 MAX_EXTRACTED_BYTES = 2560 * 1024 * 1024  # 2.5 GiB uncompressed ceiling
+MAX_PORTRAIT_BYTES = 16 * 1024 * 1024  # 16 MiB per portrait image
+DEFAULT_PORTRAIT_OPACITY = 0.55
+PORTRAIT_FETCH_TIMEOUT_SEC = 15.0
 MAX_ZIP_ENTRIES = 12000
 MAX_NESTED_ZIP_DEPTH = 2
 MAX_NESTED_ARCHIVES = 16
@@ -440,6 +444,7 @@ BUILTIN_SINGER_CATALOG: tuple[dict[str, Any], ...] = (
         "license_summary": "开源声库，使用请署名 julieraptor 并遵循压缩包内 Terms of Use",
         "homepage": "https://github.com/julieraptor/DIFFSINGER-LIEE-Immortal-Idol",
         "download_url": "https://github.com/julieraptor/DIFFSINGER-LIEE-Immortal-Idol/releases/download/MM2.8/Diffsinger.LIEE.Immortal.Idol.MM.2.8.JubiLIEE.2025.1.1.zip",
+        "portrait_url": "https://raw.githubusercontent.com/julieraptor/DIFFSINGER-LIEE-Immortal-Idol/main/art/fullbody/LIEE_immortalIdol_2025.png",
         "mirror_kind": "github",
         "requires_vocoder": True,
         "vocoder_id": DEFAULT_VOCODER_ID,
@@ -1265,6 +1270,725 @@ def _read_character_meta(bank_dir: Path) -> tuple[Optional[str], Optional[str], 
     return name, author, phonemizer
 
 
+_PORTRAIT_EXT_MIME: dict[str, str] = {
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".bmp": "image/bmp",
+}
+_MIME_TO_PORTRAIT_EXT: dict[str, str] = {
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/jpeg": ".jpg",
+    "image/bmp": ".bmp",
+}
+_PORTRAIT_CACHE_PREFIX = ".utatan-portrait"
+_PORTRAIT_KEYWORDS = frozenset(
+    {
+        "portrait",
+        "lihui",
+        "tatie",
+        "stand",
+        "standing",
+        "fullbody",
+        "full",
+        "bust",
+        "立绘",
+        "立ち絵",
+    }
+)
+_ICON_EXACT_TOKENS = frozenset(
+    {
+        "icon",
+        "ico",
+        "head",
+        "avatar",
+        "thumb",
+        "thumbnail",
+        "favicon",
+        "badge",
+        "cursor",
+        "logo",
+        "overlay",
+        "watermark",
+        "banner",
+        "256x256",
+        "128x128",
+        "100x100",
+        "200",
+        "mini",
+        "chibi",
+        "reference",
+        "ref",
+        "card",
+    }
+)
+_ICON_SUBSTRINGS = ("icon", "avatar", "head", "thumb", "logo", "256x256", "128x128", "100x100", "watermark", "overlay")
+_GENERIC_SPEAKER_NAMES = frozenset({"standard", "default", "normal", "main", "base", "voice", "01", "1"})
+_NAME_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff\u3040-\u30ff\u3400-\u4dbf]+")
+_SPEAKER_INDEX_PREFIX_RE = re.compile(r"^\d+\s*[:：\-_\.]\s*(.+)$")
+
+
+def detect_image_mime(header: bytes) -> Optional[str]:
+    """Identify image MIME type strictly from binary magic header bytes."""
+    if not isinstance(header, (bytes, bytearray)) or len(header) < 2:
+        return None
+    if len(header) >= 8 and header[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return "image/webp"
+    if len(header) >= 3 and header[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if header[:2] == b"BM":
+        return "image/bmp"
+    return None
+
+
+def _probe_image_dimensions(header: bytes, mime: str) -> tuple[int, int]:
+    """Best-effort fast dimension probe from the first 32 header bytes for heuristic ranking."""
+    try:
+        if mime == "image/png" and len(header) >= 24 and header[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", header[16:24])
+            return int(w), int(h)
+        if mime == "image/bmp" and len(header) >= 26:
+            w, h = struct.unpack("<ii", header[18:26])
+            return max(0, int(w)), abs(int(h))
+        if mime == "image/webp" and len(header) >= 30:
+            chunk = header[12:16]
+            if chunk == b"VP8X":
+                w = 1 + int.from_bytes(header[24:27], "little")
+                h = 1 + int.from_bytes(header[27:30], "little")
+                return w, h
+            if chunk == b"VP8 " and header[23:26] == b"\x9d\x01\x2a":
+                w, h = struct.unpack("<HH", header[26:30])
+                return int(w & 0x3FFF), int(h & 0x3FFF)
+            if chunk == b"VP8L" and header[20] == 0x2F:
+                bits = int.from_bytes(header[21:25], "little")
+                return int((bits & 0x3FFF) + 1), int(((bits >> 14) & 0x3FFF) + 1)
+    except Exception:
+        pass
+    return 0, 0
+
+
+def _clamp_portrait_opacity(raw: Any) -> Optional[float]:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = float(str(raw).strip()) if isinstance(raw, str) else float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return round(max(0.1, min(1.0, val)), 4)
+
+
+def _parse_portrait_height(raw: Any) -> tuple[bool, Optional[int]]:
+    """Parse portrait_height; returns (was_present_and_valid, positive_int_or_None)."""
+    if isinstance(raw, bool) or raw is None:
+        return False, None
+    try:
+        val = float(str(raw).strip()) if isinstance(raw, str) else float(raw)
+    except (TypeError, ValueError):
+        return False, None
+    if not math.isfinite(val):
+        return False, None
+    ival = int(round(val))
+    if ival <= 0:
+        return True, None
+    return True, min(ival, 10000)
+
+
+def _clean_rel_meta_path(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    return s or None
+
+
+def _verify_contained_portrait_path(path: Path, boundary_root: Path) -> Optional[tuple[Path, os.stat_result]]:
+    """Verify path is a plain regular file <= 16 MiB strictly inside boundary_root with zero symlink hops."""
+    if not os.path.lexists(boundary_root) or _is_reparse_or_symlink(boundary_root):
+        return None
+    try:
+        b_st = boundary_root.lstat()
+        if not stat.S_ISDIR(b_st.st_mode):
+            return None
+    except OSError:
+        return None
+    if not os.path.lexists(path) or _is_reparse_or_symlink(path):
+        return None
+
+    boundary_resolved = boundary_root.resolve()
+    try:
+        cand = path.resolve()
+        rel = cand.relative_to(boundary_resolved)
+    except (ValueError, OSError):
+        return None
+
+    if not rel.parts:
+        return None
+
+    cur = boundary_resolved
+    for part in rel.parts:
+        cur = cur / part
+        if not os.path.lexists(cur) or _is_reparse_or_symlink(cur):
+            return None
+
+    try:
+        st = cand.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or _is_reparse_or_symlink(cand):
+        return None
+    if st.st_size < 12 or st.st_size > MAX_PORTRAIT_BYTES:
+        return None
+    return cand, st
+
+
+def validate_portrait_file_quick(
+    path: Path,
+    boundary_root: Path,
+) -> Optional[tuple[Path, str, int, int, tuple[int, int]]]:
+    """Validate portrait path containment, extension, size, and magic header (reads only first 32 bytes)."""
+    ext = path.suffix.lower()
+    expected_mime = _PORTRAIT_EXT_MIME.get(ext)
+    if expected_mime is None:
+        return None
+    verified = _verify_contained_portrait_path(path, boundary_root)
+    if verified is None:
+        return None
+    cand, st = verified
+    try:
+        with cand.open("rb") as fh:
+            head = fh.read(32)
+    except OSError:
+        return None
+    if detect_image_mime(head) != expected_mime:
+        return None
+    dims = _probe_image_dimensions(head, expected_mime)
+    return cand, expected_mime, st.st_mtime_ns, st.st_size, dims
+
+
+def read_safe_portrait_file(path: Path, boundary_root: Path) -> Optional[tuple[bytes, str, int]]:
+    """Safely read a validated portrait image <= 16 MiB strictly inside boundary_root."""
+    ext = path.suffix.lower()
+    expected_mime = _PORTRAIT_EXT_MIME.get(ext)
+    if expected_mime is None:
+        return None
+    verified = _verify_contained_portrait_path(path, boundary_root)
+    if verified is None:
+        return None
+    cand, st = verified
+    try:
+        with cand.open("rb") as fh:
+            raw = fh.read(MAX_PORTRAIT_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) < 12 or len(raw) > MAX_PORTRAIT_BYTES:
+        return None
+    if detect_image_mime(raw[:16]) != expected_mime:
+        return None
+    return raw, expected_mime, st.st_mtime_ns
+
+
+def _is_icon_like_name(rel_parts: tuple[str, ...]) -> bool:
+    stem = Path(rel_parts[-1]).stem.lower()
+    if any(sub in stem for sub in _ICON_SUBSTRINGS):
+        return True
+    tokens = set(_NAME_TOKEN_RE.findall(stem))
+    if tokens & _ICON_EXACT_TOKENS:
+        return True
+    for parent in rel_parts[:-1]:
+        ptoks = set(_NAME_TOKEN_RE.findall(parent.lower()))
+        if ptoks & {"icon", "icons", "avatar", "avatars", "logo", "logos", "ref", "refs", "references"}:
+            return True
+    return False
+
+
+def _is_portrait_keyword_name(rel_parts: tuple[str, ...]) -> bool:
+    if _is_icon_like_name(rel_parts):
+        return False
+    stem = Path(rel_parts[-1]).stem.lower()
+    if any(kw in stem for kw in _PORTRAIT_KEYWORDS):
+        return True
+    tokens = set(_NAME_TOKEN_RE.findall(stem))
+    return bool(tokens & _PORTRAIT_KEYWORDS)
+
+
+def _read_character_portrait_fields(
+    bank_resolved: Path,
+) -> tuple[
+    Optional[tuple[Path, str, int, int, tuple[int, int]]],
+    Optional[tuple[Path, str, int, int, tuple[int, int]]],
+    float,
+    Optional[int],
+]:
+    """Read OpenUtau portrait/portrait_opacity/portrait_height/image from character.yaml & character.txt."""
+    declared_portrait: Optional[tuple[Path, str, int, int, tuple[int, int]]] = None
+    declared_avatar: Optional[tuple[Path, str, int, int, tuple[int, int]]] = None
+    opacity: Optional[float] = None
+    height_set = False
+    portrait_height: Optional[int] = None
+
+    def _try_image_rel(base_dir: Path, raw_rel: Any) -> Optional[tuple[Path, str, int, int, tuple[int, int]]]:
+        rel_str = _clean_rel_meta_path(raw_rel)
+        if not rel_str:
+            return None
+        resolved = _resolve_safe_file_inside(base_dir, rel_str, bank_resolved)
+        if resolved is None:
+            return None
+        return validate_portrait_file_quick(resolved, bank_resolved)
+
+    for rel_cy in ("character.yaml", "configs/character.yaml"):
+        cy_path = _resolve_safe_file_inside(bank_resolved, rel_cy, bank_resolved)
+        if cy_path is None:
+            continue
+        try:
+            cy = _read_yaml_safe(cy_path)
+        except (_YamlAliasError, ValueError, OSError):
+            cy = None
+        if not isinstance(cy, dict):
+            continue
+        if declared_portrait is None and "portrait" in cy:
+            declared_portrait = _try_image_rel(cy_path.parent, cy.get("portrait"))
+        if declared_avatar is None and "image" in cy:
+            declared_avatar = _try_image_rel(cy_path.parent, cy.get("image"))
+        if opacity is None and "portrait_opacity" in cy:
+            opacity = _clamp_portrait_opacity(cy.get("portrait_opacity"))
+        if not height_set and "portrait_height" in cy:
+            ok_h, parsed_h = _parse_portrait_height(cy.get("portrait_height"))
+            if ok_h:
+                height_set = True
+                portrait_height = parsed_h
+
+    for rel_ct in ("character.txt", "configs/character.txt"):
+        ct_path = _resolve_safe_file_inside(bank_resolved, rel_ct, bank_resolved)
+        if ct_path is None:
+            continue
+        try:
+            raw = ct_path.read_bytes()[:65536]
+        except OSError:
+            continue
+        text = None
+        for enc in ("utf-8-sig", "utf-8", "cp932", "shift_jis", "gbk", "latin1"):
+            try:
+                text = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if not text:
+            continue
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            k, v = stripped.split("=", 1)
+            k = k.strip().lower()
+            v = v.strip()
+            if not v:
+                continue
+            if k == "portrait" and declared_portrait is None:
+                declared_portrait = _try_image_rel(ct_path.parent, v)
+            elif k == "image" and declared_avatar is None:
+                declared_avatar = _try_image_rel(ct_path.parent, v)
+            elif k == "portrait_opacity" and opacity is None:
+                opacity = _clamp_portrait_opacity(v)
+            elif k == "portrait_height" and not height_set:
+                ok_h, parsed_h = _parse_portrait_height(v)
+                if ok_h:
+                    height_set = True
+                    portrait_height = parsed_h
+
+    return (
+        declared_portrait,
+        declared_avatar,
+        opacity if opacity is not None else DEFAULT_PORTRAIT_OPACITY,
+        portrait_height,
+    )
+
+
+def _find_cached_remote_portrait(
+    bank_resolved: Path,
+) -> Optional[tuple[Path, str, int, int, tuple[int, int]]]:
+    for ext in (".png", ".webp", ".jpg", ".jpeg", ".bmp"):
+        cand = bank_resolved / f"{_PORTRAIT_CACHE_PREFIX}{ext}"
+        if os.path.lexists(cand):
+            info = validate_portrait_file_quick(cand, bank_resolved)
+            if info is not None:
+                return info
+    return None
+
+
+def _enumerate_bank_portrait_images(
+    bank_resolved: Path,
+    *,
+    max_depth: int = 3,
+    max_files: int = 300,
+) -> list[tuple[Path, tuple[str, ...], str, int, int, tuple[int, int]]]:
+    """Safely enumerate non-hidden regular portrait-format images inside bank_resolved."""
+    found: list[tuple[Path, tuple[str, ...], str, int, int, tuple[int, int]]] = []
+    base_depth = len(bank_resolved.parts)
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(bank_resolved, followlinks=False):
+        cur_dir = Path(dirpath)
+        if _is_reparse_or_symlink(cur_dir):
+            dirnames[:] = []
+            continue
+        depth = len(cur_dir.parts) - base_depth
+        if depth > max_depth:
+            dirnames[:] = []
+            continue
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d != "__MACOSX" and not d.startswith(".") and not _is_reparse_or_symlink(cur_dir / d)
+        )
+        for fn in sorted(filenames):
+            if fn.startswith("."):
+                continue
+            ext = Path(fn).suffix.lower()
+            if ext not in _PORTRAIT_EXT_MIME:
+                continue
+            seen += 1
+            if seen > max_files:
+                return found
+            fpath = cur_dir / fn
+            quick = validate_portrait_file_quick(fpath, bank_resolved)
+            if quick is None:
+                continue
+            cand, mime, mtime_ns, size, dims = quick
+            try:
+                rel_parts = cand.relative_to(bank_resolved).parts
+            except ValueError:
+                continue
+            found.append((cand, rel_parts, mime, mtime_ns, size, dims))
+    return found
+
+
+def _find_heuristic_portrait(
+    bank_resolved: Path,
+    avatar_path: Optional[Path],
+    images: Optional[list[tuple[Path, tuple[str, ...], str, int, int, tuple[int, int]]]] = None,
+) -> Optional[tuple[Path, str, int, int, tuple[int, int]]]:
+    """Heuristically pick a standalone portrait image inside bank_resolved (excluding small icons/avatars)."""
+    items = images if images is not None else _enumerate_bank_portrait_images(bank_resolved)
+    tier_keyword: list[tuple[int, int, str, tuple[Path, str, int, int, tuple[int, int]]]] = []
+    tier_large: list[tuple[int, int, str, tuple[Path, str, int, int, tuple[int, int]]]] = []
+
+    for cand, rel_parts, mime, mtime_ns, size, dims in items:
+        if avatar_path is not None and cand == avatar_path:
+            continue
+        if _is_icon_like_name(rel_parts):
+            continue
+        depth = len(rel_parts) - 1
+        rel_key = "/".join(rel_parts).lower()
+        info = (cand, mime, mtime_ns, size, dims)
+        if _is_portrait_keyword_name(rel_parts):
+            tier_keyword.append((depth, -size, rel_key, info))
+        elif size >= 16 * 1024 or dims[0] >= 300 or dims[1] >= 300:
+            tier_large.append((depth, -size, rel_key, info))
+
+    if tier_keyword:
+        tier_keyword.sort(key=lambda item: (item[0], item[1], item[2]))
+        return tier_keyword[0][3]
+    if tier_large:
+        tier_large.sort(key=lambda item: (item[0], item[1], item[2]))
+        return tier_large[0][3]
+    return None
+
+
+def _normalize_speaker_keys(speaker: Optional[str]) -> list[str]:
+    if not isinstance(speaker, str):
+        return []
+    raw = speaker.strip()
+    if not raw or len(raw) > 128 or "\x00" in raw or ".." in raw:
+        return []
+    keys: list[str] = []
+
+    def _add(val: str) -> None:
+        cleaned = val.strip().casefold()
+        if cleaned and cleaned not in keys:
+            keys.append(cleaned)
+
+    if "/" not in raw and "\\" not in raw:
+        _add(raw)
+    leaf = raw.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if leaf:
+        _add(leaf)
+        m = _SPEAKER_INDEX_PREFIX_RE.match(leaf)
+        if m:
+            _add(m.group(1))
+    return keys
+
+
+def _find_speaker_variant_portrait(
+    speaker: Optional[str],
+    bank_resolved: Path,
+    avatar_path: Optional[Path],
+    images: list[tuple[Path, tuple[str, ...], str, int, int, tuple[int, int]]],
+) -> Optional[tuple[Path, str, int, int, tuple[int, int]]]:
+    """Match a speaker-specific portrait variant strictly from already-enumerated safe bank images."""
+    keys = _normalize_speaker_keys(speaker)
+    if not keys:
+        return None
+    key_set = set(keys)
+    non_generic_keys = {k for k in keys if len(k) >= 2 and k not in _GENERIC_SPEAKER_NAMES}
+    matches: list[tuple[int, int, int, str, tuple[Path, str, int, int, tuple[int, int]]]] = []
+
+    for cand, rel_parts, mime, mtime_ns, size, dims in images:
+        if avatar_path is not None and cand == avatar_path:
+            continue
+        if _is_icon_like_name(rel_parts):
+            continue
+        stem = Path(rel_parts[-1]).stem.casefold()
+        parent_names = [p.casefold() for p in rel_parts[:-1]]
+        depth = len(rel_parts) - 1
+        rel_key = "/".join(rel_parts).lower()
+        info = (cand, mime, mtime_ns, size, dims)
+
+        if stem in key_set:
+            matches.append((0, depth, -size, rel_key, info))
+            continue
+
+        if any(p in key_set for p in parent_names):
+            kw_rank = 0 if _is_portrait_keyword_name(rel_parts) else 1
+            matches.append((1, kw_rank * 10 + depth, -size, rel_key, info))
+            continue
+
+        if non_generic_keys:
+            stem_tokens = set(_NAME_TOKEN_RE.findall(stem))
+            if stem_tokens & non_generic_keys:
+                matches.append((2, depth, -size, rel_key, info))
+
+    if not matches:
+        return None
+    matches.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    return matches[0][4]
+
+
+def validate_portrait_origin_url(url: str) -> urllib.parse.SplitResult:
+    """Validate a remote portrait URL strictly against canonical trusted origins and anti-SSRF rules."""
+    if not isinstance(url, str) or not url.strip() or len(url) > 2048:
+        raise ValueError("立绘远程地址无效")
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.scheme != "https":
+        raise ValueError("立绘远程地址仅允许 HTTPS 协议")
+    if parsed.username or parsed.password:
+        raise ValueError("立绘远程地址不得包含凭据信息")
+    if parsed.port not in (None, 443):
+        raise ValueError("立绘远程地址仅允许标准 443 端口")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or len(host) > 253:
+        raise ValueError("立绘远程主机名无效")
+    if host == "localhost" or any(host.endswith(sfx) for sfx in _BLOCKED_HOST_SUFFIXES):
+        raise ValueError("禁止访问内网或本地主机立绘地址")
+    try:
+        is_pub = _is_public_ip(host)
+    except ValueError:
+        is_pub = None
+    if is_pub is False:
+        raise ValueError("禁止访问私有、环回或保留 IP 立绘地址")
+    if not _is_canonical_origin_host(host):
+        raise ValueError(f"立绘来源域名未在官方白名单内: {host}")
+    path_ext = Path(urllib.parse.unquote(parsed.path)).suffix.lower()
+    if path_ext not in _PORTRAIT_EXT_MIME:
+        raise ValueError(f"立绘远程文件扩展名不受支持: {path_ext or '无'}")
+    return parsed
+
+
+def fetch_and_cache_remote_portrait(
+    bank_dir: Path,
+    remote_url: str,
+    *,
+    mirror_kind: str = "github",
+    use_mirrors: bool = True,
+) -> Optional[tuple[bytes, str, Path]]:
+    """Safely fetch a trusted remote portrait via _PublicHTTPSHandler and cache to .utatan-portrait.<ext>."""
+    validate_portrait_origin_url(remote_url)
+    if not os.path.lexists(bank_dir) or _is_reparse_or_symlink(bank_dir):
+        return None
+    _assert_private_path(bank_dir, expect_dir=True)
+    bank_resolved = bank_dir.resolve()
+
+    candidates = build_candidate_urls(remote_url, mirror_kind=mirror_kind, use_mirrors=use_mirrors)
+    for url in candidates:
+        try:
+            with _open_public_https(url, timeout=PORTRAIT_FETCH_TIMEOUT_SEC) as resp:
+                hdr_len = resp.headers.get("Content-Length")
+                if hdr_len and hdr_len.isdigit() and int(hdr_len) > MAX_PORTRAIT_BYTES:
+                    continue
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = resp.read(64 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_PORTRAIT_BYTES:
+                        chunks = []
+                        break
+                    chunks.append(chunk)
+                if not chunks:
+                    continue
+                data = b"".join(chunks)
+            if len(data) < 12 or len(data) > MAX_PORTRAIT_BYTES:
+                continue
+            mime = detect_image_mime(data[:16])
+            if mime is None or mime not in _MIME_TO_PORTRAIT_EXT:
+                continue
+            ext = _MIME_TO_PORTRAIT_EXT[mime]
+            final_path = bank_resolved / f"{_PORTRAIT_CACHE_PREFIX}{ext}"
+            tmp_path = bank_resolved / f"{_PORTRAIT_CACHE_PREFIX}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                if os.path.lexists(final_path) and _is_reparse_or_symlink(final_path):
+                    return None
+                with tmp_path.open("wb") as fh:
+                    fh.write(data)
+                os.replace(tmp_path, final_path)
+                for other_ext in (".png", ".webp", ".jpg", ".jpeg", ".bmp"):
+                    if other_ext == ext:
+                        continue
+                    stale = bank_resolved / f"{_PORTRAIT_CACHE_PREFIX}{other_ext}"
+                    if os.path.lexists(stale) and not _is_reparse_or_symlink(stale):
+                        try:
+                            stale.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            finally:
+                if os.path.lexists(tmp_path):
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            return data, mime, final_path
+        except Exception as exc:
+            logger.info("Remote portrait fetch skipped (%s): %s", url, exc)
+            continue
+    return None
+
+
+def resolve_voicebank_portrait(
+    bank_dir: Path,
+    *,
+    speaker: Optional[str] = None,
+    remote_portrait_url: Optional[str] = None,
+) -> dict[str, Any]:
+    """Resolve local (or catalog-backed remote) voicebank portrait metadata safely inside bank_dir."""
+    empty_res: dict[str, Any] = {
+        "path": None,
+        "avatar_path": None,
+        "has_portrait": False,
+        "portrait_kind": None,
+        "portrait_opacity": DEFAULT_PORTRAIT_OPACITY,
+        "portrait_height": None,
+        "version_tag": None,
+        "mtime_ns": None,
+        "needs_remote_fetch": False,
+        "remote_portrait_url": None,
+    }
+    if not os.path.lexists(bank_dir) or _is_reparse_or_symlink(bank_dir) or not bank_dir.is_dir():
+        return empty_res
+    bank_resolved = bank_dir.resolve()
+
+    declared_portrait, declared_avatar, opacity, height = _read_character_portrait_fields(bank_resolved)
+    avatar_path = declared_avatar[0] if declared_avatar is not None else None
+
+    valid_remote_url: Optional[str] = None
+    if isinstance(remote_portrait_url, str) and remote_portrait_url.strip():
+        try:
+            validate_portrait_origin_url(remote_portrait_url.strip())
+            valid_remote_url = remote_portrait_url.strip()
+        except ValueError:
+            valid_remote_url = None
+
+    enumerated_images: Optional[list[tuple[Path, tuple[str, ...], str, int, int, tuple[int, int]]]] = None
+    selected: Optional[tuple[Path, str, int, int, tuple[int, int]]] = None
+    kind: Optional[str] = None
+
+    # 1. Optional speaker-specific portrait variant
+    if speaker and speaker.strip():
+        enumerated_images = _enumerate_bank_portrait_images(bank_resolved)
+        variant = _find_speaker_variant_portrait(speaker, bank_resolved, avatar_path, enumerated_images)
+        if variant is not None:
+            selected = variant
+            kind = "portrait"
+
+    # 2. Declared OpenUtau portrait field
+    if selected is None and declared_portrait is not None:
+        selected = declared_portrait
+        kind = "portrait"
+
+    # 3. Heuristic standalone portrait fallback inside bank directory
+    if selected is None:
+        if enumerated_images is None:
+            enumerated_images = _enumerate_bank_portrait_images(bank_resolved)
+        heuristic = _find_heuristic_portrait(bank_resolved, avatar_path, enumerated_images)
+        if heuristic is not None:
+            selected = heuristic
+            kind = "portrait"
+
+    # 4. Cached remote portrait (.utatan-portrait.<ext>)
+    if selected is None:
+        cached = _find_cached_remote_portrait(bank_resolved)
+        if cached is not None:
+            selected = cached
+            kind = "portrait"
+
+    if selected is not None:
+        return {
+            "path": selected[0],
+            "avatar_path": avatar_path,
+            "has_portrait": True,
+            "portrait_kind": kind,
+            "portrait_opacity": opacity,
+            "portrait_height": height,
+            "version_tag": str(selected[2]),
+            "mtime_ns": selected[2],
+            "needs_remote_fetch": False,
+            "remote_portrait_url": valid_remote_url,
+        }
+
+    # 5. On-demand remote official portrait from trusted catalog entry
+    if valid_remote_url is not None:
+        digest = hashlib.sha256(valid_remote_url.encode("utf-8")).hexdigest()[:12]
+        return {
+            "path": None,
+            "avatar_path": avatar_path,
+            "has_portrait": True,
+            "portrait_kind": "portrait",
+            "portrait_opacity": opacity,
+            "portrait_height": height,
+            "version_tag": f"remote_{digest}",
+            "mtime_ns": None,
+            "needs_remote_fetch": True,
+            "remote_portrait_url": valid_remote_url,
+        }
+
+    # 6. Fallback to declared image avatar if no standalone portrait exists
+    if declared_avatar is not None:
+        return {
+            "path": declared_avatar[0],
+            "avatar_path": avatar_path,
+            "has_portrait": True,
+            "portrait_kind": "avatar",
+            "portrait_opacity": opacity,
+            "portrait_height": height,
+            "version_tag": str(declared_avatar[2]),
+            "mtime_ns": declared_avatar[2],
+            "needs_remote_fetch": False,
+            "remote_portrait_url": None,
+        }
+
+    return {
+        **empty_res,
+        "portrait_opacity": opacity,
+        "portrait_height": height,
+    }
+
+
 _PHONEMIZER_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|$)|[A-Z]?[a-z]+|[0-9]+")
 _ZH_UNPREFIXED_FINALS = frozenset(
     {"uang", "iang", "iong", "uai", "iao", "ian", "uan", "ang", "eng", "ong", "i0", "ir", "ve", "van", "vn"}
@@ -1771,6 +2495,18 @@ def inspect_voicebank_dir(
     if not isinstance(size_bytes, int) or size_bytes <= 0:
         size_bytes = _compute_dir_size(bank_dir)
 
+    portrait_meta = resolve_voicebank_portrait(
+        bank_dir,
+        remote_portrait_url=source_entry.get("portrait_url"),
+    )
+    has_portrait = bool(portrait_meta["has_portrait"])
+    version_tag = portrait_meta["version_tag"]
+    portrait_api_url = (
+        f"/api/voicebank/diffsinger/{bank_id}/portrait?v={version_tag}"
+        if has_portrait and version_tag
+        else None
+    )
+
     return {
         "id": bank_id,
         "name": name,
@@ -1785,6 +2521,11 @@ def inspect_voicebank_dir(
         "has_local_vocoder": local_voc,
         "is_local": is_local,
         "size_bytes": size_bytes,
+        "has_portrait": has_portrait,
+        "portrait_url": portrait_api_url,
+        "portrait_opacity": portrait_meta["portrait_opacity"],
+        "portrait_height": portrait_meta["portrait_height"],
+        "portrait_kind": portrait_meta["portrait_kind"],
     }
 
 
@@ -1869,6 +2610,12 @@ def _validate_remote_catalog_payload(payload: Any) -> tuple[list[dict[str, Any]]
             if parsed_hp.scheme != "https" or parsed_hp.username or parsed_hp.password:
                 raise ValueError(f"远程声库 {bid} 主页链接必须为安全 HTTPS")
 
+        raw_portrait_url = item.get("portrait_url")
+        portrait_url: Optional[str] = None
+        if isinstance(raw_portrait_url, str) and raw_portrait_url.strip():
+            validate_portrait_origin_url(raw_portrait_url.strip())
+            portrait_url = raw_portrait_url.strip()
+
         raw_langs = item.get("languages")
         if not isinstance(raw_langs, list) or not raw_langs:
             raise ValueError(f"远程声库 {bid} 缺少支持语言列表")
@@ -1893,24 +2640,25 @@ def _validate_remote_catalog_payload(payload: Any) -> tuple[list[dict[str, Any]]
             raw_vid = item.get("vocoder_id")
             voc_id = validate_bank_id(raw_vid) if isinstance(raw_vid, str) and raw_vid else DEFAULT_VOCODER_ID
 
-        singers.append(
-            {
-                "id": bid,
-                "name": name[:120],
-                "author": author[:80],
-                "languages": langs,
-                "primary_language": primary_lang,
-                "voice_style": voice_style[:240],
-                "size_bytes": size_bytes,
-                "version": version[:64],
-                "license_summary": license_summary[:240],
-                "homepage": homepage[:512],
-                "download_url": download_url,
-                "mirror_kind": mirror_kind,
-                "requires_vocoder": requires_vocoder,
-                "vocoder_id": voc_id if requires_vocoder else None,
-            }
-        )
+        singer_entry: dict[str, Any] = {
+            "id": bid,
+            "name": name[:120],
+            "author": author[:80],
+            "languages": langs,
+            "primary_language": primary_lang,
+            "voice_style": voice_style[:240],
+            "size_bytes": size_bytes,
+            "version": version[:64],
+            "license_summary": license_summary[:240],
+            "homepage": homepage[:512],
+            "download_url": download_url,
+            "mirror_kind": mirror_kind,
+            "requires_vocoder": requires_vocoder,
+            "vocoder_id": voc_id if requires_vocoder else None,
+        }
+        if portrait_url is not None:
+            singer_entry["portrait_url"] = portrait_url
+        singers.append(singer_entry)
 
     vocoders: Optional[list[dict[str, Any]]] = None
     raw_vocs = payload.get("vocoders")
@@ -1979,6 +2727,7 @@ class VoicebankManager:
         self._worker_thread: Optional[threading.Thread] = None
         self._wakeup = threading.Event()
         self._on_bank_changed: Optional[Callable[[str], None]] = None
+        self._portrait_locks: dict[str, threading.Lock] = {}
 
     def set_bank_changed_callback(self, callback: Optional[Callable[[str], None]]) -> None:
         self._on_bank_changed = callback
@@ -2048,6 +2797,78 @@ class VoicebankManager:
         except ValueError:
             return None
         return target
+
+    def _get_portrait_lock(self, bank_id: str) -> threading.Lock:
+        with self._lock:
+            lock = self._portrait_locks.get(bank_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._portrait_locks[bank_id] = lock
+            return lock
+
+    def load_bank_portrait_bytes(
+        self,
+        bank_id: str,
+        speaker: Optional[str] = None,
+    ) -> Optional[tuple[bytes, str]]:
+        """Load validated portrait image bytes (and MIME) for an installed DiffSinger bank."""
+        clean_id = validate_bank_id(bank_id)
+        bank_dir = self.get_installed_bank_dir(clean_id)
+        if bank_dir is None:
+            return None
+        bank_resolved = bank_dir.resolve()
+
+        with self._lock:
+            catalog_entry, kind = self._get_entry_unlocked(clean_id)
+        if kind != "singer":
+            catalog_entry = None
+
+        remote_url = catalog_entry.get("portrait_url") if isinstance(catalog_entry, dict) else None
+        mirror_kind = str(catalog_entry.get("mirror_kind", "github")) if isinstance(catalog_entry, dict) else "github"
+
+        meta = resolve_voicebank_portrait(
+            bank_resolved,
+            speaker=speaker,
+            remote_portrait_url=remote_url,
+        )
+
+        # Serve local portrait (speaker variant / declared portrait / heuristic / cached remote) directly
+        local_path = meta.get("path")
+        if isinstance(local_path, Path) and not meta.get("needs_remote_fetch"):
+            loaded = read_safe_portrait_file(local_path, bank_resolved)
+            if loaded is not None:
+                return loaded[0], loaded[1]
+
+        # On-demand safe fetch & cache for catalog-configured official portrait URL
+        if meta.get("needs_remote_fetch") and isinstance(meta.get("remote_portrait_url"), str):
+            p_lock = self._get_portrait_lock(clean_id)
+            with p_lock:
+                # Re-check cache in case a concurrent request just fetched it
+                cached = _find_cached_remote_portrait(bank_resolved)
+                if cached is not None:
+                    loaded = read_safe_portrait_file(cached[0], bank_resolved)
+                    if loaded is not None:
+                        return loaded[0], loaded[1]
+                try:
+                    fetched = fetch_and_cache_remote_portrait(
+                        bank_resolved,
+                        meta["remote_portrait_url"],
+                        mirror_kind=mirror_kind,
+                        use_mirrors=True,
+                    )
+                    if fetched is not None:
+                        return fetched[0], fetched[1]
+                except Exception as exc:
+                    logger.info("On-demand portrait fetch rejected for %s: %s", clean_id, exc)
+
+        # Graceful fallback to local declared image avatar if remote fetch failed or unavailable
+        avatar_path = meta.get("avatar_path")
+        if isinstance(avatar_path, Path):
+            loaded = read_safe_portrait_file(avatar_path, bank_resolved)
+            if loaded is not None:
+                return loaded[0], loaded[1]
+
+        return None
 
     def _find_compatible_singer_dsvocoder(self, vb_root: Path) -> Optional[Path]:
         """Fallback scan for a safe compatible 44.1kHz/hop512/128-bin dsvocoder inside installed singers."""

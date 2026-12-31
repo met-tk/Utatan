@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { fetchAuthorizedImageBlobUrl } from "../api";
 import { audioEngine, TempoTimeline, type BackingAudioMeta } from "../audio/synth";
 import {
   IconAutoStructure,
@@ -47,6 +48,7 @@ import {
   type TempoPoint,
   type ThemePalette,
   type TrackParams,
+  type VoicePortraitInfo,
 } from "../types";
 import {
   MIN_NOTE_TICKS,
@@ -100,6 +102,7 @@ interface PianoRollProps {
   gridOpacity: number;
   spotlightDim: number;
   noteRadius: number;
+  voicePortrait?: VoicePortraitInfo | null;
   lyricLanguage?: LyricLanguage;
   tool: EditTool;
   gridTicks: number;
@@ -710,6 +713,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   gridOpacity,
   spotlightDim,
   noteRadius,
+  voicePortrait = null,
   lyricLanguage = "ja",
   tool,
   gridTicks,
@@ -828,6 +832,117 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const [rangeMenu, setRangeMenu] = useState<RangeContextState | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const [hoveredGhost, setHoveredGhost] = useState<{ trackIndex: number; noteId: string } | null>(null);
+  const [renderedPortrait, setRenderedPortrait] = useState<{
+    url: string;
+    blobUrl: string;
+    opacity: number;
+    height: number | null;
+    kind: "portrait" | "avatar";
+    name: string;
+  } | null>(null);
+  const [portraitVisible, setPortraitVisible] = useState<boolean>(false);
+  const voicePortraitRef = useRef<VoicePortraitInfo | null>(voicePortrait);
+  voicePortraitRef.current = voicePortrait;
+  const portraitClearTimerRef = useRef<number | null>(null);
+  const portraitFadeRafRef = useRef<number | null>(null);
+  const voicePortraitUrl = voicePortrait?.url ?? "";
+
+  useEffect(() => {
+    if (portraitClearTimerRef.current !== null) {
+      window.clearTimeout(portraitClearTimerRef.current);
+      portraitClearTimerRef.current = null;
+    }
+    if (portraitFadeRafRef.current !== null) {
+      window.cancelAnimationFrame(portraitFadeRafRef.current);
+      portraitFadeRafRef.current = null;
+    }
+
+    if (!voicePortraitUrl) {
+      setPortraitVisible(false);
+      portraitClearTimerRef.current = window.setTimeout(() => {
+        portraitClearTimerRef.current = null;
+        setRenderedPortrait(null);
+      }, 200);
+      return () => {
+        if (portraitClearTimerRef.current !== null) {
+          window.clearTimeout(portraitClearTimerRef.current);
+          portraitClearTimerRef.current = null;
+        }
+      };
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    setPortraitVisible(false);
+
+    void (async () => {
+      const blobUrl = await fetchAuthorizedImageBlobUrl(voicePortraitUrl, controller.signal);
+      if (cancelled) return;
+      if (!blobUrl) {
+        portraitClearTimerRef.current = window.setTimeout(() => {
+          portraitClearTimerRef.current = null;
+          if (!cancelled) setRenderedPortrait(null);
+        }, 200);
+        return;
+      }
+
+      const ok = await new Promise<boolean>((resolve) => {
+        let done = false;
+        const finish = (val: boolean) => {
+          if (done) return;
+          done = true;
+          resolve(val);
+        };
+        const probe = new Image();
+        probe.onload = () => finish(probe.naturalWidth > 0 && probe.naturalHeight > 0);
+        probe.onerror = () => finish(false);
+        probe.src = blobUrl;
+        if (probe.complete) {
+          finish(probe.naturalWidth > 0 && probe.naturalHeight > 0);
+        }
+      });
+      if (cancelled) return;
+      if (!ok) {
+        portraitClearTimerRef.current = window.setTimeout(() => {
+          portraitClearTimerRef.current = null;
+          if (!cancelled) setRenderedPortrait(null);
+        }, 200);
+        return;
+      }
+
+      const latest = voicePortraitRef.current;
+      setRenderedPortrait({
+        url: voicePortraitUrl,
+        blobUrl,
+        opacity: latest?.opacity ?? 0.5,
+        height: latest?.height ?? null,
+        kind: latest?.kind === "avatar" ? "avatar" : "portrait",
+        name: latest?.name ?? "",
+      });
+
+      portraitFadeRafRef.current = window.requestAnimationFrame(() => {
+        portraitFadeRafRef.current = window.requestAnimationFrame(() => {
+          portraitFadeRafRef.current = null;
+          if (!cancelled) {
+            setPortraitVisible(true);
+          }
+        });
+      });
+    })();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (portraitClearTimerRef.current !== null) {
+        window.clearTimeout(portraitClearTimerRef.current);
+        portraitClearTimerRef.current = null;
+      }
+      if (portraitFadeRafRef.current !== null) {
+        window.cancelAnimationFrame(portraitFadeRafRef.current);
+        portraitFadeRafRef.current = null;
+      }
+    };
+  }, [voicePortraitUrl]);
   const [selectedPointIds, setSelectedPointIds] = useState<Set<string>>(() => new Set());
   const [anchorMenu, setAnchorMenu] = useState<AnchorMenuState | null>(null);
   const [bubbleConsonantDraft, setBubbleConsonantDraft] = useState<number | null>(null);
@@ -7182,6 +7297,46 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     return list[list.length - 1];
   }, [normalizedTrackParams.retake_regions, retakeRange]);
 
+  const portraitRollH = Math.max(0, rollBottom - effectiveHeaderH);
+  const portraitMatchesCurrent = Boolean(
+    voicePortrait && renderedPortrait && renderedPortrait.url === voicePortrait.url
+  );
+  const activePortraitOpacity =
+    portraitMatchesCurrent && voicePortrait
+      ? voicePortrait.opacity
+      : (renderedPortrait?.opacity ?? 0);
+  const activePortraitKind: "portrait" | "avatar" =
+    (portraitMatchesCurrent && voicePortrait ? voicePortrait.kind : renderedPortrait?.kind) ===
+    "avatar"
+      ? "avatar"
+      : "portrait";
+  const activePortraitCustomH =
+    portraitMatchesCurrent && voicePortrait
+      ? (voicePortrait.height ?? null)
+      : (renderedPortrait?.height ?? null);
+  const autoPortraitH = Math.min(Math.max(220, portraitRollH * 0.72), 480);
+  const portraitHeightPx =
+    portraitRollH < 80
+      ? 0
+      : Math.round(
+          Math.min(
+            portraitRollH * 0.94,
+            activePortraitCustomH && activePortraitCustomH > 0
+              ? Math.max(180, Math.min(activePortraitCustomH, Math.max(autoPortraitH, 520)))
+              : autoPortraitH
+          )
+        );
+  const avatarSizePx =
+    portraitRollH < 72 ? 0 : Math.round(Math.min(120, Math.max(64, portraitRollH * 0.52)));
+  const maxPortraitW = Math.max(
+    0,
+    Math.min(Math.round(viewport.width * 0.36), viewport.width - KEY_WIDTH - 24)
+  );
+  const portraitStageVisible =
+    Boolean(renderedPortrait) &&
+    (activePortraitKind === "avatar" ? avatarSizePx : portraitHeightPx) > 0 &&
+    maxPortraitW >= 64;
+
   return (
     <div
       ref={wrapRef}
@@ -7221,6 +7376,38 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         onContextMenu={handleCanvasContextMenu}
         onDoubleClick={handleDoubleClick}
       />
+      {portraitStageVisible && renderedPortrait && (
+        <div
+          className="voice-portrait-stage"
+          aria-hidden="true"
+          style={{
+            top: effectiveHeaderH,
+            bottom: showVelocity ? drawerPaneH : 0,
+          }}
+        >
+          <div
+            className={`voice-portrait-figure ${activePortraitKind === "avatar" ? "is-avatar" : ""}`}
+            style={{
+              height: activePortraitKind === "avatar" ? avatarSizePx : portraitHeightPx,
+              width: activePortraitKind === "avatar" ? avatarSizePx : undefined,
+              maxWidth: maxPortraitW,
+              opacity: portraitVisible ? activePortraitOpacity : 0,
+              transform: portraitVisible ? "translate3d(0, 0, 0)" : "translate3d(0, 8px, 0)",
+            }}
+          >
+            <img
+              className="voice-portrait-img"
+              src={renderedPortrait.blobUrl}
+              alt=""
+              draggable={false}
+              onError={() => {
+                setPortraitVisible(false);
+                setRenderedPortrait(null);
+              }}
+            />
+          </div>
+        </div>
+      )}
       <canvas
         ref={pitchCanvasRef}
         className="piano-roll-pitch-canvas"

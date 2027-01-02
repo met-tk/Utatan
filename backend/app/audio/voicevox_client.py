@@ -8,6 +8,7 @@ from typing import Any
 
 from app.core.models import NoteItem, TempoPoint
 from app.core.security import assert_loopback_http_url
+from app.i18n import t
 from app.japanese.phonemes import hiragana_to_katakana, trailing_vowel_hiragana
 
 VOICEVOX_FRAME_RATE = 93.75  # Standard VOICEVOX singing frame rate (Hz)
@@ -16,7 +17,7 @@ _MAX_VOICEVOX_RESPONSE_BYTES = 32 * 1024 * 1024
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        raise ValueError("HTTP redirects are not permitted for local VOICEVOX bridge")
+        raise ValueError(t("audio.voicevox_bridge.redirect_forbidden"))
 
 
 def _loopback_opener():
@@ -26,7 +27,7 @@ def _loopback_opener():
 def _read_bounded(resp: Any, limit: int) -> bytes:
     data = resp.read(limit + 1)
     if len(data) > limit:
-        raise ValueError("VOICEVOX response exceeded safety size limit")
+        raise ValueError(t("audio.voicevox_bridge.response_too_large"))
     return data
 
 
@@ -38,7 +39,7 @@ def list_voicevox_singers(base_url: str) -> list[dict[str, Any]]:
         singers = json.loads(_read_bounded(resp, 4 * 1024 * 1024).decode("utf-8"))
     flat: list[dict[str, Any]] = []
     for s in singers:
-        name = s.get("name", "Singer")
+        name = s.get("name") or t("audio.voicevox_bridge.default_singer_name")
         for st in s.get("styles", []):
             flat.append(
                 {
@@ -63,7 +64,7 @@ def render_voicevox_singing_wav(
         key=lambda x: (x.start_pos, x.key_number),
     )
     if not sorted_notes:
-        raise ValueError("No notes to synthesize")
+        raise ValueError(t("audio.voicevox_bridge.no_notes"))
 
     bpm = tempos[0].bpm if tempos else 120.0
     sec_per_tick = 60.0 / (bpm * max(1, ticks_per_beat))

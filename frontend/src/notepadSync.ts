@@ -1,4 +1,5 @@
 import type { NotepadSyncState } from "./api";
+import { normalizeUiLanguage, setUiLanguage, type UiLanguage } from "./i18n";
 import { THEME_PALETTES, type StickyNotePrefs, type ThemePresetId } from "./types";
 
 export const NOTEPAD_SYNC_CHANNEL = "utatan_notepad_sync_v1";
@@ -31,7 +32,12 @@ export function applyNotepadThemeToDocument(state: {
   accent_soft: string;
   accent_glow: string;
   is_light: boolean;
+  ui_language?: UiLanguage | string;
 }): void {
+  const syncedLang = normalizeUiLanguage(state.ui_language);
+  if (syncedLang) {
+    setUiLanguage(syncedLang, { broadcast: false, persistStandalone: false });
+  }
   const hasOwnTheme =
     typeof state.theme === "string" &&
     Object.prototype.hasOwnProperty.call(THEME_PALETTES, state.theme);

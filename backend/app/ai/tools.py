@@ -64,6 +64,7 @@ from app.japanese.aligner import (
 )
 from app.japanese.analyzer import analyze_lyrics_by_language
 from app.japanese.phonemes import slur_symbol_for_engine
+from app.i18n import t as _t
 
 _NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 _MAX_TICK = 1_000_000_000
@@ -96,21 +97,21 @@ def _coerce_safe_int(val: Any, *, allow_none: bool = False) -> Any:
     if val is None:
         if allow_none:
             return None
-        raise ValueError("整数字段不能为空")
+        raise ValueError(_t("ai_tools.val.int_required"))
     if isinstance(val, bool):
-        raise ValueError("布尔值不能作为整数参数")
+        raise ValueError(_t("ai_tools.val.int_no_bool"))
     if isinstance(val, int):
         return val
     if isinstance(val, float):
         if not math.isfinite(val):
-            raise ValueError("数值必须为有限数（禁止 NaN / Inf）")
+            raise ValueError(_t("ai_tools.val.finite_required"))
         return int(round(val))
     if isinstance(val, str):
         s = val.strip()
         if not s:
             if allow_none:
                 return None
-            raise ValueError("整数字段不能为空字符串")
+            raise ValueError(_t("ai_tools.val.int_empty_str"))
         try:
             return int(s)
         except ValueError:
@@ -118,11 +119,11 @@ def _coerce_safe_int(val: Any, *, allow_none: bool = False) -> Any:
         try:
             f = float(s)
         except ValueError as exc:
-            raise ValueError(f"无法将 '{val}' 解析为整数") from exc
+            raise ValueError(_t("ai_tools.val.int_parse_failed", val=val)) from exc
         if not math.isfinite(f):
-            raise ValueError("数值必须为有限数（禁止 NaN / Inf）")
+            raise ValueError(_t("ai_tools.val.finite_required"))
         return int(round(f))
-    raise ValueError(f"期望整数或有限数值，收到 {type(val).__name__}")
+    raise ValueError(_t("ai_tools.val.int_expected", type_name=type(val).__name__))
 
 
 def _coerce_finite_float(val: Any, *, allow_none: bool = False) -> Any:
@@ -130,9 +131,9 @@ def _coerce_finite_float(val: Any, *, allow_none: bool = False) -> Any:
     if val is None:
         if allow_none:
             return None
-        raise ValueError("浮点字段不能为空")
+        raise ValueError(_t("ai_tools.val.float_required"))
     if isinstance(val, bool):
-        raise ValueError("布尔值不能作为浮点参数")
+        raise ValueError(_t("ai_tools.val.float_no_bool"))
     if isinstance(val, (int, float)):
         f = float(val)
     elif isinstance(val, str):
@@ -140,15 +141,15 @@ def _coerce_finite_float(val: Any, *, allow_none: bool = False) -> Any:
         if not s:
             if allow_none:
                 return None
-            raise ValueError("浮点字段不能为空字符串")
+            raise ValueError(_t("ai_tools.val.float_empty_str"))
         try:
             f = float(s)
         except ValueError as exc:
-            raise ValueError(f"无法将 '{val}' 解析为浮点数") from exc
+            raise ValueError(_t("ai_tools.val.float_parse_failed", val=val)) from exc
     else:
-        raise ValueError(f"期望有限数值，收到 {type(val).__name__}")
+        raise ValueError(_t("ai_tools.val.float_expected", type_name=type(val).__name__))
     if not math.isfinite(f):
-        raise ValueError("数值必须为有限数（禁止 NaN / Inf）")
+        raise ValueError(_t("ai_tools.val.finite_required"))
     return f
 
 
@@ -459,16 +460,16 @@ def _resolve_track(
     track_index: Optional[int] = None,
 ) -> tuple[int, TrackItem]:
     if not project.tracks:
-        raise ValueError("当前工程没有任何音轨")
+        raise ValueError(_t("ai_tools.err.no_tracks"))
     if track_id is not None and track_id.strip():
         for idx, trk in enumerate(project.tracks):
             if trk.id == track_id.strip():
                 return idx, trk
-        raise ValueError(f"未找到指定的音轨 ID: {track_id}")
+        raise ValueError(_t("ai_tools.err.track_not_found", track_id=track_id))
     if track_index is not None:
         if 0 <= track_index < len(project.tracks):
             return track_index, project.tracks[track_index]
-        raise ValueError(f"音轨索引越界: {track_index}（当前共 {len(project.tracks)} 轨）")
+        raise ValueError(_t("ai_tools.err.track_index_oob", index=track_index, count=len(project.tracks)))
     idx = max(0, min(project.active_track_index, len(project.tracks) - 1))
     return idx, project.tracks[idx]
 
@@ -504,7 +505,7 @@ def _select_target_notes(
     if slot_id:
         slot = next((s for s in track.slots if s.id == slot_id), None)
         if slot is None:
-            raise ValueError(f"未找到指定的乐句槽位 ID: {slot_id}")
+            raise ValueError(_t("ai_tools.err.slot_not_found", slot_id=slot_id))
         by_id = [n for n in ordered if n.slot_id == slot_id]
         if by_id:
             return by_id
@@ -593,7 +594,9 @@ class ToolSpec:
 
 
 class GetProjectSummaryArgs(BaseModel):
-    include_notepad_titles: bool = Field(default=True, description="是否包含歌词本页标题列表")
+    include_notepad_titles: bool = Field(
+        default=True, description="ai_tools.field.include_notepad_titles"
+    )
 
 
 async def _tool_get_project_summary(
@@ -603,8 +606,8 @@ async def _tool_get_project_summary(
     snap = live_workspace.get_state_snapshot(include_project=False)
     if proj is None:
         return ToolOutcome(
-            data={"connected": False, "message": "当前未连接或未加载任何工程", "state": snap},
-            summary="读取工程摘要（未加载工程）",
+            data={"connected": False, "message": _t("ai_tools.project.not_connected_msg"), "state": snap},
+            summary=_t("ai_tools.project.summary_empty"),
         )
     tracks_brief = []
     for t in proj.tracks:
@@ -651,26 +654,43 @@ async def _tool_get_project_summary(
             {"id": p.id, "title": p.title, "length": len(p.content or "")}
             for p in proj.notepad_pages
         ]
-    return ToolOutcome(data=data, summary=f"读取工程摘要：{proj.name}（{len(proj.tracks)} 轨）")
+    return ToolOutcome(
+        data=data,
+        summary=_t("ai_tools.project.summary_ok", name=proj.name, count=len(proj.tracks)),
+    )
 
 
 class EditProjectTimelineArgs(BaseModel):
-    name: Optional[str] = Field(default=None, min_length=1, max_length=200, description="新的工程名称")
+    name: Optional[str] = Field(
+        default=None, min_length=1, max_length=200, description="ai_tools.field.project_name"
+    )
     tempos: Optional[list[TempoPoint]] = Field(
-        default=None, max_length=256, description="完整替换工程曲速表（按 position 升序）"
+        default=None, max_length=256, description="ai_tools.field.tempos"
     )
     time_signatures: Optional[list[TimeSignaturePoint]] = Field(
-        default=None, max_length=256, description="完整替换拍号表（按 bar_index 升序）"
+        default=None, max_length=256, description="ai_tools.field.time_signatures"
     )
-    target_engine: Optional[EngineType] = Field(default=None, description="目标虚拟歌手引擎")
-    lyric_language: Optional[LyricLanguage] = Field(default=None, description="工程默认填词语言 ja/zh/en")
-    kana_mode: Optional[KanaOutputMode] = Field(default=None, description="日语假名输出模式")
-    particles: Optional[ParticleRules] = Field(default=None, description="日语助词读音规则")
-    sokuon_strategy: Optional[SokuonStrategy] = Field(default=None, description="促音策略")
-    choon_strategy: Optional[ChoonStrategy] = Field(default=None, description="长音策略")
-    newline_align_rest: Optional[bool] = Field(default=None, description="换行对齐休止符开关")
+    target_engine: Optional[EngineType] = Field(
+        default=None, description="ai_tools.field.target_engine"
+    )
+    lyric_language: Optional[LyricLanguage] = Field(
+        default=None, description="ai_tools.field.lyric_language_default"
+    )
+    kana_mode: Optional[KanaOutputMode] = Field(default=None, description="ai_tools.field.kana_mode")
+    particles: Optional[ParticleRules] = Field(default=None, description="ai_tools.field.particles")
+    sokuon_strategy: Optional[SokuonStrategy] = Field(
+        default=None, description="ai_tools.field.sokuon_strategy"
+    )
+    choon_strategy: Optional[ChoonStrategy] = Field(
+        default=None, description="ai_tools.field.choon_strategy"
+    )
+    newline_align_rest: Optional[bool] = Field(
+        default=None, description="ai_tools.field.newline_align_rest"
+    )
     rest_threshold_ticks: Optional[int] = Field(default=None, ge=30, le=3840)
-    auto_fill_phonemes: Optional[bool] = Field(default=None, description="自动填充音素开关")
+    auto_fill_phonemes: Optional[bool] = Field(
+        default=None, description="ai_tools.field.auto_fill_phonemes"
+    )
     shorten_sokuon_ticks: Optional[int] = Field(default=None, ge=15, le=480)
 
 
@@ -682,18 +702,22 @@ async def _tool_edit_project_timeline(
     changes: list[str] = []
     if args.name is not None:
         proj.name = args.name.strip()
-        changes.append(f"名称={proj.name}")
+        changes.append(_t("ai_tools.project.change_name", name=proj.name))
     if args.tempos is not None:
         if not args.tempos:
-            raise ValueError("tempos 至少需要包含 1 个曲速点")
+            raise ValueError(_t("ai_tools.project.tempos_required"))
         proj.tempos = sorted(args.tempos, key=lambda t: t.position)
-        changes.append(f"曲速={proj.tempos[0].bpm}BPM({len(proj.tempos)}点)")
+        changes.append(
+            _t("ai_tools.project.change_tempo", bpm=proj.tempos[0].bpm, count=len(proj.tempos))
+        )
     if args.time_signatures is not None:
         if not args.time_signatures:
-            raise ValueError("time_signatures 至少需要包含 1 个拍号点")
+            raise ValueError(_t("ai_tools.project.ts_required"))
         proj.time_signatures = sorted(args.time_signatures, key=lambda t: t.bar_index)
         ts0 = proj.time_signatures[0]
-        changes.append(f"拍号={ts0.numerator}/{ts0.denominator}")
+        changes.append(
+            _t("ai_tools.project.change_ts", num=ts0.numerator, den=ts0.denominator)
+        )
 
     rule_updates: dict[str, Any] = {}
     for field_name in (
@@ -713,12 +737,12 @@ async def _tool_edit_project_timeline(
             rule_updates[field_name] = val
     if rule_updates:
         proj.rules = proj.rules.model_copy(update=rule_updates)
-        changes.append(f"规则更新({', '.join(rule_updates.keys())})")
+        changes.append(_t("ai_tools.project.change_rules", fields=", ".join(rule_updates.keys())))
 
     if not changes:
-        raise ValueError("未提供任何需要修改的工程或时间线字段")
+        raise ValueError(_t("ai_tools.project.no_changes"))
 
-    summary = "更新工程时间线与规则：" + "，".join(changes)
+    summary = _t("ai_tools.project.edit_summary", changes=_t("ai_tools.list_sep").join(changes))
     return ToolOutcome(
         data={
             "name": proj.name,
@@ -728,7 +752,7 @@ async def _tool_edit_project_timeline(
         },
         summary=summary,
         mutated_project=proj,
-        tx_title="更新工程与时间线设置",
+        tx_title=_t("ai_tools.project.edit_tx"),
     )
 
 
@@ -772,7 +796,7 @@ async def _tool_list_tracks(_args: ListTracksArgs, _ctx: ToolExecutionContext) -
         )
     return ToolOutcome(
         data={"active_track_index": proj.active_track_index, "tracks": items},
-        summary=f"列出全部 {len(items)} 条音轨",
+        summary=_t("ai_tools.tracks.list_summary", count=len(items)),
     )
 
 
@@ -787,8 +811,8 @@ class ManageTrackArgs(BaseModel):
         "set_voice",
         "shift_ticks",
     ]
-    track_id: Optional[str] = Field(default=None, description="目标音轨 ID，省略则使用当前激活音轨")
-    track_index: Optional[int] = Field(default=None, ge=0, description="目标音轨索引")
+    track_id: Optional[str] = Field(default=None, description="ai_tools.field.track_id")
+    track_index: Optional[int] = Field(default=None, ge=0, description="ai_tools.field.track_index")
     name: Optional[str] = Field(default=None, min_length=1, max_length=120)
     track_type: Optional[Literal["singing", "instrumental"]] = None
     muted: Optional[bool] = None
@@ -799,7 +823,9 @@ class ManageTrackArgs(BaseModel):
     singer_id: Optional[int] = None
     diffsinger_bank_id: Optional[str] = Field(default=None, max_length=64)
     diffsinger_speaker: Optional[str] = Field(default=None, max_length=128)
-    clear_diffsinger_bank: bool = Field(default=False, description="为 True 时清空该轨 DiffSinger 声库绑定")
+    clear_diffsinger_bank: bool = Field(
+        default=False, description="ai_tools.field.clear_diffsinger_bank"
+    )
     lyric_language: Optional[LyricLanguage] = None
     delta_ticks: Optional[int] = Field(default=None, ge=-1_000_000, le=1_000_000)
 
@@ -828,10 +854,10 @@ async def _tool_manage_track(args: ManageTrackArgs, _ctx: ToolExecutionContext) 
         proj.active_track_index = new_idx
         return ToolOutcome(
             data={"action": "add", "track_id": new_id, "index": new_idx, "name": new_track.name},
-            summary=f"新建音轨「{new_track.name}」",
+            summary=_t("ai_tools.tracks.add_summary", name=new_track.name),
             mutated_project=proj,
             affected_track_ids=[new_id],
-            tx_title=f"新建音轨 {new_track.name}",
+            tx_title=_t("ai_tools.tracks.add_tx", name=new_track.name),
         )
 
     idx, trk = _resolve_track(proj, args.track_id, args.track_index)
@@ -874,100 +900,104 @@ async def _tool_manage_track(args: ManageTrackArgs, _ctx: ToolExecutionContext) 
         proj.active_track_index = idx + 1
         return ToolOutcome(
             data={"action": "duplicate", "track_id": cloned.id, "index": cloned.index, "name": cloned.name},
-            summary=f"复制音轨「{trk.name}」为「{cloned.name}」",
+            summary=_t("ai_tools.tracks.dup_summary", src=trk.name, dst=cloned.name),
             mutated_project=proj,
             affected_track_ids=[cloned.id],
-            tx_title=f"复制音轨 {cloned.name}",
+            tx_title=_t("ai_tools.tracks.dup_tx", name=cloned.name),
         )
 
     if args.action == "delete":
         if len(proj.tracks) <= 1:
-            raise ValueError("工程至少需要保留 1 条音轨，无法删除最后一条音轨")
+            raise ValueError(_t("ai_tools.tracks.delete_last_err"))
         removed = proj.tracks.pop(idx)
         for i, item in enumerate(proj.tracks):
             item.index = i
         proj.active_track_index = max(0, min(proj.active_track_index, len(proj.tracks) - 1))
         return ToolOutcome(
             data={"action": "delete", "deleted_track_id": removed.id, "remaining_tracks": len(proj.tracks)},
-            summary=f"删除音轨「{removed.name}」",
+            summary=_t("ai_tools.tracks.delete_summary", name=removed.name),
             mutated_project=proj,
             affected_track_ids=[removed.id],
-            tx_title=f"删除音轨 {removed.name}",
+            tx_title=_t("ai_tools.tracks.delete_tx", name=removed.name),
         )
 
     if args.action == "rename":
         if not args.name:
-            raise ValueError("rename 操作需要提供新的 name")
+            raise ValueError(_t("ai_tools.tracks.rename_missing_name"))
         old_name = trk.name
         trk.name = args.name.strip()
         return ToolOutcome(
             data={"action": "rename", "track_id": trk.id, "old_name": old_name, "name": trk.name},
-            summary=f"重命名音轨「{old_name}」为「{trk.name}」",
+            summary=_t("ai_tools.tracks.rename_summary", old=old_name, new=trk.name),
             mutated_project=proj,
             affected_track_ids=[trk.id],
-            tx_title=f"重命名音轨为 {trk.name}",
+            tx_title=_t("ai_tools.tracks.rename_tx", name=trk.name),
         )
 
     if args.action == "select":
         proj.active_track_index = idx
         return ToolOutcome(
             data={"action": "select", "active_track_index": idx, "track_id": trk.id, "name": trk.name},
-            summary=f"切换激活音轨至「{trk.name}」",
+            summary=_t("ai_tools.tracks.select_summary", name=trk.name),
             mutated_project=proj,
             affected_track_ids=[trk.id],
-            tx_title=f"切换音轨 {trk.name}",
+            tx_title=_t("ai_tools.tracks.select_tx", name=trk.name),
         )
 
     if args.action == "set_mix":
         updated: list[str] = []
         if args.muted is not None:
             trk.muted = args.muted
-            updated.append(f"静音={trk.muted}")
+            updated.append(_t("ai_tools.tracks.mix_muted", val=trk.muted))
         if args.solo is not None:
             trk.solo = args.solo
-            updated.append(f"独奏={trk.solo}")
+            updated.append(_t("ai_tools.tracks.mix_solo", val=trk.solo))
         if args.volume is not None:
             trk.volume = round(float(args.volume), 3)
-            updated.append(f"音量={trk.volume}")
+            updated.append(_t("ai_tools.tracks.mix_volume", val=trk.volume))
         if args.color is not None:
             trk.color = args.color.strip()
-            updated.append(f"颜色={trk.color}")
+            updated.append(_t("ai_tools.tracks.mix_color", val=trk.color))
         if args.show_ghost is not None:
             trk.show_ghost = args.show_ghost
-            updated.append(f"幽灵音符={trk.show_ghost}")
+            updated.append(_t("ai_tools.tracks.mix_ghost", val=trk.show_ghost))
         if args.track_type is not None:
             trk.track_type = args.track_type
-            updated.append(f"类型={trk.track_type}")
+            updated.append(_t("ai_tools.tracks.mix_type", val=trk.track_type))
         if not updated:
-            raise ValueError("set_mix 需要至少指定 muted/solo/volume/color/show_ghost/track_type 之一")
+            raise ValueError(_t("ai_tools.tracks.mix_missing"))
         return ToolOutcome(
             data={"action": "set_mix", "track_id": trk.id, "updated": updated},
-            summary=f"调整音轨「{trk.name}」混音参数（{'，'.join(updated)}）",
+            summary=_t(
+                "ai_tools.tracks.mix_summary",
+                name=trk.name,
+                changes=_t("ai_tools.list_sep").join(updated),
+            ),
             mutated_project=proj,
             affected_track_ids=[trk.id],
-            tx_title=f"调整音轨 {trk.name} 混音",
+            tx_title=_t("ai_tools.tracks.mix_tx", name=trk.name),
         )
 
     if args.action == "set_voice":
         updated = []
         if args.singer_id is not None:
             trk.singer_id = int(args.singer_id)
-            updated.append(f"VOICEVOX歌姬={trk.singer_id}")
+            updated.append(_t("ai_tools.tracks.voice_vv", val=trk.singer_id))
         if args.clear_diffsinger_bank:
             trk.diffsinger_bank_id = None
             trk.diffsinger_speaker = None
-            updated.append("清除DiffSinger声库")
+            updated.append(_t("ai_tools.tracks.voice_clear_ds"))
         elif args.diffsinger_bank_id is not None:
             trk.diffsinger_bank_id = validate_bank_id(args.diffsinger_bank_id)
-            updated.append(f"DiffSinger声库={trk.diffsinger_bank_id}")
+            updated.append(_t("ai_tools.tracks.voice_ds", val=trk.diffsinger_bank_id))
         if args.diffsinger_speaker is not None:
             trk.diffsinger_speaker = args.diffsinger_speaker.strip() or None
-            updated.append(f"音色说话人={trk.diffsinger_speaker}")
+            updated.append(_t("ai_tools.tracks.voice_speaker", val=trk.diffsinger_speaker))
         if args.lyric_language is not None:
             trk.lyric_language = args.lyric_language
-            updated.append(f"语言={trk.lyric_language}")
+            updated.append(_t("ai_tools.tracks.voice_lang", val=trk.lyric_language))
         if not updated:
-            raise ValueError("set_voice 需要至少指定 singer_id/diffsinger_bank_id/diffsinger_speaker/lyric_language 之一")
+            raise ValueError(_t("ai_tools.tracks.voice_missing"))
         return ToolOutcome(
             data={
                 "action": "set_voice",
@@ -977,18 +1007,22 @@ async def _tool_manage_track(args: ManageTrackArgs, _ctx: ToolExecutionContext) 
                 "diffsinger_speaker": trk.diffsinger_speaker,
                 "lyric_language": trk.lyric_language,
             },
-            summary=f"设置音轨「{trk.name}」声库与语言（{'，'.join(updated)}）",
+            summary=_t(
+                "ai_tools.tracks.voice_summary",
+                name=trk.name,
+                changes=_t("ai_tools.list_sep").join(updated),
+            ),
             mutated_project=proj,
             affected_track_ids=[trk.id],
-            tx_title=f"设置音轨 {trk.name} 声库",
+            tx_title=_t("ai_tools.tracks.voice_tx", name=trk.name),
         )
 
     # shift_ticks
     if args.delta_ticks is None or args.delta_ticks == 0:
-        raise ValueError("shift_ticks 需要提供非零的 delta_ticks")
+        raise ValueError(_t("ai_tools.tracks.shift_nonzero"))
     delta = int(args.delta_ticks)
     if trk.notes and min(n.start_pos for n in trk.notes) + delta < 0:
-        raise ValueError("整体平移会导致部分音符起始位置小于 0 tick")
+        raise ValueError(_t("ai_tools.tracks.shift_negative"))
     for n in trk.notes:
         n.start_pos = max(0, n.start_pos + delta)
     for sec in trk.sections:
@@ -1008,11 +1042,11 @@ async def _tool_manage_track(args: ManageTrackArgs, _ctx: ToolExecutionContext) 
             reg.end_tick = max(reg.start_tick, reg.end_tick + delta)
     return ToolOutcome(
         data={"action": "shift_ticks", "track_id": trk.id, "delta_ticks": delta, "note_count": len(trk.notes)},
-        summary=f"将音轨「{trk.name}」整体平移 {delta:+d} ticks",
+        summary=_t("ai_tools.tracks.shift_summary", name=trk.name, delta=delta),
         mutated_project=proj,
         affected_track_ids=[trk.id],
         affected_range_ticks=_notes_range_ticks(trk.notes),
-        tx_title=f"整体平移音轨 {trk.name}",
+        tx_title=_t("ai_tools.tracks.shift_tx", name=trk.name),
     )
 
 
@@ -1055,7 +1089,7 @@ async def _tool_query_notes(args: QueryNotesArgs, _ctx: ToolExecutionContext) ->
     if args.slot_id:
         slot = next((s for s in trk.slots if s.id == args.slot_id), None)
         if slot is None:
-            raise ValueError(f"未找到乐句槽位 ID: {args.slot_id}")
+            raise ValueError(_t("ai_tools.slots.not_found", slot_id=args.slot_id))
         notes = [
             n
             for n in notes
@@ -1099,7 +1133,7 @@ async def _tool_query_notes(args: QueryNotesArgs, _ctx: ToolExecutionContext) ->
             "has_more": (args.offset + len(compact)) < total,
             "notes": compact,
         },
-        summary=f"查询音轨「{trk.name}」音符：命中 {total} 个，返回 {len(compact)} 个",
+        summary=_t("ai_tools.notes.query_summary", name=trk.name, total=total, returned=len(compact)),
     )
 
 
@@ -1276,7 +1310,7 @@ async def _tool_batch_edit_notes(
 
     if args.action == "add":
         if not args.notes_to_add:
-            raise ValueError("add 操作需要提供非空的 notes_to_add 列表")
+            raise ValueError(_t("ai_tools.notes.add_empty"))
         existing_ids = {n.id for n in trk.notes}
         created_ids: list[str] = []
         for spec in args.notes_to_add:
@@ -1307,16 +1341,16 @@ async def _tool_batch_edit_notes(
         trk.notes.sort(key=lambda n: (n.start_pos, n.key_number))
         return ToolOutcome(
             data={"action": "add", "track_id": trk.id, "created_ids": created_ids, "count": len(created_ids)},
-            summary=f"在音轨「{trk.name}」新增 {len(created_ids)} 个音符",
+            summary=_t("ai_tools.notes.add_summary", name=trk.name, count=len(created_ids)),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=_notes_range_ticks(affected),
-            tx_title=f"新增 {len(created_ids)} 个音符",
+            tx_title=_t("ai_tools.notes.add_tx", count=len(created_ids)),
         )
 
     if args.action in ("update", "set_note_language_lyric_phoneme"):
         if not args.updates:
-            raise ValueError(f"{args.action} 操作需要提供非空的 updates 列表")
+            raise ValueError(_t("ai_tools.notes.updates_empty", action=args.action))
         by_id = {n.id: n for n in trk.notes}
         missing: list[str] = []
         updated_ids: list[str] = []
@@ -1362,7 +1396,7 @@ async def _tool_batch_edit_notes(
             affected.append(note)
             updated_ids.append(note.id)
         if not updated_ids:
-            raise ValueError(f"未找到任何匹配的音符 ID: {missing[:5]}")
+            raise ValueError(_t("ai_tools.notes.update_none_matched", ids=missing[:5]))
         trk.notes.sort(key=lambda n: (n.start_pos, n.key_number))
         return ToolOutcome(
             data={
@@ -1371,11 +1405,11 @@ async def _tool_batch_edit_notes(
                 "updated_ids": updated_ids,
                 "missing_ids": missing,
             },
-            summary=f"更新音轨「{trk.name}」{len(updated_ids)} 个音符属性/歌词",
+            summary=_t("ai_tools.notes.update_summary", name=trk.name, count=len(updated_ids)),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=_notes_range_ticks(affected),
-            tx_title=f"修改 {len(updated_ids)} 个音符",
+            tx_title=_t("ai_tools.notes.update_tx", count=len(updated_ids)),
         )
 
     if args.action == "split":
@@ -1383,7 +1417,7 @@ async def _tool_batch_edit_notes(
         if not specs and args.note_ids:
             specs = [SplitNoteSpec(id=nid) for nid in args.note_ids]
         if not specs:
-            raise ValueError("split 操作需要提供 splits 或 note_ids")
+            raise ValueError(_t("ai_tools.notes.split_missing"))
         by_id = {n.id: n for n in trk.notes}
         new_notes: list[NoteItem] = []
         created_ids = []
@@ -1397,7 +1431,15 @@ async def _tool_batch_edit_notes(
                 else note.start_pos + int(round(note.length * sp.ratio))
             )
             if not (note.start_pos + 15 <= cut <= note.start_pos + note.length - 15):
-                raise ValueError(f"音符 {note.id} 的切分点 {cut} 超出音符范围 [{note.start_pos}, {note.start_pos + note.length}]")
+                raise ValueError(
+                    _t(
+                        "ai_tools.notes.split_oob",
+                        note_id=note.id,
+                        cut=cut,
+                        start=note.start_pos,
+                        end=note.start_pos + note.length,
+                    )
+                )
             orig_end = note.start_pos + note.length
             note.length = cut - note.start_pos
             note.original_length = note.length
@@ -1417,16 +1459,16 @@ async def _tool_batch_edit_notes(
             created_ids.append(right.id)
             affected.extend([note, right])
         if not new_notes:
-            raise ValueError("没有可切分的有效音符（音符长度需至少 30 ticks）")
+            raise ValueError(_t("ai_tools.notes.split_none"))
         trk.notes.extend(new_notes)
         trk.notes.sort(key=lambda n: (n.start_pos, n.key_number))
         return ToolOutcome(
             data={"action": "split", "track_id": trk.id, "created_ids": created_ids, "count": len(created_ids)},
-            summary=f"切分 {len(created_ids)} 个音符",
+            summary=_t("ai_tools.notes.split_summary", count=len(created_ids)),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=_notes_range_ticks(affected),
-            tx_title=f"切分 {len(created_ids)} 个音符",
+            tx_title=_t("ai_tools.notes.split_tx", count=len(created_ids)),
         )
 
     targets = _select_target_notes(
@@ -1438,13 +1480,13 @@ async def _tool_batch_edit_notes(
         fallback_to_selection=True,
     )
     if not targets:
-        raise ValueError("未匹配到任何目标音符，请提供 note_ids、slot_id 或 start_tick/end_tick")
+        raise ValueError(_t("ai_tools.err.no_target_notes"))
 
     if args.action == "delete":
         to_delete = [n for n in targets if args.force_locked or not n.locked]
         skipped_locked = [n.id for n in targets if n.locked and not args.force_locked]
         if not to_delete:
-            raise ValueError("目标音符均处于锁定状态，如需强制删除请传入 force_locked=true")
+            raise ValueError(_t("ai_tools.notes.delete_all_locked"))
         del_ids = {n.id for n in to_delete}
         del_range = _notes_range_ticks(to_delete)
         trk.notes = [n for n in trk.notes if n.id not in del_ids]
@@ -1458,16 +1500,16 @@ async def _tool_batch_edit_notes(
                 "deleted_count": len(del_ids),
                 "skipped_locked_ids": skipped_locked,
             },
-            summary=f"从音轨「{trk.name}」删除 {len(del_ids)} 个音符",
+            summary=_t("ai_tools.notes.delete_summary", name=trk.name, count=len(del_ids)),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=del_range,
-            tx_title=f"删除 {len(del_ids)} 个音符",
+            tx_title=_t("ai_tools.notes.delete_tx", count=len(del_ids)),
         )
 
     if args.action == "merge":
         if len(targets) < 2:
-            raise ValueError("merge 操作至少需要 2 个音符")
+            raise ValueError(_t("ai_tools.notes.merge_min_two"))
         ordered_t = sorted(targets, key=lambda n: (n.start_pos, n.key_number))
         keeper = ordered_t[0]
         merged_end = max(n.start_pos + n.length for n in ordered_t)
@@ -1483,46 +1525,46 @@ async def _tool_batch_edit_notes(
                 "removed_count": len(drop_ids),
                 "new_length": keeper.length,
             },
-            summary=f"合并 {len(ordered_t)} 个音符为单个音符（长度 {keeper.length} ticks）",
+            summary=_t("ai_tools.notes.merge_summary", count=len(ordered_t), length=keeper.length),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=(keeper.start_pos, keeper.start_pos + keeper.length),
-            tx_title=f"合并 {len(ordered_t)} 个音符",
+            tx_title=_t("ai_tools.notes.merge_tx", count=len(ordered_t)),
         )
 
     if args.action == "transpose":
         if args.semitones is None or args.semitones == 0:
-            raise ValueError("transpose 操作需要提供非零的 semitones")
+            raise ValueError(_t("ai_tools.notes.transpose_nonzero"))
         for n in targets:
             n.key_number = max(0, min(127, n.key_number + int(args.semitones)))
         return ToolOutcome(
             data={"action": "transpose", "track_id": trk.id, "count": len(targets), "semitones": args.semitones},
-            summary=f"对 {len(targets)} 个音符移调 {args.semitones:+d} 半音",
+            summary=_t("ai_tools.notes.transpose_summary", count=len(targets), semitones=args.semitones),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=_notes_range_ticks(targets),
-            tx_title=f"移调 {args.semitones:+d} 半音",
+            tx_title=_t("ai_tools.notes.transpose_tx", semitones=args.semitones),
         )
 
     if args.action == "shift_time":
         if args.delta_ticks is None or args.delta_ticks == 0:
-            raise ValueError("shift_time 操作需要提供非零的 delta_ticks")
+            raise ValueError(_t("ai_tools.notes.shift_nonzero"))
         delta = int(args.delta_ticks)
         for n in targets:
             n.start_pos = max(0, n.start_pos + delta)
         trk.notes.sort(key=lambda n: (n.start_pos, n.key_number))
         return ToolOutcome(
             data={"action": "shift_time", "track_id": trk.id, "count": len(targets), "delta_ticks": delta},
-            summary=f"平移 {len(targets)} 个音符 {delta:+d} ticks",
+            summary=_t("ai_tools.notes.shift_summary", count=len(targets), delta=delta),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=_notes_range_ticks(targets),
-            tx_title=f"平移 {len(targets)} 个音符",
+            tx_title=_t("ai_tools.notes.shift_tx", count=len(targets)),
         )
 
     if args.action == "resize":
         if args.length is None and args.scale is None and args.delta_ticks is None:
-            raise ValueError("resize 操作需要提供 length、scale 或 delta_ticks 之一")
+            raise ValueError(_t("ai_tools.notes.resize_missing"))
         for n in targets:
             if args.length is not None:
                 n.length = max(15, int(args.length))
@@ -1533,11 +1575,11 @@ async def _tool_batch_edit_notes(
             n.original_length = n.length
         return ToolOutcome(
             data={"action": "resize", "track_id": trk.id, "count": len(targets)},
-            summary=f"调整 {len(targets)} 个音符时值长度",
+            summary=_t("ai_tools.notes.resize_summary", count=len(targets)),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=_notes_range_ticks(targets),
-            tx_title=f"调整 {len(targets)} 个音符长度",
+            tx_title=_t("ai_tools.notes.resize_tx", count=len(targets)),
         )
 
     if args.action == "quantize":
@@ -1550,11 +1592,11 @@ async def _tool_batch_edit_notes(
         trk.notes.sort(key=lambda n: (n.start_pos, n.key_number))
         return ToolOutcome(
             data={"action": "quantize", "track_id": trk.id, "count": len(targets), "grid_ticks": grid},
-            summary=f"按 {grid} ticks 网格量化 {len(targets)} 个音符",
+            summary=_t("ai_tools.notes.quantize_summary", grid=grid, count=len(targets)),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=_notes_range_ticks(targets),
-            tx_title=f"网格量化 {len(targets)} 个音符",
+            tx_title=_t("ai_tools.notes.quantize_tx", count=len(targets)),
         )
 
     if args.action == "legato":
@@ -1572,11 +1614,11 @@ async def _tool_batch_edit_notes(
                 extended += 1
         return ToolOutcome(
             data={"action": "legato", "track_id": trk.id, "extended_count": extended},
-            summary=f"连音修整延长 {extended} 个音符尾部间隙",
+            summary=_t("ai_tools.notes.legato_summary", count=extended),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=_notes_range_ticks(targets),
-            tx_title=f"连音处理 {extended} 个音符",
+            tx_title=_t("ai_tools.notes.legato_tx", count=extended),
         )
 
     if args.action == "set_slur":
@@ -1593,11 +1635,11 @@ async def _tool_batch_edit_notes(
                 n.custom_lyric = None
         return ToolOutcome(
             data={"action": "set_slur", "track_id": trk.id, "count": len(targets), "is_slur": val},
-            summary=f"设置 {len(targets)} 个音符延音连线状态为 {val}",
+            summary=_t("ai_tools.notes.slur_summary", count=len(targets), val=val),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=_notes_range_ticks(targets),
-            tx_title=f"设置延音连线 ({len(targets)} 音符)",
+            tx_title=_t("ai_tools.notes.slur_tx", count=len(targets)),
         )
 
     # set_lock
@@ -1606,11 +1648,11 @@ async def _tool_batch_edit_notes(
         n.locked = lock_val
     return ToolOutcome(
         data={"action": "set_lock", "track_id": trk.id, "count": len(targets), "locked": lock_val},
-        summary=f"将 {len(targets)} 个音符设为{'锁定' if lock_val else '解锁'}状态",
+        summary=_t("ai_tools.notes.lock_summary" if lock_val else "ai_tools.notes.unlock_summary", count=len(targets)),
         mutated_project=proj,
         affected_track_ids=[trk.id],
         affected_range_ticks=_notes_range_ticks(targets),
-        tx_title=f"{'锁定' if lock_val else '解锁'} {len(targets)} 个音符",
+        tx_title=_t("ai_tools.notes.lock_tx" if lock_val else "ai_tools.notes.unlock_tx", count=len(targets)),
     )
 
 
@@ -1624,20 +1666,20 @@ class OrnamentNotesArgs(BaseModel):
     end_tick: Optional[int] = Field(default=None, ge=0, le=_MAX_TICK)
     direction: Literal["up", "down", "auto"] = Field(
         default="auto",
-        description="装饰方向：up(向上/下倚上滑或上波音)、down(向下/上倚下滑或下波音)、auto(按乐句走向自动选择)",
+        description="ai_tools.field.ornament_direction",
     )
-    grace_ticks: int = Field(default=60, ge=20, le=240, description="倚音或单个波音装饰音时长 (ticks)")
-    breath_ticks: int = Field(default=120, ge=45, le=480, description="换气音符 br 时长 (ticks)")
+    grace_ticks: int = Field(default=60, ge=20, le=240, description="ai_tools.field.grace_ticks")
+    breath_ticks: int = Field(default=120, ge=45, le=480, description="ai_tools.field.breath_ticks")
     min_breath_gap_ticks: int = Field(
-        default=90, ge=45, le=1920, description="插入换气音符所需的最小前置休止间隙 (ticks)"
+        default=90, ge=45, le=1920, description="ai_tools.field.min_breath_gap_ticks"
     )
     scale_pitch_classes: Optional[list[int]] = Field(
         default=None,
         min_length=1,
         max_length=12,
-        description="可选手动指定调内音级 (0..11, C=0)，省略则用 Krumhansl-Schmuckler 自动推算",
+        description="ai_tools.field.scale_pitch_classes",
     )
-    add_glide: bool = Field(default=True, description="是否为倚音或花腔衔接柔和音高滑音")
+    add_glide: bool = Field(default=True, description="ai_tools.field.add_glide")
 
     @field_validator("start_tick", "end_tick", mode="before")
     @classmethod
@@ -1655,12 +1697,12 @@ class OrnamentNotesArgs(BaseModel):
         if v is None:
             return None
         if not isinstance(v, list):
-            raise ValueError("scale_pitch_classes 必须是整数列表")
+            raise ValueError(_t("ai_tools.ornament.scale_must_be_list"))
         cleaned: list[int] = []
         for item in v:
             iv = _coerce_safe_int(item, allow_none=False)
             if not (0 <= iv <= 11):
-                raise ValueError(f"调内音级必须在 0..11 范围内，收到 {iv}")
+                raise ValueError(_t("ai_tools.ornament.scale_oob", val=iv))
             if iv not in cleaned:
                 cleaned.append(iv)
         return cleaned
@@ -1727,7 +1769,7 @@ async def _tool_ornament_notes(args: OrnamentNotesArgs, _ctx: ToolExecutionConte
     if args.style == "breath_note":
         all_sorted = sorted(trk.notes, key=lambda n: (n.start_pos, n.key_number))
         if not all_sorted:
-            raise ValueError("当前音轨没有任何音符，无法插入换气音符")
+            raise ValueError(_t("ai_tools.ornament.no_notes_breath"))
 
         if args.note_ids:
             targets = _select_target_notes(trk, note_ids=args.note_ids)
@@ -1796,7 +1838,7 @@ async def _tool_ornament_notes(args: OrnamentNotesArgs, _ctx: ToolExecutionConte
                         prev_e = max(prev_e, n.start_pos + n.length)
 
         if not targets:
-            raise ValueError("未匹配到任何可前置换气的目标音符")
+            raise ValueError(_t("ai_tools.ornament.no_breath_targets"))
 
         targets = sorted(targets, key=lambda x: (x.start_pos, x.key_number))
         truncated_targets = max(0, len(targets) - _MAX_ORNAMENT_TARGETS)
@@ -1863,7 +1905,7 @@ async def _tool_ornament_notes(args: OrnamentNotesArgs, _ctx: ToolExecutionConte
 
         if not created_ids:
             raise ValueError(
-                f"目标音符前置休止间隙均不足 {args.min_breath_gap_ticks} ticks 或已有换气，未能插入换气音符"
+                _t("ai_tools.ornament.breath_gap_too_small", min_gap=args.min_breath_gap_ticks)
             )
         trk.notes.sort(key=lambda n: (n.start_pos, n.key_number))
         return ToolOutcome(
@@ -1877,11 +1919,11 @@ async def _tool_ornament_notes(args: OrnamentNotesArgs, _ctx: ToolExecutionConte
                 "estimated_key": key_info["key"],
                 "scale_pitch_classes": scale_pcs,
             },
-            summary=f"在音轨「{trk.name}」乐句前插入 {len(created_ids)} 个换气音符 (br)",
+            summary=_t("ai_tools.ornament.breath_summary", name=trk.name, count=len(created_ids)),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=_notes_range_ticks(affected),
-            tx_title=f"插入 {len(created_ids)} 个乐句换气音符",
+            tx_title=_t("ai_tools.ornament.breath_tx", count=len(created_ids)),
         )
 
     # grace_note or mordent_turn
@@ -1898,7 +1940,7 @@ async def _tool_ornament_notes(args: OrnamentNotesArgs, _ctx: ToolExecutionConte
         if not _is_breath_or_skipped(n)
     ]
     if not targets:
-        raise ValueError("未匹配到任何目标音符，请提供 note_ids、slot_id 或 start_tick/end_tick")
+        raise ValueError(_t("ai_tools.err.no_target_notes"))
 
     targets = sorted(targets, key=lambda x: (x.start_pos, x.key_number))
     truncated_targets = max(0, len(targets) - _MAX_ORNAMENT_TARGETS)
@@ -1997,7 +2039,7 @@ async def _tool_ornament_notes(args: OrnamentNotesArgs, _ctx: ToolExecutionConte
                 glide_groups.append(([grace, note], max(20, min(90, g_len)), 60))
 
         if not created_ids:
-            raise ValueError("目标音符过短或处于锁定状态，未能插入前置调内倚音")
+            raise ValueError(_t("ai_tools.ornament.grace_none"))
         if args.add_glide and glide_groups:
             trk.params = _apply_batch_portamento_glides(trk.params, glide_groups)
         trk.notes.sort(key=lambda n: (n.start_pos, n.key_number))
@@ -2012,11 +2054,16 @@ async def _tool_ornament_notes(args: OrnamentNotesArgs, _ctx: ToolExecutionConte
                 "estimated_key": key_info["key"],
                 "scale_pitch_classes": scale_pcs,
             },
-            summary=f"为音轨「{trk.name}」{len(created_ids)} 个音符添加调内前置倚音（{key_info['key']}）",
+            summary=_t(
+                "ai_tools.ornament.grace_summary",
+                name=trk.name,
+                count=len(created_ids),
+                musical_key=key_info["key"],
+            ),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=_notes_range_ticks(affected),
-            tx_title=f"添加 {len(created_ids)} 个调内倚音",
+            tx_title=_t("ai_tools.ornament.grace_tx", count=len(created_ids)),
         )
 
     # style == "mordent_turn"
@@ -2105,7 +2152,7 @@ async def _tool_ornament_notes(args: OrnamentNotesArgs, _ctx: ToolExecutionConte
             glide_groups.append((seg_notes, max(20, min(60, orn_len)), 30))
 
     if not created_ids:
-        raise ValueError("目标音符过短（波音/转音花腔至少需要 120 ticks）或处于锁定状态")
+        raise ValueError(_t("ai_tools.ornament.mordent_none"))
     if args.add_glide and glide_groups:
         trk.params = _apply_batch_portamento_glides(trk.params, glide_groups)
     trk.notes.sort(key=lambda n: (n.start_pos, n.key_number))
@@ -2120,11 +2167,11 @@ async def _tool_ornament_notes(args: OrnamentNotesArgs, _ctx: ToolExecutionConte
             "estimated_key": key_info["key"],
             "scale_pitch_classes": scale_pcs,
         },
-        summary=f"在音轨「{trk.name}」生成调内波音/转音花腔（新增 {len(created_ids)} 个延音装饰音）",
+        summary=_t("ai_tools.ornament.mordent_summary", name=trk.name, count=len(created_ids)),
         mutated_project=proj,
         affected_track_ids=[trk.id],
         affected_range_ticks=_notes_range_ticks(affected),
-        tx_title="添加调内波音/转音花腔",
+        tx_title=_t("ai_tools.ornament.mordent_tx"),
     )
 
 
@@ -2136,7 +2183,7 @@ async def _tool_ornament_notes(args: OrnamentNotesArgs, _ctx: ToolExecutionConte
 class AnalyzeMusicalContextArgs(BaseModel):
     track_id: Optional[str] = None
     track_index: Optional[int] = Field(default=None, ge=0)
-    max_phrases: int = Field(default=48, ge=1, le=200, description="最多返回的乐句数量 (1..200)")
+    max_phrases: int = Field(default=48, ge=1, le=200, description="ai_tools.field.max_phrases")
 
     @field_validator("max_phrases", mode="before")
     @classmethod
@@ -2370,10 +2417,14 @@ async def _tool_analyze_musical_context(
             "truncated": len(active_slots) > len(phrases_out),
             "phrases": phrases_out,
         },
-        summary=(
-            f"分析音轨「{trk.name}」全局音乐语境：{estimated_key['key']}，"
-            f"音域 {pitch_range['low_pitch'] or '-'}..{pitch_range['high_pitch'] or '-'}，"
-            f"共 {len(phrases_out)}/{len(active_slots)} 个乐句"
+        summary=_t(
+            "ai_tools.context.summary",
+            name=trk.name,
+            musical_key=estimated_key["key"],
+            low=pitch_range["low_pitch"] or "-",
+            high=pitch_range["high_pitch"] or "-",
+            returned=len(phrases_out),
+            total=len(active_slots),
         ),
     )
 
@@ -2423,7 +2474,12 @@ async def _tool_get_structure(args: GetStructureArgs, _ctx: ToolExecutionContext
             "sections": sections_out,
             "slots": slots_out,
         },
-        summary=f"获取音轨「{trk.name}」曲式结构：{len(sections_out)} 个段落，{len(slots_out)} 个乐句槽位",
+        summary=_t(
+            "ai_tools.structure.get_summary",
+            name=trk.name,
+            sections=len(sections_out),
+            slots=len(slots_out),
+        ),
     )
 
 
@@ -2473,11 +2529,16 @@ async def _tool_auto_detect_structure(
                 for sl in trk.slots
             ],
         },
-        summary=f"自动识别音轨「{trk.name}」结构：{len(trk.sections)} 段、{len(trk.slots)} 个乐句槽位",
+        summary=_t(
+            "ai_tools.structure.detect_summary",
+            name=trk.name,
+            sections=len(trk.sections),
+            slots=len(trk.slots),
+        ),
         mutated_project=proj,
         affected_track_ids=[trk.id],
         affected_range_ticks=_notes_range_ticks(trk.notes),
-        tx_title="自动识别曲式段落与乐句槽位",
+        tx_title=_t("ai_tools.structure.detect_tx"),
     )
 
 
@@ -2510,7 +2571,7 @@ async def _tool_manage_sections(args: ManageSectionsArgs, _ctx: ToolExecutionCon
         )
         e_t = args.end_tick if args.end_tick is not None else (s_t + 1920)
         if e_t < s_t:
-            raise ValueError("段落结束位置不能小于起始位置")
+            raise ValueError(_t("ai_tools.sections.invalid_range"))
         sec = SectionItem(
             id=f"sec_{uuid.uuid4().hex[:8]}",
             index=sec_idx,
@@ -2525,16 +2586,16 @@ async def _tool_manage_sections(args: ManageSectionsArgs, _ctx: ToolExecutionCon
             item.index = i
         return ToolOutcome(
             data={"action": "add", "section": sec.model_dump()},
-            summary=f"新增曲式段落「{sec.label}」[{sec.start_tick}..{sec.end_tick}]",
+            summary=_t("ai_tools.sections.add_summary", label=sec.label, start=sec.start_tick, end=sec.end_tick),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=(sec.start_tick, sec.end_tick),
-            tx_title=f"新增段落 {sec.label}",
+            tx_title=_t("ai_tools.sections.add_tx", label=sec.label),
         )
 
     if args.action == "reorder":
         if not args.section_ids_order:
-            raise ValueError("reorder 操作需要提供 section_ids_order 列表")
+            raise ValueError(_t("ai_tools.sections.reorder_missing"))
         by_id = {s.id: s for s in trk.sections}
         reordered: list[SectionItem] = []
         for sid in args.section_ids_order:
@@ -2548,21 +2609,21 @@ async def _tool_manage_sections(args: ManageSectionsArgs, _ctx: ToolExecutionCon
         trk.sections = reordered
         return ToolOutcome(
             data={"action": "reorder", "section_ids": [s.id for s in trk.sections]},
-            summary=f"重新排列 {len(trk.sections)} 个曲式段落顺序",
+            summary=_t("ai_tools.sections.reorder_summary", count=len(trk.sections)),
             mutated_project=proj,
             affected_track_ids=[trk.id],
-            tx_title="调整曲式段落顺序",
+            tx_title=_t("ai_tools.sections.reorder_tx"),
         )
 
     if not args.section_id:
-        raise ValueError(f"{args.action} 操作需要提供 section_id")
+        raise ValueError(_t("ai_tools.sections.missing_id", action=args.action))
     sec = next((s for s in trk.sections if s.id == args.section_id), None)
     if sec is None:
-        raise ValueError(f"未找到曲式段落 ID: {args.section_id}")
+        raise ValueError(_t("ai_tools.sections.not_found", section_id=args.section_id))
 
     if args.action == "rename":
         if not args.label and not args.color:
-            raise ValueError("rename 操作需要提供新的 label 或 color")
+            raise ValueError(_t("ai_tools.sections.rename_missing"))
         old_label = sec.label
         if args.label:
             sec.label = args.label.strip()
@@ -2570,11 +2631,11 @@ async def _tool_manage_sections(args: ManageSectionsArgs, _ctx: ToolExecutionCon
             sec.color = args.color.strip()
         return ToolOutcome(
             data={"action": "rename", "section": sec.model_dump()},
-            summary=f"更新段落「{old_label}」为「{sec.label}」",
+            summary=_t("ai_tools.sections.rename_summary", old=old_label, new=sec.label),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=(sec.start_tick, sec.end_tick),
-            tx_title=f"重命名段落 {sec.label}",
+            tx_title=_t("ai_tools.sections.rename_tx", label=sec.label),
         )
 
     # delete
@@ -2587,11 +2648,11 @@ async def _tool_manage_sections(args: ManageSectionsArgs, _ctx: ToolExecutionCon
             sl.section_id = fallback_sec
     return ToolOutcome(
         data={"action": "delete", "deleted_section_id": args.section_id, "remaining": len(trk.sections)},
-        summary=f"删除曲式段落「{sec.label}」",
+        summary=_t("ai_tools.sections.delete_summary", label=sec.label),
         mutated_project=proj,
         affected_track_ids=[trk.id],
         affected_range_ticks=(sec.start_tick, sec.end_tick),
-        tx_title=f"删除段落 {sec.label}",
+        tx_title=_t("ai_tools.sections.delete_tx", label=sec.label),
     )
 
 
@@ -2617,7 +2678,7 @@ class ManageSlotsArgs(BaseModel):
     split_tick: Optional[int] = Field(default=None, ge=0)
     lyric_text: str = Field(default="", max_length=4000)
     lyric_language: Optional[LyricLanguage] = None
-    swap: bool = Field(default=False, description="swap_or_copy_lyric 为 True 时互换歌词，False 时复制到目标槽位")
+    swap: bool = Field(default=False, description="ai_tools.field.swap_flag")
 
     @field_validator("start_tick", "end_tick", "split_tick", mode="before")
     @classmethod
@@ -2633,7 +2694,7 @@ async def _tool_manage_slots(args: ManageSlotsArgs, _ctx: ToolExecutionContext) 
 
     if args.action in ("add", "create_from_range"):
         if args.start_tick is None or args.end_tick is None or args.end_tick <= args.start_tick:
-            raise ValueError(f"{args.action} 需要合法的 start_tick < end_tick")
+            raise ValueError(_t("ai_tools.slots.invalid_range", action=args.action))
         sec_id = args.section_id or (trk.sections[0].id if trk.sections else None)
         sl = PhraseSlot(
             id=f"slot_{uuid.uuid4().hex[:8]}",
@@ -2648,24 +2709,24 @@ async def _tool_manage_slots(args: ManageSlotsArgs, _ctx: ToolExecutionContext) 
         rep = _realign_track_slots(proj, trk)
         return ToolOutcome(
             data={"action": args.action, "slot": sl.model_dump(), "total_slots": len(trk.slots), "total_assigned": rep.total_assigned},
-            summary=f"新增乐句槽位 [{sl.start_tick}..{sl.end_tick}]",
+            summary=_t("ai_tools.slots.add_summary", start=sl.start_tick, end=sl.end_tick),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=(sl.start_tick, sl.end_tick),
-            tx_title="新增乐句槽位",
+            tx_title=_t("ai_tools.slots.add_tx"),
         )
 
     if not args.slot_id:
-        raise ValueError(f"{args.action} 操作需要提供 slot_id")
+        raise ValueError(_t("ai_tools.slots.missing_id", action=args.action))
     idx = next((i for i, s in enumerate(trk.slots) if s.id == args.slot_id), -1)
     if idx < 0:
-        raise ValueError(f"未找到乐句槽位 ID: {args.slot_id}")
+        raise ValueError(_t("ai_tools.slots.not_found", slot_id=args.slot_id))
     sl = trk.slots[idx]
 
     if args.action == "split_at_tick":
         cut = args.split_tick if args.split_tick is not None else (sl.start_tick + sl.end_tick) // 2
         if not (sl.start_tick < cut < sl.end_tick):
-            raise ValueError(f"切分位置 {cut} 必须严格位于槽位范围 ({sl.start_tick}, {sl.end_tick}) 内")
+            raise ValueError(_t("ai_tools.slots.split_oob", cut=cut, start=sl.start_tick, end=sl.end_tick))
         right = PhraseSlot(
             id=f"slot_{uuid.uuid4().hex[:8]}",
             section_id=sl.section_id,
@@ -2680,16 +2741,16 @@ async def _tool_manage_slots(args: ManageSlotsArgs, _ctx: ToolExecutionContext) 
         _realign_track_slots(proj, trk)
         return ToolOutcome(
             data={"action": "split_at_tick", "left_slot_id": sl.id, "right_slot_id": right.id, "split_tick": cut},
-            summary=f"在 {cut} tick 处拆分乐句槽位",
+            summary=_t("ai_tools.slots.split_summary", cut=cut),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=(sl.start_tick, right.end_tick),
-            tx_title="拆分乐句槽位",
+            tx_title=_t("ai_tools.slots.split_tx"),
         )
 
     if args.action == "merge_next":
         if idx + 1 >= len(trk.slots):
-            raise ValueError("该槽位已是最后一个槽位，无法向后合并")
+            raise ValueError(_t("ai_tools.slots.merge_last_err"))
         nxt = trk.slots.pop(idx + 1)
         sl.end_tick = max(sl.end_tick, nxt.end_tick)
         if nxt.lyric_text.strip():
@@ -2697,11 +2758,11 @@ async def _tool_manage_slots(args: ManageSlotsArgs, _ctx: ToolExecutionContext) 
         _realign_track_slots(proj, trk)
         return ToolOutcome(
             data={"action": "merge_next", "merged_slot_id": sl.id, "removed_slot_id": nxt.id},
-            summary=f"合并相邻乐句槽位至 [{sl.start_tick}..{sl.end_tick}]",
+            summary=_t("ai_tools.slots.merge_summary", start=sl.start_tick, end=sl.end_tick),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=(sl.start_tick, sl.end_tick),
-            tx_title="合并乐句槽位",
+            tx_title=_t("ai_tools.slots.merge_tx"),
         )
 
     if args.action == "delete":
@@ -2709,11 +2770,11 @@ async def _tool_manage_slots(args: ManageSlotsArgs, _ctx: ToolExecutionContext) 
         _realign_track_slots(proj, trk)
         return ToolOutcome(
             data={"action": "delete", "deleted_slot_id": removed.id, "remaining_slots": len(trk.slots)},
-            summary=f"删除乐句槽位 {removed.id}",
+            summary=_t("ai_tools.slots.delete_summary", slot_id=removed.id),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=(removed.start_tick, removed.end_tick),
-            tx_title="删除乐句槽位",
+            tx_title=_t("ai_tools.slots.delete_tx"),
         )
 
     if args.action == "duplicate":
@@ -2726,35 +2787,35 @@ async def _tool_manage_slots(args: ManageSlotsArgs, _ctx: ToolExecutionContext) 
         _realign_track_slots(proj, trk)
         return ToolOutcome(
             data={"action": "duplicate", "source_slot_id": sl.id, "new_slot": dup.model_dump()},
-            summary=f"复制乐句槽位至 [{dup.start_tick}..{dup.end_tick}]",
+            summary=_t("ai_tools.slots.dup_summary", start=dup.start_tick, end=dup.end_tick),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=(dup.start_tick, dup.end_tick),
-            tx_title="复制乐句槽位",
+            tx_title=_t("ai_tools.slots.dup_tx"),
         )
 
     if args.action == "move_to_section":
         if not args.section_id:
-            raise ValueError("move_to_section 需要提供 section_id")
+            raise ValueError(_t("ai_tools.slots.move_missing_sec"))
         target_sec = next((s for s in trk.sections if s.id == args.section_id), None)
         if target_sec is None:
-            raise ValueError(f"未找到目标段落 ID: {args.section_id}")
+            raise ValueError(_t("ai_tools.slots.target_sec_not_found", section_id=args.section_id))
         sl.section_id = target_sec.id
         return ToolOutcome(
             data={"action": "move_to_section", "slot_id": sl.id, "section_id": target_sec.id},
-            summary=f"将乐句槽位归属移动至段落「{target_sec.label}」",
+            summary=_t("ai_tools.slots.move_summary", label=target_sec.label),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=(sl.start_tick, sl.end_tick),
-            tx_title=f"移动槽位至段落 {target_sec.label}",
+            tx_title=_t("ai_tools.slots.move_tx", label=target_sec.label),
         )
 
     if args.action == "swap_or_copy_lyric":
         if not args.target_slot_id:
-            raise ValueError("swap_or_copy_lyric 需要提供 target_slot_id")
+            raise ValueError(_t("ai_tools.slots.swap_missing_target"))
         tgt = next((s for s in trk.slots if s.id == args.target_slot_id), None)
         if tgt is None:
-            raise ValueError(f"未找到目标乐句槽位 ID: {args.target_slot_id}")
+            raise ValueError(_t("ai_tools.slots.target_slot_not_found", slot_id=args.target_slot_id))
         if args.swap:
             sl.lyric_text, tgt.lyric_text = tgt.lyric_text, sl.lyric_text
             sl.reading_overrides, tgt.reading_overrides = tgt.reading_overrides, sl.reading_overrides
@@ -2764,14 +2825,17 @@ async def _tool_manage_slots(args: ManageSlotsArgs, _ctx: ToolExecutionContext) 
             tgt.reading_overrides = dict(sl.reading_overrides)
             tgt.slur_spans = dict(sl.slur_spans)
         _realign_track_slots(proj, trk)
-        verb = "互换" if args.swap else "复制"
         return ToolOutcome(
             data={"action": "swap_or_copy_lyric", "swap": args.swap, "slot_id": sl.id, "target_slot_id": tgt.id},
-            summary=f"{verb}乐句槽位 {sl.id} 与 {tgt.id} 的歌词并重新对齐",
+            summary=_t(
+                "ai_tools.slots.swap_summary" if args.swap else "ai_tools.slots.copy_summary",
+                src=sl.id,
+                dst=tgt.id,
+            ),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=(min(sl.start_tick, tgt.start_tick), max(sl.end_tick, tgt.end_tick)),
-            tx_title=f"{verb}乐句槽位歌词",
+            tx_title=_t("ai_tools.slots.swap_tx" if args.swap else "ai_tools.slots.copy_tx"),
         )
 
     # clear_lyric
@@ -2781,11 +2845,11 @@ async def _tool_manage_slots(args: ManageSlotsArgs, _ctx: ToolExecutionContext) 
     _realign_track_slots(proj, trk)
     return ToolOutcome(
         data={"action": "clear_lyric", "slot_id": sl.id},
-        summary=f"清空乐句槽位 {sl.id} 歌词",
+        summary=_t("ai_tools.slots.clear_summary", slot_id=sl.id),
         mutated_project=proj,
         affected_track_ids=[trk.id],
         affected_range_ticks=(sl.start_tick, sl.end_tick),
-        tx_title="清空乐句槽位歌词",
+        tx_title=_t("ai_tools.slots.clear_tx"),
     )
 
 
@@ -2795,8 +2859,10 @@ async def _tool_manage_slots(args: ManageSlotsArgs, _ctx: ToolExecutionContext) 
 
 
 class AnalyzeLyricsMoraArgs(BaseModel):
-    text: str = Field(max_length=20000, description="待分拍校验的歌词文本")
-    lyric_language: Optional[LyricLanguage] = Field(default=None, description="语言 ja/zh/en，省略则沿用当前工程")
+    text: str = Field(max_length=20000, description="ai_tools.field.analyze_text")
+    lyric_language: Optional[LyricLanguage] = Field(
+        default=None, description="ai_tools.field.lyric_language_opt"
+    )
     reading_overrides: dict[str, str] = Field(default_factory=dict)
     kana_mode: Optional[KanaOutputMode] = None
     sokuon_strategy: Optional[SokuonStrategy] = None
@@ -2852,7 +2918,12 @@ async def _tool_analyze_lyrics_mora(
             "tokens": tokens_brief,
             "morae": morae_brief,
         },
-        summary=f"分拍分析完成（{rules.lyric_language}）：共 {res.total_morae} 拍 / {len(res.tokens)} 个词元",
+        summary=_t(
+            "ai_tools.lyrics.analyze_summary",
+            lyric_lang=rules.lyric_language,
+            morae=res.total_morae,
+            tokens=len(res.tokens),
+        ),
     )
 
 
@@ -2874,7 +2945,7 @@ async def _tool_fill_slot_lyrics(
     _, trk = _resolve_track(proj, args.track_id, args.track_index)
     sl = next((s for s in trk.slots if s.id == args.slot_id), None)
     if sl is None:
-        raise ValueError(f"未找到乐句槽位 ID: {args.slot_id}")
+        raise ValueError(_t("ai_tools.slots.not_found", slot_id=args.slot_id))
 
     sl.lyric_text = args.lyric_text
     if args.lyric_language is not None:
@@ -2911,11 +2982,18 @@ async def _tool_fill_slot_lyrics(
             "exact_match": len(overflow_list) == 0 and len(unfilled_ids) == 0,
             "notes_preview": note_preview,
         },
-        summary=f"槽位 {sl.id} 填词对齐：填充 {assigned}/{note_count} 音符，溢出 {len(overflow_list)} 拍，空余 {len(unfilled_ids)} 音符",
+        summary=_t(
+            "ai_tools.lyrics.fill_slot_summary",
+            slot_id=sl.id,
+            assigned=assigned,
+            total=note_count,
+            overflow=len(overflow_list),
+            unfilled=len(unfilled_ids),
+        ),
         mutated_project=proj,
         affected_track_ids=[trk.id],
         affected_range_ticks=(sl.start_tick, sl.end_tick),
-        tx_title=f"填词对齐槽位 {sl.id}",
+        tx_title=_t("ai_tools.lyrics.fill_slot_tx", slot_id=sl.id),
     )
 
 
@@ -2931,8 +3009,12 @@ class BatchFillLyricsArgs(BaseModel):
     track_id: Optional[str] = None
     track_index: Optional[int] = Field(default=None, ge=0)
     slot_updates: Optional[list[SlotFillItem]] = Field(default=None, max_length=500)
-    slot_lyrics: Optional[dict[str, str]] = Field(default=None, description="slot_id -> lyric_text 映射")
-    bulk_text: Optional[str] = Field(default=None, max_length=100000, description="整首多行歌词（每行依次填入一个乐句槽位）")
+    slot_lyrics: Optional[dict[str, str]] = Field(
+        default=None, description="ai_tools.field.slot_lyrics_map"
+    )
+    bulk_text: Optional[str] = Field(
+        default=None, max_length=100000, description="ai_tools.field.bulk_text"
+    )
 
 
 async def _tool_batch_fill_lyrics(
@@ -2958,7 +3040,7 @@ async def _tool_batch_fill_lyrics(
         for sid, text in args.slot_lyrics.items():
             sl = slot_map.get(sid)
             if sl is None:
-                raise ValueError(f"未找到乐句槽位 ID: {sid}")
+                raise ValueError(_t("ai_tools.slots.not_found", slot_id=sid))
             sl.lyric_text = text
             touched_slots.append(sl)
 
@@ -2966,7 +3048,7 @@ async def _tool_batch_fill_lyrics(
         for item in args.slot_updates:
             sl = slot_map.get(item.slot_id)
             if sl is None:
-                raise ValueError(f"未找到乐句槽位 ID: {item.slot_id}")
+                raise ValueError(_t("ai_tools.slots.not_found", slot_id=item.slot_id))
             sl.lyric_text = item.lyric_text
             if item.lyric_language is not None:
                 sl.lyric_language = item.lyric_language
@@ -2977,7 +3059,7 @@ async def _tool_batch_fill_lyrics(
             touched_slots.append(sl)
 
     if not touched_slots:
-        raise ValueError("batch_fill_lyrics 需要提供 bulk_text、slot_lyrics 或 slot_updates 之一")
+        raise ValueError(_t("ai_tools.lyrics.batch_missing"))
 
     rep = _realign_track_slots(proj, trk)
     slot_summaries = []
@@ -3015,11 +3097,17 @@ async def _tool_batch_fill_lyrics(
             "unfilled_slots": unfilled_slots,
             "slot_reports": slot_summaries,
         },
-        summary=f"批量填词对齐音轨「{trk.name}」：已填充 {rep.total_assigned}/{rep.total_notes} 音符，总溢出 {rep.total_overflow} 拍",
+        summary=_t(
+            "ai_tools.lyrics.batch_summary",
+            name=trk.name,
+            assigned=rep.total_assigned,
+            total=rep.total_notes,
+            overflow=rep.total_overflow,
+        ),
         mutated_project=proj,
         affected_track_ids=[trk.id],
         affected_range_ticks=(r_lo, r_hi),
-        tx_title="批量填词与分拍对齐",
+        tx_title=_t("ai_tools.lyrics.batch_tx"),
     )
 
 
@@ -3046,29 +3134,29 @@ async def _tool_manage_notepad(args: ManageNotepadArgs, _ctx: ToolExecutionConte
         ]
         return ToolOutcome(
             data={"pages": pages, "count": len(pages)},
-            summary=f"列出工程歌词本共 {len(pages)} 页",
+            summary=_t("ai_tools.notepad.list_summary", count=len(pages)),
         )
 
     if args.action == "read":
         if not proj.notepad_pages:
-            return ToolOutcome(data={"page": None}, summary="工程歌词本当前为空")
+            return ToolOutcome(data={"page": None}, summary=_t("ai_tools.notepad.empty"))
         page = (
             next((p for p in proj.notepad_pages if p.id == args.page_id), None)
             if args.page_id
             else proj.notepad_pages[0]
         )
         if page is None:
-            raise ValueError(f"未找到歌词本页面 ID: {args.page_id}")
+            raise ValueError(_t("ai_tools.notepad.not_found", page_id=args.page_id))
         return ToolOutcome(
             data={"page": page.model_dump()},
-            summary=f"读取歌词本页面「{page.title}」（{len(page.content)} 字符）",
+            summary=_t("ai_tools.notepad.read_summary", title=page.title, length=len(page.content)),
         )
 
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     if args.action == "add":
         if len(proj.notepad_pages) >= 64:
-            raise ValueError("歌词本页数已达上限 (64)")
+            raise ValueError(_t("ai_tools.notepad.limit_reached"))
         new_page = NotepadPage(
             id=f"np_{uuid.uuid4().hex[:8]}",
             title=(args.title or f"{len(proj.notepad_pages) + 1:02d}").strip(),
@@ -3080,42 +3168,42 @@ async def _tool_manage_notepad(args: ManageNotepadArgs, _ctx: ToolExecutionConte
         proj.editor_state = cur_es.model_copy(update={"active_notepad_page_id": new_page.id})
         return ToolOutcome(
             data={"action": "add", "page": new_page.model_dump()},
-            summary=f"新建歌词本页面「{new_page.title}」",
+            summary=_t("ai_tools.notepad.add_summary", title=new_page.title),
             mutated_project=proj,
-            tx_title=f"新建歌词本 {new_page.title}",
+            tx_title=_t("ai_tools.notepad.add_tx", title=new_page.title),
         )
 
     if not args.page_id:
-        raise ValueError(f"{args.action} 操作需要提供 page_id")
+        raise ValueError(_t("ai_tools.notepad.missing_id", action=args.action))
     page = next((p for p in proj.notepad_pages if p.id == args.page_id), None)
     if page is None:
-        raise ValueError(f"未找到歌词本页面 ID: {args.page_id}")
+        raise ValueError(_t("ai_tools.notepad.not_found", page_id=args.page_id))
 
     if args.action == "rename":
         if not args.title:
-            raise ValueError("rename 操作需要提供新的 title")
+            raise ValueError(_t("ai_tools.notepad.rename_missing"))
         old_title = page.title
         page.title = args.title.strip()
         page.updated_at = now_iso
         return ToolOutcome(
             data={"action": "rename", "page": page.model_dump()},
-            summary=f"重命名歌词本「{old_title}」为「{page.title}」",
+            summary=_t("ai_tools.notepad.rename_summary", old=old_title, new=page.title),
             mutated_project=proj,
-            tx_title=f"重命名歌词本 {page.title}",
+            tx_title=_t("ai_tools.notepad.rename_tx", title=page.title),
         )
 
     if args.action == "update":
         if args.content is None:
-            raise ValueError("update 操作需要提供 content")
+            raise ValueError(_t("ai_tools.notepad.update_missing"))
         page.content = args.content
         if args.title:
             page.title = args.title.strip()
         page.updated_at = now_iso
         return ToolOutcome(
             data={"action": "update", "page_id": page.id, "title": page.title, "length": len(page.content)},
-            summary=f"更新歌词本页面「{page.title}」（{len(page.content)} 字符）",
+            summary=_t("ai_tools.notepad.update_summary", title=page.title, length=len(page.content)),
             mutated_project=proj,
-            tx_title=f"更新歌词本 {page.title}",
+            tx_title=_t("ai_tools.notepad.update_tx", title=page.title),
         )
 
     # delete
@@ -3125,9 +3213,9 @@ async def _tool_manage_notepad(args: ManageNotepadArgs, _ctx: ToolExecutionConte
         proj.editor_state = proj.editor_state.model_copy(update={"active_notepad_page_id": next_id})
     return ToolOutcome(
         data={"action": "delete", "deleted_page_id": args.page_id, "remaining": len(proj.notepad_pages)},
-        summary=f"删除歌词本页面「{page.title}」",
+        summary=_t("ai_tools.notepad.delete_summary", title=page.title),
         mutated_project=proj,
-        tx_title=f"删除歌词本 {page.title}",
+        tx_title=_t("ai_tools.notepad.delete_tx", title=page.title),
     )
 
 
@@ -3200,7 +3288,12 @@ async def _tool_inspect_expression_curves(
             "retake_regions": retakes,
             "active_seed": params.active_seed,
         },
-        summary=f"检查音轨「{trk.name}」调音参数：{len(p_pts)} 个音高锚点，{len(curves_summary)} 条活动曲线通道",
+        summary=_t(
+            "ai_tools.expr.inspect_summary",
+            name=trk.name,
+            pitch_pts=len(p_pts),
+            channels=len(curves_summary),
+        ),
     )
 
 
@@ -3230,7 +3323,7 @@ async def _tool_predict_ai_baseline_curves(
         trk, start_tick=args.start_tick, end_tick=args.end_tick, fallback_to_all=True
     )
     if not notes:
-        raise ValueError("指定区间内没有任何音符，无法预测基线曲线")
+        raise ValueError(_t("ai_tools.expr.predict_no_notes"))
     if len(notes) > 600:
         notes = notes[:600]
 
@@ -3241,7 +3334,7 @@ async def _tool_predict_ai_baseline_curves(
 
     if eff_engine == "diffsinger":
         if not eff_bank:
-            raise ValueError("DiffSinger 曲线预测需要指定 bank_id 或先为音轨绑定 DiffSinger 声库")
+            raise ValueError(_t("ai_tools.expr.predict_need_bank"))
         clean_bank = validate_bank_id(eff_bank)
         raw_res = await anyio.to_thread.run_sync(
             functools.partial(
@@ -3281,7 +3374,12 @@ async def _tool_predict_ai_baseline_curves(
             "base_variance": variance_summary,
             "capabilities": raw_res.get("capabilities"),
         },
-        summary=f"预测音轨「{trk.name}」AI 基线表现力曲线（引擎：{eff_engine}，覆盖 {len(notes)} 音符）",
+        summary=_t(
+            "ai_tools.expr.predict_summary",
+            name=trk.name,
+            engine=eff_engine,
+            count=len(notes),
+        ),
     )
 
 
@@ -3482,11 +3580,16 @@ async def _tool_set_pitch_control_points(
             "upserted_count": len(upserted),
             "total_pitch_points": len(params.pitch_points),
         },
-        summary=f"更新音轨「{trk.name}」PCHIP 音高锚点（写入 {len(upserted)} 点，总计 {len(params.pitch_points)} 点）",
+        summary=_t(
+            "ai_tools.expr.pitch_summary",
+            name=trk.name,
+            upserted=len(upserted),
+            total=len(params.pitch_points),
+        ),
         mutated_project=proj,
         affected_track_ids=[trk.id],
         affected_range_ticks=aff_range,
-        tx_title="调整 PCHIP 音高控制锚点",
+        tx_title=_t("ai_tools.expr.pitch_tx"),
     )
 
 
@@ -3560,7 +3663,7 @@ async def _tool_apply_vocal_gesture(
         fallback_to_all=False,
     )
     if not notes:
-        raise ValueError("未匹配到任何目标音符，请提供 note_ids、slot_id 或 start_tick/end_tick")
+        raise ValueError(_t("ai_tools.err.no_target_notes"))
 
     g = args.gesture
     if g == "scoop":
@@ -3570,7 +3673,7 @@ async def _tool_apply_vocal_gesture(
         if args.duration_ratio is not None:
             kw["duration_ratio"] = args.duration_ratio
         new_params, info = curve_macros.scoop(trk.params, notes, **kw)
-        label = "入音滑音 (scoop)"
+        label = _t("ai_tools.gesture.scoop")
     elif g == "fall":
         kw = {}
         if args.cents is not None:
@@ -3578,13 +3681,13 @@ async def _tool_apply_vocal_gesture(
         if args.duration_ratio is not None:
             kw["duration_ratio"] = args.duration_ratio
         new_params, info = curve_macros.fall(trk.params, notes, **kw)
-        label = "尾音下坠/上挑 (fall)"
+        label = _t("ai_tools.gesture.fall")
     elif g == "portamento":
         kw = {}
         if args.transition_ticks is not None:
             kw["transition_ticks"] = args.transition_ticks
         new_params, info = curve_macros.portamento(trk.params, notes, **kw)
-        label = "连音过渡弯音 (portamento)"
+        label = _t("ai_tools.gesture.portamento")
     elif g == "vibrato_ramp":
         kw = {}
         if args.depth_cents is not None:
@@ -3594,7 +3697,7 @@ async def _tool_apply_vocal_gesture(
         if args.delay_ratio is not None:
             kw["delay_ratio"] = args.delay_ratio
         new_params, info = curve_macros.vibrato_ramp(trk.params, notes, **kw)
-        label = "渐强颤音 (vibrato_ramp)"
+        label = _t("ai_tools.gesture.vibrato_ramp")
     elif g == "breathy_release":
         kw = {}
         if args.breathiness_peak is not None:
@@ -3602,7 +3705,7 @@ async def _tool_apply_vocal_gesture(
         if args.dynamics_drop_db is not None:
             kw["dynamics_drop_db"] = args.dynamics_drop_db
         new_params, info = curve_macros.breathy_release(trk.params, notes, **kw)
-        label = "气声收尾 (breathy_release)"
+        label = _t("ai_tools.gesture.breathy_release")
     elif g == "tension_push":
         kw = {"per_note": args.per_note}
         if args.tension_peak is not None:
@@ -3612,7 +3715,7 @@ async def _tool_apply_vocal_gesture(
         if args.dynamics_boost_db is not None:
             kw["dynamics_boost_db"] = args.dynamics_boost_db
         new_params, info = curve_macros.tension_push(trk.params, notes, **kw)
-        label = "高潮张力推进 (tension_push)"
+        label = _t("ai_tools.gesture.tension_push")
     elif g == "falsetto_flip":
         kw = {}
         if args.breathiness_peak is not None:
@@ -3626,7 +3729,7 @@ async def _tool_apply_vocal_gesture(
         if args.pitch_drift_cents is not None:
             kw["pitch_drift_cents"] = args.pitch_drift_cents
         new_params, info = curve_macros.falsetto_flip(trk.params, notes, **kw)
-        label = "假音气声翻转 (falsetto_flip)"
+        label = _t("ai_tools.gesture.falsetto_flip")
     elif g == "sob_break":
         kw = {}
         if args.position_ratio is not None:
@@ -3640,7 +3743,7 @@ async def _tool_apply_vocal_gesture(
         if args.break_ticks is not None:
             kw["break_ticks"] = args.break_ticks
         new_params, info = curve_macros.sob_break(trk.params, notes, **kw)
-        label = "哭腔哽咽断奏 (sob_break)"
+        label = _t("ai_tools.gesture.sob_break")
     elif g == "growl_accent":
         kw = {}
         if args.growl_peak is not None:
@@ -3650,7 +3753,7 @@ async def _tool_apply_vocal_gesture(
         if args.dynamics_boost_db is not None:
             kw["dynamics_boost_db"] = args.dynamics_boost_db
         new_params, info = curve_macros.growl_accent(trk.params, notes, **kw)
-        label = "嘶哑爆发重音 (growl_accent)"
+        label = _t("ai_tools.gesture.growl_accent")
     elif g == "straight_contrast":
         kw = {}
         if args.expr_level is not None:
@@ -3658,7 +3761,7 @@ async def _tool_apply_vocal_gesture(
         if args.pitch_flatten_strength is not None:
             kw["pitch_flatten_strength"] = args.pitch_flatten_strength
         new_params, info = curve_macros.straight_contrast(trk.params, notes, **kw)
-        label = "克制直音反差 (straight_contrast)"
+        label = _t("ai_tools.gesture.straight_contrast")
     else:
         kw = {}
         if args.peak_ratio is not None:
@@ -3672,18 +3775,18 @@ async def _tool_apply_vocal_gesture(
         if args.expr_peak is not None:
             kw["expr_peak"] = args.expr_peak
         new_params, info = curve_macros.phrase_arch(trk.params, notes, **kw)
-        label = "乐句拱形动态 (phrase_arch)"
+        label = _t("ai_tools.gesture.phrase_arch")
 
     trk.params = new_params
     r = info.get("range_ticks")
     aff_range = (int(r[0]), int(r[1])) if isinstance(r, list) and len(r) == 2 else _notes_range_ticks(notes)
     return ToolOutcome(
         data={"track_id": trk.id, **info},
-        summary=f"对音轨「{trk.name}」{len(notes)} 个音符施加声乐技法：{label}",
+        summary=_t("ai_tools.gesture.summary", name=trk.name, count=len(notes), label=label),
         mutated_project=proj,
         affected_track_ids=[trk.id],
         affected_range_ticks=aff_range,
-        tx_title=f"施加声乐技法：{label}",
+        tx_title=_t("ai_tools.gesture.tx", label=label),
     )
 
 
@@ -3735,7 +3838,7 @@ class EditExpressionCurveArgs(BaseModel):
     track_index: Optional[int] = Field(default=None, ge=0)
     channel: Optional[str] = Field(
         default=None,
-        description="曲线通道名（13 条标准通道之一；smooth 支持 pitch_points；erase 支持 pitch_points 或 all）",
+        description="ai_tools.field.curve_channel",
     )
     keyframes: Optional[list[CurveKeyframeInput]] = Field(default=None, max_length=1000)
     interpolation: Literal["linear", "smooth", "step"] = "smooth"
@@ -3793,18 +3896,22 @@ async def _tool_edit_expression_curve(
         trk.params = params
         return ToolOutcome(
             data={"action": "set_morph_speaker", "track_id": trk.id, "morph_target_speaker": params.morph_target_speaker},
-            summary=f"设置音轨「{trk.name}」音色融合目标说话人为 {params.morph_target_speaker or '无'}",
+            summary=_t(
+                "ai_tools.expr.morph_summary",
+                name=trk.name,
+                speaker=params.morph_target_speaker or _t("ai_tools.expr.none_speaker"),
+            ),
             mutated_project=proj,
             affected_track_ids=[trk.id],
-            tx_title="设置音色融合目标说话人",
+            tx_title=_t("ai_tools.expr.morph_tx"),
         )
 
     if not args.channel:
-        raise ValueError(f"{args.action} 操作需要指定 channel")
+        raise ValueError(_t("ai_tools.expr.channel_required", action=args.action))
 
     if args.action == "draw":
         if not args.keyframes:
-            raise ValueError("draw 操作需要提供非空的 keyframes 关键帧列表")
+            raise ValueError(_t("ai_tools.expr.draw_keyframes_required"))
         kf_pairs = [(k.tick, k.value) for k in args.keyframes]
         new_params, info = curve_macros.draw_curve_keyframes(
             trk.params,
@@ -3817,15 +3924,15 @@ async def _tool_edit_expression_curve(
         r = info["range_ticks"]
         return ToolOutcome(
             data={"action": "draw", "track_id": trk.id, **info},
-            summary=f"绘制音轨「{trk.name}」{args.channel} 曲线（{len(kf_pairs)} 关键帧）",
+            summary=_t("ai_tools.expr.draw_summary", name=trk.name, channel=args.channel, count=len(kf_pairs)),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=(int(r[0]), int(r[1])),
-            tx_title=f"绘制 {args.channel} 表现力曲线",
+            tx_title=_t("ai_tools.expr.draw_tx", channel=args.channel),
         )
 
     if args.start_tick is None or args.end_tick is None:
-        raise ValueError(f"{args.action} 操作需要提供 start_tick 与 end_tick")
+        raise ValueError(_t("ai_tools.expr.range_required", action=args.action))
 
     if args.action == "smooth":
         new_params, info = curve_macros.smooth_curve_range(
@@ -3841,11 +3948,17 @@ async def _tool_edit_expression_curve(
         trk.params = new_params
         return ToolOutcome(
             data={"action": "smooth", "track_id": trk.id, **info},
-            summary=f"平滑音轨「{trk.name}」{args.channel} 曲线 [{args.start_tick}..{args.end_tick}]",
+            summary=_t(
+                "ai_tools.expr.smooth_summary",
+                name=trk.name,
+                channel=args.channel,
+                start=args.start_tick,
+                end=args.end_tick,
+            ),
             mutated_project=proj,
             affected_track_ids=[trk.id],
             affected_range_ticks=(args.start_tick, args.end_tick),
-            tx_title=f"平滑 {args.channel} 曲线",
+            tx_title=_t("ai_tools.expr.smooth_tx", channel=args.channel),
         )
 
     # erase
@@ -3855,11 +3968,17 @@ async def _tool_edit_expression_curve(
     trk.params = new_params
     return ToolOutcome(
         data={"action": "erase", "track_id": trk.id, **info},
-        summary=f"擦除音轨「{trk.name}」{args.channel} 区间 [{args.start_tick}..{args.end_tick}]",
+        summary=_t(
+            "ai_tools.expr.erase_summary",
+            name=trk.name,
+            channel=args.channel,
+            start=args.start_tick,
+            end=args.end_tick,
+        ),
         mutated_project=proj,
         affected_track_ids=[trk.id],
         affected_range_ticks=(args.start_tick, args.end_tick),
-        tx_title=f"擦除 {args.channel} 曲线",
+        tx_title=_t("ai_tools.expr.erase_tx", channel=args.channel),
     )
 
 
@@ -3893,15 +4012,15 @@ async def _tool_set_phoneme_timing(
     if args.overrides:
         for ov in args.overrides:
             if ov.note_id not in note_by_id:
-                raise ValueError(f"未找到音符 ID: {ov.note_id}")
+                raise ValueError(_t("ai_tools.phoneme.note_not_found", note_id=ov.note_id))
             if len(params.phoneme_overrides) >= MAX_PHONEME_OVERRIDES and ov.note_id not in params.phoneme_overrides:
-                raise ValueError(f"音素时值覆写数量已达上限 ({MAX_PHONEME_OVERRIDES})")
+                raise ValueError(_t("ai_tools.phoneme.limit_reached", limit=MAX_PHONEME_OVERRIDES))
             params.phoneme_overrides[ov.note_id] = ov
             upserted_count += 1
             affected_notes.append(note_by_id[ov.note_id])
 
     if upserted_count == 0 and removed_count == 0:
-        raise ValueError("set_phoneme_timing 需要提供 overrides 或 remove_note_ids")
+        raise ValueError(_t("ai_tools.phoneme.missing_input"))
 
     trk.params = params
     return ToolOutcome(
@@ -3911,11 +4030,16 @@ async def _tool_set_phoneme_timing(
             "removed_count": removed_count,
             "total_overrides": len(params.phoneme_overrides),
         },
-        summary=f"更新音轨「{trk.name}」音素时值微调（写入 {upserted_count} 项，移除 {removed_count} 项）",
+        summary=_t(
+            "ai_tools.phoneme.summary",
+            name=trk.name,
+            upserted=upserted_count,
+            removed=removed_count,
+        ),
         mutated_project=proj,
         affected_track_ids=[trk.id],
         affected_range_ticks=_notes_range_ticks(affected_notes),
-        tx_title="调整音素咬字时值",
+        tx_title=_t("ai_tools.phoneme.tx"),
     )
 
 
@@ -3937,17 +4061,17 @@ class RunAiRetakeArgs(BaseModel):
 
 async def _tool_run_ai_retake(args: RunAiRetakeArgs, _ctx: ToolExecutionContext) -> ToolOutcome:
     if args.end_tick <= args.start_tick:
-        raise ValueError("AI 重抽选区的 end_tick 必须大于 start_tick")
+        raise ValueError(_t("ai_tools.retake.invalid_range"))
     proj = live_workspace.get_project_copy()
     assert proj is not None
     _, trk = _resolve_track(proj, args.track_id, args.track_index)
     eff_bank = args.bank_id or trk.diffsinger_bank_id
     if not eff_bank:
-        raise ValueError("AI 区域重抽需要为音轨绑定 DiffSinger 声库或显式提供 bank_id")
+        raise ValueError(_t("ai_tools.retake.need_bank"))
     clean_bank = validate_bank_id(eff_bank)
     notes = _select_target_notes(trk, fallback_to_all=True)
     if not notes:
-        raise ValueError("音轨内没有音符，无法执行 AI 重抽")
+        raise ValueError(_t("ai_tools.retake.no_notes"))
     if len(notes) > 600:
         notes = _select_target_notes(
             trk, start_tick=max(0, args.start_tick - 960), end_tick=args.end_tick + 960
@@ -4009,11 +4133,18 @@ async def _tool_run_ai_retake(args: RunAiRetakeArgs, _ctx: ToolExecutionContext)
             "applied_region": applied_region.model_dump(),
             "final_pitch_cents": _summarize_curve_samples(raw_res.get("final_pitch_cents") or [], max_samples=24),
         },
-        summary=f"对音轨「{trk.name}」[{args.start_tick}..{args.end_tick}] 执行 AI 重抽（目标={args.target}, seed={args.seed}）",
+        summary=_t(
+            "ai_tools.retake.summary",
+            name=trk.name,
+            start=args.start_tick,
+            end=args.end_tick,
+            target=args.target,
+            seed=args.seed,
+        ),
         mutated_project=proj,
         affected_track_ids=[trk.id],
         affected_range_ticks=(args.start_tick, args.end_tick),
-        tx_title="执行 DiffSinger 区域 AI 重抽",
+        tx_title=_t("ai_tools.retake.tx"),
     )
 
 
@@ -4055,7 +4186,7 @@ async def _tool_control_transport(
             payload["playhead_tick"] = args.start_tick
     elif args.action == "play_range":
         if args.start_tick is None or args.end_tick is None or args.end_tick <= args.start_tick:
-            raise ValueError("play_range 需要提供合法的 start_tick < end_tick")
+            raise ValueError(_t("ai_tools.transport.invalid_range"))
         cmd = "play_range"
         payload = {"start_tick": args.start_tick, "end_tick": args.end_tick}
     else:
@@ -4077,7 +4208,7 @@ async def _tool_control_transport(
     )
     return ToolOutcome(
         data={"action": args.action, **res},
-        summary=f"发送走带控制指令：{args.action}",
+        summary=_t("ai_tools.transport.summary", action=args.action),
     )
 
 
@@ -4104,7 +4235,7 @@ class ControlViewArgs(BaseModel):
 async def _tool_control_view(args: ControlViewArgs, ctx: ToolExecutionContext) -> ToolOutcome:
     if args.action == "focus_range":
         if args.start_tick is None:
-            raise ValueError("focus_range 需要提供 start_tick")
+            raise ValueError(_t("ai_tools.view.focus_need_start"))
         end_t = args.end_tick if args.end_tick is not None else args.start_tick + 960
         cmd = "focus_range"
         payload: dict[str, Any] = {
@@ -4134,7 +4265,7 @@ async def _tool_control_view(args: ControlViewArgs, ctx: ToolExecutionContext) -
     )
     return ToolOutcome(
         data={"action": args.action, **res},
-        summary=f"发送工作台视图协同指令：{args.action}",
+        summary=_t("ai_tools.view.summary", action=args.action),
     )
 
 
@@ -4144,7 +4275,9 @@ async def _tool_control_view(args: ControlViewArgs, ctx: ToolExecutionContext) -
 
 
 class ListAvailableVoicebanksArgs(BaseModel):
-    include_catalog_summary: bool = Field(default=False, description="是否附带未安装的推荐声库简表")
+    include_catalog_summary: bool = Field(
+        default=False, description="ai_tools.field.include_catalog_summary"
+    )
 
 
 async def _tool_list_available_voicebanks(
@@ -4187,7 +4320,11 @@ async def _tool_list_available_voicebanks(
         data["diffsinger_catalog_count"] = len(catalog_state.get("catalog") or [])
     return ToolOutcome(
         data=data,
-        summary=f"查询可用声库：VOICEVOX {len(data['voicevox_builtin']['singers'])} 项，已装 DiffSinger {len(installed_banks)} 套",
+        summary=_t(
+            "ai_tools.voicebanks.summary",
+            vv_count=len(data["voicevox_builtin"]["singers"]),
+            ds_count=len(installed_banks),
+        ),
     )
 
 
@@ -4233,13 +4370,17 @@ async def _tool_export_lyrics_clipboard(
             "note_count": len(notes),
             "text": text,
         },
-        summary=f"生成 {target_engine.value} 剪贴板歌词文本（{len(notes)} 音符）",
+        summary=_t(
+            "ai_tools.export.clipboard_summary",
+            engine=target_engine.value,
+            count=len(notes),
+        ),
     )
 
 
 class RequestUserSaveArgs(BaseModel):
     save_kind: Literal["in_place", "utatan", "export"] = "utatan"
-    reason: str = Field(default="AI 已完成当前阶段编辑，建议保存工程", max_length=300)
+    reason: Optional[str] = Field(default=None, max_length=300)
     suggested_engine: Optional[EngineType] = None
 
 
@@ -4249,9 +4390,10 @@ async def _tool_request_user_save(
     """Strictly request manual user confirmation in desktop UI; never writes to disk."""
     proj = live_workspace.get_project_copy()
     assert proj is not None
+    reason_text = (args.reason or "").strip() or _t("ai_tools.save.default_reason")
     payload = {
         "save_kind": args.save_kind,
-        "reason": args.reason.strip(),
+        "reason": reason_text,
         "project_name": proj.name,
         "can_in_place_patch": proj.can_in_place_patch,
         "suggested_engine": args.suggested_engine.value if args.suggested_engine else None,
@@ -4264,7 +4406,7 @@ async def _tool_request_user_save(
     )
     return ToolOutcome(
         data={"requested": True, "disk_written": False, **res},
-        summary=f"已向主工作台发起手动保存确认提示（方式：{args.save_kind}，未静默写盘）",
+        summary=_t("ai_tools.save.summary", kind=args.save_kind),
     )
 
 
@@ -4274,7 +4416,9 @@ async def _tool_request_user_save(
 
 
 class BeginNamedStepArgs(BaseModel):
-    title: str = Field(min_length=1, max_length=120, description="新阶段操作步骤的中文概括标题")
+    title: str = Field(
+        min_length=1, max_length=120, description="ai_tools.field.named_step_title"
+    )
 
 
 async def _tool_begin_named_step(
@@ -4292,7 +4436,7 @@ async def _tool_begin_named_step(
             "active_turn": active_turn,
             "committed_previous_tx_id": prev_tx.id if prev_tx is not None else None,
         },
-        summary=f"开启命名操作步骤：{title}",
+        summary=_t("ai_tools.tx.begin_step_summary", title=title),
     )
 
 
@@ -4309,14 +4453,14 @@ async def _tool_list_ai_transactions(
     )
     return ToolOutcome(
         data={"transactions": txs, "count": len(txs)},
-        summary=f"查询最近 {len(txs)} 条 AI 操作事务记录",
+        summary=_t("ai_tools.tx.list_summary", count=len(txs)),
     )
 
 
 class RevertAiTransactionArgs(BaseModel):
     tx_id: str = Field(min_length=1, max_length=128)
-    mode: RevertMode = Field(default="checkpoint", description="checkpoint 整点回滚或 single 正交单步撤回")
-    redo: bool = Field(default=False, description="为 True 时恢复已撤回的事务")
+    mode: RevertMode = Field(default="checkpoint", description="ai_tools.field.revert_mode")
+    redo: bool = Field(default=False, description="ai_tools.field.redo_flag")
 
 
 async def _tool_revert_ai_transaction(
@@ -4324,9 +4468,12 @@ async def _tool_revert_ai_transaction(
 ) -> ToolOutcome:
     if args.redo:
         res = live_workspace.redo_transaction(args.tx_id)
-        return ToolOutcome(data=res, summary=f"恢复 AI 操作事务 {args.tx_id}")
+        return ToolOutcome(data=res, summary=_t("ai_tools.tx.redo_summary", tx_id=args.tx_id))
     res = live_workspace.revert_transaction(args.tx_id, mode=args.mode)
-    return ToolOutcome(data=res, summary=f"撤回 AI 操作事务 {args.tx_id}（模式：{args.mode}）")
+    return ToolOutcome(
+        data=res,
+        summary=_t("ai_tools.tx.revert_summary", tx_id=args.tx_id, mode=args.mode),
+    )
 
 
 # ======================================================================
@@ -4337,8 +4484,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     # 1. Project & Timeline
     ToolSpec(
         name="get_project_summary",
-        title="读取工程摘要",
-        description="读取当前 Utatan 工程摘要，包含工程名、BPM 曲速、拍号、语言与填词规则、所有音轨概览、当前选区与歌词本页列表。",
+        title="ai_tools.spec.get_project_summary.title",
+        description="ai_tools.spec.get_project_summary.description",
         category="project",
         mutates_project=False,
         requires_project=False,
@@ -4347,8 +4494,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="edit_project_timeline",
-        title="编辑工程时间线与规则",
-        description="修改工程名称、曲速表 tempos、拍号表 time_signatures、目标引擎 target_engine 及 VocalRulesConfig 填词/助词/促音/长音规则。",
+        title="ai_tools.spec.edit_project_timeline.title",
+        description="ai_tools.spec.edit_project_timeline.description",
         category="project",
         mutates_project=True,
         requires_project=True,
@@ -4358,8 +4505,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     # 2. Multi-track Management
     ToolSpec(
         name="list_tracks",
-        title="列出工程音轨",
-        description="列出当前工程的全部音轨详情（ID、索引、名称、M/S/音量、声库绑定、语言、音符与槽位统计、是否含调音参数）。",
+        title="ai_tools.spec.list_tracks.title",
+        description="ai_tools.spec.list_tracks.description",
         category="track",
         mutates_project=False,
         requires_project=True,
@@ -4368,8 +4515,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="manage_track",
-        title="多轨管理",
-        description="对音轨执行增删改切：add/duplicate/delete/rename/select/set_mix(静音独奏音量颜色幽灵)/set_voice(VOICEVOX或DiffSinger声库与语言)/shift_ticks(整体平移)。",
+        title="ai_tools.spec.manage_track.title",
+        description="ai_tools.spec.manage_track.description",
         category="track",
         mutates_project=True,
         requires_project=True,
@@ -4379,8 +4526,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     # 3. Note Arrangement & Batch Edit
     ToolSpec(
         name="query_notes",
-        title="分页查询音符",
-        description="按音轨、乐句槽位、tick 区间、选区或未填词条件分页查询紧凑音符列表（含音高名、起止位置、歌词、音素、锁定状态）。",
+        title="ai_tools.spec.query_notes.title",
+        description="ai_tools.spec.query_notes.description",
         category="note",
         mutates_project=False,
         requires_project=True,
@@ -4389,8 +4536,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="batch_edit_notes",
-        title="批量编辑音符",
-        description="批量执行音符操作：add/update/delete/transpose/shift_time/resize/quantize/split/merge/legato/set_slur/set_lock/set_note_language_lyric_phoneme。",
+        title="ai_tools.spec.batch_edit_notes.title",
+        description="ai_tools.spec.batch_edit_notes.description",
         category="note",
         mutates_project=True,
         requires_project=True,
@@ -4399,8 +4546,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="ornament_notes",
-        title="调内倚音/花腔与换气",
-        description="按 Krumhansl-Schmuckler 自动推算调内音阶（或自定义 scale_pitch_classes）为旋律音符添加调内前置倚音 (grace_note)、长音波音/转音花腔 (mordent_turn) 或乐句前置换气音符 br (breath_note)，严格防重叠且支持完整撤回。",
+        title="ai_tools.spec.ornament_notes.title",
+        description="ai_tools.spec.ornament_notes.description",
         category="note",
         mutates_project=True,
         requires_project=True,
@@ -4410,8 +4557,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     # 4. Musical Sections & Phrase Slots
     ToolSpec(
         name="analyze_musical_context",
-        title="全局音乐语境分析",
-        description="一次性紧凑分析全曲调性/音阶（Krumhansl-Schmuckler）、总音域、BPM/拍号、各乐句完整歌词（槽位为空时自动从音符拼接还原）、相对音域高度、旋律轮廓、音符密度、长音列表、句前换气间隙及既有调音状态。",
+        title="ai_tools.spec.analyze_musical_context.title",
+        description="ai_tools.spec.analyze_musical_context.description",
         category="structure",
         mutates_project=False,
         requires_project=True,
@@ -4420,8 +4567,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="get_structure",
-        title="读取曲式段落与槽位",
-        description="获取指定音轨的全部曲式段落（Sections）与乐句槽位（PhraseSlots），包含每个槽位的起止位置、音符数、已填词数和当前歌词。",
+        title="ai_tools.spec.get_structure.title",
+        description="ai_tools.spec.get_structure.description",
         category="structure",
         mutates_project=False,
         requires_project=True,
@@ -4430,8 +4577,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="auto_detect_structure",
-        title="自动识别曲式与槽位",
-        description="基于休止符间隙自动切分旋律为曲式段落与乐句槽位，并重新执行槽位歌词对齐。",
+        title="ai_tools.spec.auto_detect_structure.title",
+        description="ai_tools.spec.auto_detect_structure.description",
         category="structure",
         mutates_project=True,
         requires_project=True,
@@ -4440,8 +4587,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="manage_sections",
-        title="管理曲式段落",
-        description="对曲式段落执行 add/rename/reorder/delete 操作。",
+        title="ai_tools.spec.manage_sections.title",
+        description="ai_tools.spec.manage_sections.description",
         category="structure",
         mutates_project=True,
         requires_project=True,
@@ -4450,8 +4597,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="manage_slots",
-        title="管理乐句槽位",
-        description="对乐句槽位执行 add/split_at_tick/merge_next/delete/duplicate/move_to_section/create_from_range/swap_or_copy_lyric/clear_lyric，并自动保持对齐同步。",
+        title="ai_tools.spec.manage_slots.title",
+        description="ai_tools.spec.manage_slots.description",
         category="structure",
         mutates_project=True,
         requires_project=True,
@@ -4461,8 +4608,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     # 5. Lyrics, Mora Validation & Notepad
     ToolSpec(
         name="analyze_lyrics_mora",
-        title="歌词分拍与读音分析",
-        description="使用 Utatan 日/中/英形态学引擎精确计算歌词拍数（morae/音节）、拆分词元与多音字读音候选，填词前建议先校验拍数。",
+        title="ai_tools.spec.analyze_lyrics_mora.title",
+        description="ai_tools.spec.analyze_lyrics_mora.description",
         category="lyrics",
         mutates_project=False,
         requires_project=False,
@@ -4471,8 +4618,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="fill_slot_lyrics",
-        title="单槽位填词对齐",
-        description="向单个乐句槽位填入歌词（支持 reading_overrides 多音字覆写与 slur_spans 延音连线），自动对齐音符并返回填充/溢出/空余校验报告。",
+        title="ai_tools.spec.fill_slot_lyrics.title",
+        description="ai_tools.spec.fill_slot_lyrics.description",
         category="lyrics",
         mutates_project=True,
         requires_project=True,
@@ -4481,8 +4628,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="batch_fill_lyrics",
-        title="批量整首填词对齐",
-        description="按多槽映射或整首多行文本批量填词并执行全轨对齐，返回每个槽位的溢出与空余汇总。",
+        title="ai_tools.spec.batch_fill_lyrics.title",
+        description="ai_tools.spec.batch_fill_lyrics.description",
         category="lyrics",
         mutates_project=True,
         requires_project=True,
@@ -4491,8 +4638,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="manage_notepad",
-        title="管理工程歌词本",
-        description="读写工程内置歌词本页面（list/read/add/rename/update/delete），用于草拟和保存歌词备忘。",
+        title="ai_tools.spec.manage_notepad.title",
+        description="ai_tools.spec.manage_notepad.description",
         category="lyrics",
         mutates_project=False,  # Dynamic check in execute_tool for mutating actions
         requires_project=True,
@@ -4502,8 +4649,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     # 6. AI Expression Curves & Tuning
     ToolSpec(
         name="inspect_expression_curves",
-        title="检查调音与表现力曲线",
-        description="读取指定区间内的 PCHIP 音高锚点、13 通道表现力曲线摘要、音色融合说话人、音素时值覆写与 AI 重抽选区。",
+        title="ai_tools.spec.inspect_expression_curves.title",
+        description="ai_tools.spec.inspect_expression_curves.description",
         category="expression",
         mutates_project=False,
         requires_project=True,
@@ -4512,8 +4659,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="predict_ai_baseline_curves",
-        title="预测 AI 基线表现力曲线",
-        description="调用 DiffSinger 或内置 VOICEVOX 引擎预测当前旋律的 AI 基线音高与方差曲线摘要（不触发声码器音频合成）。",
+        title="ai_tools.spec.predict_ai_baseline_curves.title",
+        description="ai_tools.spec.predict_ai_baseline_curves.description",
         category="expression",
         mutates_project=False,
         requires_project=True,
@@ -4522,8 +4669,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="set_pitch_control_points",
-        title="编辑 PCHIP 音高锚点",
-        description="设置音高模式（offset/absolute），并增删改或按区间替换丝滑 PCHIP 音高控制锚点。upsert_points 每项为 {\"tick\": 整数, \"value\": 数值, \"interp\": \"pchip\"}（亦兼容 [tick, value] 简写）。",
+        title="ai_tools.spec.set_pitch_control_points.title",
+        description="ai_tools.spec.set_pitch_control_points.description",
         category="expression",
         mutates_project=True,
         requires_project=True,
@@ -4532,8 +4679,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="apply_vocal_gesture",
-        title="施加声乐技法宏",
-        description="对目标音符施加确定性声乐技法宏：scoop(入音滑音)、fall(尾音下坠/上挑)、portamento(音间弯音)、vibrato_ramp(长音渐强颤音)、breathy_release(气声收尾)、tension_push(副歌张力推进)、falsetto_flip(假音气声翻转)、sob_break(哭腔哽咽断奏)、growl_accent(嘶哑爆发重音)、straight_contrast(克制直音反差)、phrase_arch(乐句拱形动态)。",
+        title="ai_tools.spec.apply_vocal_gesture.title",
+        description="ai_tools.spec.apply_vocal_gesture.description",
         category="expression",
         mutates_project=True,
         requires_project=True,
@@ -4542,8 +4689,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="edit_expression_curve",
-        title="编辑 13 通道表现力曲线",
-        description="对 13 条表现力曲线通道（pitch_dev/pitch_abs/vibrato_depth/vibrato_rate/expr/dynamics/tension/breathiness/voicing/gender/velocity/growl/timbre_morph）执行 draw/smooth/erase，或设置音色融合目标说话人。",
+        title="ai_tools.spec.edit_expression_curve.title",
+        description="ai_tools.spec.edit_expression_curve.description",
         category="expression",
         mutates_project=True,
         requires_project=True,
@@ -4552,8 +4699,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="set_phoneme_timing",
-        title="微调音素咬字时值",
-        description="批量设置或移除音符级辅音伸缩（consonant_scale 0.3..2.5）与元音偏移（vowel_offset_ms -120..120）。",
+        title="ai_tools.spec.set_phoneme_timing.title",
+        description="ai_tools.spec.set_phoneme_timing.description",
         category="expression",
         mutates_project=True,
         requires_project=True,
@@ -4562,8 +4709,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="run_ai_retake",
-        title="执行区域 AI 重抽",
-        description="对指定 tick 区间调用 DiffSinger 区域 AI 重抽（pitch/variance/both + seed），并写入音轨 retake_regions。",
+        title="ai_tools.spec.run_ai_retake.title",
+        description="ai_tools.spec.run_ai_retake.description",
         category="expression",
         mutates_project=True,
         requires_project=True,
@@ -4573,8 +4720,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     # 7. Transport & View Collaboration
     ToolSpec(
         name="control_transport",
-        title="走带与试听控制",
-        description="控制主工作台播放/暂停、区间试听 play_range、循环开关、播放范围、节拍器与伴奏混音偏移。",
+        title="ai_tools.spec.control_transport.title",
+        description="ai_tools.spec.control_transport.description",
         category="transport",
         mutates_project=False,
         requires_project=False,
@@ -4583,8 +4730,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="control_view",
-        title="工作台视图协同",
-        description="控制主工作台聚焦滚动到指定区间并高亮（focus_range）、切换面板显隐（toggle_panels）或切换活动曲线通道（set_curve_lanes）。",
+        title="ai_tools.spec.control_view.title",
+        description="ai_tools.spec.control_view.description",
         category="view",
         mutates_project=False,
         requires_project=False,
@@ -4594,8 +4741,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     # 8. Voicebanks & Compute
     ToolSpec(
         name="list_available_voicebanks",
-        title="查询可用声库与算力",
-        description="查询内置 VOICEVOX 歌姬列表、已安装的 DiffSinger 声库及其多音色说话人列表、声码器就绪状态以及 GPU/CPU 算力配置。",
+        title="ai_tools.spec.list_available_voicebanks.title",
+        description="ai_tools.spec.list_available_voicebanks.description",
         category="voicebank",
         mutates_project=False,
         requires_project=False,
@@ -4605,8 +4752,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     # 9. Clipboard & Safe Save Confirmation
     ToolSpec(
         name="export_lyrics_clipboard",
-        title="生成引擎剪贴板歌词",
-        description="按指定虚拟歌手引擎格式生成可一键粘贴的歌词文本。",
+        title="ai_tools.spec.export_lyrics_clipboard.title",
+        description="ai_tools.spec.export_lyrics_clipboard.description",
         category="export",
         mutates_project=False,
         requires_project=True,
@@ -4615,8 +4762,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="request_user_save",
-        title="发起用户保存确认",
-        description="安全提示用户在主工作台手动保存或导出工程（严禁静默写盘，仅弹出确认提示条）。",
+        title="ai_tools.spec.request_user_save.title",
+        description="ai_tools.spec.request_user_save.description",
         category="export",
         mutates_project=False,
         requires_project=True,
@@ -4626,8 +4773,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     # 10. Transaction Step Management
     ToolSpec(
         name="begin_named_step",
-        title="开启命名操作步骤",
-        description="显式划分一个带中文标题的新操作阶段，将之前的修改封装为独立可撤回步骤卡片。",
+        title="ai_tools.spec.begin_named_step.title",
+        description="ai_tools.spec.begin_named_step.description",
         category="transaction",
         mutates_project=False,
         requires_project=False,
@@ -4636,8 +4783,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="list_ai_transactions",
-        title="查询 AI 操作历史",
-        description="列出本次工程的 AI 事务步骤列表（含编号、标题、影响音轨与区间、是否已撤回）。",
+        title="ai_tools.spec.list_ai_transactions.title",
+        description="ai_tools.spec.list_ai_transactions.description",
         category="transaction",
         mutates_project=False,
         requires_project=False,
@@ -4646,8 +4793,8 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="revert_ai_transaction",
-        title="撤回或恢复 AI 事务",
-        description="按 tx_id 撤回指定 AI 事务（支持 checkpoint 检查点回滚或 single 正交独立撤销），或设置 redo=true 恢复已撤回事务。",
+        title="ai_tools.spec.revert_ai_transaction.title",
+        description="ai_tools.spec.revert_ai_transaction.description",
         category="transaction",
         mutates_project=True,
         requires_project=True,
@@ -4657,6 +4804,26 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
 )
 
 TOOL_REGISTRY: dict[str, ToolSpec] = {spec.name: spec for spec in _TOOL_SPECS}
+
+
+def get_tool_title(tool_name: str, lang: Optional[str] = None) -> str:
+    """Return localized display title for a registered domain tool."""
+    spec = TOOL_REGISTRY.get(tool_name)
+    if spec is None:
+        return tool_name
+    if spec.title.startswith("ai_tools."):
+        return _t(spec.title, lang=lang)
+    return spec.title
+
+
+def get_tool_description(tool_name: str, lang: Optional[str] = None) -> str:
+    """Return localized description for a registered domain tool."""
+    spec = TOOL_REGISTRY.get(tool_name)
+    if spec is None:
+        return ""
+    if spec.description.startswith("ai_tools."):
+        return _t(spec.description, lang=lang)
+    return spec.description
 
 
 # ======================================================================
@@ -4681,7 +4848,11 @@ def _resolve_json_schema_node(
         target = defs.get(ref_name, {})
         resolved = _resolve_json_schema_node(dict(target), defs, gemini_compat=gemini_compat)
         if "description" in node and isinstance(resolved, dict):
-            resolved.setdefault("description", node["description"])
+            raw_desc = node["description"]
+            resolved.setdefault(
+                "description",
+                _t(raw_desc) if isinstance(raw_desc, str) and raw_desc.startswith("ai_tools.") else raw_desc,
+            )
         return resolved
 
     out: dict[str, Any] = {}
@@ -4695,7 +4866,11 @@ def _resolve_json_schema_node(
             merged = _resolve_json_schema_node(dict(non_null[0]), defs, gemini_compat=gemini_compat)
             if isinstance(merged, dict):
                 if "description" in node:
-                    merged.setdefault("description", node["description"])
+                    raw_desc = node["description"]
+                    merged.setdefault(
+                        "description",
+                        _t(raw_desc) if isinstance(raw_desc, str) and raw_desc.startswith("ai_tools.") else raw_desc,
+                    )
                 if not gemini_compat and "default" in node and node["default"] is not None:
                     merged.setdefault("default", node["default"])
                 return merged
@@ -4715,6 +4890,9 @@ def _resolve_json_schema_node(
             "minItems",
             "maxItems",
         ):
+            continue
+        if k == "description" and isinstance(v, str) and v.startswith("ai_tools."):
+            out[k] = _t(v)
             continue
         out[k] = _resolve_json_schema_node(v, defs, gemini_compat=gemini_compat)
 
@@ -4743,7 +4921,7 @@ def get_openai_tools_schema() -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": spec.name,
-                "description": spec.description,
+                "description": get_tool_description(spec.name),
                 "parameters": _export_args_json_schema(spec.args_model, gemini_compat=False),
             },
         }
@@ -4756,7 +4934,7 @@ def get_anthropic_tools_schema() -> list[dict[str, Any]]:
     return [
         {
             "name": spec.name,
-            "description": spec.description,
+            "description": get_tool_description(spec.name),
             "input_schema": _export_args_json_schema(spec.args_model, gemini_compat=False),
         }
         for spec in _TOOL_SPECS
@@ -4768,7 +4946,7 @@ def get_gemini_tools_schema() -> list[dict[str, Any]]:
     return [
         {
             "name": spec.name,
-            "description": spec.description,
+            "description": get_tool_description(spec.name),
             "parameters": _export_args_json_schema(spec.args_model, gemini_compat=True),
         }
         for spec in _TOOL_SPECS
@@ -4780,7 +4958,7 @@ def get_mcp_tools_schema() -> list[dict[str, Any]]:
     return [
         {
             "name": spec.name,
-            "description": spec.description,
+            "description": get_tool_description(spec.name),
             "inputSchema": _export_args_json_schema(spec.args_model, gemini_compat=False),
         }
         for spec in _TOOL_SPECS
@@ -4812,20 +4990,21 @@ async def execute_tool(
         return {
             "ok": False,
             "tool_name": name,
-            "error": f"未知工具: {name}",
+            "error": _t("ai_tools.exec.unknown_tool", name=name),
         }
 
+    spec_title = get_tool_title(spec.name)
     is_mutating = _is_mutating_invocation(spec, raw_args)
     started_at = time.time()
     step_id = f"step_{uuid.uuid4().hex[:10]}"
     args_preview = _preview_json(raw_args, max_chars=220)
 
     if is_mutating and (eff_ctx.readonly or live_workspace.is_readonly_mode()):
-        err_msg = "当前处于只读保护模式，已阻止修改工程状态（可在设置中关闭只读模式）"
+        err_msg = _t("ai_tools.exec.readonly_blocked")
         record = ToolExecutionRecord(
             id=step_id,
             tool_name=spec.name,
-            title=spec.title,
+            title=spec_title,
             summary=err_msg,
             category=spec.category,
             status="denied",
@@ -4845,12 +5024,12 @@ async def execute_tool(
         return {"ok": False, "tool_name": spec.name, "error": err_msg, "readonly_blocked": True}
 
     if spec.requires_project and not live_workspace.has_project():
-        err_msg = "当前未连接或未加载任何 Utatan 工程，请先在主工作台打开或新建工程"
+        err_msg = _t("ai_tools.exec.no_project")
         fail_rec = ToolExecutionRecord(
             id=step_id,
             tool_name=spec.name,
-            title=spec.title,
-            summary=f"{spec.title}失败：{err_msg}",
+            title=spec_title,
+            summary=_t("ai_tools.exec.failed_summary", title=spec_title, error=err_msg),
             category=spec.category,
             status="error",
             args_preview=args_preview,
@@ -4874,12 +5053,12 @@ async def execute_tool(
         err_detail = "; ".join(
             f"{'.'.join(str(x) for x in e['loc']) or 'args'}: {e['msg']}" for e in exc.errors()[:5]
         )
-        err_msg = f"工具参数校验失败：{err_detail}"
+        err_msg = _t("ai_tools.exec.validation_error", detail=err_detail)
         fail_rec = ToolExecutionRecord(
             id=step_id,
             tool_name=spec.name,
-            title=spec.title,
-            summary=f"{spec.title}参数校验失败：{err_detail}",
+            title=spec_title,
+            summary=_t("ai_tools.exec.validation_summary", title=spec_title, detail=err_detail),
             category=spec.category,
             status="error",
             args_preview=args_preview,
@@ -4909,7 +5088,7 @@ async def execute_tool(
             payload={
                 "step_id": step_id,
                 "tool_name": spec.name,
-                "title": spec.title,
+                "title": spec_title,
                 "category": spec.category,
                 "args_preview": args_preview,
                 "source": eff_ctx.source,
@@ -4924,7 +5103,7 @@ async def execute_tool(
             record = ToolExecutionRecord(
                 id=step_id,
                 tool_name=spec.name,
-                title=spec.title,
+                title=spec_title,
                 summary=outcome.summary,
                 category=spec.category,
                 status="completed",
@@ -4951,8 +5130,8 @@ async def execute_tool(
         fail_rec = ToolExecutionRecord(
             id=step_id,
             tool_name=spec.name,
-            title=spec.title,
-            summary=f"{spec.title}失败：{err_msg}",
+            title=spec_title,
+            summary=_t("ai_tools.exec.failed_summary", title=spec_title, error=err_msg),
             category=spec.category,
             status="error",
             args_preview=args_preview,

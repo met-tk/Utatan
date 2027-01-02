@@ -46,8 +46,13 @@ from app.core.security import (
     is_reparse_or_symlink,
     reject_network_or_device_path,
 )
+from app.i18n import get_current_lang, lang_context, t as _t
 
 logger = logging.getLogger("utatan.ai.session_manager")
+
+
+class SessionBusyError(ValueError):
+    """Raised when a session already has an active turn running."""
 
 _CONFIG_FILENAME = "ai_config.json"
 _MAX_CONFIG_BYTES = 128 * 1024
@@ -69,12 +74,12 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 def _validate_model_field(value: Any, field_name: str) -> str:
     """Strictly validate model ID strings against non-string coercion and control characters."""
     if not isinstance(value, str):
-        raise ValueError(f"模型字段 {field_name} 必须是字符串")
+        raise ValueError(_t("ai_core.config.model_must_be_string", field=field_name))
     if _CONTROL_CHARS_RE.search(value):
-        raise ValueError(f"模型字段 {field_name} 不允许包含控制字符")
+        raise ValueError(_t("ai_core.config.model_no_control_chars", field=field_name))
     cleaned = value.strip()
     if len(cleaned) > 200:
-        raise ValueError(f"模型字段 {field_name} 长度超出 200 字符上限")
+        raise ValueError(_t("ai_core.config.model_too_long", field=field_name))
     return cleaned
 
 
@@ -361,6 +366,7 @@ class _ChatSession:
     task: Optional[asyncio.Task[None]] = None
     tool_id_aliases: dict[str, str] = field(default_factory=dict)
     tool_merged_sources: dict[str, set[str]] = field(default_factory=dict)
+    is_default_title: bool = False
 
     def to_summary(self) -> dict[str, Any]:
         return {
@@ -518,7 +524,7 @@ class AiSessionManager:
 
     def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(patch, dict):
-            raise ValueError("配置数据格式无效")
+            raise ValueError(_t("ai_core.config.invalid_format"))
 
         with self._lock:
             next_cfg = json.loads(json.dumps(self._config))
@@ -526,18 +532,18 @@ class AiSessionManager:
         if "active_driver" in patch and patch["active_driver"] is not None:
             drv = str(patch["active_driver"]).strip()
             if drv not in _VALID_DRIVERS:
-                raise ValueError(f"不支持的 AI 驱动类型: {drv}")
+                raise ValueError(_t("ai_core.config.unsupported_driver", driver=drv))
             next_cfg["active_driver"] = drv
 
         if "api" in patch and patch["api"] is not None and not isinstance(patch["api"], dict):
-            raise ValueError("api 配置项必须是对象")
+            raise ValueError(_t("ai_core.config.api_must_be_object"))
         api_patch = patch.get("api") if isinstance(patch.get("api"), dict) else {}
         # Also support flat aliases if provided
         proto_val = api_patch.get("protocol", patch.get("api_protocol"))
         if proto_val is not None:
             proto_str = str(proto_val).strip()
             if proto_str not in _VALID_PROTOCOLS:
-                raise ValueError(f"不支持的 API 协议类型: {proto_str}")
+                raise ValueError(_t("ai_core.config.unsupported_protocol", protocol=proto_str))
             next_cfg["api"]["protocol"] = proto_str
 
         base_url_val = api_patch.get("base_url", patch.get("api_base_url"))
@@ -583,7 +589,7 @@ class AiSessionManager:
                 next_cfg[model_field] = _validate_model_field(patch[model_field], model_field)
 
         if "acp" in patch and patch["acp"] is not None and not isinstance(patch["acp"], dict):
-            raise ValueError("acp 配置项必须是对象")
+            raise ValueError(_t("ai_core.config.acp_must_be_object"))
         acp_patch = patch.get("acp") if isinstance(patch.get("acp"), dict) else {}
         if "acp_model" not in patch and acp_patch.get("model") is not None:
             next_cfg["acp_model"] = _validate_model_field(acp_patch.get("model"), "acp.model")
@@ -602,7 +608,7 @@ class AiSessionManager:
                 else:
                     tokens = shlex.split(cmd_str, posix=(os.name != "nt"))
                     if not tokens:
-                        raise ValueError("自定义 ACP 启动命令为空")
+                        raise ValueError(_t("ai_core.acp.custom_cmd_empty"))
                     first_tok = tokens[0].strip().strip('"').strip("'")
                     build_safe_subprocess_argv(first_tok, [t.strip().strip('"').strip("'") for t in tokens[1:]])
             next_cfg["acp"]["command"] = cmd_str
@@ -670,7 +676,7 @@ class AiSessionManager:
     ) -> dict[str, Any]:
         """List available models for the target (or active) AI driver in unified schema."""
         if driver is not None and driver not in _VALID_DRIVERS:
-            raise ValueError(f"不支持的 AI 驱动类型: {driver}")
+            raise ValueError(_t("ai_core.config.unsupported_driver", driver=driver))
         cfg = self._build_driver_config(driver_override=driver)
         with self._lock:
             drv_obj = self._drivers.get(cfg.driver)
@@ -715,7 +721,7 @@ class AiSessionManager:
         }
         cur_m = (configured_map.get(cfg.driver) or "").strip()
         models = (
-            [{"id": cur_m, "name": cur_m, "description": "当前已配置模型", "is_default": True}]
+            [{"id": cur_m, "name": cur_m, "description": _t("ai_core.models.configured_desc"), "is_default": True}]
             if cur_m
             else []
         )
@@ -806,7 +812,7 @@ class AiSessionManager:
             f"command = {json.dumps(bridge_cmd[0], ensure_ascii=False)}\n"
             f"args = [{args_toml}]\n"
             "\n"
-            "# 如需直连当前运行中实例的 Streamable HTTP 端点（重启后端口与令牌会更新）：\n"
+            f"{_t('ai_core.snippet.codex_http_comment')}\n"
             f"# url = {json.dumps(mcp_url, ensure_ascii=False)}\n"
             '# bearer_token_env_var = "UTATAN_MCP_TOKEN"\n'
         )
@@ -1111,8 +1117,15 @@ class AiSessionManager:
         with self._lock:
             active_drv = driver if driver in _VALID_DRIVERS else self._config["active_driver"]
             sid = f"sess_{uuid.uuid4().hex[:10]}"
-            clean_title = (title or "").strip()[:60] or f"对话 {len(self._sessions) + 1}"
-            sess = _ChatSession(id=sid, title=clean_title, driver=active_drv)
+            explicit_title = (title or "").strip()[:60]
+            is_default = not bool(explicit_title)
+            clean_title = explicit_title or _t("ai_core.session.default_title", index=len(self._sessions) + 1)
+            sess = _ChatSession(
+                id=sid,
+                title=clean_title,
+                driver=active_drv,
+                is_default_title=is_default,
+            )
             self._sessions[sid] = sess
             if len(self._sessions) > _MAX_SESSIONS:
                 # Evict oldest non-running session
@@ -1156,28 +1169,48 @@ class AiSessionManager:
     ) -> str:
         ws = live_workspace.get_state_snapshot(include_project=False)
         if not ws.get("connected"):
-            return "当前尚未连接或加载 Utatan 工程，请提示用户在主工作台打开或新建工程。"
+            return _t("ai_core.context.no_project")
 
         lines = [
-            f"工程：{ws.get('project_name') or '未命名'}（共 {ws.get('track_count', 0)} 条音轨）",
-            f"当前活跃音轨：{ws.get('active_track_name') or 'Track 1'}（ID: {ws.get('active_track_id') or '-'}）",
+            _t(
+                "ai_core.context.project_line",
+                name=ws.get("project_name") or _t("ai_core.context.unnamed_project"),
+                track_count=ws.get("track_count", 0),
+            ),
+            _t(
+                "ai_core.context.active_track_line",
+                name=ws.get("active_track_name") or "Track 1",
+                track_id=ws.get("active_track_id") or "-",
+            ),
         ]
         if include_selection_context:
             sel = ws.get("selection") or {}
             selected_ids = sel.get("selected_note_ids") or []
             if selected_ids:
                 shown = ", ".join(str(x) for x in selected_ids[:16])
-                suffix = f" 等共 {len(selected_ids)} 个" if len(selected_ids) > 16 else ""
-                lines.append(f"当前选中音符 ID：{shown}{suffix}")
+                if len(selected_ids) > 16:
+                    lines.append(
+                        _t(
+                            "ai_core.context.selected_notes_more",
+                            ids=shown,
+                            total=len(selected_ids),
+                        )
+                    )
+                else:
+                    lines.append(_t("ai_core.context.selected_notes_line", ids=shown))
             if sel.get("active_slot_id"):
-                lines.append(f"当前聚焦乐句槽位 ID：{sel['active_slot_id']}")
+                lines.append(_t("ai_core.context.active_slot_line", slot_id=sel["active_slot_id"]))
             if sel.get("play_range_enabled"):
                 lines.append(
-                    f"当前选区播放范围：{sel.get('play_range_start', 0)} ~ {sel.get('play_range_end', 0)} ticks"
+                    _t(
+                        "ai_core.context.play_range_line",
+                        start=sel.get("play_range_start", 0),
+                        end=sel.get("play_range_end", 0),
+                    )
                 )
-            lines.append(f"当前播放头位置：{sel.get('playhead_tick', 0)} ticks")
+            lines.append(_t("ai_core.context.playhead_line", tick=sel.get("playhead_tick", 0)))
         if context_note and context_note.strip():
-            lines.append(f"用户附加选区提示：{context_note.strip()}")
+            lines.append(_t("ai_core.context.note_line", note=context_note.strip()))
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
@@ -1195,16 +1228,18 @@ class AiSessionManager:
     ) -> dict[str, Any]:
         clean_text = (content or "").strip()
         if not clean_text:
-            raise ValueError("消息内容不能为空")
+            raise ValueError(_t("ai_core.session.empty_message"))
         if len(clean_text) > 32_000:
-            raise ValueError("消息内容超出长度上限")
+            raise ValueError(_t("ai_core.session.message_too_long"))
+
+        turn_lang = get_current_lang()
 
         with self._lock:
             sess = self._sessions.get(session_id)
             if sess is None:
-                raise KeyError(f"会话不存在: {session_id}")
+                raise KeyError(_t("ai_core.session.not_found_id", session_id=session_id))
             if sess.running:
-                raise ValueError("当前会话正在处理上一轮请求，请先等待完成或点击中断")
+                raise SessionBusyError(_t("ai_core.session.busy"))
 
             driver_cfg = self._build_driver_config(driver_override=driver)
             turn_id = f"turn_{uuid.uuid4().hex[:10]}"
@@ -1212,9 +1247,13 @@ class AiSessionManager:
             asst_msg_id = f"a_{turn_id}"
             now = time.time()
 
-            # Auto-name default sessions using first user prompt
-            if not sess.messages and (sess.title.startswith("新对话") or sess.title.startswith("对话 ")):
+            # Auto-name default sessions using first user prompt across all UI languages
+            if not sess.messages and (
+                sess.is_default_title
+                or sess.title.startswith(("新对话", "对话 ", "新しいチャット", "チャット ", "New Chat", "Chat "))
+            ):
                 sess.title = clean_text[:20]
+                sess.is_default_title = False
 
             history_snapshot = [
                 {"role": str(m.get("role", "")), "content": str(m.get("content", ""))}
@@ -1266,6 +1305,7 @@ class AiSessionManager:
                 history=history_snapshot,
                 context_summary=context_summary,
                 driver_cfg=driver_cfg,
+                lang=turn_lang,
             )
         )
         with self._lock:
@@ -1289,13 +1329,38 @@ class AiSessionManager:
         history: list[dict[str, str]],
         context_summary: str,
         driver_cfg: DriverConfig,
+        lang: Optional[str] = None,
+    ) -> None:
+        with lang_context(lang):
+            await self._run_turn_background_inner(
+                sess=sess,
+                turn_id=turn_id,
+                asst_msg=asst_msg,
+                user_text=user_text,
+                history=history,
+                context_summary=context_summary,
+                driver_cfg=driver_cfg,
+                lang=lang or get_current_lang(),
+            )
+
+    async def _run_turn_background_inner(
+        self,
+        *,
+        sess: _ChatSession,
+        turn_id: str,
+        asst_msg: dict[str, Any],
+        user_text: str,
+        history: list[dict[str, str]],
+        context_summary: str,
+        driver_cfg: DriverConfig,
+        lang: str,
     ) -> None:
         session_id = sess.id
         cancel_event = sess.cancel_event or asyncio.Event()
         driver_obj = self._drivers.get(driver_cfg.driver)
         if driver_obj is None:
             asst_msg["status"] = "error"
-            asst_msg["error"] = f"未注册的驱动类型: {driver_cfg.driver}"
+            asst_msg["error"] = _t("ai_core.session.unregistered_driver", driver=driver_cfg.driver)
             self.publish_event(
                 "turn_error",
                 session_id=session_id,
@@ -1317,6 +1382,7 @@ class AiSessionManager:
             session_id=session_id,
             turn_id=turn_id,
             source=driver_cfg.driver,
+            lang=lang,
         )
 
         async def _emit(event_name: str, data: dict[str, Any]) -> None:
@@ -1510,6 +1576,7 @@ class AiSessionManager:
             execute_tool=_execute_tool_for_api,
             tool_schemas_openai=openai_tools,
             tool_schemas_mcp=mcp_tools,
+            lang=lang,
         )
 
         final_text = ""
@@ -1592,10 +1659,10 @@ class AiSessionManager:
         with self._lock:
             sess = self._sessions.get(session_id)
             if sess is None:
-                raise KeyError(f"会话不存在: {session_id}")
+                raise KeyError(_t("ai_core.session.not_found_id", session_id=session_id))
             apr = sess.pending_approvals.get(approval_id)
             if apr is None:
-                raise KeyError(f"审批请求不存在: {approval_id}")
+                raise KeyError(_t("ai_core.approval.not_found_id", approval_id=approval_id))
             fut = sess.approval_futures.get(approval_id)
             apr.resolved = True
             apr.approved = bool(approved)

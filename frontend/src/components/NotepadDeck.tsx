@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useI18n } from "../i18n";
 import type { NotepadPage, StickyNotePrefs } from "../types";
 import {
   IconCheck,
@@ -267,6 +268,7 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
   onDeleteOrClearPage,
   onClose,
 }) => {
+  const { t } = useI18n();
   const [winState, setWinState] = useState<StickyNoteState>(() => loadStickyState(stickyPrefs));
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [isResizing, setIsResizing] = useState<boolean>(false);
@@ -707,7 +709,7 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
   return (
     <aside
       className={windowClass}
-      aria-label="Lyrics Notepad"
+      aria-label={t("notepad.deck.aria")}
       style={{
         left: `${winState.x}px`,
         top: `${winState.y}px`,
@@ -724,7 +726,7 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
       >
         <div
           className="sticky-note-drag-zone"
-          data-tip="拖动移动便签 · 双击卷起或展开（随工程自动保存）"
+          data-tip={t("notepad.deck.dragTip")}
         >
           <span className="sticky-note-grip" aria-hidden="true">
             <IconGrip size={12} />
@@ -743,8 +745,8 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
           <button
             type="button"
             className="sticky-note-btn"
-            aria-label="New Note Page"
-            data-tip="新建笔记页"
+            aria-label={t("notepad.deck.addPageAria")}
+            data-tip={t("notepad.deck.addPageTip")}
             onClick={() => {
               if (winState.collapsed) toggleCollapsed();
               onAddPage();
@@ -755,8 +757,8 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
           <button
             type="button"
             className={`sticky-note-btn ${copied ? "flash-ok" : ""}`}
-            aria-label="Copy Note"
-            data-tip="复制当前页全文"
+            aria-label={t("notepad.deck.copyAria")}
+            data-tip={t("notepad.deck.copyTip")}
             disabled={!activePage?.content}
             onClick={() => void handleCopy()}
           >
@@ -765,8 +767,8 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
           <button
             type="button"
             className="sticky-note-btn"
-            aria-label="Export Txt"
-            data-tip="导出当前页为 .txt"
+            aria-label={t("notepad.deck.exportAria")}
+            data-tip={t("notepad.deck.exportTip")}
             disabled={!activePage?.content}
             onClick={handleExportTxt}
           >
@@ -775,8 +777,12 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
           <button
             type="button"
             className="sticky-note-btn"
-            aria-label="Delete Or Clear Note"
-            data-tip={pages.length > 1 ? "删除当前笔记页" : "清空当前笔记内容"}
+            aria-label={t("notepad.deck.deleteOrClearAria")}
+            data-tip={
+              pages.length > 1
+                ? t("notepad.deck.deletePageTip")
+                : t("notepad.deck.clearPageTip")
+            }
             disabled={pages.length <= 1 && !activePage?.content}
             onClick={() => activePage && onDeleteOrClearPage(activePage.id)}
           >
@@ -788,12 +794,12 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
           <button
             type="button"
             className={`sticky-note-btn ${winState.translucent ? "active" : ""}`}
-            aria-label="Toggle Translucent Sticky Note"
+            aria-label={t("notepad.deck.translucentAria")}
             aria-pressed={winState.translucent}
             data-tip={
               winState.translucent
-                ? "关闭半透明悬浮模式"
-                : "开启半透明悬浮模式（鼠标移入自动提亮）"
+                ? t("notepad.deck.disableTranslucentTip")
+                : t("notepad.deck.enableTranslucentTip")
             }
             onClick={toggleTranslucent}
           >
@@ -802,9 +808,17 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
           <button
             type="button"
             className={`sticky-note-btn ${winState.collapsed ? "active" : ""}`}
-            aria-label={winState.collapsed ? "Expand Sticky Note" : "Collapse Sticky Note"}
+            aria-label={
+              winState.collapsed
+                ? t("notepad.deck.expandAria")
+                : t("notepad.deck.collapseAria")
+            }
             aria-pressed={winState.collapsed}
-            data-tip={winState.collapsed ? "展开便签" : "卷起便签"}
+            data-tip={
+              winState.collapsed
+                ? t("notepad.deck.expandTip")
+                : t("notepad.deck.collapseTip")
+            }
             onClick={toggleCollapsed}
           >
             <IconRollToggle size={13.5} collapsed={winState.collapsed} />
@@ -812,8 +826,8 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
           <button
             type="button"
             className="sticky-note-btn close"
-            aria-label="Close Notepad"
-            data-tip="关闭悬浮便签"
+            aria-label={t("notepad.deck.closeAria")}
+            data-tip={t("notepad.deck.closeTip")}
             onClick={onClose}
           >
             <IconWinClose size={12.5} />
@@ -832,7 +846,7 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
                   <div
                     key={page.id}
                     className={`sticky-note-tab ${isActive ? "active" : ""}`}
-                    data-tip="单击切换，双击重命名"
+                    data-tip={t("notepad.shared.tabTip")}
                     onClick={() => onSelectPage(page.id)}
                     onDoubleClick={(e) => {
                       e.stopPropagation();
@@ -876,7 +890,10 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
 
             <span
               className="sticky-note-stat"
-              data-tip={`行数 ${stats.lines} · 字数 ${stats.chars}`}
+              data-tip={t("notepad.shared.statsTip", {
+                lines: stats.lines,
+                chars: stats.chars,
+              })}
             >
               {stats.lines}:{stats.chars}
             </span>
@@ -916,8 +933,8 @@ export const NotepadDeck: React.FC<NotepadDeckProps> = ({
           />
           <div
             className="sticky-note-resize-se"
-            aria-label="Resize Sticky Note"
-            data-tip="拖动调整便签大小"
+            aria-label={t("notepad.deck.resizeAria")}
+            data-tip={t("notepad.deck.resizeTip")}
             onPointerDown={startResize("se")}
           >
             <IconCornerGrip />

@@ -69,6 +69,7 @@ from app.core.security import (
     sanitize_filename_stem,
     validate_zip_bytes_safe,
 )
+from app.i18n import t
 from app.japanese.aligner import auto_detect_structure
 from app.japanese.multilang import english_text_to_arpabet, normalize_chinese_pinyin
 from app.japanese.phonemes import resolve_vocaloid_phoneme, slur_symbol_for_engine
@@ -1006,11 +1007,11 @@ def _import_vsqx_native(content: bytes, name: str, source_path: Optional[str] = 
     try:
         root = parse_safe_xml(xml_bytes, strip_cdata=False)
     except etree.XMLSyntaxError as exc:
-        raise ValueError("无法解析 VSQX XML 结构，文件可能已损坏") from exc
+        raise ValueError(t("formats.vsqx.xml_parse_failed")) from exc
     root_name = _local_name(root.tag).lower()
     if root_name not in ("vsq4", "vsq3"):
         raise _UnsupportedVsqxRootError(
-            f"不是有效的 VSQX 文档根节点（期望 vsq3/vsq4，实际为 {root_name or '未知'}）"
+            t("formats.vsqx.invalid_root", root=root_name or t("formats.unknown"))
         )
 
     is_vsq4 = root_name == "vsq4"
@@ -1364,7 +1365,7 @@ def import_project_from_bytes(
 ) -> KanaProject:
     """Import any supported virtual singer / DAW project file into KanaProject."""
     if len(content) > MAX_UPLOAD_BYTES:
-        raise ValueError("工程文件超过 50MB 安全体积上限")
+        raise ValueError(t("formats.import.file_too_large"))
 
     p = Path(filename)
     ext = p.suffix.lower()
@@ -1375,7 +1376,7 @@ def import_project_from_bytes(
             data = json.loads(content.decode("utf-8"))
             proj = KanaProject.model_validate(data)
         except Exception as exc:
-            raise ValueError(f"无法解析 {ext} 原生工程文件，文件内容可能已损坏") from exc
+            raise ValueError(t("formats.import.native_parse_failed", ext=ext)) from exc
         if source_path is not None:
             # Locally opened authorized .utatan/.kroll draft can save directly back to itself
             proj.source_path = source_path
@@ -1390,7 +1391,7 @@ def import_project_from_bytes(
         return proj
 
     if ext not in (".mid", ".midi") and ext not in EXT_TO_PLUGIN:
-        raise ValueError(f"暂不支持的文件格式：{ext or '无扩展名'}")
+        raise ValueError(t("formats.import.unsupported_file_format", ext=ext or t("formats.no_extension")))
 
     # Pre-validate ZIP / XML containers safely (defends against prepended-junk ZIPs & UTF-16/UTF-32 XML XXE)
     if ext in _ALWAYS_ZIP_EXTS or content.startswith(b"PK\x03\x04") or zipfile.is_zipfile(io.BytesIO(content)):
@@ -1419,13 +1420,15 @@ def import_project_from_bytes(
         plugin_id = EXT_TO_PLUGIN[ext]
         plugin = plugin_manager.get_plugin("svs", plugin_id)
         if plugin is None:
-            raise RuntimeError(f"当前运行环境缺少 {ext}（{plugin_id}）解析插件")
+            raise RuntimeError(t("formats.import.missing_plugin", ext=ext, plugin_id=plugin_id))
 
         try:
             svip_proj: SvipProject = plugin.load(tmp_file, {})
         except Exception as exc:
             logger.exception("LibreSVIP plugin %s failed on %s", plugin_id, filename)
-            raise ValueError(f"无法解析 {ext} 工程文件：{type(exc).__name__}") from exc
+            raise ValueError(
+                t("formats.import.plugin_parse_failed", ext=ext, error_type=type(exc).__name__)
+            ) from exc
 
     time_sigs = [
         TimeSignaturePoint(
@@ -1900,7 +1903,7 @@ def _finalize_multilang_vpr(
                     payload = read_zip_entry_limited(zin, item, MAX_ZIP_ENTRY_BYTES)
                 total_copied += len(payload)
                 if total_copied > MAX_ZIP_TOTAL_BYTES:
-                    raise ValueError("VPR archive exceeds uncompressed size budget")
+                    raise ValueError(t("formats.vpr.uncompressed_too_large"))
                 zout.writestr(item, payload)
 
     return out_buf.getvalue()
@@ -2563,14 +2566,14 @@ def export_project_to_bytes(
     if target_plugin:
         clean_plugin = target_plugin.strip().lower()
         if clean_plugin in _EXCLUDED_NON_PROJECT_PLUGINS:
-            raise ValueError(f"不支持导出为非工程格式：{clean_plugin}")
+            raise ValueError(t("formats.export.non_project_plugin", plugin=clean_plugin))
         if clean_plugin == "mid":
             return _export_midi_with_mido(project), f"{safe_stem}.mid"
         plugin = plugin_manager.get_plugin("svs", clean_plugin)
         if plugin is None:
-            raise RuntimeError(f"导出插件不可用：{clean_plugin}")
+            raise RuntimeError(t("formats.export.plugin_unavailable", plugin=clean_plugin))
         if issubclass(plugin, ReadOnlyConverterMixin):
-            raise ValueError(f"{clean_plugin} 格式仅支持导入，不支持导出")
+            raise ValueError(t("formats.export.read_only_plugin", plugin=clean_plugin))
         info = getattr(plugin, "info", None)
         out_sfx = getattr(info, "suffix", "") or clean_plugin
         ext = out_sfx.lower() if out_sfx.startswith(".") else f".{out_sfx.lower()}"
@@ -2597,7 +2600,7 @@ def export_project_to_bytes(
 
     plugin = plugin_manager.get_plugin("svs", meta["plugin"])
     if plugin is None:
-        raise RuntimeError(f"导出插件不可用：{target_engine.value}")
+        raise RuntimeError(t("formats.export.plugin_unavailable", plugin=target_engine.value))
 
     svip_proj = _build_svip_project(project, target_engine)
     options = _language_output_options(target_engine, default_export_lang)

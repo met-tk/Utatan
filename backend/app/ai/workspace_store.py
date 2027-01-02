@@ -22,8 +22,13 @@ from app.ai.schemas import (
     WorkspaceSelection,
 )
 from app.core.models import KanaProject, TrackItem, TrackParams
+from app.i18n import get_current_lang, t as _t
 
 logger = logging.getLogger("utatan.ai.workspace")
+
+
+class CheckpointRequiredError(ValueError):
+    """Raised when single-step revert conflicts with later steps and checkpoint rollback is required."""
 
 MAX_TRANSACTIONS = 100
 MAX_ACTIVE_TURNS = 32
@@ -202,74 +207,80 @@ def _compute_project_diff(before: KanaProject, after: KanaProject) -> _ProjectDi
 
 
 def _check_orthogonal_conflict(target_diff: _ProjectDiff, later_diff: _ProjectDiff) -> Optional[str]:
-    """Return a Chinese conflict explanation if target_diff cannot be independently reverted/redone."""
+    """Return a localized conflict explanation if target_diff cannot be independently reverted/redone."""
     if target_diff.tracks_reordered and (
         later_diff.tracks_reordered or later_diff.tracks_added or later_diff.tracks_removed
     ):
-        return "后续步骤变更了音轨列表顺序或增删了音轨，建议使用 checkpoint 检查点回滚"
+        return _t("ai_core.tx.conflict.tracks_reordered")
 
     if target_diff.tracks_removed:
         if later_diff.tracks_reordered or later_diff.tracks_added or later_diff.tracks_removed:
-            return "该步骤删除了音轨且后续步骤变更了音轨结构，建议使用 checkpoint 检查点回滚"
+            return _t("ai_core.tx.conflict.tracks_removed_struct")
         if target_diff.tracks_removed & set(later_diff.track_diffs.keys()):
-            return "后续步骤引用了已变更的音轨，建议使用 checkpoint 检查点回滚"
+            return _t("ai_core.tx.conflict.tracks_removed_ref")
 
     if target_diff.tracks_added:
         touched_by_later = set(later_diff.track_diffs.keys()) | later_diff.tracks_removed
         if target_diff.tracks_added & touched_by_later:
-            return "后续步骤继续编辑了该步骤新建的音轨，无法独立撤销，建议使用 checkpoint 检查点回滚"
+            return _t("ai_core.tx.conflict.tracks_added_edited")
         if later_diff.tracks_reordered:
-            return "后续步骤调整了音轨顺序，无法安全独立移除新建音轨，建议使用 checkpoint 检查点回滚"
+            return _t("ai_core.tx.conflict.tracks_added_reordered")
 
     if target_diff.global_fields:
         overlap_global = target_diff.global_fields & later_diff.global_fields
         if overlap_global:
-            return f"后续步骤修改了相同的工程全局设置 ({', '.join(sorted(overlap_global))})，建议使用 checkpoint 检查点回滚"
+            return _t("ai_core.tx.conflict.global_overlap", fields=", ".join(sorted(overlap_global)))
         if (target_diff.global_fields & {"tempos", "ticks_per_beat", "rules"}) and (
             later_diff.track_diffs or later_diff.tracks_added or later_diff.tracks_removed
         ):
-            return "该步骤修改了工程曲速或填词规则且后续步骤依赖该状态，建议使用 checkpoint 检查点回滚"
+            return _t("ai_core.tx.conflict.global_tempo_rules")
 
     if target_diff.notepad_changed and later_diff.notepad_changed:
-        return "后续步骤继续修改了工程歌词本，无法独立撤销，建议使用 checkpoint 检查点回滚"
+        return _t("ai_core.tx.conflict.notepad")
 
     for tid, td in target_diff.track_diffs.items():
         if tid in later_diff.tracks_removed:
-            return "该步骤涉及的音轨已被后续步骤删除，建议使用 checkpoint 检查点回滚"
+            return _t("ai_core.tx.conflict.track_deleted")
         ltd = later_diff.track_diffs.get(tid)
         if ltd is None:
             continue
         if td.meta_fields & ltd.meta_fields:
-            return f"后续步骤修改了同一音轨的相同属性 ({', '.join(sorted(td.meta_fields & ltd.meta_fields))})，建议使用 checkpoint 检查点回滚"
+            return _t(
+                "ai_core.tx.conflict.track_meta",
+                fields=", ".join(sorted(td.meta_fields & ltd.meta_fields)),
+            )
         if td.notes_changed or td.structure_changed:
             if ltd.notes_changed or ltd.structure_changed or ltd.has_any_params_change():
-                return "后续步骤继续修改了同一音轨的音符、结构或调音参数，存在状态依赖，建议使用 checkpoint 检查点回滚"
+                return _t("ai_core.tx.conflict.track_notes_dep")
         if td.has_any_params_change():
             if ltd.notes_changed or ltd.structure_changed:
-                return "后续步骤修改了同一音轨的音符或结构，参数曲线依赖已变化，建议使用 checkpoint 检查点回滚"
+                return _t("ai_core.tx.conflict.track_params_notes_dep")
             if td.params_pitch_mode_changed and (
                 ltd.params_pitch_mode_changed
                 or ltd.params_pitch_points_changed
                 or "pitch_abs" in ltd.params_curve_channels
             ):
-                return "后续步骤修改了同一音轨的音高模式或音高曲线，建议使用 checkpoint 检查点回滚"
+                return _t("ai_core.tx.conflict.pitch_mode")
             if td.params_pitch_points_changed and (
                 ltd.params_pitch_points_changed or ltd.params_pitch_mode_changed
             ):
-                return "后续步骤修改了同一音轨的 PCHIP 音高锚点，建议使用 checkpoint 检查点回滚"
+                return _t("ai_core.tx.conflict.pitch_points")
             shared_channels = td.params_curve_channels & ltd.params_curve_channels
             if shared_channels:
-                return f"后续步骤修改了相同的表现力曲线通道 ({', '.join(sorted(shared_channels))})，建议使用 checkpoint 检查点回滚"
+                return _t(
+                    "ai_core.tx.conflict.curve_channels",
+                    channels=", ".join(sorted(shared_channels)),
+                )
             if td.params_morph_speaker_changed and (
                 ltd.params_morph_speaker_changed or "timbre_morph" in ltd.params_curve_channels
             ):
-                return "后续步骤修改了同一音轨的音色融合设置，建议使用 checkpoint 检查点回滚"
+                return _t("ai_core.tx.conflict.morph_speaker")
             if td.params_phoneme_note_ids & ltd.params_phoneme_note_ids:
-                return "后续步骤修改了相同音符的音素时值覆写，建议使用 checkpoint 检查点回滚"
+                return _t("ai_core.tx.conflict.phoneme_overrides")
             if td.params_retake_changed and ltd.params_retake_changed:
-                return "后续步骤修改了同一音轨的 AI 重抽选区，建议使用 checkpoint 检查点回滚"
+                return _t("ai_core.tx.conflict.retake")
             if td.params_seed_changed and ltd.params_seed_changed:
-                return "后续步骤修改了同一音轨的随机种子，建议使用 checkpoint 检查点回滚"
+                return _t("ai_core.tx.conflict.seed")
 
     return None
 
@@ -368,28 +379,38 @@ def _merge_tick_ranges(
 
 
 def _summarize_steps(steps: list[ToolExecutionRecord], explicit_title: str = "") -> tuple[str, str]:
+    title_sep = _t("ai_core.tx.title_sep")
+    summary_sep = _t("ai_core.tx.summary_sep")
     if explicit_title.strip():
         title = explicit_title.strip()
     elif not steps:
-        title = "AI 工程调整"
+        title = _t("ai_core.tx.default_title")
     elif len(steps) == 1:
         title = steps[0].title or steps[0].tool_name
     else:
         seen_titles: list[str] = []
         for s in steps:
-            t = s.title or s.tool_name
-            if t not in seen_titles:
-                seen_titles.append(t)
-        head = "、".join(seen_titles[:2])
-        title = f"{head} 等 {len(steps)} 项操作" if len(seen_titles) > 2 else f"{head} ({len(steps)} 步)"
+            step_title = s.title or s.tool_name
+            if step_title not in seen_titles:
+                seen_titles.append(step_title)
+        head = title_sep.join(seen_titles[:2])
+        title = (
+            _t("ai_core.tx.title_many", head=head, count=len(steps))
+            if len(seen_titles) > 2
+            else _t("ai_core.tx.title_pair", head=head, count=len(steps))
+        )
 
     summaries = [s.summary for s in steps if s.summary]
     if not summaries:
         summary = title
     elif len(summaries) <= 3:
-        summary = "；".join(summaries)
+        summary = summary_sep.join(summaries)
     else:
-        summary = f"{'；'.join(summaries[:2])} 等共 {len(steps)} 项变更"
+        summary = _t(
+            "ai_core.tx.summary_many",
+            head=summary_sep.join(summaries[:2]),
+            count=len(steps),
+        )
     return title, summary
 
 
@@ -414,6 +435,7 @@ class _ActiveTurnState:
     affected_track_ids: list[str] = field(default_factory=list)
     affected_range_ticks: Optional[tuple[int, int]] = None
     created_at: float = field(default_factory=time.time)
+    lang: Optional[str] = None
 
 
 class LiveWorkspaceStore:
@@ -788,7 +810,7 @@ class LiveWorkspaceStore:
     ) -> dict[str, Any]:
         """Broadcast a safe UI control command to the main workbench window."""
         if command not in ALLOWED_UI_COMMANDS:
-            raise ValueError(f"不支持的界面指令: {command}")
+            raise ValueError(_t("ai_core.ws.unsupported_ui_command", command=command))
         data = dict(payload or {})
         msg = {
             "type": "ui_command",
@@ -836,13 +858,16 @@ class LiveWorkspaceStore:
         turn_id: str,
         source: TransactionSource = "api",
         title: str = "",
+        *,
+        lang: Optional[str] = None,
     ) -> str:
         """Open a trusted internal turn transaction context to aggregate consecutive tool mutations."""
         if not session_id or not turn_id:
-            raise ValueError("开启事务会话需要有效的 session_id 与 turn_id")
+            raise ValueError(_t("ai_core.tx.invalid_session_turn"))
         if source == "external_mcp":
-            raise ValueError("外部 MCP 调用不允许创建内部活跃 turn 事务桶")
+            raise ValueError(_t("ai_core.tx.external_mcp_forbidden"))
         key = self._turn_key(session_id, turn_id)
+        eff_lang = lang or get_current_lang()
         with self._lock:
             self._prune_active_turns_locked()
             before = self._project.model_dump() if self._project is not None else None
@@ -853,12 +878,22 @@ class LiveWorkspaceStore:
                 source=source,
                 title=title.strip(),
                 before_snapshot=before,
+                lang=eff_lang,
             )
             self._active_turns[key] = state
             if key in self._active_turn_order:
                 self._active_turn_order.remove(key)
             self._active_turn_order.append(key)
         return key
+
+    def get_active_turn_lang(self, session_id: str, turn_id: str) -> Optional[str]:
+        """Return the UI language captured when the given active turn transaction started."""
+        if not session_id or not turn_id:
+            return None
+        key = self._turn_key(session_id, turn_id)
+        with self._lock:
+            st = self._active_turns.get(key)
+            return st.lang if st is not None else None
 
     def get_active_turn_context(
         self,
@@ -1024,7 +1059,7 @@ class LiveWorkspaceStore:
 
         with self._lock:
             if self._project is None:
-                raise RuntimeError("当前未连接或未加载任何 Utatan 工程")
+                raise RuntimeError(_t("ai_core.ws.no_project"))
             before_snap = self._project.model_dump()
             after_proj = new_project.model_copy(deep=True)
             after_snap = after_proj.model_dump()
@@ -1136,19 +1171,19 @@ class LiveWorkspaceStore:
     ) -> dict[str, Any]:
         """Revert an AI transaction via full checkpoint rollback or conflict-checked single rollback."""
         if mode not in ("checkpoint", "single"):
-            raise ValueError(f"不支持的撤回模式: {mode}（仅支持 checkpoint 或 single）")
+            raise ValueError(_t("ai_core.tx.unsupported_revert_mode", mode=mode))
 
         with self._lock:
             if self._project is None:
-                raise RuntimeError("当前未加载任何工程，无法撤回操作")
+                raise RuntimeError(_t("ai_core.tx.no_project_revert"))
 
             idx = next((i for i, t in enumerate(self._transactions) if t.id == tx_id), -1)
             if idx < 0:
-                raise KeyError(f"未找到编号为 {tx_id} 的 AI 操作记录")
+                raise KeyError(_t("ai_core.tx.not_found", tx_id=tx_id))
 
             target_tx = self._transactions[idx]
             if target_tx.reverted:
-                raise ValueError("该操作记录已经处于撤回状态")
+                raise ValueError(_t("ai_core.tx.already_reverted"))
 
             before_proj = KanaProject.model_validate(target_tx.before_snapshot)
             after_proj = KanaProject.model_validate(target_tx.after_snapshot)
@@ -1179,7 +1214,7 @@ class LiveWorkspaceStore:
                         later_diff = _compute_project_diff(lb, la)
                         conflict_reason = _check_orthogonal_conflict(target_diff, later_diff)
                         if conflict_reason:
-                            raise ValueError(conflict_reason)
+                            raise CheckpointRequiredError(conflict_reason)
                     self._project = _apply_orthogonal_patch(
                         self._project, before_proj, target_diff, reverse=True
                     )
@@ -1234,15 +1269,15 @@ class LiveWorkspaceStore:
         """Restore a previously reverted transaction when safe to do so."""
         with self._lock:
             if self._project is None:
-                raise RuntimeError("当前未加载任何工程，无法恢复操作")
+                raise RuntimeError(_t("ai_core.tx.no_project_redo"))
 
             idx = next((i for i, t in enumerate(self._transactions) if t.id == tx_id), -1)
             if idx < 0:
-                raise KeyError(f"未找到编号为 {tx_id} 的 AI 操作记录")
+                raise KeyError(_t("ai_core.tx.not_found", tx_id=tx_id))
 
             target_tx = self._transactions[idx]
             if not target_tx.reverted:
-                raise ValueError("该操作记录当前未被撤回，无需恢复")
+                raise ValueError(_t("ai_core.tx.not_reverted"))
 
             before_redo_snap = self._project.model_dump()
             before_proj = KanaProject.model_validate(target_tx.before_snapshot)
@@ -1261,7 +1296,7 @@ class LiveWorkspaceStore:
                         conflict_reason = _check_orthogonal_conflict(target_diff, prev_diff)
                         if conflict_reason:
                             raise ValueError(
-                                f"前置步骤 '{prev_tx.title}' 处于已撤回状态，请先按顺序恢复前置步骤"
+                                _t("ai_core.tx.prev_step_reverted", title=prev_tx.title)
                             )
                     self._project = _apply_orthogonal_patch(
                         self._project, after_proj, target_diff, reverse=False
@@ -1276,7 +1311,9 @@ class LiveWorkspaceStore:
                     later_diff = _compute_project_diff(lb, la)
                     conflict_reason = _check_orthogonal_conflict(target_diff, later_diff)
                     if conflict_reason:
-                        raise ValueError(f"无法独立恢复该步骤：{conflict_reason}")
+                        raise ValueError(
+                            _t("ai_core.tx.cannot_redo_single", reason=conflict_reason)
+                        )
                 self._project = _apply_orthogonal_patch(
                     self._project, after_proj, target_diff, reverse=False
                 )

@@ -34,6 +34,8 @@ from app.core.updater import (
     _is_public_ip,
     _mirror_apex,
 )
+from app.i18n import get_current_lang, lang_context, t
+from app.i18n.modules.voicebanks import MESSAGES as _VB_I18N_MESSAGES
 
 logger = logging.getLogger("utatan.diffsinger_catalog")
 
@@ -773,10 +775,123 @@ BUILTIN_SINGER_CATALOG: tuple[dict[str, Any], ...] = (
 )
 
 
+_STYLE_TEXT_TO_KEY: dict[str, str] = {}
+_LICENSE_TEXT_TO_KEY: dict[str, str] = {}
+for _msg_key, _translations in _VB_I18N_MESSAGES.items():
+    if _msg_key.startswith("vb.style.") or _msg_key == "vb.local.voice_style":
+        for _val in _translations.values():
+            _clean_val = _val.strip()
+            if _clean_val and _clean_val not in _STYLE_TEXT_TO_KEY:
+                _STYLE_TEXT_TO_KEY[_clean_val] = _msg_key
+    elif (
+        _msg_key.startswith("vb.license.")
+        or _msg_key.startswith("vb.vocoder.license.")
+        or _msg_key == "vb.local.license_summary"
+    ):
+        for _val in _translations.values():
+            _clean_val = _val.strip()
+            if _clean_val and _clean_val not in _LICENSE_TEXT_TO_KEY:
+                _LICENSE_TEXT_TO_KEY[_clean_val] = _msg_key
+
+_LOCAL_AUTHOR_TEXTS: frozenset[str] = frozenset(
+    val.strip() for val in _VB_I18N_MESSAGES.get("vb.local.author", {}).values() if val.strip()
+)
+_BUILTIN_SINGER_STYLE_KEYS: dict[str, str] = {
+    item["id"]: f"vb.style.{item['id']}"
+    for item in BUILTIN_SINGER_CATALOG
+    if f"vb.style.{item['id']}" in _VB_I18N_MESSAGES
+}
+_BUILTIN_SINGER_LICENSE_KEYS: dict[str, str] = {
+    item["id"]: _LICENSE_TEXT_TO_KEY[item["license_summary"]]
+    for item in BUILTIN_SINGER_CATALOG
+    if item["license_summary"] in _LICENSE_TEXT_TO_KEY
+}
+_BUILTIN_VOCODER_LICENSE_KEYS: dict[str, str] = {
+    item["id"]: f"vb.vocoder.license.{item['id']}"
+    for item in VOCODER_CATALOG
+    if f"vb.vocoder.license.{item['id']}" in _VB_I18N_MESSAGES
+}
+
+
+def _extract_optional_i18n_map(raw: Any) -> Optional[dict[str, str]]:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, str):
+            ck = k.strip().lower()
+            cv = v.strip()
+            if ck in ("zh", "ja", "en") and cv:
+                out[ck] = cv[:240]
+    return out or None
+
+
+def _pick_inline_i18n(raw_map: Any, lang: str) -> Optional[str]:
+    if not isinstance(raw_map, dict):
+        return None
+    for cand in (lang, "zh", "en"):
+        val = raw_map.get(cand)
+        if isinstance(val, str) and val.strip():
+            return val.strip()[:240]
+    return None
+
+
+def _localize_voice_style(
+    bank_id: str,
+    raw_text: str,
+    *,
+    is_local: bool = False,
+    i18n_map: Any = None,
+) -> str:
+    lang = get_current_lang()
+    inline = _pick_inline_i18n(i18n_map, lang)
+    if inline:
+        return inline
+    clean = (raw_text or "").strip()
+    builtin_key = _BUILTIN_SINGER_STYLE_KEYS.get(bank_id)
+    if not clean:
+        if builtin_key:
+            return t(builtin_key, lang=lang)
+        return t("vb.local.voice_style", lang=lang) if is_local else ""
+    if builtin_key and clean in _VB_I18N_MESSAGES.get(builtin_key, {}).values():
+        return t(builtin_key, lang=lang)
+    matched_key = _STYLE_TEXT_TO_KEY.get(clean)
+    if matched_key:
+        return t(matched_key, lang=lang)
+    return clean
+
+
+def _localize_license_summary(
+    bank_id: str,
+    raw_text: str,
+    *,
+    kind: str = "singer",
+    is_local: bool = False,
+    i18n_map: Any = None,
+) -> str:
+    lang = get_current_lang()
+    inline = _pick_inline_i18n(i18n_map, lang)
+    if inline:
+        return inline
+    clean = (raw_text or "").strip()
+    builtin_map = _BUILTIN_VOCODER_LICENSE_KEYS if kind == "vocoder" else _BUILTIN_SINGER_LICENSE_KEYS
+    builtin_key = builtin_map.get(bank_id)
+    if not clean:
+        if builtin_key:
+            return t(builtin_key, lang=lang)
+        return t("vb.local.license_summary", lang=lang) if is_local else ""
+    if builtin_key and clean in _VB_I18N_MESSAGES.get(builtin_key, {}).values():
+        return t(builtin_key, lang=lang)
+    matched_key = _LICENSE_TEXT_TO_KEY.get(clean)
+    if matched_key:
+        return t(matched_key, lang=lang)
+    return clean
+
+
 def validate_bank_id(bank_id: str) -> str:
     """Strictly validate a voicebank or vocoder identifier against the safe whitelist."""
     if not isinstance(bank_id, str) or not BANK_ID_RE.fullmatch(bank_id):
-        raise ValueError("声库标识格式非法")
+        raise ValueError(t("vb.error.invalid_bank_id"))
     return bank_id
 
 
@@ -812,18 +927,18 @@ def _assert_safe_local_file(path: Path) -> None:
     """Verify a user-supplied local voicebank archive is a plain non-symlink regular file."""
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode) or _is_reparse_or_symlink(path):
-        raise ValueError("拒绝导入符号链接或重解析点文件")
+        raise ValueError(t("vb.error.symlink_file_rejected"))
     if not stat.S_ISREG(info.st_mode):
-        raise ValueError("本地声库路径不是有效的常规文件")
+        raise ValueError(t("vb.error.invalid_local_file"))
 
 
 def _assert_safe_local_dir(path: Path) -> None:
     """Verify a user-supplied local voicebank folder is a plain non-symlink directory."""
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode) or _is_reparse_or_symlink(path):
-        raise ValueError("拒绝导入符号链接或重解析点目录")
+        raise ValueError(t("vb.error.symlink_dir_rejected"))
     if not stat.S_ISDIR(info.st_mode):
-        raise ValueError("本地声库路径不是有效目录")
+        raise ValueError(t("vb.error.invalid_local_dir"))
 
 
 def validate_public_download_url(
@@ -833,19 +948,19 @@ def validate_public_download_url(
 ) -> urllib.parse.SplitResult:
     """Validate an HTTPS download URL and block private/loopback/LAN SSRF targets."""
     if not isinstance(url, str) or not url.strip() or len(url) > 2048:
-        raise ValueError("下载地址无效")
+        raise ValueError(t("vb.error.invalid_download_url"))
     parsed = urllib.parse.urlsplit(url.strip())
     if parsed.scheme != "https":
-        raise ValueError("声库下载仅允许 HTTPS 协议")
+        raise ValueError(t("vb.error.https_only"))
     if parsed.username or parsed.password:
-        raise ValueError("下载地址不得包含凭据信息")
+        raise ValueError(t("vb.error.url_credentials_forbidden"))
     if parsed.port not in (None, 443):
-        raise ValueError("声库下载仅允许标准 443 端口")
+        raise ValueError(t("vb.error.port_443_only"))
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host or len(host) > 253:
-        raise ValueError("下载地址主机名无效")
+        raise ValueError(t("vb.error.invalid_download_host"))
     if host == "localhost" or any(host.endswith(sfx) for sfx in _BLOCKED_HOST_SUFFIXES):
-        raise ValueError("禁止访问内网或本地主机地址")
+        raise ValueError(t("vb.error.local_host_blocked"))
 
     # Reject literal non-public IP addresses immediately before DNS resolution
     try:
@@ -853,18 +968,18 @@ def validate_public_download_url(
     except ValueError:
         is_pub = None
     if is_pub is False:
-        raise ValueError("禁止访问私有、环回或保留 IP 地址")
+        raise ValueError(t("vb.error.private_ip_blocked"))
 
     if not allow_any_public_cdn and not _is_trusted_origin_host(host):
-        raise ValueError(f"下载来源域名未在信任白名单内: {host}")
+        raise ValueError(t("vb.error.untrusted_host", host=host))
 
     # Resolve host and verify every address is globally routable (anti-SSRF)
     try:
         addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
     except OSError as exc:
-        raise ValueError(f"无法解析下载服务器域名: {host}") from exc
+        raise ValueError(t("vb.error.dns_resolve_failed", host=host)) from exc
     if not addresses or any(not _is_public_ip(item[4][0]) for item in addresses):
-        raise ValueError(f"目标域名解析到非公网地址，已拦截: {host}")
+        raise ValueError(t("vb.error.non_public_ip_blocked", host=host))
     return parsed
 
 
@@ -899,7 +1014,7 @@ def _open_public_https(
     resp = opener.open(req, timeout=timeout)
     if getattr(resp, "status", 200) != 200:
         resp.close()
-        raise ValueError(f"下载服务器返回异常状态码: {getattr(resp, 'status', 'unknown')}")
+        raise ValueError(t("vb.error.http_status", status=getattr(resp, "status", "unknown")))
     return resp
 
 
@@ -925,23 +1040,23 @@ def build_candidate_urls(
 def _validate_zip_member_relpath(orig_name: str) -> str:
     """Validate and normalize a ZIP member path to strictly prevent Zip Slip and invalid names."""
     if not orig_name or orig_name.startswith(("/", "\\")):
-        raise ValueError("压缩包包含绝对路径条目")
+        raise ValueError(t("vb.error.zip_absolute_path"))
     if ":" in orig_name or "\x00" in orig_name:
-        raise ValueError("压缩包包含非法驱动器或空字符路径")
+        raise ValueError(t("vb.error.zip_invalid_drive_or_nul"))
     normalized = orig_name.replace("\\", "/")
     parts = normalized.split("/")
     clean_parts: list[str] = []
     for part in parts:
         if part in ("", ".", ".."):
-            raise ValueError(f"压缩包包含路径穿越或空路径段: {orig_name}")
+            raise ValueError(t("vb.error.zip_path_traversal", name=orig_name))
         if part.endswith((".", " ")) or any(ord(ch) < 32 for ch in part):
-            raise ValueError(f"压缩包包含非法文件名字符: {orig_name}")
+            raise ValueError(t("vb.error.zip_invalid_filename", name=orig_name))
         if _WINDOWS_RESERVED_RE.match(part):
-            raise ValueError(f"压缩包包含系统保留设备名: {orig_name}")
+            raise ValueError(t("vb.error.zip_reserved_name", name=orig_name))
         clean_parts.append(part)
     rel = "/".join(clean_parts)
     if len(rel) > 240:
-        raise ValueError("压缩包内部路径过长")
+        raise ValueError(t("vb.error.zip_path_too_long"))
     return rel
 
 
@@ -967,49 +1082,49 @@ def safe_extract_zip(
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
             if cancel_ev is not None and cancel_ev.is_set():
-                raise InterruptedError("下载已取消")
+                raise InterruptedError(t("vb.error.download_cancelled"))
             if info.is_dir():
                 continue
             if info.flag_bits & 0x1:
-                raise ValueError("不支持加密压缩包")
+                raise ValueError(t("vb.error.zip_encrypted_unsupported"))
             mode = info.external_attr >> 16
             fmt = stat.S_IFMT(mode)
             if fmt not in (0, stat.S_IFREG):
-                raise ValueError("压缩包包含符号链接或非常规文件条目")
+                raise ValueError(t("vb.error.zip_symlink_entry"))
             if info.external_attr & 0x400:
-                raise ValueError("压缩包包含重解析点条目")
+                raise ValueError(t("vb.error.zip_reparse_entry"))
 
             rel = _validate_zip_member_relpath(info.filename)
             entry_count += 1
             if entry_count > max_entries:
-                raise ValueError("压缩包内文件数量超过安全上限")
+                raise ValueError(t("vb.error.zip_entry_count_limit"))
             if info.file_size > max_bytes:
-                raise ValueError("压缩包单文件声明体积超过安全上限")
+                raise ValueError(t("vb.error.zip_entry_size_limit"))
 
             target = (dest_dir / rel).resolve()
             try:
                 target.relative_to(dest_root)
             except ValueError as exc:
-                raise ValueError("压缩包路径逃逸目标目录") from exc
+                raise ValueError(t("vb.error.zip_path_escape")) from exc
 
             target.parent.mkdir(parents=True, exist_ok=True)
             # Verify no intermediate directory became a symlink/reparse point
             cur = target.parent
             while cur != dest_root and cur != cur.parent:
                 if _is_reparse_or_symlink(cur):
-                    raise ValueError("解压路径包含非法符号链接目录")
+                    raise ValueError(t("vb.error.extract_symlink_dir"))
                 cur = cur.parent
 
             with zf.open(info, "r") as src, target.open("wb") as out:
                 while True:
                     if cancel_ev is not None and cancel_ev.is_set():
-                        raise InterruptedError("下载已取消")
+                        raise InterruptedError(t("vb.error.download_cancelled"))
                     chunk = src.read(256 * 1024)
                     if not chunk:
                         break
                     extracted_bytes += len(chunk)
                     if extracted_bytes > max_bytes:
-                        raise ValueError("压缩包实际解压体积超过安全上限")
+                        raise ValueError(t("vb.error.zip_extracted_size_limit"))
                     out.write(chunk)
 
     return extracted_bytes, entry_count
@@ -1022,19 +1137,19 @@ def _safe_walk_no_symlinks(root: Path) -> list[Path]:
     for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
         cur_dir = Path(dirpath)
         if _is_reparse_or_symlink(cur_dir):
-            raise ValueError("声库目录包含符号链接或重解析点")
+            raise ValueError(t("vb.error.bank_dir_symlink"))
         # Ignore macOS resource fork metadata folders
         dirnames[:] = [d for d in dirnames if d != "__MACOSX"]
         for d in dirnames:
             sub = cur_dir / d
             if _is_reparse_or_symlink(sub):
-                raise ValueError("声库子目录包含符号链接或重解析点")
+                raise ValueError(t("vb.error.bank_subdir_symlink"))
         for fn in filenames:
             if fn.startswith("._"):
                 continue
             fpath = cur_dir / fn
             if _is_reparse_or_symlink(fpath):
-                raise ValueError("声库文件包含符号链接或重解析点")
+                raise ValueError(t("vb.error.bank_file_symlink"))
             files.append(fpath)
     return files
 
@@ -1172,9 +1287,9 @@ def _extract_archive_with_nesting(
 
         for inner in nested_archives:
             if cancel_ev is not None and cancel_ev.is_set():
-                raise InterruptedError("下载已取消")
+                raise InterruptedError(t("vb.error.download_cancelled"))
             if unpacked_archives >= max_nested_archives:
-                raise ValueError("嵌套压缩包数量超过安全上限")
+                raise ValueError(t("vb.error.nested_zip_limit"))
             unpacked_archives += 1
             sub_out = stage_dir / f"nested_d{depth + 1}_{unpacked_archives}"
             try:
@@ -1189,8 +1304,8 @@ def _extract_archive_with_nesting(
     found_root = _unpack_level(archive_path, level0, 0)
     if found_root is None:
         if kind == "vocoder":
-            raise ValueError("压缩包中未检测到有效的 DiffSinger 声码器 ONNX 模型")
-        raise ValueError("压缩包中未检测到有效的 DiffSinger 声库结构（缺少 dsconfig.yaml 或 ONNX 模型）")
+            raise ValueError(t("vb.error.zip_missing_vocoder_onnx"))
+        raise ValueError(t("vb.error.zip_missing_bank_structure"))
     return found_root
 
 
@@ -1772,30 +1887,32 @@ def _find_speaker_variant_portrait(
 def validate_portrait_origin_url(url: str) -> urllib.parse.SplitResult:
     """Validate a remote portrait URL strictly against canonical trusted origins and anti-SSRF rules."""
     if not isinstance(url, str) or not url.strip() or len(url) > 2048:
-        raise ValueError("立绘远程地址无效")
+        raise ValueError(t("vb.error.portrait_invalid_url"))
     parsed = urllib.parse.urlsplit(url.strip())
     if parsed.scheme != "https":
-        raise ValueError("立绘远程地址仅允许 HTTPS 协议")
+        raise ValueError(t("vb.error.portrait_https_only"))
     if parsed.username or parsed.password:
-        raise ValueError("立绘远程地址不得包含凭据信息")
+        raise ValueError(t("vb.error.portrait_credentials_forbidden"))
     if parsed.port not in (None, 443):
-        raise ValueError("立绘远程地址仅允许标准 443 端口")
+        raise ValueError(t("vb.error.portrait_port_443_only"))
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host or len(host) > 253:
-        raise ValueError("立绘远程主机名无效")
+        raise ValueError(t("vb.error.portrait_invalid_host"))
     if host == "localhost" or any(host.endswith(sfx) for sfx in _BLOCKED_HOST_SUFFIXES):
-        raise ValueError("禁止访问内网或本地主机立绘地址")
+        raise ValueError(t("vb.error.portrait_local_host_blocked"))
     try:
         is_pub = _is_public_ip(host)
     except ValueError:
         is_pub = None
     if is_pub is False:
-        raise ValueError("禁止访问私有、环回或保留 IP 立绘地址")
+        raise ValueError(t("vb.error.portrait_private_ip_blocked"))
     if not _is_canonical_origin_host(host):
-        raise ValueError(f"立绘来源域名未在官方白名单内: {host}")
+        raise ValueError(t("vb.error.portrait_untrusted_host", host=host))
     path_ext = Path(urllib.parse.unquote(parsed.path)).suffix.lower()
     if path_ext not in _PORTRAIT_EXT_MIME:
-        raise ValueError(f"立绘远程文件扩展名不受支持: {path_ext or '无'}")
+        raise ValueError(
+            t("vb.error.portrait_unsupported_ext", ext=path_ext or t("vb.common.none"))
+        )
     return parsed
 
 
@@ -2470,26 +2587,44 @@ def inspect_voicebank_dir(
         or char_name
         or bank_id
     )
-    author = (
+    raw_author = (
         str(saved_meta.get("author") or "").strip()
         or str(source_entry.get("author") or "").strip()
         or char_author
-        or ("本地导入" if is_local else "")
+        or ""
     )
-    voice_style = (
+    if not raw_author:
+        author = t("vb.local.author") if is_local else ""
+    elif is_local and raw_author in _LOCAL_AUTHOR_TEXTS:
+        author = t("vb.local.author")
+    else:
+        author = raw_author
+
+    raw_voice_style = (
         str(saved_meta.get("voice_style") or "").strip()
         or str(source_entry.get("voice_style") or "").strip()
-        or "本地 OpenUtau DiffSinger 声库"
+    )
+    voice_style = _localize_voice_style(
+        bank_id,
+        raw_voice_style,
+        is_local=True,
+        i18n_map=source_entry.get("voice_style_i18n"),
     )
     version = (
         str(saved_meta.get("version") or "").strip()
         or str(source_entry.get("version") or "").strip()
         or "local"
     )
-    license_summary = (
+    raw_license_summary = (
         str(saved_meta.get("license_summary") or "").strip()
         or str(source_entry.get("license_summary") or "").strip()
-        or "本地导入声库，请遵循原作者使用协议"
+    )
+    license_summary = _localize_license_summary(
+        bank_id,
+        raw_license_summary,
+        kind="singer",
+        is_local=True,
+        i18n_map=source_entry.get("license_summary_i18n"),
     )
     size_bytes = saved_meta.get("size_bytes")
     if not isinstance(size_bytes, int) or size_bytes <= 0:
@@ -2564,19 +2699,19 @@ def _get_onnx_runtime_status() -> tuple[bool, list[str]]:
 def _validate_remote_catalog_payload(payload: Any) -> tuple[list[dict[str, Any]], Optional[list[dict[str, Any]]]]:
     """Strictly validate remote voicebanks-catalog.json payload before accepting it."""
     if not isinstance(payload, dict):
-        raise ValueError("远程目录格式不是有效的 JSON 对象")
+        raise ValueError(t("vb.error.remote_catalog_not_object"))
     raw_singers = payload.get("singers")
     if not isinstance(raw_singers, list) or not raw_singers or len(raw_singers) > 200:
-        raise ValueError("远程目录缺少有效的声库列表")
+        raise ValueError(t("vb.error.remote_catalog_missing_singers"))
 
     singers: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for item in raw_singers:
         if not isinstance(item, dict):
-            raise ValueError("声库条目必须是对象")
+            raise ValueError(t("vb.error.remote_singer_not_object"))
         bid = validate_bank_id(str(item.get("id", "")))
         if bid in seen_ids:
-            raise ValueError(f"远程目录包含重复声库 ID: {bid}")
+            raise ValueError(t("vb.error.remote_duplicate_id", bank_id=bid))
         seen_ids.add(bid)
 
         name = str(item.get("name", "")).strip()
@@ -2590,11 +2725,11 @@ def _validate_remote_catalog_payload(payload: Any) -> tuple[list[dict[str, Any]]
         size_bytes = item.get("size_bytes")
 
         if not all((name, author, version, download_url)):
-            raise ValueError(f"远程声库 {bid} 缺少必要字段")
+            raise ValueError(t("vb.error.remote_missing_fields", bank_id=bid))
         if mirror_kind not in ("github", "huggingface"):
-            raise ValueError(f"远程声库 {bid} mirror_kind 无效")
+            raise ValueError(t("vb.error.remote_invalid_mirror_kind", bank_id=bid))
         if type(size_bytes) is not int or not (0 < size_bytes <= MAX_DOWNLOAD_BYTES):
-            raise ValueError(f"远程声库 {bid} 体积字段无效")
+            raise ValueError(t("vb.error.remote_invalid_size", bank_id=bid))
 
         parsed_dl = urllib.parse.urlsplit(download_url)
         if (
@@ -2604,11 +2739,11 @@ def _validate_remote_catalog_payload(payload: Any) -> tuple[list[dict[str, Any]]
             or parsed_dl.port not in (None, 443)
             or not _is_canonical_origin_host(parsed_dl.hostname or "")
         ):
-            raise ValueError(f"远程声库 {bid} 下载域名未在官方源站白名单内")
+            raise ValueError(t("vb.error.remote_untrusted_download_host", bank_id=bid))
         if homepage:
             parsed_hp = urllib.parse.urlsplit(homepage)
             if parsed_hp.scheme != "https" or parsed_hp.username or parsed_hp.password:
-                raise ValueError(f"远程声库 {bid} 主页链接必须为安全 HTTPS")
+                raise ValueError(t("vb.error.remote_homepage_https_only", bank_id=bid))
 
         raw_portrait_url = item.get("portrait_url")
         portrait_url: Optional[str] = None
@@ -2618,14 +2753,14 @@ def _validate_remote_catalog_payload(payload: Any) -> tuple[list[dict[str, Any]]
 
         raw_langs = item.get("languages")
         if not isinstance(raw_langs, list) or not raw_langs:
-            raise ValueError(f"远程声库 {bid} 缺少支持语言列表")
+            raise ValueError(t("vb.error.remote_missing_languages", bank_id=bid))
         langs: list[str] = []
         for lang in raw_langs:
             norm = normalize_lang_code(str(lang))
             if norm and norm not in langs:
                 langs.append(norm)
         if not langs:
-            raise ValueError(f"远程声库 {bid} 无有效语言标签")
+            raise ValueError(t("vb.error.remote_invalid_languages", bank_id=bid))
 
         primary_lang = normalize_lang_code(str(item.get("primary_language", ""))) or langs[0]
         if primary_lang not in langs:
@@ -2656,6 +2791,12 @@ def _validate_remote_catalog_payload(payload: Any) -> tuple[list[dict[str, Any]]
             "requires_vocoder": requires_vocoder,
             "vocoder_id": voc_id if requires_vocoder else None,
         }
+        vs_i18n = _extract_optional_i18n_map(item.get("voice_style_i18n"))
+        if vs_i18n is not None:
+            singer_entry["voice_style_i18n"] = vs_i18n
+        lic_i18n = _extract_optional_i18n_map(item.get("license_summary_i18n"))
+        if lic_i18n is not None:
+            singer_entry["license_summary_i18n"] = lic_i18n
         if portrait_url is not None:
             singer_entry["portrait_url"] = portrait_url
         singers.append(singer_entry)
@@ -2686,20 +2827,22 @@ def _validate_remote_catalog_payload(payload: Any) -> tuple[list[dict[str, Any]]
             sz = v.get("size_bytes")
             if type(sz) is not int or not (0 < sz <= MAX_DOWNLOAD_BYTES):
                 continue
-            vocoders.append(
-                {
-                    "id": vid,
-                    "name": str(v.get("name", vid)).strip()[:120],
-                    "author": str(v.get("author", "")).strip()[:80],
-                    "version": str(v.get("version", "")).strip()[:64],
-                    "size_bytes": sz,
-                    "license_summary": str(v.get("license_summary", "")).strip()[:240],
-                    "homepage": hp_url[:512],
-                    "download_url": dl_url,
-                    "mirror_kind": "huggingface" if str(v.get("mirror_kind", "")).lower() == "huggingface" else "github",
-                    "kind": "vocoder",
-                }
-            )
+            voc_entry: dict[str, Any] = {
+                "id": vid,
+                "name": str(v.get("name", vid)).strip()[:120],
+                "author": str(v.get("author", "")).strip()[:80],
+                "version": str(v.get("version", "")).strip()[:64],
+                "size_bytes": sz,
+                "license_summary": str(v.get("license_summary", "")).strip()[:240],
+                "homepage": hp_url[:512],
+                "download_url": dl_url,
+                "mirror_kind": "huggingface" if str(v.get("mirror_kind", "")).lower() == "huggingface" else "github",
+                "kind": "vocoder",
+            }
+            v_lic_i18n = _extract_optional_i18n_map(v.get("license_summary_i18n"))
+            if v_lic_i18n is not None:
+                voc_entry["license_summary_i18n"] = v_lic_i18n
+            vocoders.append(voc_entry)
         if not vocoders:
             vocoders = None
 
@@ -2717,7 +2860,7 @@ class VoicebankManager:
         self._last_refreshed_at: Optional[float] = None
         self._last_error: Optional[str] = None
 
-        self._queue: list[tuple[str, bool]] = []  # (bank_id, use_mirrors)
+        self._queue: list[tuple[str, bool, str]] = []  # (bank_id, use_mirrors, lang)
         self._downloads: dict[str, dict[str, Any]] = {}
         self._active_bank_id: Optional[str] = None
         self._active_cancel: Optional[threading.Event] = None
@@ -2963,7 +3106,7 @@ class VoicebankManager:
             vocoders_snap = [dict(item) for item in self._vocoders]
             downloads_snap = {k: dict(v) for k, v in self._downloads.items()}
             active_id = self._active_bank_id
-            queue_ids = [bid for bid, _ in self._queue]
+            queue_ids = [item[0] for item in self._queue]
             catalog_source = self._catalog_source
             last_refreshed_at = self._last_refreshed_at
             last_error = self._last_error
@@ -2985,7 +3128,12 @@ class VoicebankManager:
                     "installed": is_inst,
                     "size_bytes": v["size_bytes"],
                     "version": v["version"],
-                    "license_summary": v["license_summary"],
+                    "license_summary": _localize_license_summary(
+                        vid,
+                        str(v.get("license_summary", "")),
+                        kind="vocoder",
+                        i18n_map=v.get("license_summary_i18n"),
+                    ),
                     "homepage": v.get("homepage", ""),
                     "download_url": v.get("download_url", ""),
                     "mirror_kind": v.get("mirror_kind", "github"),
@@ -3008,6 +3156,21 @@ class VoicebankManager:
             inst = installed_by_id.get(bid)
             dl = downloads_snap.get(bid)
             entry = dict(c)
+            vs_i18n = entry.pop("voice_style_i18n", None)
+            lic_i18n = entry.pop("license_summary_i18n", None)
+            entry["voice_style"] = _localize_voice_style(
+                bid,
+                str(entry.get("voice_style", "")),
+                is_local=False,
+                i18n_map=vs_i18n,
+            )
+            entry["license_summary"] = _localize_license_summary(
+                bid,
+                str(entry.get("license_summary", "")),
+                kind="singer",
+                is_local=False,
+                i18n_map=lic_i18n,
+            )
             entry["installed"] = inst is not None
             entry["is_local"] = False
             entry["speakers"] = inst["speakers"] if inst else []
@@ -3041,7 +3204,7 @@ class VoicebankManager:
             with _open_public_https(url, timeout=METADATA_TIMEOUT_SEC) as resp:
                 raw = resp.read(MAX_CATALOG_BYTES + 1)
             if len(raw) > MAX_CATALOG_BYTES:
-                raise ValueError("远程声库目录体积超过安全上限")
+                raise ValueError(t("vb.error.remote_catalog_too_large"))
             parsed = json.loads(raw.decode("utf-8"))
             return _validate_remote_catalog_payload(parsed)
 
@@ -3057,7 +3220,7 @@ class VoicebankManager:
                 self._last_error = None
             refreshed = True
         except Exception as exc:
-            err_msg = str(exc) or "远程目录刷新失败"
+            err_msg = str(exc) or t("vb.error.remote_refresh_failed")
             logger.info("Direct remote voicebank catalog fetch skipped: %s", err_msg)
 
         # 2. Opt-in mirror fallback requires >= 2 distinct apex-domain mirrors agreeing on exact canonical SHA-256
@@ -3098,7 +3261,7 @@ class VoicebankManager:
                     logger.info("Mirror voicebank catalog fetch skipped (%s): %s", host, exc)
                     continue
             if not refreshed:
-                err_msg = "镜像未能达成双独立根域目录共识，保留内置目录"
+                err_msg = t("vb.notice.mirror_consensus_failed")
 
         if not refreshed:
             with self._lock:
@@ -3115,8 +3278,9 @@ class VoicebankManager:
         If any selected singer requires a shared vocoder that is not installed or already queued,
         pc_nsf_hifigan is automatically prepended to the queue.
         """
+        req_lang = get_current_lang()
         if not isinstance(bank_ids, list) or not bank_ids:
-            raise ValueError("请至少选择一个需要下载的声库")
+            raise ValueError(t("vb.error.select_at_least_one"))
 
         clean_ids: list[str] = []
         for raw in bank_ids:
@@ -3126,7 +3290,7 @@ class VoicebankManager:
 
         vb_root = get_voicebanks_dir(create=True)
         if vb_root is None:
-            raise ValueError("声库存储目录不可用或不安全")
+            raise ValueError(t("vb.error.storage_dir_unavailable"))
 
         vocoder_installed = self._any_vocoder_installed() is not None
 
@@ -3135,18 +3299,18 @@ class VoicebankManager:
             need_default_vocoder = False
             for bid in clean_ids:
                 if bid in self._uninstalling:
-                    raise ValueError(f"声库 {bid} 正在卸载中，请稍后重试")
+                    raise ValueError(t("vb.error.bank_uninstalling", bank_id=bid))
                 if bid in self._importing:
-                    raise ValueError(f"声库 {bid} 正在导入中，请稍后重试")
+                    raise ValueError(t("vb.error.bank_importing", bank_id=bid))
                 entry, kind = self._get_entry_unlocked(bid)
                 if entry is None:
-                    raise ValueError(f"目录中不存在声库: {bid}")
+                    raise ValueError(t("vb.error.bank_not_in_catalog", bank_id=bid))
                 to_add.append((bid, entry, kind))
                 if kind == "singer" and entry.get("requires_vocoder", True) and not vocoder_installed:
                     need_default_vocoder = True
 
             # Prepend shared vocoder pc_nsf_hifigan when needed and not already active/queued
-            queued_set = {q_id for q_id, _ in self._queue}
+            queued_set = {item[0] for item in self._queue}
             if self._active_bank_id:
                 queued_set.add(self._active_bank_id)
 
@@ -3164,9 +3328,9 @@ class VoicebankManager:
                 if bid in queued_set:
                     continue
                 if kind == "vocoder":
-                    self._queue.insert(0, (bid, bool(use_mirrors)))
+                    self._queue.insert(0, (bid, bool(use_mirrors), req_lang))
                 else:
-                    self._queue.append((bid, bool(use_mirrors)))
+                    self._queue.append((bid, bool(use_mirrors), req_lang))
                 queued_set.add(bid)
                 self._downloads[bid] = {
                     "bank_id": bid,
@@ -3203,7 +3367,8 @@ class VoicebankManager:
         resp_to_close: Optional[Any] = None
         with self._lock:
             if target_id is None:
-                for bid, _ in self._queue:
+                for item in self._queue:
+                    bid = item[0]
                     cancelled_ids.append(bid)
                     if bid in self._downloads:
                         self._downloads[bid]["status"] = "cancelled"
@@ -3216,8 +3381,9 @@ class VoicebankManager:
                     resp_to_close = self._active_response
                     cancelled_ids.append(self._active_bank_id)
             else:
-                new_q: list[tuple[str, bool]] = []
-                for bid, um in self._queue:
+                new_q: list[tuple[str, bool, str]] = []
+                for item in self._queue:
+                    bid = item[0]
                     if bid == target_id:
                         cancelled_ids.append(bid)
                         if bid in self._downloads:
@@ -3226,7 +3392,9 @@ class VoicebankManager:
                             self._downloads[bid]["received_bytes"] = 0
                             self._downloads[bid]["progress_percent"] = 0.0
                     else:
-                        new_q.append((bid, um))
+                        new_q.append(
+                            (bid, item[1], item[2] if len(item) > 2 else get_current_lang())
+                        )
                 self._queue = new_q
                 if self._active_bank_id == target_id and self._active_cancel is not None:
                     self._active_cancel.set()
@@ -3269,10 +3437,12 @@ class VoicebankManager:
 
     def _worker_loop(self) -> None:
         while True:
-            job: Optional[tuple[str, bool, dict[str, Any], str, threading.Event]] = None
+            job: Optional[tuple[str, bool, str, dict[str, Any], str, threading.Event]] = None
             with self._lock:
                 while self._queue:
-                    bid, use_mirrors = self._queue.pop(0)
+                    queued = self._queue.pop(0)
+                    bid, use_mirrors = queued[0], queued[1]
+                    job_lang = queued[2] if len(queued) > 2 else get_current_lang()
                     entry, kind = self._get_entry_unlocked(bid)
                     if entry is None:
                         continue
@@ -3290,7 +3460,7 @@ class VoicebankManager:
                         "error": None,
                         "source": None,
                     }
-                    job = (bid, use_mirrors, entry, kind, cancel_ev)
+                    job = (bid, use_mirrors, job_lang, entry, kind, cancel_ev)
                     break
                 if job is None:
                     self._active_bank_id = None
@@ -3299,8 +3469,9 @@ class VoicebankManager:
                     self._wakeup.clear()
                     return
 
-            bid, use_mirrors, entry, kind, cancel_ev = job
-            self._run_download_job(bid, use_mirrors, entry, kind, cancel_ev)
+            bid, use_mirrors, job_lang, entry, kind, cancel_ev = job
+            with lang_context(job_lang):
+                self._run_download_job(bid, use_mirrors, entry, kind, cancel_ev)
 
     def _run_download_job(
         self,
@@ -3315,7 +3486,7 @@ class VoicebankManager:
         try:
             vb_root = get_voicebanks_dir(create=True)
             if vb_root is None:
-                raise ValueError("声库存储目录不可用或不安全")
+                raise ValueError(t("vb.error.storage_dir_unavailable"))
             dl_dir = vb_root / ".downloads"
             dl_dir.mkdir(parents=True, exist_ok=True)
             _assert_private_path(dl_dir, expect_dir=True)
@@ -3335,7 +3506,7 @@ class VoicebankManager:
 
             for url in candidates:
                 if cancel_ev.is_set():
-                    raise InterruptedError("下载已取消")
+                    raise InterruptedError(t("vb.error.download_cancelled"))
                 source_host = urllib.parse.urlsplit(url).hostname or ""
                 with self._lock:
                     if bank_id in self._downloads:
@@ -3353,31 +3524,31 @@ class VoicebankManager:
                             self._active_response = resp
                         try:
                             if cancel_ev.is_set():
-                                raise InterruptedError("下载已取消")
+                                raise InterruptedError(t("vb.error.download_cancelled"))
                             hdr_len = resp.headers.get("Content-Length")
                             total_bytes = declared_size
                             if hdr_len and hdr_len.isdigit():
                                 parsed_len = int(hdr_len)
                                 if parsed_len > MAX_DOWNLOAD_BYTES:
-                                    raise ValueError("服务器声明文件体积超过安全上限")
+                                    raise ValueError(t("vb.error.server_content_length_limit"))
                                 if parsed_len > 0:
                                     total_bytes = parsed_len
 
                             with part_path.open("wb") as fh:
                                 while True:
                                     if cancel_ev.is_set():
-                                        raise InterruptedError("下载已取消")
+                                        raise InterruptedError(t("vb.error.download_cancelled"))
                                     try:
                                         chunk = resp.read(64 * 1024)
                                     except Exception:
                                         if cancel_ev.is_set():
-                                            raise InterruptedError("下载已取消")
+                                            raise InterruptedError(t("vb.error.download_cancelled"))
                                         raise
                                     if not chunk:
                                         break
                                     received += len(chunk)
                                     if received > MAX_DOWNLOAD_BYTES:
-                                        raise ValueError("下载体积超过安全上限")
+                                        raise ValueError(t("vb.error.download_size_limit"))
                                     fh.write(chunk)
                                     pct = (
                                         min(99.0, round((received / total_bytes) * 100.0, 1))
@@ -3395,18 +3566,18 @@ class VoicebankManager:
                                     self._active_response = None
 
                     if cancel_ev.is_set():
-                        raise InterruptedError("下载已取消")
+                        raise InterruptedError(t("vb.error.download_cancelled"))
                     if received <= 0:
-                        raise ValueError("下载得到空文件")
+                        raise ValueError(t("vb.error.download_empty_file"))
                     if not zipfile.is_zipfile(part_path):
-                        raise ValueError("下载产物不是有效的 ZIP/OUDEP 压缩包（可能遭遇镜像异常页）")
+                        raise ValueError(t("vb.error.download_invalid_archive"))
                     downloaded = True
                     break
                 except InterruptedError:
                     raise
                 except Exception as exc:
                     if cancel_ev.is_set():
-                        raise InterruptedError("下载已取消") from exc
+                        raise InterruptedError(t("vb.error.download_cancelled")) from exc
                     last_err = exc
                     logger.warning("Download attempt failed for %s via %s: %s", bank_id, source_host, exc)
                     try:
@@ -3416,10 +3587,10 @@ class VoicebankManager:
                     continue
 
             if not downloaded:
-                raise ValueError(str(last_err) if last_err else "所有下载源均连接失败")
+                raise ValueError(str(last_err) if last_err else t("vb.error.all_sources_failed"))
 
             if cancel_ev.is_set():
-                raise InterruptedError("下载已取消")
+                raise InterruptedError(t("vb.error.download_cancelled"))
 
             with self._lock:
                 if bank_id in self._downloads:
@@ -3434,7 +3605,7 @@ class VoicebankManager:
             )
 
             if cancel_ev.is_set():
-                raise InterruptedError("下载已取消")
+                raise InterruptedError(t("vb.error.download_cancelled"))
 
             self._install_staged_directory(
                 extracted_root,
@@ -3464,7 +3635,7 @@ class VoicebankManager:
             with self._lock:
                 if bank_id in self._downloads:
                     self._downloads[bank_id]["status"] = "error"
-                    self._downloads[bank_id]["error"] = str(exc) or "声库下载或解压失败"
+                    self._downloads[bank_id]["error"] = str(exc) or t("vb.error.download_or_extract_failed")
         finally:
             if part_path is not None and os.path.lexists(part_path):
                 try:
@@ -3492,7 +3663,7 @@ class VoicebankManager:
         validate_bank_id(bank_id)
         vb_root = get_voicebanks_dir(create=True)
         if vb_root is None:
-            raise ValueError("声库存储目录不可用或不安全")
+            raise ValueError(t("vb.error.storage_dir_unavailable"))
 
         category_dir = vb_root / ("vocoders" if kind == "vocoder" else "singers")
         category_dir.mkdir(parents=True, exist_ok=True)
@@ -3504,7 +3675,7 @@ class VoicebankManager:
 
         def _safe_copy(src_file: str, dst_file: str) -> str:
             if _is_reparse_or_symlink(Path(src_file)):
-                raise ValueError("拒绝复制符号链接或重解析点文件")
+                raise ValueError(t("vb.error.copy_symlink_rejected"))
             return shutil.copy2(src_file, dst_file)
 
         try:
@@ -3559,13 +3730,13 @@ class VoicebankManager:
         """Import a local DiffSinger .zip/.oudep archive or extracted folder into voicebanks/singers/."""
         src = Path(path)
         if not os.path.lexists(src):
-            raise FileNotFoundError("指定的本地声库路径不存在")
+            raise FileNotFoundError(t("vb.error.local_path_not_found"))
         if _is_reparse_or_symlink(src):
-            raise ValueError("拒绝导入符号链接或重解析点路径")
+            raise ValueError(t("vb.error.symlink_path_rejected"))
 
         vb_root = get_voicebanks_dir(create=True)
         if vb_root is None:
-            raise ValueError("声库存储目录不可用或不安全")
+            raise ValueError(t("vb.error.storage_dir_unavailable"))
 
         singers_root = vb_root / "singers"
         singers_root.mkdir(parents=True, exist_ok=True)
@@ -3579,26 +3750,26 @@ class VoicebankManager:
             if src.is_file():
                 _assert_safe_local_file(src)
                 if src.suffix.lower() not in (".zip", ".oudep"):
-                    raise ValueError("本地声库压缩包仅支持 .zip 或 .oudep 格式")
+                    raise ValueError(t("vb.error.local_archive_format_unsupported"))
                 if src.stat().st_size > MAX_DOWNLOAD_BYTES:
-                    raise ValueError("本地声库压缩包体积超过安全上限")
+                    raise ValueError(t("vb.error.local_archive_size_limit"))
                 extracted_root = _extract_archive_with_nesting(src, stage_dir, kind="singer")
                 hint_name = _read_character_meta(extracted_root)[0] or src.stem
             elif src.is_dir():
                 _assert_safe_local_dir(src)
                 files = _safe_walk_no_symlinks(src)
                 if len(files) > MAX_ZIP_ENTRIES:
-                    raise ValueError("声库目录文件数量超过安全上限")
+                    raise ValueError(t("vb.error.local_dir_file_count_limit"))
                 total_sz = sum(f.stat().st_size for f in files)
                 if total_sz > MAX_EXTRACTED_BYTES:
-                    raise ValueError("声库目录总体积超过安全上限")
+                    raise ValueError(t("vb.error.local_dir_size_limit"))
                 located = _locate_voicebank_root(src)
                 if located is None:
-                    raise ValueError("所选目录中未检测到有效的 DiffSinger 声库（缺少 dsconfig.yaml 或 ONNX 模型）")
+                    raise ValueError(t("vb.error.local_dir_missing_bank"))
                 extracted_root = located
                 hint_name = _read_character_meta(extracted_root)[0] or located.name or src.name
             else:
-                raise ValueError("不支持的本地声库路径类型")
+                raise ValueError(t("vb.error.local_path_type_unsupported"))
 
             with self._lock:
                 existing_ids = {
@@ -3608,7 +3779,7 @@ class VoicebankManager:
                 }
                 existing_ids.update(self._importing)
                 existing_ids.update(self._uninstalling)
-                existing_ids.update(bid for bid, _ in self._queue)
+                existing_ids.update(item[0] for item in self._queue)
                 if self._active_bank_id:
                     existing_ids.add(self._active_bank_id)
                 bank_id = _slugify_bank_id(hint_name, existing_ids)
@@ -3641,13 +3812,13 @@ class VoicebankManager:
 
         with self._lock:
             if self._active_bank_id == bank_id:
-                raise ValueError("该声库正在下载或解压中，请先取消下载后再卸载")
+                raise ValueError(t("vb.error.uninstall_while_downloading"))
             if bank_id in self._importing:
-                raise ValueError("该声库正在导入中，请稍后重试")
+                raise ValueError(t("vb.error.uninstall_while_importing"))
             if bank_id in self._uninstalling:
-                raise ValueError("该声库正在卸载中，请勿重复操作")
+                raise ValueError(t("vb.error.uninstall_already_in_progress"))
             self._uninstalling.add(bank_id)
-            self._queue = [(bid, um) for bid, um in self._queue if bid != bank_id]
+            self._queue = [item for item in self._queue if item[0] != bank_id]
             self._downloads.pop(bank_id, None)
 
         removed = False
@@ -3672,9 +3843,9 @@ class VoicebankManager:
                 try:
                     resolved_target.relative_to(resolved_cat)
                 except ValueError as exc:
-                    raise ValueError("卸载路径越界，已拦截") from exc
+                    raise ValueError(t("vb.error.uninstall_path_escape")) from exc
                 if resolved_target == resolved_cat:
-                    raise ValueError("卸载路径非法")
+                    raise ValueError(t("vb.error.uninstall_path_invalid"))
                 shutil.rmtree(target)
                 removed = True
         finally:

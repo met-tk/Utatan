@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { fetchAuthorizedImageBlobUrl, invalidateAuthorizedImageBlobUrl } from "../api";
 import { audioEngine, TempoTimeline, type BackingAudioMeta } from "../audio/synth";
+import { t, useI18n } from "../i18n";
 import {
   IconAutoStructure,
   IconCheck,
@@ -360,23 +361,16 @@ function getWhiteKeyBounds(
   return [yTop - extTop, yBot + extBot];
 }
 
-const NOTE_LANG_OPTIONS: Array<{
+const NOTE_LANG_OPTIONS: ReadonlyArray<{
   value: LyricLanguage | null;
-  label: string;
+  key: "inherit" | LyricLanguage;
   cls: string;
-  desc: string;
 }> = [
-  { value: null, label: "轨", cls: "", desc: "跟随乐句/轨道" },
-  { value: "zh", label: "中", cls: "lang-zh", desc: "中文" },
-  { value: "ja", label: "日", cls: "lang-ja", desc: "日语" },
-  { value: "en", label: "英", cls: "lang-en", desc: "英语" },
+  { value: null, key: "inherit", cls: "" },
+  { value: "zh", key: "zh", cls: "lang-zh" },
+  { value: "ja", key: "ja", cls: "lang-ja" },
+  { value: "en", key: "en", cls: "lang-en" },
 ];
-
-const NOTE_LANG_BADGE_LABELS: Record<LyricLanguage, string> = {
-  zh: "中",
-  ja: "日",
-  en: "英",
-};
 
 interface ContextBubbleState {
   x: number;
@@ -1010,6 +1004,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   onTriggerAiRetake,
   onSelectRetakeTake,
 }) => {
+  const { lang: uiLang } = useI18n();
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const pitchCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -3006,8 +3001,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         ctx.fill();
       }
 
-      const hasLangBadge = Boolean(n.lyric_language && nw >= 26 && nh >= 14);
-      const badgeW = 13;
+      const badgeW = uiLang === "en" ? 17 : 13;
+      const hasLangBadge = Boolean(n.lyric_language && nw >= badgeW + 13 && nh >= 14);
 
       // Crisp high-contrast kana inside capsule (white on rich light-mode jewel notes, deep charcoal on dark-mode neon notes)
       if (hasLyric && nw >= 14 && rowHeight >= 12) {
@@ -3034,7 +3029,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       // Explicit per-note rendering language micro badge (top-right corner)
       if (hasLangBadge && n.lyric_language) {
         const langCode = n.lyric_language;
-        const badgeLabel = NOTE_LANG_BADGE_LABELS[langCode];
+        const badgeLabel = t(`roll.langOpt.${langCode}.short`);
         const badgeH = Math.min(12, Math.max(10, nh - 3));
         const badgeX = nx + nw - badgeW - (hasCandDot ? 9.5 : 2.5);
         const badgeY = ny + 1.5;
@@ -3852,7 +3847,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       ctx.setLineDash([]);
 
       const offsetLabel = formatOffsetMs(effectiveBackingOffsetMs);
-      const badgeText = isSnapped ? offsetLabel : `${offsetLabel} \u00B7 FREE`;
+      const badgeText = isSnapped ? offsetLabel : `${offsetLabel} \u00B7 ${t("roll.hud.free")}`;
       ctx.font = `700 10.5px "JetBrains Mono", Consolas, monospace`;
       const textW = ctx.measureText(badgeText).width;
       const pillW = Math.ceil(textW + 14);
@@ -3916,6 +3911,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     tickToX,
     xToTick,
     pitchToY,
+    uiLang,
   ]);
   drawBaseCanvasRef.current = drawBaseCanvas;
 
@@ -4249,7 +4245,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const accent = engineMeta.accent;
       const activeDrawId = dragRef.current.kind === "draw" ? dragRef.current.draftId : null;
       const nh = rowHeight - 3;
-      const badgeW = 13;
+      const badgeW = uiLang === "en" ? 17 : 13;
       for (let i = 0; i < activeNotes.length; i++) {
         const n = activeNotes[i];
         const nx = tickToX(n.start_pos);
@@ -4275,7 +4271,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
 
         if (drawLyricText) {
           const hasCandDot = n.reading_candidates.length > 1 && nw > 16;
-          const hasLangBadge = Boolean(n.lyric_language && nw >= 26 && nh >= 14);
+          const hasLangBadge = Boolean(n.lyric_language && nw >= badgeW + 13 && nh >= 14);
           const rightPad = hasLangBadge ? badgeW + (hasCandDot ? 11 : 5) : 4;
           const textMaxW = Math.max(8, nw - 2 - rightPad);
           const capsuleMid = n.is_slur
@@ -4544,6 +4540,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     selectedPointIds,
     tool,
     resolveDrawerGuide,
+    uiLang,
   ]);
 
   // Dedicated 60fps Multi-Channel Expression Drawer Renderer (1..3 parallel stacked lanes)
@@ -4837,21 +4834,24 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         ctx.restore();
       }
 
-      // Ultra-minimal top-left channel micro pill inside lane (colored dot + 1 char)
+      // Ultra-minimal top-left channel micro pill inside lane (colored dot + compact short label)
+      const laneShortLabel = t(`roll.curve.${laneKey}.short`);
       ctx.save();
+      ctx.font = `700 9.5px "Yu Gothic UI", "Inter", sans-serif`;
+      const pillTextW = ctx.measureText(laneShortLabel).width;
+      const lanePillW = Math.max(28, Math.ceil(pillTextW + 18));
       ctx.fillStyle = isLight ? "rgba(255, 255, 255, 0.78)" : "rgba(9, 11, 16, 0.72)";
       ctx.beginPath();
-      ctx.roundRect(5, yTop + 4, 28, 15, 4);
+      ctx.roundRect(5, yTop + 4, lanePillW, 15, 4);
       ctx.fill();
       ctx.fillStyle = meta.color;
       ctx.beginPath();
       ctx.arc(12, yTop + 11.5, 2.6, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = isLight ? "#1e293b" : "#e2e8f0";
-      ctx.font = `700 9.5px "Yu Gothic UI", "Inter", sans-serif`;
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
-      ctx.fillText(meta.shortLabel, 17.5, yTop + 12);
+      ctx.fillText(laneShortLabel, 17.5, yTop + 12);
 
       // Quiet scale limit readout on far right edge
       if (laneH >= 48) {
@@ -4928,6 +4928,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     selectedPointIds,
     tool,
     resolveDrawerGuide,
+    uiLang,
   ]);
 
   drawPitchOverlayRef.current = drawPitchOverlayCanvas;
@@ -5431,7 +5432,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         startY: y,
         hudX: x,
         hudY: y,
-        hudText: isErase ? "ERASE" : formatChannelValue(channel, firstSample.value),
+        hudText: isErase ? t("roll.hud.erase") : formatChannelValue(channel, firstSample.value),
       };
       if (canvasRef.current) {
         canvasRef.current.style.cursor = isErase ? PITCH_ERASER_CURSOR : PITCH_PEN_CURSOR;
@@ -5609,7 +5610,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             mode,
             hudX: x,
             hudY: y,
-            hudText: `${originPoints.size}pt`,
+            hudText: t("roll.hud.points", { count: originPoints.size }),
           };
           if (canvasRef.current) canvasRef.current.style.cursor = "grabbing";
           return;
@@ -6143,7 +6144,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       liveTrackParamsRef.current = nextParams;
       drag.hudX = clampedX;
       drag.hudY = clampedY;
-      drag.hudText = drag.lastErase ? "ERASE" : formatChannelValue(drag.channel, sample.value);
+      drag.hudText = drag.lastErase ? t("roll.hud.erase") : formatChannelValue(drag.channel, sample.value);
       scheduleCurveRedraw(nextParams);
       return;
     }
@@ -6702,7 +6703,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         liveTrackParamsRef.current = nextParams;
         drag.hudX = lastX;
         drag.hudY = lastY;
-        drag.hudText = isErase ? "ERASE" : formatChannelValue(drag.channel, lastVal);
+        drag.hudText = isErase ? t("roll.hud.erase") : formatChannelValue(drag.channel, lastVal);
         hoverPosRef.current = { x: lastX, y: lastY };
         if (canvasRef.current) {
           canvasRef.current.style.cursor = isErase ? PITCH_ERASER_CURSOR : PITCH_PEN_CURSOR;
@@ -7741,7 +7742,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       startY: y,
       hudX: x,
       hudY: y,
-      hudText: isErase ? "ERASE" : formatChannelValue(channel, val),
+      hudText: isErase ? t("roll.hud.erase") : formatChannelValue(channel, val),
     };
     scheduleCurveRedraw(nextParams);
   };
@@ -7812,7 +7813,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       liveTrackParamsRef.current = nextParams;
       dDrag.hudX = lastX;
       dDrag.hudY = lastY;
-      dDrag.hudText = isErase ? "ERASE" : formatChannelValue(dDrag.channel, lastVal);
+      dDrag.hudText = isErase ? t("roll.hud.erase") : formatChannelValue(dDrag.channel, lastVal);
       scheduleCurveRedraw(nextParams);
       return;
     }
@@ -8231,7 +8232,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               alignItems: "center",
               justifyContent: "center",
             }}
-            data-tip="拖拽调节曲线抽屉高度"
+            data-tip={t("roll.drawer.resizeTip")}
             onPointerDown={handleDrawerResizePointerDown}
             onPointerMove={handleDrawerResizePointerMove}
             onPointerUp={handleDrawerResizePointerUp}
@@ -8261,18 +8262,26 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 className={`expr-chip ${normalizedTrackParams.pitch_mode === "absolute" ? "active" : ""}`}
                 data-tip={
                   normalizedTrackParams.pitch_mode === "absolute"
-                    ? "当前为绝对音高模式，点击切换回相对偏移模式"
-                    : "当前为相对偏移模式，点击切换至绝对音高模式"
+                    ? t("roll.drawer.pitchModeAbsTip")
+                    : t("roll.drawer.pitchModeOffsetTip")
                 }
                 onClick={handleTogglePitchMode}
               >
-                {normalizedTrackParams.pitch_mode === "absolute" ? "绝对" : "偏移"}
+                {normalizedTrackParams.pitch_mode === "absolute"
+                  ? t("roll.drawer.pitchAbsShort")
+                  : t("roll.drawer.pitchOffsetShort")}
               </button>
 
               {/* Active Parallel Lanes Chips (Up to 3) */}
               {effectiveActiveLanes.map((lk) => {
                 const m = CURVE_CHANNEL_META[lk];
                 const canClose = effectiveActiveLanes.length > 1;
+                const laneName = t(`roll.curve.${lk}.name`);
+                const laneShort = t(`roll.curve.${lk}.short`);
+                const laneTipName =
+                  uiLang === "en" || laneName === m.enName
+                    ? laneName
+                    : `${laneName} (${m.enName})`;
                 return (
                   <span
                     key={lk}
@@ -8283,7 +8292,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                       gap: 3,
                       borderColor: `${m.color}66`,
                     }}
-                    data-tip={`${m.name} (${m.enName})`}
+                    data-tip={t("roll.drawer.laneChipTip", { name: laneTipName })}
                   >
                     <span
                       style={{
@@ -8294,12 +8303,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                         display: "inline-block",
                       }}
                     />
-                    <span>{m.shortLabel}</span>
+                    <span>{laneShort}</span>
                     {canClose && (
                       <button
                         type="button"
-                        aria-label="Close Lane"
-                        data-tip="收起该泳道"
+                        aria-label={t("roll.drawer.closeLaneAria")}
+                        data-tip={t("roll.drawer.closeLaneTip")}
                         style={{
                           border: "none",
                           background: "transparent",
@@ -8325,8 +8334,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               {availableSpeakers.length >= 2 && (
                 <select
                   className="expr-chip"
-                  aria-label="Timbre Morph Speaker"
-                  data-tip="音色融合目标声线 (Timbre Morph Target)"
+                  aria-label={t("roll.drawer.morphAria")}
+                  data-tip={t("roll.drawer.morphTip")}
                   value={normalizedTrackParams.morph_target_speaker ?? ""}
                   onChange={(e) => {
                     const cur = normalizeTrackParams(liveTrackParamsRef.current);
@@ -8336,7 +8345,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                     });
                   }}
                 >
-                  <option value="">融:默认</option>
+                  <option value="">{t("roll.drawer.morphDefault")}</option>
                   {availableSpeakers.map((spk) => (
                     <option key={spk} value={spk}>
                       {spk}
@@ -8354,31 +8363,31 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                     type="button"
                     className={`expr-chip ${isRetaking ? "active" : ""}`}
                     disabled={isRetaking || !retakeRange}
-                    data-tip="选区 AI 重抽音高变体 (Retake Pitch)"
+                    data-tip={t("roll.drawer.retakePitchTip")}
                     onClick={() => {
                       if (retakeRange) onTriggerAiRetake(retakeRange.start, retakeRange.end, "pitch");
                     }}
                   >
                     <MiniIconRetake size={11} />
-                    <span>音</span>
+                    <span>{t("roll.drawer.retakePitchShort")}</span>
                   </button>
                   <button
                     type="button"
                     className={`expr-chip ${isRetaking ? "active" : ""}`}
                     disabled={isRetaking || !retakeRange}
-                    data-tip="选区 AI 重抽表现力张力 (Retake Variance)"
+                    data-tip={t("roll.drawer.retakeVarTip")}
                     onClick={() => {
                       if (retakeRange) onTriggerAiRetake(retakeRange.start, retakeRange.end, "variance");
                     }}
                   >
                     <MiniIconRetake size={11} />
-                    <span>表</span>
+                    <span>{t("roll.drawer.retakeVarShort")}</span>
                   </button>
                   {activeRetakeRegion && (
                     <button
                       type="button"
                       className="expr-chip active"
-                      data-tip="点击在当前重抽选区的不同 Take 版本间切换"
+                      data-tip={t("roll.drawer.switchTakeTip")}
                       onClick={() => {
                         const nextTake = (activeRetakeRegion.take_index + 1) % 6;
                         if (onSelectRetakeTake) {
@@ -8403,8 +8412,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 <button
                   type="button"
                   className={`expr-chip ${showPitchOverlay ? "active" : ""}`}
-                  aria-label="Toggle Pitch Overlay"
-                  data-tip={showPitchOverlay ? "隐藏卷帘窗音高曲线叠层" : "显示卷帘窗音高曲线叠层"}
+                  aria-label={t("roll.drawer.toggleOverlayAria")}
+                  data-tip={
+                    showPitchOverlay
+                      ? t("roll.drawer.hideOverlayTip")
+                      : t("roll.drawer.showOverlayTip")
+                  }
                   onClick={onTogglePitchOverlay}
                 >
                   <MiniIconPitchWave size={12} />
@@ -8415,8 +8428,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="expr-chip"
-                aria-label="Clear Channel"
-                data-tip={`清空当前通道 (${CURVE_CHANNEL_META[primaryLane].name})`}
+                aria-label={t("roll.drawer.clearChannelAria")}
+                data-tip={t("roll.drawer.clearChannelTip", {
+                  name: t(`roll.curve.${primaryLane}.name`),
+                })}
                 onClick={handleClearPrimaryLane}
               >
                 <IconTrash size={11} />
@@ -8460,14 +8475,24 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                   : false;
 
                 const capTag = !isCurveCh
-                  ? "音符属性"
+                  ? t("roll.drawer.capNoteAttr")
                   : isNative
-                    ? "声库原生"
+                    ? t("roll.drawer.capNative")
                     : isDsp
-                      ? "DSP增强"
-                      : "通用曲线";
+                      ? t("roll.drawer.capDsp")
+                      : t("roll.drawer.capGeneric");
                 const rangeStr = `${formatChannelValue(laneKey, meta.min)} ~ ${formatChannelValue(laneKey, meta.max)}`;
-                const fullTitle = `${meta.name} (${meta.enName}) [${rangeStr}] | ${capTag} | 单击切换 / Ctrl+点击叠开多轨`;
+                const laneName = t(`roll.curve.${laneKey}.name`);
+                const laneShort = t(`roll.curve.${laneKey}.short`);
+                const laneTipName =
+                  uiLang === "en" || laneName === meta.enName
+                    ? laneName
+                    : `${laneName} (${meta.enName})`;
+                const fullTitle = t("roll.drawer.sidebarLaneTip", {
+                  name: laneTipName,
+                  range: rangeStr,
+                  cap: capTag,
+                });
 
                 return (
                   <div
@@ -8501,13 +8526,19 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                         }}
                       />
                       <span style={{ fontSize: 10.5, fontWeight: 700, lineHeight: 1 }}>
-                        {meta.shortLabel}
+                        {laneShort}
                       </span>
                     </span>
                     <button
                       type="button"
-                      aria-label={isOpen ? "Remove Parallel Lane" : "Add Parallel Lane"}
-                      data-tip={isOpen ? "收起该泳道" : "叠加并行泳道 (最多3轨)"}
+                      aria-label={
+                        isOpen
+                          ? t("roll.drawer.removeParallelAria")
+                          : t("roll.drawer.addParallelAria")
+                      }
+                      data-tip={
+                        isOpen ? t("roll.drawer.closeLaneTip") : t("roll.drawer.addParallelTip")
+                      }
                       style={{
                         border: "none",
                         background: "transparent",
@@ -8595,9 +8626,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           <div className="bubble-actions" style={{ borderTop: "none", paddingTop: 0 }}>
             {(
               [
-                { id: "pchip", label: "P", tip: "单调三次样条 (PCHIP，零过冲)" },
-                { id: "linear", label: "L", tip: "线性折线插值 (Linear)" },
-                { id: "ease", label: "E", tip: "平滑余弦缓动 (Ease)" },
+                { id: "pchip", label: "P", tip: t("roll.anchor.pchipTip") },
+                { id: "linear", label: "L", tip: t("roll.anchor.linearTip") },
+                { id: "ease", label: "E", tip: t("roll.anchor.easeTip") },
               ] as const
             ).map((opt) => (
               <button
@@ -8620,8 +8651,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             <button
               type="button"
               className="icon-btn"
-              aria-label="Delete Control Point"
-              data-tip="删除此音高控制点"
+              aria-label={t("roll.anchor.deleteAria")}
+              data-tip={t("roll.anchor.deleteTip")}
               onClick={() => {
                 const cur = normalizeTrackParams(liveTrackParamsRef.current);
                 const nextPts = cur.pitch_points.filter((p) => p.id !== anchorMenu.point.id);
@@ -8657,15 +8688,17 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             <div className="note-lang-row">
               {NOTE_LANG_OPTIONS.map((opt) => {
                 const isAct = (inlineEdit.lyricLanguage ?? null) === opt.value;
+                const optShort = t(`roll.langOpt.${opt.key}.short`);
+                const optDesc = t(`roll.langOpt.${opt.key}.desc`);
                 return (
                   <button
-                    key={opt.label}
+                    key={opt.key}
                     type="button"
                     className={`note-lang-btn ${opt.cls} ${isAct ? "active" : ""}`.trim()}
                     data-tip={
                       opt.value === null
-                        ? "恢复跟随乐句/轨道渲染语言"
-                        : `单独设为${opt.desc}渲染`
+                        ? t("roll.inline.langInheritTip")
+                        : t("roll.inline.langSetTip", { lang: optDesc })
                     }
                     onClick={() =>
                       setInlineEdit((prev) => {
@@ -8684,7 +8717,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                       })
                     }
                   >
-                    {opt.label}
+                    {optShort}
                   </button>
                 );
               })}
@@ -8694,7 +8727,11 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               autoFocus
               value={inlineEdit.lyric}
               placeholder={
-                effInlineLang === "zh" ? "字" : effInlineLang === "en" ? "word" : "あ"
+                effInlineLang === "zh"
+                  ? t("roll.inline.placeholderZh")
+                  : effInlineLang === "en"
+                    ? t("roll.inline.placeholderEn")
+                    : t("roll.inline.placeholderJa")
               }
               onCompositionStart={() => {
                 inlineComposingRef.current = true;
@@ -8751,8 +8788,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             <div className="bubble-actions" style={{ justifyContent: "space-between" }}>
               <button
                 className="icon-btn"
-                aria-label="Reset Override"
-                data-tip="清除手动覆写与语种设定，恢复自动填词"
+                aria-label={t("roll.inline.resetAria")}
+                data-tip={t("roll.inline.resetTip")}
                 onClick={() => {
                   onCommitNotes(
                     notes.map((n) =>
@@ -8774,8 +8811,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               </button>
               <button
                 className="icon-btn active"
-                aria-label="Apply"
-                data-tip="应用音符假名、音素与渲染语言"
+                aria-label={t("roll.inline.applyAria")}
+                data-tip={t("roll.inline.applyTip")}
                 onClick={commitInlineEdit}
               >
                 <IconCheck size={13} />
@@ -8885,16 +8922,18 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             <div className="note-lang-row">
               {NOTE_LANG_OPTIONS.map((opt) => {
                 const isAct = isUniformLang && firstLang === opt.value;
+                const optShort = t(`roll.langOpt.${opt.key}.short`);
+                const optDesc = t(`roll.langOpt.${opt.key}.desc`);
                 const tip = isMultiTarget
                   ? opt.value === null
-                    ? `批量设定已选 ${targetIds.length} 个音符的渲染语言：恢复跟随乐句/轨道`
-                    : `批量设定已选 ${targetIds.length} 个音符的渲染语言：${opt.desc}`
+                    ? t("roll.ctx.batchLangInheritTip", { count: targetIds.length })
+                    : t("roll.ctx.batchLangSetTip", { count: targetIds.length, lang: optDesc })
                   : opt.value === null
-                    ? "恢复跟随乐句/轨道渲染语言"
-                    : `单独设为${opt.desc}渲染`;
+                    ? t("roll.inline.langInheritTip")
+                    : t("roll.inline.langSetTip", { lang: optDesc });
                 return (
                   <button
-                    key={opt.label}
+                    key={opt.key}
                     type="button"
                     className={`note-lang-btn ${opt.cls} ${isAct ? "active" : ""}`.trim()}
                     data-tip={tip}
@@ -8903,7 +8942,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                       setBubble(null);
                     }}
                   >
-                    {opt.label}
+                    {optShort}
                   </button>
                 );
               })}
@@ -8914,8 +8953,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="New Blank Lyric Block"
-                data-tip={isMultiTarget ? "以选区范围新建空白歌词块" : "以此音符新建空白歌词块"}
+                aria-label={t("roll.ctx.newSlotAria")}
+                data-tip={
+                  isMultiTarget ? t("roll.ctx.newSlotMultiTip") : t("roll.ctx.newSlotSingleTip")
+                }
                 onClick={() => {
                   onCreateSlotFromRange?.(selStart, selEnd);
                   setBubble(null);
@@ -8926,12 +8967,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Regroup Notes Into Lyric Block"
+                aria-label={t("roll.ctx.regroupAria")}
                 disabled={!hasAnyLyric}
                 data-tip={
-                  isMultiTarget
-                    ? "将所选音符重划为独立歌词块（保留原歌词）"
-                    : "将此音符重划为独立歌词块（保留原歌词）"
+                  isMultiTarget ? t("roll.ctx.regroupMultiTip") : t("roll.ctx.regroupSingleTip")
                 }
                 onClick={() => {
                   onRegroupNotesIntoSlot?.(selStart, selEnd);
@@ -8943,9 +8982,13 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Clear Lyrics"
+                aria-label={t("roll.ctx.clearLyricsAria")}
                 disabled={!hasAnyLyric}
-                data-tip={isMultiTarget ? "清除所选范围歌词" : "清除此音符歌词"}
+                data-tip={
+                  isMultiTarget
+                    ? t("roll.ctx.clearLyricsMultiTip")
+                    : t("roll.ctx.clearLyricsSingleTip")
+                }
                 onClick={() => {
                   if (targetIds.length > 0) onClearNotesLyrics?.(targetIds);
                   setBubble(null);
@@ -8956,8 +8999,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Set Slur"
-                data-tip="设为延音滑音 (-)"
+                aria-label={t("roll.ctx.setSlurAria")}
+                data-tip={t("roll.ctx.setSlurTip")}
                 onClick={() => {
                   if (targetIds.length > 0) onSetNotesSlur?.(targetIds);
                   setBubble(null);
@@ -8972,8 +9015,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="icon-btn ctx-sym-btn"
-                aria-label="Octave Up"
-                data-tip="升高八度"
+                aria-label={t("roll.ctx.octaveUpAria")}
+                data-tip={t("roll.ctx.octaveUpTip")}
                 data-kbd={getShortcutBadge("note.octaveUp")}
                 onClick={() => {
                   onTransposeNotes?.(12, targetIdSet);
@@ -8985,8 +9028,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="icon-btn ctx-sym-btn"
-                aria-label="Octave Down"
-                data-tip="降低八度"
+                aria-label={t("roll.ctx.octaveDownAria")}
+                data-tip={t("roll.ctx.octaveDownTip")}
                 data-kbd={getShortcutBadge("note.octaveDown")}
                 onClick={() => {
                   onTransposeNotes?.(-12, targetIdSet);
@@ -8998,8 +9041,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="icon-btn ctx-sym-btn"
-                aria-label="Semitone Up"
-                data-tip="升高半音"
+                aria-label={t("roll.ctx.semitoneUpAria")}
+                data-tip={t("roll.ctx.semitoneUpTip")}
                 data-kbd={getShortcutBadge("note.transposeUp")}
                 onClick={() => {
                   onTransposeNotes?.(1, targetIdSet);
@@ -9011,8 +9054,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="icon-btn ctx-sym-btn"
-                aria-label="Semitone Down"
-                data-tip="降低半音"
+                aria-label={t("roll.ctx.semitoneDownAria")}
+                data-tip={t("roll.ctx.semitoneDownTip")}
                 data-kbd={getShortcutBadge("note.transposeDown")}
                 onClick={() => {
                   onTransposeNotes?.(-1, targetIdSet);
@@ -9024,8 +9067,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Quantize"
-                data-tip="量化对齐至当前网格"
+                aria-label={t("roll.ctx.quantizeAria")}
+                data-tip={t("roll.ctx.quantizeTip")}
                 data-kbd={getShortcutBadge("note.quantize")}
                 onClick={() => {
                   onQuantizeNotes?.(targetIdSet);
@@ -9037,8 +9080,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Legato"
-                data-tip="连音消除缝隙 (Legato)"
+                aria-label={t("roll.ctx.legatoAria")}
+                data-tip={t("roll.ctx.legatoTip")}
                 onClick={() => {
                   onLegatoNotes?.(targetIdSet);
                   setBubble(null);
@@ -9053,8 +9096,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Copy"
-                data-tip="复制选中音符"
+                aria-label={t("roll.ctx.copyAria")}
+                data-tip={t("roll.ctx.copyTip")}
                 data-kbd={getShortcutBadge("note.copy")}
                 onClick={() => {
                   onCopyNotes?.(targetIdSet);
@@ -9066,8 +9109,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Duplicate"
-                data-tip="向后连贴复制"
+                aria-label={t("roll.ctx.duplicateAria")}
+                data-tip={t("roll.ctx.duplicateTip")}
                 data-kbd={getShortcutBadge("note.duplicate")}
                 onClick={() => {
                   onDuplicateNotes?.(targetIdSet);
@@ -9079,8 +9122,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className={`icon-btn ${allLocked ? "active" : ""}`}
-                aria-label="Lock"
-                data-tip={allLocked ? "解锁音符" : "锁定音符防自动覆盖"}
+                aria-label={t("roll.ctx.lockAria")}
+                data-tip={allLocked ? t("roll.ctx.unlockTip") : t("roll.ctx.lockTip")}
                 data-kbd={getShortcutBadge("note.toggleLock")}
                 onClick={() => {
                   if (onToggleLockNotes) {
@@ -9100,8 +9143,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Split"
-                data-tip="对半切分音符"
+                aria-label={t("roll.ctx.splitAria")}
+                data-tip={t("roll.ctx.splitTip")}
                 data-kbd={getShortcutBadge("note.splitHalf")}
                 onClick={() => {
                   if (onSplitNotesHalf) {
@@ -9120,8 +9163,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Merge"
-                data-tip={isMultiTarget ? "合并选中的音符" : "与后一音符合并"}
+                aria-label={t("roll.ctx.mergeAria")}
+                data-tip={
+                  isMultiTarget ? t("roll.ctx.mergeMultiTip") : t("roll.ctx.mergeSingleTip")
+                }
                 data-kbd={isMultiTarget ? getShortcutBadge("note.mergeSelected") : undefined}
                 disabled={!isMultiTarget && (singleNoteIndex < 0 || singleNoteIndex >= notes.length - 1)}
                 onClick={() => {
@@ -9138,8 +9183,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="icon-btn danger"
-                aria-label="Delete"
-                data-tip={isMultiTarget ? "删除选中音符" : "删除音符"}
+                aria-label={t("roll.ctx.deleteAria")}
+                data-tip={
+                  isMultiTarget ? t("roll.ctx.deleteMultiTip") : t("roll.ctx.deleteSingleTip")
+                }
                 data-kbd={getShortcutBadge("note.delete")}
                 onClick={() => {
                   if (onDeleteNotes) {
@@ -9160,8 +9207,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Loop Selection"
-                data-tip="设选区为播放区间并循环试听"
+                aria-label={t("roll.ctx.loopSelAria")}
+                data-tip={t("roll.ctx.loopSelTip")}
                 onClick={() => {
                   onPlaySelectionRange?.(selStart, selEnd);
                   setBubble(null);
@@ -9173,9 +9220,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 <button
                   type="button"
                   className="icon-btn"
-                  aria-label="AI Retake Selection"
+                  aria-label={t("roll.ctx.retakeSelAria")}
                   disabled={isRetaking}
-                  data-tip="选区 AI 重抽表现力"
+                  data-tip={t("roll.ctx.retakeSelTip")}
                   data-kbd={getShortcutBadge("curve.aiRetake")}
                   onClick={() => {
                     onTriggerAiRetake(selStart, selEnd, "both");
@@ -9189,8 +9236,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 <button
                   type="button"
                   className={`icon-btn ${batchHasVib ? "active" : ""}`}
-                  aria-label="Batch Vibrato"
-                  data-tip={batchHasVib ? "清除选区音符颤音" : "为选区音符批量添加渐入颤音"}
+                  aria-label={t("roll.ctx.batchVibAria")}
+                  data-tip={
+                    batchHasVib ? t("roll.ctx.batchVibClearTip") : t("roll.ctx.batchVibAddTip")
+                  }
                   onClick={() => {
                     toggleNotesQuickVibrato(targetNotes);
                     setBubble(null);
@@ -9223,7 +9272,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                       alignItems: "center",
                       flexShrink: 0,
                     }}
-                    data-tip="辅音时长倍率 (0.3x ~ 2.5x)"
+                    data-tip={t("roll.ctx.consonantTip")}
                   >
                     <MiniIconConsonant size={12} />
                   </span>
@@ -9233,7 +9282,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                     max={2.5}
                     step={0.05}
                     value={cScale}
-                    aria-label="Consonant Duration Scale"
+                    aria-label={t("roll.ctx.consonantAria")}
                     style={{ flex: 1, minWidth: 64, margin: 0, accentColor: engineMeta.accent }}
                     onChange={(ev) => {
                       const nextV = parseFloat(ev.target.value);
@@ -9276,7 +9325,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                   <button
                     type="button"
                     className={`expr-chip ${Math.abs(cScale - 1.0) > 0.01 ? "active" : ""}`}
-                    data-tip="点击还原辅音倍率为 1.0x"
+                    data-tip={t("roll.ctx.consonantResetTip")}
                     style={{ minWidth: 30, fontSize: 9.5, padding: "0 3px" }}
                     onClick={() => {
                       setBubbleConsonantDraft(null);
@@ -9288,8 +9337,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                   <button
                     type="button"
                     className={`icon-btn ${hasVib ? "active" : ""}`}
-                    aria-label="Quick Vibrato"
-                    data-tip={hasVib ? "清除此音符颤音" : "为此音符一键添加渐入颤音"}
+                    aria-label={t("roll.ctx.quickVibAria")}
+                    data-tip={
+                      hasVib ? t("roll.ctx.quickVibClearTip") : t("roll.ctx.quickVibAddTip")
+                    }
                     onClick={() => {
                       toggleNotesQuickVibrato([singleNote]);
                       setBubble(null);
@@ -9317,9 +9368,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             <button
               type="button"
               className="icon-btn"
-              aria-label="Paste Here"
+              aria-label={t("roll.canvasCtx.pasteAria")}
               disabled={!hasCopiedNotes}
-              data-tip="在此位置粘贴音符"
+              data-tip={t("roll.canvasCtx.pasteTip")}
               data-kbd={getShortcutBadge("note.paste")}
               onClick={() => {
                 onPasteNotesAtTick?.(canvasMenu.tick);
@@ -9334,8 +9385,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 <button
                   type="button"
                   className="icon-btn"
-                  aria-label="Split Containing Slot"
-                  data-tip="在此处切分所在乐句槽位"
+                  aria-label={t("roll.canvasCtx.splitSlotAria")}
+                  data-tip={t("roll.canvasCtx.splitSlotTip")}
                   onClick={() => {
                     if (canvasMenu.containingSlot) {
                       onSplitSlotAtTick(canvasMenu.containingSlot.id, canvasMenu.tick);
@@ -9349,8 +9400,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             <button
               type="button"
               className="icon-btn"
-              aria-label="Select All"
-              data-tip="全选当前乐句 / 整轨音符"
+              aria-label={t("roll.canvasCtx.selectAllAria")}
+              data-tip={t("roll.canvasCtx.selectAllTip")}
               data-kbd={getShortcutBadge("note.selectAll")}
               onClick={() => {
                 onSelectAllNotes?.();
@@ -9362,8 +9413,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             <button
               type="button"
               className="icon-btn"
-              aria-label="Seek Playhead"
-              data-tip="将播放头定位至此"
+              aria-label={t("roll.canvasCtx.seekAria")}
+              data-tip={t("roll.canvasCtx.seekTip")}
               onClick={() => {
                 onSeekPlayhead(canvasMenu.tick);
                 setCanvasMenu(null);
@@ -9390,8 +9441,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 <button
                   type="button"
                   className="icon-btn"
-                  aria-label="Loop Slot"
-                  data-tip="跳转至此句播放"
+                  aria-label={t("roll.slotCtx.playAria")}
+                  data-tip={t("roll.slotCtx.playTip")}
                   onClick={() => {
                     if (slotMenu.slot) onPlaySlotLoop(slotMenu.slot);
                     setSlotMenu(null);
@@ -9402,9 +9453,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 <button
                   type="button"
                   className="icon-btn"
-                  aria-label="Clear Slot Lyrics"
+                  aria-label={t("roll.slotCtx.clearAria")}
                   disabled={!slotMenu.slot.lyric_text.trim()}
-                  data-tip="清空本句歌词"
+                  data-tip={t("roll.slotCtx.clearTip")}
                   onClick={() => {
                     if (slotMenu.slot) onClearSlotLyrics?.(slotMenu.slot.id);
                     setSlotMenu(null);
@@ -9415,8 +9466,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 <button
                   type="button"
                   className="icon-btn"
-                  aria-label="Split Slot"
-                  data-tip="在此处切分乐句槽位"
+                  aria-label={t("roll.slotCtx.splitAria")}
+                  data-tip={t("roll.slotCtx.splitTip")}
                   onClick={() => {
                     if (slotMenu.slot) onSplitSlotAtTick(slotMenu.slot.id, slotMenu.tick);
                     setSlotMenu(null);
@@ -9427,8 +9478,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 <button
                   type="button"
                   className="icon-btn"
-                  aria-label="Duplicate Slot"
-                  data-tip="克隆此句槽位"
+                  aria-label={t("roll.slotCtx.duplicateAria")}
+                  data-tip={t("roll.slotCtx.duplicateTip")}
                   onClick={() => {
                     if (slotMenu.slot) onDuplicateSlot?.(slotMenu.slot.id);
                     setSlotMenu(null);
@@ -9439,8 +9490,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 <button
                   type="button"
                   className="icon-btn"
-                  aria-label="Merge Slot"
-                  data-tip="与下一槽位合并"
+                  aria-label={t("roll.slotCtx.mergeAria")}
+                  data-tip={t("roll.slotCtx.mergeTip")}
                   onClick={() => {
                     if (slotMenu.slot) onMergeSlotWithNext(slotMenu.slot.id);
                     setSlotMenu(null);
@@ -9451,9 +9502,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 <button
                   type="button"
                   className="icon-btn danger"
-                  aria-label="Delete Slot"
+                  aria-label={t("roll.slotCtx.deleteAria")}
                   disabled={slots.length <= 1}
-                  data-tip="删除乐句槽位"
+                  data-tip={t("roll.slotCtx.deleteTip")}
                   onClick={() => {
                     if (slotMenu.slot) onDeleteSlot(slotMenu.slot.id);
                     setSlotMenu(null);
@@ -9467,8 +9518,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 <button
                   type="button"
                   className="icon-btn"
-                  aria-label="New Blank Lyric Block"
-                  data-tip="在此位置新建空白歌词块"
+                  aria-label={t("roll.ctx.newSlotAria")}
+                  data-tip={t("roll.slotCtx.newEmptyTip")}
                   onClick={() => {
                     const span = Math.max(gridTicks * 4, 960);
                     onCreateSlotFromRange?.(slotMenu.tick, slotMenu.tick + span);
@@ -9492,8 +9543,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                       <button
                         type="button"
                         className="icon-btn"
-                        aria-label="Regroup Notes Into Lyric Block"
-                        data-tip="将下方有词音符重划为独立歌词块（保留原歌词）"
+                        aria-label={t("roll.ctx.regroupAria")}
+                        data-tip={t("roll.slotCtx.regroupBelowTip")}
                         onClick={() => {
                           onRegroupNotesIntoSlot(slotMenu.tick, slotMenu.tick + span);
                           setSlotMenu(null);
@@ -9525,8 +9576,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                   <button
                     type="button"
                     className="icon-btn"
-                    aria-label="Loop Section"
-                    data-tip="跳转至本段落播放"
+                    aria-label={t("roll.secCtx.playAria")}
+                    data-tip={t("roll.secCtx.playTip")}
                     onClick={() => {
                       if (sectionMenu.section) onPlaySectionLoop(sectionMenu.section);
                       setSectionMenu(null);
@@ -9539,8 +9590,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                   <button
                     type="button"
                     className="icon-btn"
-                    aria-label="Rename Section"
-                    data-tip="重命名曲式段落"
+                    aria-label={t("roll.secCtx.renameAria")}
+                    data-tip={t("roll.secCtx.renameTip")}
                     onClick={() => {
                       const sec = sectionMenu.section;
                       if (sec) {
@@ -9565,8 +9616,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                   <button
                     type="button"
                     className="icon-btn"
-                    aria-label="Add Slot In Section"
-                    data-tip="在本段追加空白乐句槽位"
+                    aria-label={t("roll.secCtx.addSlotAria")}
+                    data-tip={t("roll.secCtx.addSlotTip")}
                     onClick={() => {
                       if (sectionMenu.section) onAddSlotInSection(sectionMenu.section.id);
                       setSectionMenu(null);
@@ -9579,12 +9630,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                   <button
                     type="button"
                     className="icon-btn"
-                    aria-label="Split Section"
+                    aria-label={t("roll.secCtx.splitAria")}
                     disabled={
                       sectionMenu.tick <= sectionMenu.section.start_tick + 120 ||
                       sectionMenu.tick >= sectionMenu.section.end_tick - 120
                     }
-                    data-tip="在此处拆分曲式段落"
+                    data-tip={t("roll.secCtx.splitTip")}
                     onClick={() => {
                       if (sectionMenu.section) {
                         onSplitSectionAtTick(sectionMenu.section.id, sectionMenu.tick);
@@ -9606,9 +9657,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                       <button
                         type="button"
                         className="icon-btn"
-                        aria-label="Merge With Next Section"
+                        aria-label={t("roll.secCtx.mergeAria")}
                         disabled={!canMerge}
-                        data-tip="与下一段落合并"
+                        data-tip={t("roll.secCtx.mergeTip")}
                         onClick={() => {
                           if (sectionMenu.section) {
                             onMergeSectionWithNext(sectionMenu.section.id);
@@ -9624,9 +9675,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                   <button
                     type="button"
                     className="icon-btn danger"
-                    aria-label="Delete Section"
+                    aria-label={t("roll.secCtx.deleteAria")}
                     disabled={activeSections.length <= 1}
-                    data-tip="删除曲式段落（所属乐句归入相邻段落）"
+                    data-tip={t("roll.secCtx.deleteTip")}
                     onClick={() => {
                       if (sectionMenu.section) onDeleteSection(sectionMenu.section.id);
                       setSectionMenu(null);
@@ -9647,8 +9698,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                         type="button"
                         className={`ctx-color-dot ${active ? "active" : ""}`}
                         style={{ backgroundColor: color }}
-                        aria-label={`Section Color ${color}`}
-                        data-tip="切换段落色标"
+                        aria-label={t("roll.secCtx.colorAria", { color })}
+                        data-tip={t("roll.secCtx.colorTip")}
                         onClick={() => {
                           if (sectionMenu.section) {
                             onChangeSectionColor(sectionMenu.section.id, color);
@@ -9667,8 +9718,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 <button
                   type="button"
                   className="icon-btn"
-                  aria-label="New Section"
-                  data-tip="在此位置新建曲式段落"
+                  aria-label={t("roll.secCtx.newAria")}
+                  data-tip={t("roll.secCtx.newTip")}
                   onClick={() => {
                     const orderedSecs = [...activeSections].sort(
                       (a, b) => a.start_tick - b.start_tick || a.index - b.index
@@ -9689,8 +9740,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 <button
                   type="button"
                   className="icon-btn"
-                  aria-label="Auto Structure"
-                  data-tip="按休止符自动重排段落与乐句槽位"
+                  aria-label={t("roll.secCtx.autoStructureAria")}
+                  data-tip={t("roll.secCtx.autoStructureTip")}
                   onClick={() => {
                     onAutoDetectStructure();
                     setSectionMenu(null);
@@ -9765,8 +9816,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             <button
               type="button"
               className="icon-btn danger"
-              aria-label="Clear Playback Range"
-              data-tip="取消播放选区"
+              aria-label={t("roll.rangeCtx.clearAria")}
+              data-tip={t("roll.rangeCtx.clearTip")}
               data-kbd={getShortcutBadge("transport.toggleRange")}
               onClick={() => {
                 setRangeMenu(null);
@@ -9780,8 +9831,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
               <button
                 type="button"
                 className={`icon-btn ${loopEnabled ? "active" : ""}`}
-                aria-label="Toggle Range Loop"
-                data-tip={loopEnabled ? "关闭选区循环" : "开启选区循环"}
+                aria-label={t("roll.rangeCtx.loopAria")}
+                data-tip={
+                  loopEnabled ? t("roll.rangeCtx.loopOffTip") : t("roll.rangeCtx.loopOnTip")
+                }
                 data-kbd={getShortcutBadge("transport.toggleLoop")}
                 onClick={() => {
                   onToggleLoop();
@@ -9794,8 +9847,8 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             <button
               type="button"
               className="icon-btn"
-              aria-label="Fit View To Playback Range"
-              data-tip="聚焦适配区间视图"
+              aria-label={t("roll.rangeCtx.fitAria")}
+              data-tip={t("roll.rangeCtx.fitTip")}
               onClick={() => {
                 fitViewportToRange(rangeMenu.range);
                 setRangeMenu(null);

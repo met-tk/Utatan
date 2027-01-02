@@ -12,6 +12,7 @@ import {
   openNotepadSyncChannel,
   type NotepadSyncMessage,
 } from "../notepadSync";
+import { normalizeUiLanguage, setUiLanguage, useI18n } from "../i18n";
 import type { NotepadPage, StickyNotePrefs } from "../types";
 import {
   IconCheck,
@@ -217,6 +218,7 @@ const INITIAL_SYNC_STATE: NotepadSyncState = {
 };
 
 export const StandaloneNotepadApp: React.FC = () => {
+  const { lang, t } = useI18n();
   const senderIdRef = useRef<string>(
     `np_win_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
   );
@@ -285,9 +287,15 @@ export const StandaloneNotepadApp: React.FC = () => {
     return { lines, chars };
   }, [activePage?.content]);
 
-  // Apply studio theme variables onto root html element
+  // Apply studio theme variables onto root html element (pass theme fields only so stale ui_language cannot overwrite language)
   useEffect(() => {
-    applyNotepadThemeToDocument(syncState);
+    applyNotepadThemeToDocument({
+      theme: syncState.theme,
+      accent: syncState.accent,
+      accent_soft: syncState.accent_soft,
+      accent_glow: syncState.accent_glow,
+      is_light: syncState.is_light,
+    });
   }, [
     syncState.theme,
     syncState.accent,
@@ -295,6 +303,11 @@ export const StandaloneNotepadApp: React.FC = () => {
     syncState.accent_glow,
     syncState.is_light,
   ]);
+
+  // Keep standalone window title in sync with current UI language
+  useEffect(() => {
+    document.title = t("windows.notepadTitle");
+  }, [lang, t]);
 
   // Detect pywebview ready event
   useEffect(() => {
@@ -401,6 +414,12 @@ export const StandaloneNotepadApp: React.FC = () => {
       Boolean(incoming.project_id) &&
       prevState.project_id === incoming.project_id &&
       prevState.revision > incoming.revision;
+    if (!isStaleRevision) {
+      const incomingLang = normalizeUiLanguage(incoming.ui_language);
+      if (incomingLang) {
+        setUiLanguage(incomingLang, { broadcast: false, persistStandalone: false });
+      }
+    }
     const projectChanged =
       epochAdvanced ||
       (Boolean(incoming.project_id) && prevState.project_id !== incoming.project_id);
@@ -438,6 +457,7 @@ export const StandaloneNotepadApp: React.FC = () => {
         prev.accent === incoming.accent &&
         prev.is_light === incoming.is_light &&
         prev.show_tooltips === incoming.show_tooltips &&
+        prev.ui_language === incoming.ui_language &&
         prev.sticky_prefs?.fontSize === incoming.sticky_prefs?.fontSize &&
         JSON.stringify(prev.pages) === JSON.stringify(normalizedPages)
       ) {
@@ -1049,7 +1069,7 @@ export const StandaloneNotepadApp: React.FC = () => {
       ]
         .filter(Boolean)
         .join(" ")}
-      aria-label="Standalone Lyrics Notepad Window"
+      aria-label={t("notepad.standalone.aria")}
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
     >
@@ -1076,7 +1096,7 @@ export const StandaloneNotepadApp: React.FC = () => {
       >
         <div
           className={`sticky-note-drag-zone standalone-drag-zone${legacyDragClass}`}
-          data-tip="拖动至桌面任意位置（双击卷起/展开）"
+          data-tip={t("notepad.standalone.dragTip")}
         >
           <span className="sticky-note-grip" aria-hidden="true">
             <IconGrip size={11} />
@@ -1095,8 +1115,8 @@ export const StandaloneNotepadApp: React.FC = () => {
           <button
             type="button"
             className="sticky-note-btn"
-            aria-label="Add Page"
-            data-tip="新建页签"
+            aria-label={t("notepad.standalone.addPageAria")}
+            data-tip={t("notepad.standalone.addPageTip")}
             disabled={!isStateHydrated}
             onClick={handleAddPage}
           >
@@ -1105,8 +1125,8 @@ export const StandaloneNotepadApp: React.FC = () => {
           <button
             type="button"
             className={`sticky-note-btn ${copied ? "flash-ok" : ""}`}
-            aria-label="Copy All Text"
-            data-tip="复制当前页全部文本"
+            aria-label={t("notepad.standalone.copyAria")}
+            data-tip={t("notepad.standalone.copyTip")}
             onClick={() => void handleCopy()}
           >
             {copied ? <IconCheck size={13} /> : <IconClipboard size={13} />}
@@ -1114,8 +1134,8 @@ export const StandaloneNotepadApp: React.FC = () => {
           <button
             type="button"
             className="sticky-note-btn"
-            aria-label="Export Text File"
-            data-tip="导出当前页为 .txt 文本"
+            aria-label={t("notepad.standalone.exportAria")}
+            data-tip={t("notepad.standalone.exportTip")}
             onClick={handleExportTxt}
           >
             <IconExport size={13} />
@@ -1123,8 +1143,16 @@ export const StandaloneNotepadApp: React.FC = () => {
           <button
             type="button"
             className="sticky-note-btn"
-            aria-label={pages.length > 1 ? "Delete Page" : "Clear Page"}
-            data-tip={pages.length > 1 ? "删除当前页" : "清空当前页内容"}
+            aria-label={
+              pages.length > 1
+                ? t("notepad.standalone.deletePageAria")
+                : t("notepad.standalone.clearPageAria")
+            }
+            data-tip={
+              pages.length > 1
+                ? t("notepad.standalone.deletePageTip")
+                : t("notepad.standalone.clearPageTip")
+            }
             disabled={!isStateHydrated}
             onClick={() => activePage && handleDeleteOrClearPage(activePage.id)}
           >
@@ -1136,9 +1164,17 @@ export const StandaloneNotepadApp: React.FC = () => {
           <button
             type="button"
             className={`sticky-note-btn ${onTop ? "active" : ""}`}
-            aria-label={onTop ? "Unpin Always On Top" : "Pin Always On Top"}
+            aria-label={
+              onTop
+                ? t("notepad.standalone.unpinAria")
+                : t("notepad.standalone.pinAria")
+            }
             aria-pressed={onTop}
-            data-tip={onTop ? "取消窗口置顶" : "窗口始终置顶于桌面最前"}
+            data-tip={
+              onTop
+                ? t("notepad.standalone.unpinTip")
+                : t("notepad.standalone.pinTip")
+            }
             onClick={handleToggleOnTop}
           >
             <IconPin size={13.5} active={onTop} />
@@ -1146,12 +1182,16 @@ export const StandaloneNotepadApp: React.FC = () => {
           <button
             type="button"
             className={`sticky-note-btn ${translucent ? "active" : ""}`}
-            aria-label={translucent ? "Disable Translucent Mode" : "Enable Translucent Mode"}
+            aria-label={
+              translucent
+                ? t("notepad.standalone.disableTranslucentAria")
+                : t("notepad.standalone.enableTranslucentAria")
+            }
             aria-pressed={translucent}
             data-tip={
               translucent
-                ? "关闭窗口半透明模式"
-                : "开启窗口半透明模式（鼠标移入自动提亮）"
+                ? t("notepad.standalone.disableTranslucentTip")
+                : t("notepad.standalone.enableTranslucentTip")
             }
             onClick={handleToggleTranslucent}
           >
@@ -1160,9 +1200,17 @@ export const StandaloneNotepadApp: React.FC = () => {
           <button
             type="button"
             className={`sticky-note-btn ${collapsed ? "active" : ""}`}
-            aria-label={collapsed ? "Expand Notepad Window" : "Collapse Notepad Window"}
+            aria-label={
+              collapsed
+                ? t("notepad.standalone.expandAria")
+                : t("notepad.standalone.collapseAria")
+            }
             aria-pressed={collapsed}
-            data-tip={collapsed ? "展开歌词本窗口" : "卷起为标题栏"}
+            data-tip={
+              collapsed
+                ? t("notepad.standalone.expandTip")
+                : t("notepad.standalone.collapseTip")
+            }
             onClick={handleToggleCollapsed}
           >
             <IconRollToggle size={13.5} collapsed={collapsed} />
@@ -1170,8 +1218,8 @@ export const StandaloneNotepadApp: React.FC = () => {
           <button
             type="button"
             className="sticky-note-btn close"
-            aria-label="Close Notepad Window"
-            data-tip="隐藏独立歌词本窗口"
+            aria-label={t("notepad.standalone.closeAria")}
+            data-tip={t("notepad.standalone.closeTip")}
             onClick={handleClose}
           >
             <IconWinClose size={12.5} />
@@ -1193,7 +1241,7 @@ export const StandaloneNotepadApp: React.FC = () => {
                   <div
                     key={page.id}
                     className={`sticky-note-tab ${isActive ? "active" : ""}`}
-                    data-tip="单击切换，双击重命名"
+                    data-tip={t("notepad.shared.tabTip")}
                     onClick={() => handleSelectPage(page.id)}
                     onDoubleClick={(e) => {
                       e.stopPropagation();
@@ -1237,7 +1285,10 @@ export const StandaloneNotepadApp: React.FC = () => {
 
             <span
               className="sticky-note-stat"
-              data-tip={`行数 ${stats.lines} · 字数 ${stats.chars}`}
+              data-tip={t("notepad.shared.statsTip", {
+                lines: stats.lines,
+                chars: stats.chars,
+              })}
             >
               {stats.lines}:{stats.chars}
             </span>
@@ -1271,8 +1322,8 @@ export const StandaloneNotepadApp: React.FC = () => {
 
           <div
             className="sticky-note-resize-se standalone-corner-grip"
-            aria-label="Resize Notepad Window"
-            data-tip="拖动调整窗口大小"
+            aria-label={t("notepad.standalone.resizeAria")}
+            data-tip={t("notepad.standalone.resizeTip")}
             onMouseDown={(e) => {
               if (e.button !== 0) return;
               e.preventDefault();

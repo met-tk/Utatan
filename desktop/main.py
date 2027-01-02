@@ -74,6 +74,7 @@ from app.core.security import (  # noqa: E402
     authorize_voicebank_dir,
 )
 from app.core.updater import detect_distribution, update_manager  # noqa: E402
+from app.i18n import normalize_lang, set_runtime_lang, t  # noqa: E402
 from app.main import app as fastapi_app  # noqa: E402
 
 
@@ -2153,7 +2154,7 @@ class DesktopBridge:
 
             try:
                 np_win = factory(
-                    title="Utatan 歌词本",
+                    title=t("desktop.window.notepad_title"),
                     url=notepad_url,
                     width=bounds["width"],
                     height=bounds["visible_height"],
@@ -2447,7 +2448,7 @@ class DesktopBridge:
 
             try:
                 ai_win = factory(
-                    title="Utatan AI",
+                    title=t("desktop.window.ai_title"),
                     url=ai_url,
                     width=bounds["width"],
                     height=bounds["visible_height"],
@@ -2694,6 +2695,40 @@ class DesktopBridge:
     def get_session_token(self) -> str:
         return SESSION_TOKEN
 
+    def _update_window_title(self, win: Any, title: str) -> None:
+        if win is None:
+            return
+        set_title = getattr(win, "set_title", None)
+        if callable(set_title):
+            try:
+                set_title(title)
+                return
+            except Exception:
+                pass
+        native = getattr(win, "native", None)
+        if native is not None and not getattr(native, "IsDisposed", False):
+            def _apply() -> None:
+                if not getattr(native, "IsDisposed", False) and hasattr(native, "Text"):
+                    native.Text = title
+
+            _invoke_on_native_ui(native, _apply, sync=False)
+
+    def set_ui_language(self, lang: str) -> bool:
+        """Validate UI language, update backend runtime language, and refresh open secondary window titles."""
+        norm = normalize_lang(lang)
+        if norm is None:
+            return False
+        set_runtime_lang(norm)
+        with self._notepad_lock:
+            np_win = self._notepad_window
+        if np_win is not None:
+            self._update_window_title(np_win, t("desktop.window.notepad_title", lang=norm))
+        with self._ai_lock:
+            ai_win = self._ai_window
+        if ai_win is not None:
+            self._update_window_title(ai_win, t("desktop.window.ai_title", lang=norm))
+        return True
+
     def minimize_window(self) -> None:
         if self._window is None:
             return
@@ -2726,9 +2761,9 @@ class DesktopBridge:
             return None
         patterns = ";".join(f"*{ext}" for ext in sorted(get_allowed_open_exts()))
         file_types = (
-            f"All Vocal Projects ({patterns})",
-            "Utatan Projects (*.utatan;*.kroll)",
-            "All Files (*.*)",
+            t("desktop.dialog.all_vocal_projects", patterns=patterns),
+            t("desktop.dialog.utatan_projects"),
+            t("desktop.dialog.all_files"),
         )
         result = self._window.create_file_dialog(
             webview.FileDialog.OPEN if hasattr(webview, "FileDialog") else webview.OPEN_DIALOG,
@@ -2755,7 +2790,10 @@ class DesktopBridge:
         if self._window is None:
             return None
         clean_ext = ext if ext.startswith(".") else f".{ext}"
-        file_types = (f"Project (*{clean_ext})", "All Files (*.*)")
+        file_types = (
+            t("desktop.dialog.project_file", ext=clean_ext),
+            t("desktop.dialog.all_files"),
+        )
         result = self._window.create_file_dialog(
             webview.FileDialog.SAVE if hasattr(webview, "FileDialog") else webview.SAVE_DIALOG,
             save_filename=default_name,
@@ -2798,9 +2836,9 @@ class DesktopBridge:
             webview.FileDialog.OPEN if hasattr(webview, "FileDialog") else webview.OPEN_DIALOG
         )
         file_types = (
-            "DiffSinger Voicebank Archive (*.zip;*.oudep)",
-            "ZIP Archives (*.zip)",
-            "OpenUtau Packages (*.oudep)",
+            t("desktop.dialog.diffsinger_archive"),
+            t("desktop.dialog.zip_archives"),
+            t("desktop.dialog.openutau_packages"),
         )
         result = self._window.create_file_dialog(
             dialog_type,

@@ -11,6 +11,8 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from app.i18n import t
+
 DriverId = Literal["api", "antigravity", "codex", "acp"]
 TransactionSource = Literal["api", "antigravity", "codex", "acp", "external_mcp"]
 ToolStatus = Literal["running", "completed", "error", "denied"]
@@ -45,10 +47,10 @@ def set_server_port(port: int) -> int:
     """Record the active loopback HTTP server port and refresh own bridge.json if present."""
     global _server_port
     if isinstance(port, bool):
-        raise ValueError("服务端口必须是有效整数")
+        raise ValueError(t("ai_core.schema.port_must_be_int"))
     port_int = int(port)
     if not (1 <= port_int <= 65535):
-        raise ValueError(f"服务端口超出合法范围 (1-65535): {port_int}")
+        raise ValueError(t("ai_core.schema.port_out_of_range", port=port_int))
     with _PORT_LOCK:
         _server_port = port_int
     # Keep live bridge.json synchronized if this process already published one during lifespan startup.
@@ -76,7 +78,7 @@ def get_mcp_http_url(port: Optional[int] = None) -> str:
     """Return the local Streamable HTTP MCP endpoint URL."""
     active_port = get_server_port() if port is None else int(port)
     if not (1 <= active_port <= 65535):
-        raise ValueError(f"服务端口超出合法范围 (1-65535): {active_port}")
+        raise ValueError(t("ai_core.schema.port_out_of_range", port=active_port))
     return f"http://127.0.0.1:{active_port}/api/ai/mcp"
 
 

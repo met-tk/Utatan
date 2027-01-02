@@ -38,6 +38,7 @@ from app.audio.expression_curves import (
 )
 from app.core.models import NoteItem, TempoPoint, TrackParams
 from app.core.runtime_paths import _is_reparse_or_symlink
+from app.i18n import t
 from app.japanese.multilang import _CJK_CHAR_RE as _ZH_CJK_RE, normalize_chinese_pinyin
 from app.japanese.phonemes import KANA_TO_ROMAJI, katakana_to_hiragana
 
@@ -5082,7 +5083,7 @@ class DiffSingerEngine:
 
         bank_dir = voicebank_manager.get_installed_bank_dir(bank_id)
         if bank_dir is None:
-            raise FileNotFoundError(f"声库未安装: {bank_id}")
+            raise FileNotFoundError(t("audio.ds.bank_not_installed", bank_id=bank_id))
 
         with self._session_lock:
             if self._bank_gen.get(bank_id, 0) == gen_before:
@@ -5104,7 +5105,7 @@ class DiffSingerEngine:
 
             config = parse_bank_config(bank_dir, bank_id)
             if config.acoustic_path is None:
-                raise RuntimeError(f"声库 {bank_id} 缺少声学模型 (acoustic.onnx / model.onnx)")
+                raise RuntimeError(t("audio.ds.missing_acoustic_model", bank_id=bank_id))
 
             with self._session_lock:
                 if self._bank_gen.get(bank_id, 0) == gen_before:
@@ -5166,7 +5167,7 @@ class DiffSingerEngine:
         if voc_dir is None:
             voc_dir = voicebank_manager.get_installed_vocoder_dir(config.preferred_vocoder_id)
             if voc_dir is None:
-                raise RuntimeError("尚未安装共享声码器 pc_nsf_hifigan，请先在声库中心下载")
+                raise RuntimeError(t("audio.ds.missing_shared_vocoder"))
             voc_key = _derive_vocoder_cache_key(voc_dir, voc_dir.name)
 
         with self._session_lock:
@@ -5207,7 +5208,7 @@ class DiffSingerEngine:
                 if onnx_files:
                     model_path = onnx_files[0]
             if model_path is None:
-                raise RuntimeError("声码器目录缺少有效 ONNX 模型")
+                raise RuntimeError(t("audio.ds.vocoder_missing_onnx"))
 
             sess = _create_ort_session(model_path)
             sr = _safe_int(voc_cfg.get("sample_rate"), config.sample_rate or 44100, 8000, 96000)
@@ -5277,7 +5278,7 @@ class DiffSingerEngine:
             key=lambda x: (x.start_pos, x.key_number),
         )[:_MAX_NOTES]
         if not valid_notes:
-            raise ValueError("没有可供合成的有效音符")
+            raise ValueError(t("audio.ds.no_active_notes"))
 
         # Build exact piecewise-linear Tempo Map
         tpb = max(1, min(9600, int(ticks_per_beat or 480)))
@@ -5405,7 +5406,7 @@ class DiffSingerEngine:
             cursor_frame = start_f + dur_f
 
         if not cache_sig_notes:
-            raise ValueError("有效时间窗内没有可渲染音符")
+            raise ValueError(t("audio.ds.no_renderable_notes_in_window"))
 
         # Initial head word budget (refined after dsdur predicts exact unstretched Note 0 onset consonants)
         first_onset_count = len(raw_items[1][0]) if len(raw_items) > 1 else 0
@@ -6644,7 +6645,7 @@ class DiffSingerEngine:
     ) -> dict[str, Any]:
         """Lightweight Stage 1-3 expression curve prediction (never executes acoustic or vocoder ONNX)."""
         if not get_onnx_runtime_info()["onnx_ready"]:
-            raise RuntimeError("ONNX Runtime 或 NumPy 不可用，无法执行 DiffSinger 曲线预测")
+            raise RuntimeError(t("audio.ds.ort_unavailable_curves"))
 
         import numpy as np
 
@@ -6788,7 +6789,7 @@ class DiffSingerEngine:
     ) -> tuple[bytes, dict[str, Any]]:
         """Synthesize WAV and return exact acoustic alignment metadata (including Note 0 onset lead_in_sec)."""
         if not get_onnx_runtime_info()["onnx_ready"]:
-            raise RuntimeError("ONNX Runtime 或 NumPy 不可用，无法执行 DiffSinger 渲染")
+            raise RuntimeError(t("audio.ds.ort_unavailable_render"))
 
         import numpy as np
 
@@ -7212,13 +7213,15 @@ class DiffSingerEngine:
         if mel_raw is None and ac_outs:
             mel_raw = next(iter(ac_outs.values()))
         if mel_raw is None:
-            raise RuntimeError("声学模型未返回梅尔频谱输出")
+            raise RuntimeError(t("audio.ds.acoustic_no_mel"))
 
         mel = np.asarray(mel_raw, dtype=np.float32)
         if mel.ndim == 2:
             mel = mel[None, :, :]
         if mel.ndim != 3 or mel.shape[0] <= 0 or mel.shape[1] <= 0 or mel.shape[2] <= 0:
-            raise RuntimeError(f"声学模型返回的梅尔频谱维度非法: {tuple(mel.shape)}")
+            raise RuntimeError(
+                t("audio.ds.acoustic_invalid_mel_shape", shape=str(tuple(mel.shape)))
+            )
         if mel.shape[1] == main_mod.num_mel_bins and mel.shape[2] != main_mod.num_mel_bins:
             mel = np.transpose(mel, (0, 2, 1))
         mel = np.nan_to_num(mel, nan=0.0, posinf=0.0, neginf=0.0)
@@ -7277,7 +7280,7 @@ class DiffSingerEngine:
         out_names = [o.name for o in loaded_vocoder.session.get_outputs()]
         outputs = loaded_vocoder.session.run(out_names, voc_feed)
         if not outputs:
-            raise RuntimeError("声码器未返回波形输出")
+            raise RuntimeError(t("audio.ds.vocoder_no_waveform"))
         wav = np.asarray(outputs[0], dtype=np.float32).reshape(-1)
         return wav
 

@@ -42,6 +42,14 @@ import type {
   ToolExecutionRecord,
 } from "../aiTypes";
 import { hasNativeWindowDrag, isStandaloneAiShell } from "../api";
+import {
+  SUPPORTED_UI_LANGUAGES,
+  normalizeUiLanguage,
+  setUiLanguage,
+  t as translate,
+  useI18n,
+  type TranslateParams,
+} from "../i18n";
 import type { AiWindowPrefs } from "../types";
 import {
   IconAiStudio,
@@ -153,11 +161,15 @@ const INITIAL_CONFIG: AiConfigState = {
   read_only_mode: false,
 };
 
-const DRIVER_META: Record<AiDriverId, { short: string; label: string; desc: string }> = {
-  api: { short: "API", label: "直连 API", desc: "OpenAI / Anthropic / Gemini" },
-  antigravity: { short: "AGY", label: "Antigravity", desc: "本机 agy ACP 托管" },
-  codex: { short: "CDX", label: "Codex", desc: "本机 Codex App-Server" },
-  acp: { short: "ACP", label: "自定义 ACP", desc: "通用 ACP stdio 客户端" },
+const DRIVER_META: Record<AiDriverId, { short: string; labelKey: string; descKey: string }> = {
+  api: { short: "API", labelKey: "ai.driver.api.label", descKey: "ai.driver.api.desc" },
+  antigravity: {
+    short: "AGY",
+    labelKey: "ai.driver.antigravity.label",
+    descKey: "ai.driver.antigravity.desc",
+  },
+  codex: { short: "CDX", labelKey: "ai.driver.codex.label", descKey: "ai.driver.codex.desc" },
+  acp: { short: "ACP", labelKey: "ai.driver.acp.label", descKey: "ai.driver.acp.desc" },
 };
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -168,11 +180,27 @@ const SOURCE_LABELS: Record<string, string> = {
   external_mcp: "MCP",
 };
 
-const QUICK_PROMPTS: ReadonlyArray<{ label: string; prompt: string }> = [
-  { label: "梳理曲式与乐句槽", prompt: "请检查当前活跃音轨的音符分布，自动整理合理的曲式段落与乐句槽位。" },
-  { label: "检查填词拍数对齐", prompt: "请查看当前音轨各乐句槽位的填词与拍数溢出情况，给出优化建议。" },
-  { label: "润色入音与颤音表现", prompt: "请为当前选区或活跃乐句中的长音添加自然柔和的入音滑音与渐强颤音。" },
+const QUICK_PROMPTS: ReadonlyArray<{ labelKey: string; promptKey: string }> = [
+  { labelKey: "ai.quick.structure.label", promptKey: "ai.quick.structure.prompt" },
+  { labelKey: "ai.quick.alignment.label", promptKey: "ai.quick.alignment.prompt" },
+  { labelKey: "ai.quick.expression.label", promptKey: "ai.quick.expression.prompt" },
 ];
+
+type LiveStatusState =
+  | { kind: "key"; key: string; params?: TranslateParams }
+  | { kind: "driver"; driver: AiDriverId }
+  | { kind: "raw"; text: string };
+
+const CHECKPOINT_CONFLICT_RE =
+  /checkpoint|conflict|subsequent|dependent|\u51b2\u7a81|\u540e\u7eed|\u68c0\u67e5\u70b9|\u7af6\u5408|\u5f8c\u7d9a|\u30c1\u30a7\u30c3\u30af\u30dd\u30a4\u30f3\u30c8/i;
+
+function syncUiLanguageFromTheme(theme: unknown): void {
+  if (!theme || typeof theme !== "object") return;
+  const normalized = normalizeUiLanguage((theme as { ui_language?: unknown }).ui_language);
+  if (normalized) {
+    setUiLanguage(normalized, { broadcast: false, persistStandalone: false });
+  }
+}
 
 function clampNum(val: number, min: number, max: number): number {
   if (max < min) return min;
@@ -276,10 +304,10 @@ function formatShortTime(ts: number | string | undefined): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-const MODEL_SOURCE_LABELS: Record<AiModelCatalogResponse["source"], string> = {
-  live: "在线拉取",
-  config: "已配置",
-  fallback: "本地回退",
+const MODEL_SOURCE_LABEL_KEYS: Record<AiModelCatalogResponse["source"], string> = {
+  live: "ai.modelSource.live",
+  config: "ai.modelSource.config",
+  fallback: "ai.modelSource.fallback",
 };
 
 const IconModelChip: React.FC<{ size?: number }> = ({ size = 11.5 }) => (
@@ -372,7 +400,7 @@ function simplifyReadFileText(rawText: string): { text: string; isSchema: boolea
       if (typeof parsed.tool_name === "string" && parsed.tool_name.trim()) {
         const tn = parsed.tool_name.trim();
         const sm = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
-        return { text: sm || `读取工具结果：${tn}`, isSchema: false, schemaTool: "" };
+        return { text: sm || translate("ai.tool.readResult", { name: tn }), isSchema: false, schemaTool: "" };
       }
       if (
         typeof parsed.name === "string" &&
@@ -380,14 +408,14 @@ function simplifyReadFileText(rawText: string): { text: string; isSchema: boolea
         ("description" in parsed || "parameters" in parsed || "inputSchema" in parsed)
       ) {
         const tn = parsed.name.trim();
-        return { text: `读取工具定义：${tn}`, isSchema: true, schemaTool: tn };
+        return { text: translate("ai.tool.readSchema", { name: tn }), isSchema: true, schemaTool: tn };
       }
     }
   } catch {
     const nameM = /"name"\s*:\s*"([a-zA-Z0-9_.:-]+)"/.exec(stripped);
     const descM = /"description"\s*:\s*"/.exec(stripped);
     if (nameM && descM) {
-      return { text: `读取工具定义：${nameM[1]}`, isSchema: true, schemaTool: nameM[1] };
+      return { text: translate("ai.tool.readSchema", { name: nameM[1] }), isSchema: true, schemaTool: nameM[1] };
     }
     const tnM = /"tool_name"\s*:\s*"([a-zA-Z0-9_.:-]+)"/.exec(stripped);
     const sumM = /"summary"\s*:\s*"([^"\\]{1,180})/.exec(stripped);
@@ -395,23 +423,48 @@ function simplifyReadFileText(rawText: string): { text: string; isSchema: boolea
       return { text: sumM[1].trim(), isSchema: false, schemaTool: "" };
     }
     if (tnM) {
-      return { text: `读取工具结果：${tnM[1]}`, isSchema: false, schemaTool: "" };
+      return { text: translate("ai.tool.readResult", { name: tnM[1] }), isSchema: false, schemaTool: "" };
     }
   }
   return { text: raw, isSchema: false, schemaTool: "" };
 }
 
+function extractSchemaToolFromSummary(sum: string, anchored: boolean): string | null {
+  const trimmed = sum.trim();
+  if (!trimmed) return null;
+  const prefixes: string[] = [];
+  for (const lng of SUPPORTED_UI_LANGUAGES) {
+    const base = translate("ai.tool.readSchema", { name: "" }, lng)
+      .replace(/[:\uFF1A\s]+$/, "")
+      .trim();
+    if (base && !prefixes.includes(base)) {
+      prefixes.push(base);
+    }
+  }
+  prefixes.push("Read tool definition");
+  for (const prefix of prefixes) {
+    const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(
+      `${anchored ? "^" : ""}${escaped}\\s*[:\\uFF1A]\\s*([a-zA-Z0-9_.:-]+)`,
+      "i"
+    );
+    const m = re.exec(trimmed);
+    if (m) return m[1];
+  }
+  return null;
+}
+
 function getSchemaReadToolName(t: ToolExecutionRecord): string | null {
   if (t.category === "internal_schema" && !isToolError(t.status)) {
     const sum = (t.summary || "").trim();
-    const m = /读取工具定义[:：]\s*([a-zA-Z0-9_.:-]+)/.exec(sum);
-    return m ? m[1] : sum || t.tool_name;
+    const extracted = extractSchemaToolFromSummary(sum, false);
+    return extracted || sum || t.tool_name;
   }
   const nm = cleanToolName(t.tool_name || t.title).toLowerCase();
   if (nm === "read_file" && !isToolError(t.status)) {
     const sum = (t.summary || "").trim();
-    const sumMatch = /^读取工具定义[:：]\s*([a-zA-Z0-9_.:-]+)/.exec(sum);
-    if (sumMatch) return sumMatch[1];
+    const sumMatch = extractSchemaToolFromSummary(sum, true);
+    if (sumMatch) return sumMatch;
     const argsRaw = (t.args_preview || "").trim();
     if (argsRaw) {
       const pathMatch = /[/\\]mcp[/\\]utatan[/\\]([a-zA-Z0-9_.-]+)\.json/i.exec(argsRaw);
@@ -506,7 +559,7 @@ function resolveToolDisplay(
         (item.asErr || errState) &&
         name === "call_mcp_tool" &&
         txt.includes("missing property 'ToolName'")
-          ? "AI 包装调用漏填 ToolName 字段，已自动按规范重调（missing property 'ToolName'）"
+          ? translate("ai.tool.missingToolName")
           : txt;
       return { name, detail: friendlyDetail, isError: item.asErr || errState };
     }
@@ -514,7 +567,7 @@ function resolveToolDisplay(
   if (errState) {
     return {
       name,
-      detail: opts?.fallbackErrorText ?? "参数校验未通过，Agent 正在重试",
+      detail: opts?.fallbackErrorText ?? translate("ai.tool.validationFailedRetrying"),
       isError: true,
     };
   }
@@ -657,6 +710,7 @@ const StepTransactionCard: React.FC<StepCardProps> = ({
   onRevertCheckpoint,
   onRedo,
 }) => {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const rangeLabel = formatTickRangeLabel(tx.affected_range_ticks);
   const isBusy = busyTxId === tx.id;
@@ -664,6 +718,7 @@ const StepTransactionCard: React.FC<StepCardProps> = ({
   const hasRange = Boolean(
     tx.affected_range_ticks && tx.affected_range_ticks[1] >= tx.affected_range_ticks[0]
   );
+  const stepCount = tx.steps.length || 1;
 
   return (
     <div className={`ai-step-card ${tx.reverted ? "is-reverted" : ""}`}>
@@ -671,19 +726,30 @@ const StepTransactionCard: React.FC<StepCardProps> = ({
         <div className="ai-step-card-info">
           <div className="ai-step-card-title-row">
             <span className="ai-step-card-title" title={tx.title || tx.summary}>
-              {tx.title || tx.summary || "工程修改步骤"}
+              {tx.title || tx.summary || t("ai.step.defaultTitle")}
             </span>
-            {tx.reverted && <span className="ai-step-reverted-tag">已撤回</span>}
+            {tx.reverted && (
+              <span className="ai-step-reverted-tag">{t("ai.step.revertedTag")}</span>
+            )}
           </div>
           <div className="ai-step-meta-row">
             <span className="ai-step-pill source">{SOURCE_LABELS[tx.source] ?? tx.source}</span>
             {tx.affected_track_ids.length > 0 && (
               <span className="ai-step-pill">
-                {tx.affected_track_ids.length} 轨
+                {t(
+                  tx.affected_track_ids.length === 1
+                    ? "ai.step.trackOne"
+                    : "ai.step.trackMany",
+                  { count: tx.affected_track_ids.length }
+                )}
               </span>
             )}
             {rangeLabel && <span className="ai-step-pill">{rangeLabel}</span>}
-            <span className="ai-step-pill">{tx.steps.length || 1} 步</span>
+            <span className="ai-step-pill">
+              {t(stepCount === 1 ? "ai.step.stepOne" : "ai.step.stepMany", {
+                count: stepCount,
+              })}
+            </span>
             {tx.created_at && (
               <span className="ai-step-pill">{formatShortTime(tx.created_at)}</span>
             )}
@@ -694,8 +760,8 @@ const StepTransactionCard: React.FC<StepCardProps> = ({
           <button
             type="button"
             className="ai-icon-btn"
-            aria-label="Focus Range"
-            data-tip="聚焦定位到修改区间"
+            aria-label={t("ai.step.focusAria")}
+            data-tip={t("ai.step.focusTip")}
             disabled={!hasRange && tx.affected_track_ids.length === 0}
             onClick={() => onFocus(tx)}
           >
@@ -704,8 +770,8 @@ const StepTransactionCard: React.FC<StepCardProps> = ({
           <button
             type="button"
             className="ai-icon-btn"
-            aria-label="Audition Range"
-            data-tip="试听受影响乐句区间"
+            aria-label={t("ai.step.auditionAria")}
+            data-tip={t("ai.step.auditionTip")}
             disabled={!hasRange}
             onClick={() => onPlay(tx)}
           >
@@ -715,8 +781,8 @@ const StepTransactionCard: React.FC<StepCardProps> = ({
             <button
               type="button"
               className="ai-icon-btn"
-              aria-label="Restore Step"
-              data-tip="恢复此步骤"
+              aria-label={t("ai.step.restoreAria")}
+              data-tip={t("ai.step.restoreTip")}
               disabled={isBusy}
               onClick={() => onRedo(tx)}
             >
@@ -726,8 +792,8 @@ const StepTransactionCard: React.FC<StepCardProps> = ({
             <button
               type="button"
               className="ai-icon-btn"
-              aria-label="Revert Step"
-              data-tip="撤回此步骤"
+              aria-label={t("ai.step.revertAria")}
+              data-tip={t("ai.step.revertTip")}
               disabled={isBusy}
               onClick={() => onRevertSingle(tx)}
             >
@@ -738,8 +804,8 @@ const StepTransactionCard: React.FC<StepCardProps> = ({
             <button
               type="button"
               className="ai-icon-btn"
-              aria-label="Rollback To Checkpoint"
-              data-tip="检查点回退（恢复至该步骤之前状态）"
+              aria-label={t("ai.step.checkpointAria")}
+              data-tip={t("ai.step.checkpointTip")}
               disabled={isBusy}
               onClick={() => onRevertCheckpoint(tx)}
             >
@@ -750,8 +816,10 @@ const StepTransactionCard: React.FC<StepCardProps> = ({
             <button
               type="button"
               className={`ai-icon-btn ${expanded ? "active" : ""}`}
-              aria-label="Toggle Step Details"
-              data-tip={expanded ? "收起工具调用明细" : "展开工具调用明细"}
+              aria-label={t("ai.step.detailsAria")}
+              data-tip={
+                expanded ? t("ai.step.collapseDetailsTip") : t("ai.step.expandDetailsTip")
+              }
               onClick={() => setExpanded((v) => !v)}
             >
               <IconChevron size={12.5} collapsed={!expanded} />
@@ -763,9 +831,9 @@ const StepTransactionCard: React.FC<StepCardProps> = ({
       {needsCheckpointPrompt && !tx.reverted && (
         <div className="ai-step-details">
           <div className="ai-step-detail-item">
-            <div className="ai-step-detail-top">
+            <div className="ai-step-detail-top is-checkpoint-prompt">
               <span style={{ color: "var(--amber)" }}>
-                该步骤与后续修改存在结构关联，无法单独摘除
+                {t("ai.step.checkpointRequiredMsg")}
               </span>
               <button
                 type="button"
@@ -774,7 +842,7 @@ const StepTransactionCard: React.FC<StepCardProps> = ({
                 onClick={() => onRevertCheckpoint(tx)}
               >
                 <IconCheckpoint size={12} />
-                <span>检查点回退</span>
+                <span>{t("ai.step.checkpointBtn")}</span>
               </button>
             </div>
           </div>
@@ -784,7 +852,9 @@ const StepTransactionCard: React.FC<StepCardProps> = ({
       {expanded && tx.steps.length > 0 && (
         <div className="ai-step-details">
           {tx.steps.map((st) => {
-            const disp = resolveToolDisplay(st, { fallbackErrorText: "参数校验未通过" });
+            const disp = resolveToolDisplay(st, {
+              fallbackErrorText: t("ai.tool.validationFailed"),
+            });
             return (
               <div key={st.id} className="ai-step-detail-item">
                 <div className="ai-step-detail-top">
@@ -850,6 +920,7 @@ const DrawerModelField: React.FC<DrawerModelFieldProps> = ({
   onEnsureLoaded,
   onRefresh,
 }) => {
+  const { t } = useI18n();
   const [listOpen, setListOpen] = useState(false);
   const models = catalog?.models ?? [];
   const trimmedVal = value.trim();
@@ -867,14 +938,24 @@ const DrawerModelField: React.FC<DrawerModelFieldProps> = ({
       <div className="ai-field-label">
         <span>{label}</span>
         {loading ? (
-          <span className="ai-field-meta">拉取中...</span>
+          <span className="ai-field-meta">{t("ai.models.fetching")}</span>
         ) : catalog ? (
           <span className="ai-field-meta">
             {models.length > 0
-              ? `${models.length} 个模型 · ${MODEL_SOURCE_LABELS[catalog.source]}`
+              ? t(
+                  models.length === 1
+                    ? "ai.models.countOneWithSource"
+                    : "ai.models.countWithSource",
+                  {
+                    count: models.length,
+                    source: t(MODEL_SOURCE_LABEL_KEYS[catalog.source]),
+                  }
+                )
               : catalog.default_model
-                ? `默认 ${shortenModelLabel(catalog.default_model)}`
-                : MODEL_SOURCE_LABELS[catalog.source]}
+                ? t("ai.models.defaultShort", {
+                    model: shortenModelLabel(catalog.default_model),
+                  })
+                : t(MODEL_SOURCE_LABEL_KEYS[catalog.source])}
           </span>
         ) : null}
       </div>
@@ -890,8 +971,8 @@ const DrawerModelField: React.FC<DrawerModelFieldProps> = ({
         <button
           type="button"
           className={`ai-icon-btn ${listOpen ? "active" : ""}`}
-          aria-label="Toggle Available Models"
-          data-tip={listOpen ? "收起候选模型列表" : "展开候选模型下拉选择"}
+          aria-label={t("ai.models.toggleListAria")}
+          data-tip={listOpen ? t("ai.models.collapseListTip") : t("ai.models.expandListTip")}
           onClick={handleToggleList}
         >
           <IconChevron size={12.5} collapsed={!listOpen} />
@@ -899,8 +980,8 @@ const DrawerModelField: React.FC<DrawerModelFieldProps> = ({
         <button
           type="button"
           className="ai-icon-btn"
-          aria-label="Fetch Available Models"
-          data-tip="拉取当前驱动可用模型列表"
+          aria-label={t("ai.models.fetchAria")}
+          data-tip={t("ai.models.fetchTip")}
           disabled={loading}
           onClick={() => {
             setListOpen(true);
@@ -923,7 +1004,7 @@ const DrawerModelField: React.FC<DrawerModelFieldProps> = ({
           {loading && models.length === 0 ? (
             <div className="ai-model-pop-empty">
               <span className="ai-tool-spinner" />
-              <span>正在拉取可用模型列表...</span>
+              <span>{t("ai.models.fetchingList")}</span>
             </div>
           ) : (
             <div className="ai-drawer-model-list">
@@ -937,13 +1018,13 @@ const DrawerModelField: React.FC<DrawerModelFieldProps> = ({
                   }}
                 >
                   <div className="ai-model-item-main">
-                    <span className="ai-model-item-name">使用默认模型</span>
+                    <span className="ai-model-item-name">{t("ai.models.useDefault")}</span>
                     {catalog?.default_model && (
                       <span className="ai-model-item-sub">{catalog.default_model}</span>
                     )}
                   </div>
                   <span className="ai-model-item-right">
-                    <span className="ai-model-tag">AUTO</span>
+                    <span className="ai-model-tag">{t("ai.models.autoTag")}</span>
                     {!trimmedVal && (
                       <span className="ai-model-check">
                         <IconCheck size={11.5} />
@@ -976,7 +1057,9 @@ const DrawerModelField: React.FC<DrawerModelFieldProps> = ({
                       )}
                     </div>
                     <span className="ai-model-item-right">
-                      {m.is_default && <span className="ai-model-tag">默认</span>}
+                      {m.is_default && (
+                        <span className="ai-model-tag">{t("ai.models.defaultTag")}</span>
+                      )}
                       {isSelected && (
                         <span className="ai-model-check">
                           <IconCheck size={11.5} />
@@ -989,7 +1072,7 @@ const DrawerModelField: React.FC<DrawerModelFieldProps> = ({
 
               {models.length === 0 && (
                 <div className="ai-model-pop-empty">
-                  <span>暂无在线模型列表，可直接在上方输入框手填模型 ID</span>
+                  <span>{t("ai.models.emptyDrawer")}</span>
                 </div>
               )}
             </div>
@@ -1009,6 +1092,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
   onRunningStateChange,
   externalContextHint = null,
 }) => {
+  const { lang, t } = useI18n();
   const senderIdRef = useRef<string>(
     `ai_win_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
   );
@@ -1071,7 +1155,21 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
   const [transactions, setTransactions] = useState<AiTransactionRecord[]>([]);
   const [sseConnected, setSseConnected] = useState<boolean>(false);
   const [isRunning, setIsRunning] = useState<boolean>(false);
-  const [liveStatusLine, setLiveStatusLine] = useState<string>("就绪");
+  const [liveStatus, setLiveStatus] = useState<LiveStatusState>({
+    kind: "key",
+    key: "ai.status.ready",
+  });
+  const liveStatusLine = useMemo(() => {
+    if (liveStatus.kind === "key") {
+      return t(liveStatus.key, liveStatus.params);
+    }
+    if (liveStatus.kind === "driver") {
+      return t("ai.status.switchedDriver", {
+        driver: t(DRIVER_META[liveStatus.driver].labelKey),
+      });
+    }
+    return liveStatus.text;
+  }, [liveStatus, t]);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const runStartRef = useRef<number | null>(null);
   const [externalMcpPulse, setExternalMcpPulse] = useState<boolean>(false);
@@ -1122,7 +1220,11 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
   const [cfgAcpArgs, setCfgAcpArgs] = useState<string>("");
   const [cfgAcpModel, setCfgAcpModel] = useState<string>("");
   const [cfgSaving, setCfgSaving] = useState<boolean>(false);
-  const [cfgFeedback, setCfgFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [cfgFeedback, setCfgFeedback] = useState<{
+    ok: boolean;
+    key?: string;
+    text?: string;
+  } | null>(null);
 
   const configRef = useRef<AiConfigState>(config);
   configRef.current = config;
@@ -1193,6 +1295,12 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
     if (embedded) return;
     applyAiThemeToDocument(themeState);
   }, [embedded, themeState]);
+
+  // Keep standalone AI window title in sync with active UI language
+  useEffect(() => {
+    if (embedded) return;
+    document.title = t("windows.aiTitle");
+  }, [embedded, lang, t]);
 
   // Detect pywebview ready in standalone mode
   useEffect(() => {
@@ -1283,7 +1391,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
           const catalog = await getAiModelsApi(driver, refresh);
           setModelCatalogs((prev) => ({ ...prev, [driver]: catalog }));
         } catch (err) {
-          const errMsg = err instanceof Error ? err.message : "拉取模型列表失败";
+          const errMsg = err instanceof Error ? err.message : translate("ai.models.fetchFailed");
           setModelCatalogs((prev) => {
             const existing = prev[driver];
             return {
@@ -1338,6 +1446,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
       setStatus(st);
       if (st.theme && !embedded) {
         setThemeState(st.theme);
+        syncUiLanguageFromTheme(st.theme);
       }
     }
     if (cfgRes.status === "fulfilled") {
@@ -1373,7 +1482,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         if (list.length > 0) {
           await hydrateSession(list[0].id);
         } else {
-          const created = await createAiSessionApi({ title: "新对话" });
+          const created = await createAiSessionApi({ title: translate("ai.session.newTitle") });
           if (cancelled) return;
           setSessions([
             {
@@ -1488,6 +1597,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         if (msg.type === "theme_push") {
           if (!embedded && msg.theme) {
             setThemeState(msg.theme);
+            syncUiLanguageFromTheme(msg.theme);
           }
           if (msg.context) {
             setContextHint(msg.context);
@@ -1572,7 +1682,10 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         void getAiStatusApi()
           .then((st) => {
             setStatus(st);
-            if (st.theme) setThemeState(st.theme);
+            if (st.theme) {
+              setThemeState(st.theme);
+              syncUiLanguageFromTheme(st.theme);
+            }
           })
           .catch(() => {});
       }
@@ -1639,7 +1752,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         if (!isForActiveSession) return;
         setIsRunning(true);
         setErrorBanner(null);
-        setLiveStatusLine("正在分析工程...");
+        setLiveStatus({ kind: "key", key: "ai.status.analyzing" });
         updateTurnAssistant((m) => ({ ...m, status: "streaming" }));
         break;
       }
@@ -1649,7 +1762,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         if (!isForActiveSession) return;
         const delta = String(p.delta ?? p.text ?? p.content ?? "");
         if (!delta) return;
-        setLiveStatusLine("思考中...");
+        setLiveStatus({ kind: "key", key: "ai.status.thinking" });
         updateTurnAssistant((m) => ({
           ...m,
           thinking: (m.thinking || "") + delta,
@@ -1664,7 +1777,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         if (!isForActiveSession) return;
         const delta = String(p.delta ?? p.text ?? p.content ?? "");
         if (!delta) return;
-        setLiveStatusLine("正在回复...");
+        setLiveStatus({ kind: "key", key: "ai.status.replying" });
         updateTurnAssistant((m) => ({
           ...m,
           content: m.content + delta,
@@ -1706,7 +1819,11 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
           error: typeof rec.error === "string" && rec.error.trim() ? rec.error.trim() : null,
         };
         if (isToolRunning(built.status)) {
-          setLiveStatusLine(`执行 ${cleanedName}`);
+          setLiveStatus({
+            kind: "key",
+            key: "ai.status.runningTool",
+            params: { tool: cleanedName },
+          });
         }
         if (isForActiveSession) {
           updateTurnAssistant((m) => {
@@ -1757,7 +1874,11 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
           }
           return [...prev, tx];
         });
-        setLiveStatusLine(tx.title || "已应用步骤");
+        setLiveStatus(
+          tx.title
+            ? { kind: "raw", text: tx.title }
+            : { kind: "key", key: "ai.status.stepApplied" }
+        );
         if (tx.source === "external_mcp" || ev.type === "external_mcp_transaction") {
           setExternalMcpPulse(true);
           if (mcpPulseTimerRef.current !== null) window.clearTimeout(mcpPulseTimerRef.current);
@@ -1803,7 +1924,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
       case "approval_requested": {
         const apr = (p.approval ?? p) as PendingApproval;
         if (!apr || !apr.id) return;
-        setLiveStatusLine("等待审批确认");
+        setLiveStatus({ kind: "key", key: "ai.status.waitingApproval" });
         setApprovals((prev) => (prev.some((a) => a.id === apr.id) ? prev : [...prev, apr]));
         break;
       }
@@ -1823,7 +1944,10 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         const isCancelled = ev.type === "turn_cancelled" || Boolean(p.cancelled);
         const errMsg = typeof p.error === "string" && p.error ? p.error : null;
         setIsRunning(false);
-        setLiveStatusLine(errMsg ? "执行出错" : isCancelled ? "已中断" : "就绪");
+        setLiveStatus({
+          kind: "key",
+          key: errMsg ? "ai.status.error" : isCancelled ? "ai.status.cancelled" : "ai.status.ready",
+        });
         updateTurnAssistant((m) => ({
           ...m,
           content: finalText && !m.content ? finalText : m.content,
@@ -1841,9 +1965,9 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
       case "error":
       case "turn_error": {
         if (!isForActiveSession) return;
-        const errMsg = String(p.error ?? p.message ?? "AI 执行发生错误");
+        const errMsg = String(p.error ?? p.message ?? translate("ai.error.execution"));
         setIsRunning(false);
-        setLiveStatusLine("执行出错");
+        setLiveStatus({ kind: "key", key: "ai.status.error" });
         updateTurnAssistant((m) => ({ ...m, status: "error", error: errMsg }));
         break;
       }
@@ -1852,7 +1976,10 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         void getAiStatusApi()
           .then((st) => {
             setStatus(st);
-            if (st.theme && !embedded) setThemeState(st.theme);
+            if (st.theme && !embedded) {
+              setThemeState(st.theme);
+              syncUiLanguageFromTheme(st.theme);
+            }
           })
           .catch(() => {});
         break;
@@ -1870,7 +1997,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
           });
         }
         if (typeof p.summary === "string" && p.summary) {
-          setLiveStatusLine(`MCP: ${p.summary}`);
+          setLiveStatus({ kind: "raw", text: `MCP: ${p.summary}` });
         }
         break;
       }
@@ -1963,7 +2090,9 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
             ...prev,
           ]);
         } catch (err) {
-          setErrorBanner(err instanceof Error ? err.message : "创建会话失败");
+          setErrorBanner(
+            err instanceof Error ? err.message : translate("ai.error.createSession")
+          );
           return;
         }
       }
@@ -1972,10 +2101,12 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         contextHint?.selected_note_count ?? status?.selection?.selected_note_ids?.length ?? 0;
       const slotIdx = contextHint?.active_slot_index;
       const ctxTag =
-        attachContext && (selCount > 0 || slotIdx !== null && slotIdx !== undefined)
+        attachContext && (selCount > 0 || (slotIdx !== null && slotIdx !== undefined))
           ? [
-              selCount > 0 ? `选中 ${selCount} 音符` : "",
-              slotIdx !== null && slotIdx !== undefined ? `槽位 #${slotIdx + 1}` : "",
+              selCount > 0 ? translate("ai.context.selectedNotesTag", { count: selCount }) : "",
+              slotIdx !== null && slotIdx !== undefined
+                ? translate("ai.context.slotTag", { index: slotIdx + 1 })
+                : "",
             ]
               .filter(Boolean)
               .join(" · ")
@@ -1998,7 +2129,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
       pinnedToBottomRef.current = true;
       setMessages((prev) => [...prev, tempUserMsg]);
       setIsRunning(true);
-      setLiveStatusLine("已发送...");
+      setLiveStatus({ kind: "key", key: "ai.status.sent" });
 
       try {
         const res = await sendAiMessageApi(sid, {
@@ -2030,8 +2161,10 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         }
       } catch (err) {
         setIsRunning(false);
-        setLiveStatusLine("发送失败");
-        setErrorBanner(err instanceof Error ? err.message : "发送消息失败");
+        setLiveStatus({ kind: "key", key: "ai.status.sendFailed" });
+        setErrorBanner(
+          err instanceof Error ? err.message : translate("ai.error.sendMessage")
+        );
       }
     },
     [draft, isRunning, attachContext, contextHint, status?.selection, config.active_driver]
@@ -2043,7 +2176,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
     try {
       await cancelAiTurnApi(sid);
       setIsRunning(false);
-      setLiveStatusLine("已中断");
+      setLiveStatus({ kind: "key", key: "ai.status.cancelled" });
     } catch {
       // Ignore cancel error
     }
@@ -2051,7 +2184,9 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
 
   const handleNewSession = useCallback(async () => {
     try {
-      const created = await createAiSessionApi({ title: `对话 ${sessions.length + 1}` });
+      const created = await createAiSessionApi({
+        title: translate("ai.session.numberedTitle", { num: sessions.length + 1 }),
+      });
       setSessions((prev) => [
         {
           id: created.id,
@@ -2071,7 +2206,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
       setIsRunning(false);
       setDrawerOpen(false);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "新建会话失败");
+      setErrorBanner(err instanceof Error ? err.message : translate("ai.error.newSession"));
     }
   }, [sessions.length]);
 
@@ -2088,7 +2223,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         setSessions(remaining);
         await hydrateSession(remaining[0].id);
       } else {
-        const fresh = await createAiSessionApi({ title: "新对话" });
+        const fresh = await createAiSessionApi({ title: translate("ai.session.newTitle") });
         setSessions([
           {
             id: fresh.id,
@@ -2107,7 +2242,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
       setErrorBanner(null);
       setIsRunning(false);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "清空会话失败");
+      setErrorBanner(err instanceof Error ? err.message : translate("ai.error.clearSession"));
     }
   }, [sessions, hydrateSession]);
 
@@ -2152,10 +2287,14 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
           const updated = await listAiTransactionsApi();
           setTransactions(updated);
         }
-        setLiveStatusLine(`已撤回：${tx.title || "步骤"}`);
+        setLiveStatus({
+          kind: "key",
+          key: "ai.status.revertedStep",
+          params: { title: tx.title || translate("ai.status.stepFallback") },
+        });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "撤回步骤失败";
-        if (mode === "single" && (msg.includes("checkpoint") || msg.includes("冲突") || msg.includes("后续"))) {
+        const msg = err instanceof Error ? err.message : translate("ai.error.revertStep");
+        if (mode === "single" && CHECKPOINT_CONFLICT_RE.test(msg)) {
           setCheckpointPromptTxId(tx.id);
         } else {
           setErrorBanner(msg);
@@ -2179,9 +2318,13 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         const updated = await listAiTransactionsApi();
         setTransactions(updated);
       }
-      setLiveStatusLine(`已恢复：${tx.title || "步骤"}`);
+      setLiveStatus({
+        kind: "key",
+        key: "ai.status.restoredStep",
+        params: { title: tx.title || translate("ai.status.stepFallback") },
+      });
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "恢复步骤失败");
+      setErrorBanner(err instanceof Error ? err.message : translate("ai.error.restoreStep"));
     } finally {
       setBusyTxId(null);
     }
@@ -2194,7 +2337,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         await resolveAiApprovalApi(sid, apr.id, approved);
         setApprovals((prev) => prev.filter((a) => a.id !== apr.id));
       } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : "提交审批失败");
+        setErrorBanner(err instanceof Error ? err.message : translate("ai.error.approval"));
       }
     },
     []
@@ -2220,9 +2363,11 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         const next = await updateAiConfigApi({ active_driver: driver });
         applyLoadedConfig(next);
         setStatus((prev) => (prev ? { ...prev, active_driver: driver } : prev));
-        setLiveStatusLine(`已切换 ${DRIVER_META[driver].label}`);
+        setLiveStatus({ kind: "driver", driver });
       } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : "切换驱动失败");
+        setErrorBanner(
+          err instanceof Error ? err.message : translate("ai.error.switchDriver")
+        );
       }
     },
     [applyLoadedConfig]
@@ -2260,11 +2405,19 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         });
         setCustomModelInput("");
         setModelMenuOpen(false);
-        setLiveStatusLine(
-          nextModel ? `模型：${shortenModelLabel(nextModel)}` : "已恢复默认模型"
+        setLiveStatus(
+          nextModel
+            ? {
+                kind: "key",
+                key: "ai.status.switchedModel",
+                params: { model: shortenModelLabel(nextModel) },
+              }
+            : { kind: "key", key: "ai.status.restoredDefaultModel" }
         );
       } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : "切换模型失败");
+        setErrorBanner(
+          err instanceof Error ? err.message : translate("ai.error.switchModel")
+        );
       } finally {
         setModelSwitching(false);
       }
@@ -2305,12 +2458,12 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         return copy;
       });
       setCfgApiKeyInput("");
-      setCfgFeedback({ ok: true, text: "已保存配置" });
+      setCfgFeedback({ ok: true, key: "ai.feedback.configSaved" });
       void refreshBackendSnapshot();
     } catch (err) {
       setCfgFeedback({
         ok: false,
-        text: err instanceof Error ? err.message : "保存失败",
+        ...(err instanceof Error ? { text: err.message } : { key: "ai.error.saveConfig" }),
       });
     } finally {
       setCfgSaving(false);
@@ -2346,11 +2499,11 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         return copy;
       });
       setCfgApiKeyInput("");
-      setCfgFeedback({ ok: true, text: "已清除加密密钥" });
+      setCfgFeedback({ ok: true, key: "ai.feedback.keyCleared" });
     } catch (err) {
       setCfgFeedback({
         ok: false,
-        text: err instanceof Error ? err.message : "清除失败",
+        ...(err instanceof Error ? { text: err.message } : { key: "ai.error.clearKey" }),
       });
     } finally {
       setCfgSaving(false);
@@ -2373,7 +2526,9 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
             : prev
         );
       } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : "更新 MCP 设置失败");
+        setErrorBanner(
+          err instanceof Error ? err.message : translate("ai.error.updateMcp")
+        );
       }
     },
     [config, applyLoadedConfig]
@@ -2642,29 +2797,29 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
         const ready = hasBase && hasModel && (config.api.has_api_key || isLocal);
         return {
           ready,
-          detail: ready ? config.api.model || "API 就绪" : "待配置 API Key",
+          detail: ready ? config.api.model || t("ai.ready.apiReady") : t("ai.ready.apiNeedsKey"),
         };
       }
       if (driver === "antigravity") {
         const info = status?.harnesses?.antigravity ?? status?.harnesses?.agy;
         return {
           ready: Boolean(info?.available),
-          detail: info?.available ? `v${info.version || "ready"}` : "未检测到 agy",
+          detail: info?.available ? `v${info.version || "ready"}` : t("ai.ready.agyMissing"),
         };
       }
       if (driver === "codex") {
         const info = status?.harnesses?.codex;
         return {
           ready: Boolean(info?.available),
-          detail: info?.available ? `v${info.version || "ready"}` : "未检测到 codex",
+          detail: info?.available ? `v${info.version || "ready"}` : t("ai.ready.codexMissing"),
         };
       }
       return {
         ready: Boolean(config.acp.command.trim()),
-        detail: config.acp.command.trim() || "未配置 ACP 命令",
+        detail: config.acp.command.trim() || t("ai.ready.acpUnconfigured"),
       };
     },
-    [config, status?.harnesses]
+    [config, status?.harnesses, t]
   );
 
   const activeDriverReady = getDriverReadyState(config.active_driver);
@@ -2678,12 +2833,13 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
     "";
   const compactModelLabel = activeEffectiveModel
     ? shortenModelLabel(activeEffectiveModel)
-    : "默认模型";
+    : t("ai.models.defaultLabel");
   const activeCatalogModels = activeCatalog?.models ?? [];
   const customOverrideInList = Boolean(
     activeConfiguredModel && activeCatalogModels.some((m) => m.id === activeConfiguredModel)
   );
-  const projectLabel = contextHint?.project_name || status?.project_name || "未连接工程";
+  const projectLabel =
+    contextHint?.project_name || status?.project_name || t("ai.conn.disconnectedProject");
   const trackLabel = contextHint?.active_track_name || status?.active_track_name || "";
   const isWorkspaceLive = Boolean(embedded || status?.ws_connected || contextHint?.project_id);
   const selCount =
@@ -2713,15 +2869,14 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
     : undefined;
 
   const activeSnippetText =
-    snippets?.snippets?.[snippetTab] ??
-    "正在加载 MCP 配置片段...";
+    snippets?.snippets?.[snippetTab] ?? t("ai.mcp.loadingSnippets");
 
   return (
     <div
       ref={shellRef}
       className={shellClasses}
       style={embeddedStyle}
-      aria-label="Utatan AI Assistant"
+      aria-label={t("ai.window.aria")}
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
       onContextMenu={(e) => {
@@ -2775,7 +2930,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
       >
         <div
           className={`ai-drag-zone${legacyDragClass}`}
-          data-tip="拖动移动 AI 悬浮窗（双击卷起/展开）"
+          data-tip={t("ai.topbar.dragTip")}
         >
           <span className="ai-grip" aria-hidden="true">
             <IconGrip size={11} />
@@ -2805,7 +2960,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                 ? isRunning
                   ? `${liveStatusLine} · ${formatElapsedTimer(elapsedSec)}`
                   : liveStatusLine
-                : "Utatan AI"}
+                : t("windows.aiTitle")}
             </span>
           </div>
         </div>
@@ -2816,8 +2971,11 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
             <button
               type="button"
               className={`ai-driver-pill ${driverMenuOpen ? "open" : ""}`}
-              aria-label="Switch AI Driver"
-              data-tip={`当前驱动：${DRIVER_META[config.active_driver].label}（${activeDriverReady.detail}）`}
+              aria-label={t("ai.topbar.switchDriverAria")}
+              data-tip={t("ai.topbar.switchDriverTip", {
+                driver: t(DRIVER_META[config.active_driver].labelKey),
+                detail: activeDriverReady.detail,
+              })}
               onClick={() => {
                 setModelMenuOpen(false);
                 setDriverMenuOpen((v) => !v);
@@ -2844,7 +3002,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                     >
                       <span className="ai-driver-option-left">
                         <span className={`ai-status-dot ${st.ready ? "ready" : "warn"}`} />
-                        <span>{DRIVER_META[drv].label}</span>
+                        <span>{t(DRIVER_META[drv].labelKey)}</span>
                       </span>
                       <span className="ai-driver-option-ver">{st.detail}</span>
                     </button>
@@ -2857,8 +3015,8 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
           <button
             type="button"
             className={`ai-icon-btn ${drawerOpen ? "active" : ""}`}
-            aria-label="AI Configuration Drawer"
-            data-tip={drawerOpen ? "返回对话视图" : "驱动配置 / MCP 桥接 / 操作历史"}
+            aria-label={t("ai.topbar.drawerAria")}
+            data-tip={drawerOpen ? t("ai.topbar.drawerCloseTip") : t("ai.topbar.drawerOpenTip")}
             onClick={() => setDrawerOpen((v) => !v)}
           >
             <IconSliders size={13.5} />
@@ -2870,9 +3028,9 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
             <button
               type="button"
               className={`ai-icon-btn ${onTop ? "active" : ""}`}
-              aria-label={onTop ? "Unpin Window" : "Pin Window Always On Top"}
+              aria-label={onTop ? t("ai.topbar.unpinAria") : t("ai.topbar.pinAria")}
               aria-pressed={onTop}
-              data-tip={onTop ? "取消窗口置顶" : "窗口始终置顶于桌面最前"}
+              data-tip={onTop ? t("ai.topbar.unpinTip") : t("ai.topbar.pinTip")}
               onClick={handleToggleOnTop}
             >
               <IconPin size={13.5} active={onTop} />
@@ -2882,12 +3040,10 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
           <button
             type="button"
             className={`ai-icon-btn ${translucent ? "active" : ""}`}
-            aria-label="Toggle Translucent Mode"
+            aria-label={t("ai.topbar.translucentAria")}
             aria-pressed={translucent}
             data-tip={
-              translucent
-                ? "关闭失焦半透明模式"
-                : "开启失焦半透明模式（鼠标移入自动提亮）"
+              translucent ? t("ai.topbar.translucentOnTip") : t("ai.topbar.translucentOffTip")
             }
             onClick={handleToggleTranslucent}
           >
@@ -2897,9 +3053,9 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
           <button
             type="button"
             className={`ai-icon-btn ${collapsed ? "active" : ""}`}
-            aria-label={collapsed ? "Expand AI Window" : "Collapse AI Window"}
+            aria-label={collapsed ? t("ai.topbar.expandAria") : t("ai.topbar.collapseAria")}
             aria-pressed={collapsed}
-            data-tip={collapsed ? "展开 AI 悬浮窗" : "卷起为紧凑状态条"}
+            data-tip={collapsed ? t("ai.topbar.expandTip") : t("ai.topbar.collapseTip")}
             onClick={handleToggleCollapsed}
           >
             <IconRollToggle size={13.5} collapsed={collapsed} />
@@ -2908,8 +3064,8 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
           <button
             type="button"
             className="ai-icon-btn close"
-            aria-label="Close AI Window"
-            data-tip="隐藏 AI 悬浮窗"
+            aria-label={t("ai.topbar.closeAria")}
+            data-tip={t("ai.topbar.closeTip")}
             onClick={handleClose}
           >
             <IconWinClose size={12.5} />
@@ -2926,8 +3082,10 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                 className="ai-conn-pill"
                 data-tip={
                   isWorkspaceLive
-                    ? `主工作台实时同步已连接${sseConnected ? " · 事件流在线" : ""}`
-                    : "等待主工作台连接..."
+                    ? sseConnected
+                      ? t("ai.conn.liveConnectedSse")
+                      : t("ai.conn.liveConnected")
+                    : t("ai.conn.waitingWorkspace")
                 }
               >
                 <span className={`ai-status-dot ${isWorkspaceLive ? "ready" : "offline"}`} />
@@ -2946,10 +3104,10 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                 }`}
                 data-tip={
                   config.read_only_mode
-                    ? "只读保护已开启（点击调整 MCP 桥接设置）"
+                    ? t("ai.mcp.badgeReadOnlyTip")
                     : config.external_mcp_enabled
-                      ? "外部 MCP 桥接就绪（点击查看配置片段）"
-                      : "外部 MCP 桥接已关闭（点击开启）"
+                      ? t("ai.mcp.badgeActiveTip")
+                      : t("ai.mcp.badgeOffTip")
                 }
                 onClick={() => {
                   setDrawerTab("mcp");
@@ -2975,7 +3133,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
               {sessions.length > 1 && (
                 <select
                   className="ai-session-select"
-                  aria-label="Select Session"
+                  aria-label={t("ai.session.selectAria")}
                   value={activeSessionId}
                   onChange={(e) => {
                     setDrawerOpen(false);
@@ -2984,7 +3142,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                 >
                   {sessions.map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.title || "对话"}
+                      {s.title || t("ai.session.defaultOption")}
                     </option>
                   ))}
                 </select>
@@ -2993,8 +3151,8 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
               <button
                 type="button"
                 className="ai-icon-btn"
-                aria-label="New Session"
-                data-tip="新建对话"
+                aria-label={t("ai.session.newAria")}
+                data-tip={t("ai.session.newTip")}
                 onClick={() => void handleNewSession()}
               >
                 <IconPlus size={13} />
@@ -3002,8 +3160,8 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
               <button
                 type="button"
                 className={`ai-icon-btn ${drawerOpen && drawerTab === "history" ? "active" : ""}`}
-                aria-label="Transaction History"
-                data-tip={`操作历史时间线（${transactions.length} 步）`}
+                aria-label={t("ai.session.historyAria")}
+                data-tip={t("ai.session.historyTip", { count: transactions.length })}
                 onClick={() => {
                   if (drawerOpen && drawerTab === "history") {
                     setDrawerOpen(false);
@@ -3018,8 +3176,10 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
               <button
                 type="button"
                 className="ai-icon-btn danger"
-                aria-label="Clear Session"
-                data-tip={sessions.length > 1 ? "删除当前对话" : "清空当前对话"}
+                aria-label={t("ai.session.clearAria")}
+                data-tip={
+                  sessions.length > 1 ? t("ai.session.deleteTip") : t("ai.session.clearTip")
+                }
                 onClick={() => void handleClearOrDeleteSession()}
               >
                 <IconTrash size={12.5} />
@@ -3040,7 +3200,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                     onClick={() => setDrawerTab("driver")}
                   >
                     <IconCpuDriver size={12.5} />
-                    <span>驱动接入</span>
+                    <span>{t("ai.drawer.tabDriver")}</span>
                   </button>
                   <button
                     type="button"
@@ -3050,7 +3210,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                     onClick={() => setDrawerTab("mcp")}
                   >
                     <IconMcpBridge size={12.5} />
-                    <span>外部 MCP</span>
+                    <span>{t("ai.drawer.tabMcp")}</span>
                   </button>
                   <button
                     type="button"
@@ -3060,7 +3220,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                     onClick={() => setDrawerTab("history")}
                   >
                     <IconHistoryClock size={12.5} />
-                    <span>操作历史 ({transactions.length})</span>
+                    <span>{t("ai.drawer.tabHistory", { count: transactions.length })}</span>
                   </button>
                 </div>
 
@@ -3069,12 +3229,12 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                     <>
                       <div className="ai-cfg-section">
                         <div className="ai-cfg-head">
-                          <span className="ai-cfg-title">执行驱动源</span>
+                          <span className="ai-cfg-title">{t("ai.cfg.driverSourceTitle")}</span>
                           <button
                             type="button"
                             className="ai-icon-btn"
-                            aria-label="Redetect Local Harnesses"
-                            data-tip="重新探测本机 Antigravity / Codex CLI"
+                            aria-label={t("ai.cfg.redetectAria")}
+                            data-tip={t("ai.cfg.redetectTip")}
                             onClick={() => void refreshBackendSnapshot(true)}
                           >
                             <IconRefresh size={12.5} />
@@ -3092,7 +3252,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                                 onClick={() => setCfgDriver(drv)}
                               >
                                 <div className="ai-driver-card-top">
-                                  <span>{DRIVER_META[drv].label}</span>
+                                  <span>{t(DRIVER_META[drv].labelKey)}</span>
                                   <span
                                     className={`ai-status-dot ${
                                       readyInfo.ready ? "ready" : "warn"
@@ -3108,14 +3268,14 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
 
                       {cfgDriver === "api" && (
                         <div className="ai-cfg-section">
-                          <div className="ai-cfg-title">直连模型 API</div>
+                          <div className="ai-cfg-title">{t("ai.cfg.directApiTitle")}</div>
 
                           <div className="ai-field">
-                            <span className="ai-field-label">协议类型</span>
+                            <span className="ai-field-label">{t("ai.cfg.protocolLabel")}</span>
                             <div className="ai-seg-row">
                               {(
                                 [
-                                  { id: "openai_compat", label: "OpenAI 兼容" },
+                                  { id: "openai_compat", label: t("ai.cfg.protocolOpenAi") },
                                   { id: "anthropic", label: "Anthropic" },
                                   { id: "gemini", label: "Gemini" },
                                 ] as Array<{ id: AiApiProtocol; label: string }>
@@ -3133,7 +3293,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                           </div>
 
                           <label className="ai-field">
-                            <span className="ai-field-label">Base URL</span>
+                            <span className="ai-field-label">{t("ai.cfg.baseUrlLabel")}</span>
                             <input
                               type="text"
                               className="ai-input"
@@ -3145,7 +3305,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
 
                           <DrawerModelField
                             key="model_field_api"
-                            label="Model"
+                            label={t("ai.cfg.modelLabel")}
                             placeholder="gpt-4o / claude-sonnet-4-5 / gemini-2.5-pro"
                             value={cfgModel}
                             onChange={setCfgModel}
@@ -3163,11 +3323,11 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                             <span className="ai-field-label">
                               <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                                 <IconKey size={11} />
-                                <span>API Key（本机 DPAPI 加密）</span>
+                                <span>{t("ai.cfg.apiKeyLabel")}</span>
                               </span>
                               {config.api.has_api_key && (
                                 <span style={{ color: "var(--success)" }}>
-                                  {config.api.api_key_masked || "已保存"}
+                                  {config.api.api_key_masked || t("ai.cfg.apiKeySaved")}
                                 </span>
                               )}
                             </span>
@@ -3177,8 +3337,8 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                                 className="ai-input"
                                 placeholder={
                                   config.api.has_api_key
-                                    ? "留空保持已保存密钥，输入则覆盖"
-                                    : "输入 API Key..."
+                                    ? t("ai.cfg.apiKeyKeepPlaceholder")
+                                    : t("ai.cfg.apiKeyPlaceholder")
                                 }
                                 value={cfgApiKeyInput}
                                 onChange={(e) => setCfgApiKeyInput(e.target.value)}
@@ -3186,8 +3346,12 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                               <button
                                 type="button"
                                 className="ai-icon-btn"
-                                aria-label="Toggle Key Visibility"
-                                data-tip={cfgShowApiKey ? "隐藏输入" : "显示输入"}
+                                aria-label={t("ai.cfg.toggleKeyVisAria")}
+                                data-tip={
+                                  cfgShowApiKey
+                                    ? t("ai.cfg.hideInputTip")
+                                    : t("ai.cfg.showInputTip")
+                                }
                                 onClick={() => setCfgShowApiKey((v) => !v)}
                               >
                                 {cfgShowApiKey ? <IconEyeOff size={13} /> : <IconEye size={13} />}
@@ -3196,8 +3360,8 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                                 <button
                                   type="button"
                                   className="ai-icon-btn danger"
-                                  aria-label="Clear Saved API Key"
-                                  data-tip="清除已保存的 API Key"
+                                  aria-label={t("ai.cfg.clearKeyAria")}
+                                  data-tip={t("ai.cfg.clearKeyTip")}
                                   onClick={() => void handleClearApiKey()}
                                 >
                                   <IconTrash size={12.5} />
@@ -3210,27 +3374,31 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
 
                       {cfgDriver === "antigravity" && (
                         <div className="ai-cfg-section">
-                          <div className="ai-cfg-title">Antigravity ACP（agy）</div>
+                          <div className="ai-cfg-title">Antigravity ACP (agy)</div>
                           <div className="ai-toggle-sub">
-                            自动探测路径：
-                            {status?.harnesses?.antigravity?.path ||
-                              status?.harnesses?.agy?.path ||
-                              "未在系统路径中发现 agy.exe"}
+                            {t("ai.cfg.autoDetectedPath", {
+                              path:
+                                status?.harnesses?.antigravity?.path ||
+                                status?.harnesses?.agy?.path ||
+                                t("ai.cfg.agyNotFoundPath"),
+                            })}
                           </div>
                           <label className="ai-field">
-                            <span className="ai-field-label">自定义可执行文件路径（可选）</span>
+                            <span className="ai-field-label">
+                              {t("ai.cfg.customExePathLabel")}
+                            </span>
                             <input
                               type="text"
                               className="ai-input"
-                              placeholder="留空自动使用本机探测的 agy"
+                              placeholder={t("ai.cfg.agyPathPlaceholder")}
                               value={cfgAntigravityPath}
                               onChange={(e) => setCfgAntigravityPath(e.target.value)}
                             />
                           </label>
                           <DrawerModelField
                             key="model_field_antigravity"
-                            label="指定模型（可选）"
-                            placeholder="留空使用 Antigravity 默认模型"
+                            label={t("ai.cfg.modelOptionalLabel")}
+                            placeholder={t("ai.cfg.agyModelPlaceholder")}
                             value={cfgAntigravityModel}
                             onChange={setCfgAntigravityModel}
                             catalog={modelCatalogs.antigravity}
@@ -3250,23 +3418,28 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                         <div className="ai-cfg-section">
                           <div className="ai-cfg-title">Codex App-Server</div>
                           <div className="ai-toggle-sub">
-                            自动探测路径：
-                            {status?.harnesses?.codex?.path || "未在系统路径中发现 codex.exe"}
+                            {t("ai.cfg.autoDetectedPath", {
+                              path:
+                                status?.harnesses?.codex?.path ||
+                                t("ai.cfg.codexNotFoundPath"),
+                            })}
                           </div>
                           <label className="ai-field">
-                            <span className="ai-field-label">自定义可执行文件路径（可选）</span>
+                            <span className="ai-field-label">
+                              {t("ai.cfg.customExePathLabel")}
+                            </span>
                             <input
                               type="text"
                               className="ai-input"
-                              placeholder="留空自动使用本机探测的 codex"
+                              placeholder={t("ai.cfg.codexPathPlaceholder")}
                               value={cfgCodexPath}
                               onChange={(e) => setCfgCodexPath(e.target.value)}
                             />
                           </label>
                           <DrawerModelField
                             key="model_field_codex"
-                            label="指定模型覆盖（可选）"
-                            placeholder="留空使用 Codex 默认模型"
+                            label={t("ai.cfg.modelOverrideLabel")}
+                            placeholder={t("ai.cfg.codexModelPlaceholder")}
                             value={cfgCodexModel}
                             onChange={setCfgCodexModel}
                             catalog={modelCatalogs.codex}
@@ -3284,19 +3457,19 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
 
                       {cfgDriver === "acp" && (
                         <div className="ai-cfg-section">
-                          <div className="ai-cfg-title">自定义 ACP 兼容命令行</div>
+                          <div className="ai-cfg-title">{t("ai.cfg.acpTitle")}</div>
                           <label className="ai-field">
-                            <span className="ai-field-label">可执行命令</span>
+                            <span className="ai-field-label">{t("ai.cfg.acpCommandLabel")}</span>
                             <input
                               type="text"
                               className="ai-input"
-                              placeholder="例如 codex-acp / claude-code-acp"
+                              placeholder={t("ai.cfg.acpCommandPlaceholder")}
                               value={cfgAcpCommand}
                               onChange={(e) => setCfgAcpCommand(e.target.value)}
                             />
                           </label>
                           <label className="ai-field">
-                            <span className="ai-field-label">启动参数（空格分隔）</span>
+                            <span className="ai-field-label">{t("ai.cfg.acpArgsLabel")}</span>
                             <input
                               type="text"
                               className="ai-input"
@@ -3307,8 +3480,8 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                           </label>
                           <DrawerModelField
                             key="model_field_acp"
-                            label="指定模型覆盖（可选）"
-                            placeholder="留空使用 ACP 客户端默认模型"
+                            label={t("ai.cfg.modelOverrideLabel")}
+                            placeholder={t("ai.cfg.acpModelPlaceholder")}
                             value={cfgAcpModel}
                             onChange={setCfgAcpModel}
                             catalog={modelCatalogs.acp}
@@ -3328,7 +3501,11 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                         <span
                           className={`ai-save-feedback ${cfgFeedback && !cfgFeedback.ok ? "err" : ""}`}
                         >
-                          {cfgFeedback?.text || ""}
+                          {cfgFeedback
+                            ? cfgFeedback.key
+                              ? t(cfgFeedback.key)
+                              : cfgFeedback.text || ""
+                            : ""}
                         </span>
                         <button
                           type="button"
@@ -3337,7 +3514,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                           onClick={() => void handleSaveConfig()}
                         >
                           <IconCheck size={12} />
-                          <span>{cfgSaving ? "保存中..." : "应用配置"}</span>
+                          <span>{cfgSaving ? t("ai.cfg.saving") : t("ai.cfg.applyBtn")}</span>
                         </button>
                       </div>
                     </>
@@ -3348,10 +3525,8 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                       <div className="ai-cfg-section">
                         <div className="ai-toggle-row">
                           <div className="ai-toggle-text">
-                            <span className="ai-toggle-title">外部 MCP 桥接</span>
-                            <span className="ai-toggle-sub">
-                              允许本机外部 Antigravity / Codex 等客户端直接接入 Utatan 工程
-                            </span>
+                            <span className="ai-toggle-title">{t("ai.mcp.bridgeTitle")}</span>
+                            <span className="ai-toggle-sub">{t("ai.mcp.bridgeDesc")}</span>
                           </div>
                           <button
                             type="button"
@@ -3366,10 +3541,8 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
 
                         <div className="ai-toggle-row">
                           <div className="ai-toggle-text">
-                            <span className="ai-toggle-title">只读保护模式</span>
-                            <span className="ai-toggle-sub">
-                              仅允许查询工程、音符与曲线，拒绝一切写入修改工具
-                            </span>
+                            <span className="ai-toggle-title">{t("ai.mcp.readOnlyTitle")}</span>
+                            <span className="ai-toggle-sub">{t("ai.mcp.readOnlyDesc")}</span>
                           </div>
                           <button
                             type="button"
@@ -3385,12 +3558,12 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
 
                       <div className="ai-cfg-section">
                         <div className="ai-cfg-head">
-                          <span className="ai-cfg-title">本地 Streamable HTTP 端点</span>
+                          <span className="ai-cfg-title">{t("ai.mcp.endpointTitle")}</span>
                           <button
                             type="button"
                             className={`ai-icon-btn ${copiedKey === "url" ? "flash-ok" : ""}`}
-                            aria-label="Copy MCP URL"
-                            data-tip="复制本地 MCP 端点 URL"
+                            aria-label={t("ai.mcp.copyUrlAria")}
+                            data-tip={t("ai.mcp.copyUrlTip")}
                             onClick={() =>
                               void handleCopyText(
                                 "url",
@@ -3412,12 +3585,12 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
 
                       <div className="ai-cfg-section">
                         <div className="ai-cfg-head">
-                          <span className="ai-cfg-title">客户端一键配置片段</span>
+                          <span className="ai-cfg-title">{t("ai.mcp.snippetTitle")}</span>
                           <button
                             type="button"
                             className={`ai-icon-btn ${copiedKey === "snippet" ? "flash-ok" : ""}`}
-                            aria-label="Copy MCP Config Snippet"
-                            data-tip="复制当前客户端 MCP 配置片段"
+                            aria-label={t("ai.mcp.copySnippetAria")}
+                            data-tip={t("ai.mcp.copySnippetTip")}
                             onClick={() => void handleCopyText("snippet", activeSnippetText)}
                           >
                             {copiedKey === "snippet" ? (
@@ -3433,7 +3606,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                             [
                               { id: "antigravity", label: "Antigravity" },
                               { id: "codex", label: "Codex" },
-                              { id: "generic", label: "通用 MCP" },
+                              { id: "generic", label: t("ai.mcp.tabGeneric") },
                             ] as Array<{ id: SnippetTab; label: string }>
                           ).map((tab) => (
                             <button
@@ -3455,9 +3628,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                   {drawerTab === "history" && (
                     <>
                       {transactions.length === 0 ? (
-                        <div className="ai-history-empty">
-                          当前工程尚无 AI 事务步骤记录
-                        </div>
+                        <div className="ai-history-empty">{t("ai.history.empty")}</div>
                       ) : (
                         [...transactions].reverse().map((tx) => (
                           <StepTransactionCard
@@ -3468,9 +3639,11 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                             showCheckpointAction
                             onFocus={handleFocusTx}
                             onPlay={handlePlayTx}
-                            onRevertSingle={(t) => void handleRevertTx(t, "single")}
-                            onRevertCheckpoint={(t) => void handleRevertTx(t, "checkpoint")}
-                            onRedo={(t) => void handleRedoTx(t)}
+                            onRevertSingle={(txItem) => void handleRevertTx(txItem, "single")}
+                            onRevertCheckpoint={(txItem) =>
+                              void handleRevertTx(txItem, "checkpoint")
+                            }
+                            onRedo={(txItem) => void handleRedoTx(txItem)}
                           />
                         ))
                       )}
@@ -3498,18 +3671,19 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                           }`}
                         />
                         <span>
-                          {DRIVER_META[config.active_driver].label} · {activeDriverReady.detail}
+                          {t(DRIVER_META[config.active_driver].labelKey)} ·{" "}
+                          {activeDriverReady.detail}
                         </span>
                       </div>
                       <div className="ai-quick-prompts">
                         {QUICK_PROMPTS.map((q) => (
                           <button
-                            key={q.label}
+                            key={q.labelKey}
                             type="button"
                             className="ai-quick-chip"
-                            onClick={() => void handleSend(q.prompt)}
+                            onClick={() => void handleSend(t(q.promptKey))}
                           >
-                            {q.label}
+                            {t(q.labelKey)}
                           </button>
                         ))}
                       </div>
@@ -3606,11 +3780,11 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                     }
                     const groupedRetryTools = aggregateToolRows(
                       foldedRetryRaw,
-                      "参数校验未通过，Agent 已自动重试"
+                      t("ai.tool.validationFailedRetried")
                     );
                     const groupedVisibleTools = aggregateToolRows(
                       visibleRawTools,
-                      "参数校验未通过，Agent 正在重试"
+                      t("ai.tool.validationFailedRetrying")
                     );
 
                     return (
@@ -3635,8 +3809,8 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                                 <IconThinking size={12} />
                                 <span>
                                   {msg.status === "streaming" && !msg.content
-                                    ? "正在思考..."
-                                    : "思考过程"}
+                                    ? t("ai.thinking.active")
+                                    : t("ai.thinking.done")}
                                 </span>
                               </span>
                               <IconChevron size={11.5} collapsed={!isThinkingOpen} />
@@ -3663,7 +3837,9 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                                 <span className="ai-tool-icon-ok">
                                   <IconCheck size={11} />
                                 </span>
-                                <span>加载工具定义 ({schemaNames.length})</span>
+                                <span>
+                                  {t("ai.schema.loaded", { count: schemaNames.length })}
+                                </span>
                               </span>
                               <IconChevron size={11} collapsed={!isSchemaOpen} />
                             </button>
@@ -3686,8 +3862,8 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                               className={`ai-retry-toggle ${isRetryOpen ? "open" : ""}`}
                               data-tip={
                                 isRetryOpen
-                                  ? "收起历史重试报错明细"
-                                  : "展开查看自动重试前的具体报错原因"
+                                  ? t("ai.retry.collapseTip")
+                                  : t("ai.retry.expandTip")
                               }
                               onClick={() =>
                                 setExpandedRetries((prev) => ({
@@ -3700,7 +3876,9 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                                 <span className="ai-retry-icon">
                                   <IconAlertCircle size={11.5} />
                                 </span>
-                                <span>自动重试 {foldedRetryRaw.length} 次</span>
+                                <span>
+                                  {t("ai.retry.count", { count: foldedRetryRaw.length })}
+                                </span>
                               </span>
                               <IconChevron size={11} collapsed={!isRetryOpen} />
                             </button>
@@ -3828,7 +4006,9 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                           </span>
                           <div style={{ minWidth: 0, flex: 1 }}>
                             <div className="ai-approval-title">
-                              {isSaveRequest ? "请求确认保存工程" : `权限确认：${apr.tool_name}`}
+                              {isSaveRequest
+                                ? t("ai.approval.saveTitle")
+                                : t("ai.approval.permTitle", { tool: apr.tool_name })}
                             </div>
                             {apr.reason && <div className="ai-approval-reason">{apr.reason}</div>}
                           </div>
@@ -3846,7 +4026,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                                 className="ai-mini-btn"
                                 onClick={() => void handleResolveApproval(apr, false)}
                               >
-                                稍后
+                                {t("ai.approval.later")}
                               </button>
                               <button
                                 type="button"
@@ -3857,7 +4037,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                                 }}
                               >
                                 <IconSaveDisk size={12} />
-                                <span>在主窗保存</span>
+                                <span>{t("ai.approval.saveInMain")}</span>
                               </button>
                             </>
                           ) : (
@@ -3867,14 +4047,14 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                                 className="ai-mini-btn danger"
                                 onClick={() => void handleResolveApproval(apr, false)}
                               >
-                                拒绝
+                                {t("ai.approval.deny")}
                               </button>
                               <button
                                 type="button"
                                 className="ai-mini-btn primary"
                                 onClick={() => void handleResolveApproval(apr, true)}
                               >
-                                允许一次
+                                {t("ai.approval.allowOnce")}
                               </button>
                             </>
                           )}
@@ -3890,7 +4070,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                       <button
                         type="button"
                         className="ai-icon-btn"
-                        aria-label="Dismiss Error"
+                        aria-label={t("ai.error.dismissAria")}
                         onClick={() => setErrorBanner(null)}
                       >
                         <IconWinClose size={11} />
@@ -3909,7 +4089,9 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                         <span />
                         <span />
                       </span>
-                      <span className="ai-working-text">{liveStatusLine || "正在处理..."}</span>
+                      <span className="ai-working-text">
+                        {liveStatusLine || t("ai.status.processing")}
+                      </span>
                     </div>
                     <span className="ai-working-timer">{formatElapsedTimer(elapsedSec)}</span>
                   </div>
@@ -3922,7 +4104,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                       ref={composerRef}
                       className="ai-composer-input"
                       rows={1}
-                      placeholder="输入填词、旋律或曲线调音指令..."
+                      placeholder={t("ai.composer.placeholder")}
                       value={draft}
                       onChange={(e) => {
                         setDraft(e.target.value);
@@ -3943,8 +4125,8 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                       <button
                         type="button"
                         className="ai-send-btn is-stop"
-                        aria-label="Stop Generation"
-                        data-tip="中断当前生成"
+                        aria-label={t("ai.composer.stopAria")}
+                        data-tip={t("ai.composer.stopTip")}
                         onClick={() => void handleCancelTurn()}
                       >
                         <IconStop size={12} />
@@ -3953,8 +4135,8 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                       <button
                         type="button"
                         className="ai-send-btn"
-                        aria-label="Send Message"
-                        data-tip="发送指令（Enter 发送 / Shift+Enter 换行）"
+                        aria-label={t("ai.composer.sendAria")}
+                        data-tip={t("ai.composer.sendTip")}
                         disabled={!draft.trim()}
                         onClick={() => void handleSend()}
                       >
@@ -3969,21 +4151,19 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                         type="button"
                         className={`ai-ctx-pill ${attachContext ? "active" : ""}`}
                         aria-pressed={attachContext}
-                        data-tip={
-                          attachContext
-                            ? "已开启：发送时附带当前选中音符与乐句槽位上下文"
-                            : "已关闭：点击开启附带当前选区与乐句槽位上下文"
-                        }
+                        data-tip={attachContext ? t("ai.context.onTip") : t("ai.context.offTip")}
                         onClick={() => setAttachContext((v) => !v)}
                       >
                         <IconContextLink size={11} />
                         <span>
                           {selCount > 0
-                            ? `选区 (${selCount})`
+                            ? t("ai.context.selectionPill", { count: selCount })
                             : contextHint?.active_slot_index !== null &&
                                 contextHint?.active_slot_index !== undefined
-                              ? `槽位 #${contextHint.active_slot_index + 1}`
-                              : "上下文"}
+                              ? t("ai.context.slotPill", {
+                                  index: contextHint.active_slot_index + 1,
+                                })
+                              : t("ai.context.defaultPill")}
                         </span>
                       </button>
 
@@ -3992,11 +4172,12 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                         className={`ai-model-pill ${modelMenuOpen ? "open" : ""} ${
                           activeConfiguredModel ? "has-override" : ""
                         }`}
-                        aria-label="Quick Switch AI Model"
+                        aria-label={t("ai.models.quickSwitchAria")}
                         aria-expanded={modelMenuOpen}
-                        data-tip={`${DRIVER_META[config.active_driver].label} · 当前模型：${
-                          activeEffectiveModel || "默认模型"
-                        }（点击快捷切换或自定义）`}
+                        data-tip={t("ai.models.quickSwitchTip", {
+                          driver: t(DRIVER_META[config.active_driver].labelKey),
+                          model: activeEffectiveModel || t("ai.models.defaultLabel"),
+                        })}
                         onClick={() => {
                           setDriverMenuOpen(false);
                           setModelMenuOpen((prev) => {
@@ -4019,11 +4200,15 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                     </div>
 
                     <span className="ai-hint-mono">
-                      {isRunning ? liveStatusLine : "Enter 发送"}
+                      {isRunning ? liveStatusLine : t("ai.composer.enterHint")}
                     </span>
 
                     {modelMenuOpen && (
-                      <div className="ai-model-popover" role="dialog" aria-label="Model Switcher">
+                      <div
+                        className="ai-model-popover"
+                        role="dialog"
+                        aria-label={t("ai.models.switcherDialogAria")}
+                      >
                         <div className="ai-model-pop-head">
                           <div className="ai-model-pop-head-left">
                             <span className="ai-model-pop-drv">
@@ -4031,17 +4216,17 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                             </span>
                             <span className="ai-model-pop-src">
                               {activeModelLoading
-                                ? "拉取中..."
+                                ? t("ai.models.fetching")
                                 : activeCatalog
-                                  ? MODEL_SOURCE_LABELS[activeCatalog.source]
-                                  : "可用模型"}
+                                  ? t(MODEL_SOURCE_LABEL_KEYS[activeCatalog.source])
+                                  : t("ai.models.availableTitle")}
                             </span>
                           </div>
                           <button
                             type="button"
                             className="ai-icon-btn"
-                            aria-label="Refresh Models"
-                            data-tip="重新拉取当前驱动可用模型列表"
+                            aria-label={t("ai.models.refreshAria")}
+                            data-tip={t("ai.models.refreshTip")}
                             disabled={activeModelLoading}
                             onClick={() =>
                               void fetchModelsForDriver(config.active_driver, true)
@@ -4065,7 +4250,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                           {activeModelLoading && activeCatalogModels.length === 0 ? (
                             <div className="ai-model-pop-empty">
                               <span className="ai-tool-spinner" />
-                              <span>正在拉取可用模型...</span>
+                              <span>{t("ai.models.fetchingShort")}</span>
                             </div>
                           ) : (
                             <>
@@ -4079,7 +4264,9 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                                   }
                                 >
                                   <div className="ai-model-item-main">
-                                    <span className="ai-model-item-name">使用默认模型</span>
+                                    <span className="ai-model-item-name">
+                                      {t("ai.models.useDefault")}
+                                    </span>
                                     {activeCatalog?.default_model && (
                                       <span className="ai-model-item-sub">
                                         {activeCatalog.default_model}
@@ -4087,7 +4274,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                                     )}
                                   </div>
                                   <span className="ai-model-item-right">
-                                    <span className="ai-model-tag">AUTO</span>
+                                    <span className="ai-model-tag">{t("ai.models.autoTag")}</span>
                                     {!activeConfiguredModel && (
                                       <span className="ai-model-check">
                                         <IconCheck size={11.5} />
@@ -4108,7 +4295,9 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                                     <span className="ai-model-item-name">
                                       {activeConfiguredModel}
                                     </span>
-                                    <span className="ai-model-item-sub">当前自定义模型</span>
+                                    <span className="ai-model-item-sub">
+                                      {t("ai.models.currentCustomSub")}
+                                    </span>
                                   </div>
                                   <span className="ai-model-item-right">
                                     <span className="ai-model-check">
@@ -4146,7 +4335,9 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                                     </div>
                                     <span className="ai-model-item-right">
                                       {m.is_default && (
-                                        <span className="ai-model-tag">默认</span>
+                                        <span className="ai-model-tag">
+                                          {t("ai.models.defaultTag")}
+                                        </span>
                                       )}
                                       {isSelected && (
                                         <span className="ai-model-check">
@@ -4160,7 +4351,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
 
                               {activeCatalogModels.length === 0 && !activeConfiguredModel && (
                                 <div className="ai-model-pop-empty">
-                                  <span>暂无在线列表，可在下方输入任意模型 ID</span>
+                                  <span>{t("ai.models.emptyPopover")}</span>
                                 </div>
                               )}
                             </>
@@ -4171,7 +4362,7 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                           <input
                             type="text"
                             className="ai-model-custom-input"
-                            placeholder="自定义模型 ID，回车生效..."
+                            placeholder={t("ai.models.customPlaceholder")}
                             value={customModelInput}
                             onChange={(e) => setCustomModelInput(e.target.value)}
                             onKeyDown={(e) => {
@@ -4194,8 +4385,8 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
                           <button
                             type="button"
                             className="ai-icon-btn active"
-                            aria-label="Apply Custom Model"
-                            data-tip="应用输入的自定义模型 ID"
+                            aria-label={t("ai.models.applyCustomAria")}
+                            data-tip={t("ai.models.applyCustomTip")}
                             disabled={!customModelInput.trim() || modelSwitching}
                             onClick={() =>
                               void handleQuickModelSwitch(
@@ -4222,8 +4413,8 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
               <div className="ai-resize-s" onPointerDown={startEmbedResize("s")} />
               <div
                 className="ai-resize-se"
-                aria-label="Resize AI Window"
-                data-tip="拖动调整窗口大小"
+                aria-label={t("ai.resize.aria")}
+                data-tip={t("ai.resize.tip")}
                 onPointerDown={startEmbedResize("se")}
               >
                 <IconCornerGrip />
@@ -4232,8 +4423,8 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
           ) : (
             <div
               className="ai-resize-se"
-              aria-label="Resize AI Window"
-              data-tip="拖动调整窗口大小"
+              aria-label={t("ai.resize.aria")}
+              data-tip={t("ai.resize.tip")}
               onMouseDown={(e) => {
                 if (e.button !== 0) return;
                 e.preventDefault();
@@ -4267,15 +4458,15 @@ export const StandaloneAiApp: React.FC<StandaloneAiAppProps> = ({
           className="ai-selection-copy-menu"
           style={{ left: selectionCopyMenu.x, top: selectionCopyMenu.y }}
           role="menu"
-          aria-label="Copy Selected Text"
+          aria-label={t("ai.selection.copyAria")}
           onPointerDown={(e) => e.stopPropagation()}
           onMouseDown={(e) => e.stopPropagation()}
         >
           <button
             type="button"
             className="icon-btn"
-            aria-label="Copy Selected Text"
-            data-tip="复制选中内容"
+            aria-label={t("ai.selection.copyAria")}
+            data-tip={t("ai.selection.copyTip")}
             data-kbd="Ctrl+C"
             onClick={() => {
               const txt = selectionCopyMenu.text;

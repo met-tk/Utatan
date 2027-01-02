@@ -15,6 +15,8 @@ from typing import Literal
 
 from lxml import etree
 
+from app.i18n import t
+
 # Per-process cryptographic session token & instance identity
 SESSION_TOKEN: str = os.environ.get("UTATAN_SESSION_TOKEN") or secrets.token_urlsafe(32)
 INSTANCE_ID: str = uuid.uuid4().hex
@@ -44,19 +46,19 @@ _WINDOWS_RESERVED_NAMES = {
 def reject_network_or_device_path(raw_path: str) -> None:
     r"""Block Windows UNC paths (\\server\share), // paths, quoted UNC paths, and device paths (\\.\, \\?\)."""
     if not isinstance(raw_path, str) or not raw_path.strip():
-        raise ValueError("Empty path")
+        raise ValueError(t("common.security.empty_path"))
     # Strip surrounding whitespace and quotes repeatedly to block quoted UNC bypasses like '"\\host\share\a.exe"'
     stripped = raw_path.strip()
     while len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ('"', "'"):
         stripped = stripped[1:-1].strip()
     stripped = stripped.strip('"').strip("'").strip()
     if not stripped:
-        raise ValueError("Empty path")
+        raise ValueError(t("common.security.empty_path"))
     # Reject embedded NUL bytes
     if "\x00" in raw_path or "\x00" in stripped:
-        raise ValueError("Invalid NUL byte in path")
+        raise ValueError(t("common.security.invalid_nul_in_path"))
     if stripped.replace("\\", "/").startswith("//"):
-        raise ValueError("Network/UNC and device paths are not permitted")
+        raise ValueError(t("common.security.network_device_path_forbidden"))
 
 
 def authorize_open_path(raw_path: str, allow_in_place_save: bool = False) -> Path:
@@ -96,7 +98,7 @@ def is_reparse_or_symlink(path: Path) -> bool:
 
 def _assert_no_symlink_or_reparse(path: Path) -> None:
     if is_reparse_or_symlink(path):
-        raise ValueError("Symbolic links and reparse points are not permitted")
+        raise ValueError(t("common.security.symlink_forbidden"))
 
 
 def authorize_voicebank_dir(raw_path: str) -> Path:
@@ -107,13 +109,13 @@ def authorize_voicebank_dir(raw_path: str) -> Path:
     resolved = expanded.resolve()
     _assert_no_symlink_or_reparse(resolved)
     if not os.path.lexists(resolved):
-        raise ValueError("Voicebank path is not a directory")
+        raise ValueError(t("common.security.voicebank_not_dir"))
     try:
         info = resolved.lstat()
     except OSError as exc:
-        raise ValueError("Voicebank path is not accessible") from exc
+        raise ValueError(t("common.security.voicebank_not_accessible")) from exc
     if not stat.S_ISDIR(info.st_mode) or is_reparse_or_symlink(resolved):
-        raise ValueError("Voicebank path is not a directory")
+        raise ValueError(t("common.security.voicebank_not_dir"))
     with _AUTH_LOCK:
         _AUTHORIZED_VOICEBANK_DIRS.add(resolved)
     return resolved
@@ -126,16 +128,16 @@ def require_authorized_voicebank_dir(raw_path: str) -> Path:
     resolved = expanded.resolve()
     with _AUTH_LOCK:
         if resolved not in _AUTHORIZED_VOICEBANK_DIRS:
-            raise PermissionError("Voicebank directory is not authorized by user dialog")
+            raise PermissionError(t("common.security.voicebank_dir_unauthorized"))
     if not os.path.lexists(resolved):
-        raise FileNotFoundError("Voicebank directory not found")
+        raise FileNotFoundError(t("common.security.voicebank_dir_not_found"))
     _assert_no_symlink_or_reparse(resolved)
     try:
         info = resolved.lstat()
     except OSError as exc:
-        raise FileNotFoundError("Voicebank directory not found") from exc
+        raise FileNotFoundError(t("common.security.voicebank_dir_not_found")) from exc
     if not stat.S_ISDIR(info.st_mode):
-        raise FileNotFoundError("Voicebank directory not found")
+        raise FileNotFoundError(t("common.security.voicebank_dir_not_found"))
     return resolved
 
 
@@ -147,15 +149,15 @@ def authorize_diffsinger_archive(raw_path: str) -> Path:
     resolved = expanded.resolve()
     _assert_no_symlink_or_reparse(resolved)
     if resolved.suffix.lower() not in ALLOWED_DIFFSINGER_ARCHIVE_EXTS:
-        raise ValueError("DiffSinger archive must be a .zip or .oudep file")
+        raise ValueError(t("common.security.diffsinger_archive_ext"))
     if not os.path.lexists(resolved):
-        raise ValueError("DiffSinger archive file not found")
+        raise ValueError(t("common.security.diffsinger_archive_not_found"))
     try:
         info = resolved.lstat()
     except OSError as exc:
-        raise ValueError("DiffSinger archive file is not accessible") from exc
+        raise ValueError(t("common.security.diffsinger_archive_not_accessible")) from exc
     if not stat.S_ISREG(info.st_mode) or is_reparse_or_symlink(resolved):
-        raise ValueError("DiffSinger archive path is not a regular file")
+        raise ValueError(t("common.security.diffsinger_archive_not_file"))
     with _AUTH_LOCK:
         _AUTHORIZED_DIFFSINGER_ARCHIVES.add(resolved)
     return resolved
@@ -169,16 +171,16 @@ def authorize_diffsinger_import_path(raw_path: str) -> Path:
     resolved = expanded.resolve()
     _assert_no_symlink_or_reparse(resolved)
     if not os.path.lexists(resolved):
-        raise ValueError("DiffSinger import path not found")
+        raise ValueError(t("common.security.diffsinger_import_not_found"))
     try:
         info = resolved.lstat()
     except OSError as exc:
-        raise ValueError("DiffSinger import path is not accessible") from exc
+        raise ValueError(t("common.security.diffsinger_import_not_accessible")) from exc
     if stat.S_ISDIR(info.st_mode):
         return authorize_voicebank_dir(raw_path)
     if stat.S_ISREG(info.st_mode):
         return authorize_diffsinger_archive(raw_path)
-    raise ValueError("DiffSinger import path must be a directory or a .zip/.oudep archive")
+    raise ValueError(t("common.security.diffsinger_import_type"))
 
 
 def require_authorized_diffsinger_import_path(raw_path: str) -> Path:
@@ -191,21 +193,21 @@ def require_authorized_diffsinger_import_path(raw_path: str) -> Path:
         in_dirs = resolved in _AUTHORIZED_VOICEBANK_DIRS
         in_archives = resolved in _AUTHORIZED_DIFFSINGER_ARCHIVES
     if not in_dirs and not in_archives:
-        raise PermissionError("DiffSinger import path is not authorized by user dialog")
+        raise PermissionError(t("common.security.diffsinger_import_unauthorized"))
     if not os.path.lexists(resolved):
-        raise FileNotFoundError("DiffSinger import path not found")
+        raise FileNotFoundError(t("common.security.diffsinger_import_not_found"))
     _assert_no_symlink_or_reparse(resolved)
     try:
         info = resolved.lstat()
     except OSError as exc:
-        raise FileNotFoundError("DiffSinger import path not found") from exc
+        raise FileNotFoundError(t("common.security.diffsinger_import_not_found")) from exc
     if in_dirs and stat.S_ISDIR(info.st_mode):
         return resolved
     if in_archives and stat.S_ISREG(info.st_mode):
         if resolved.suffix.lower() not in ALLOWED_DIFFSINGER_ARCHIVE_EXTS:
-            raise ValueError("DiffSinger archive must be a .zip or .oudep file")
+            raise ValueError(t("common.security.diffsinger_archive_ext"))
         return resolved
-    raise ValueError("Authorized DiffSinger import path type mismatch")
+    raise ValueError(t("common.security.diffsinger_import_mismatch"))
 
 
 def assert_loopback_http_url(raw_url: str) -> str:
@@ -214,11 +216,11 @@ def assert_loopback_http_url(raw_url: str) -> str:
 
     parsed = urlparse(raw_url.strip())
     if parsed.scheme != "http":
-        raise ValueError("Only local http:// loopback URLs are permitted")
+        raise ValueError(t("common.security.loopback_scheme_only"))
     if parsed.hostname not in ("127.0.0.1", "localhost"):
-        raise ValueError("Engine URL must point to localhost or 127.0.0.1")
+        raise ValueError(t("common.security.loopback_host_only"))
     if parsed.port is not None and not (1 <= parsed.port <= 65535):
-        raise ValueError("Invalid port")
+        raise ValueError(t("common.security.invalid_port"))
     return f"http://{parsed.hostname}:{parsed.port or 50021}"
 
 
@@ -297,49 +299,49 @@ def assert_safe_llm_base_url(raw_url: str, *, resolve_dns: bool = False) -> str:
     from urllib.parse import urlparse
 
     if not isinstance(raw_url, str):
-        raise ValueError("LLM Base URL 必须是字符串")
+        raise ValueError(t("common.security.llm_url_must_be_str"))
     cleaned = raw_url.strip()
     if not cleaned:
-        raise ValueError("LLM Base URL 不能为空")
+        raise ValueError(t("common.security.llm_url_empty"))
     if len(cleaned) > 2048:
-        raise ValueError("LLM Base URL 长度超出限制")
+        raise ValueError(t("common.security.llm_url_too_long"))
     if any(ch in cleaned for ch in ("\x00", "\r", "\n", "\t", " ")):
-        raise ValueError("LLM Base URL 包含非法空白或控制字符")
+        raise ValueError(t("common.security.llm_url_invalid_chars"))
 
     parsed = urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
-        raise ValueError("LLM Base URL 仅允许 https:// 协议，或本地回环 http://127.0.0.1 / http://localhost")
+        raise ValueError(t("common.security.llm_url_invalid_scheme"))
     if parsed.username is not None or parsed.password is not None:
-        raise ValueError("LLM Base URL 不允许内嵌认证信息")
+        raise ValueError(t("common.security.llm_url_userinfo_forbidden"))
     if parsed.query or parsed.fragment:
-        raise ValueError("LLM Base URL 不应包含查询参数或片段标识")
+        raise ValueError(t("common.security.llm_url_query_fragment_forbidden"))
 
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
-        raise ValueError("LLM Base URL 缺少有效主机名")
+        raise ValueError(t("common.security.llm_url_missing_host"))
 
     try:
         port = parsed.port
     except ValueError as exc:
-        raise ValueError("LLM Base URL 端口无效") from exc
+        raise ValueError(t("common.security.llm_url_invalid_port")) from exc
     if port is not None and not (1 <= port <= 65535):
-        raise ValueError("LLM Base URL 端口超出合法范围")
+        raise ValueError(t("common.security.llm_url_port_out_of_range"))
 
     if (
         host in _FORBIDDEN_METADATA_HOSTS
         or host in _FORBIDDEN_REBIND_EXACT_HOSTS
         or any(host.endswith(suffix) for suffix in _FORBIDDEN_REBIND_HOST_SUFFIXES)
     ):
-        raise ValueError("禁止访问云元数据、内网保留或回环映射域名")
+        raise ValueError(t("common.security.llm_url_forbidden_host"))
 
     is_explicit_loopback = host in ("127.0.0.1", "localhost", "::1")
     if scheme == "http" and not is_explicit_loopback:
-        raise ValueError("非加密 http:// 仅允许访问本地回环地址（127.0.0.1 / localhost），远程地址请使用 https://")
+        raise ValueError(t("common.security.llm_url_https_required"))
 
     # Reject IP literals in forbidden ranges (private, link-local, metadata, unspecified, etc.)
     if _is_forbidden_ip_address(host, allow_loopback=is_explicit_loopback):
-        raise ValueError("禁止访问私网、链路本地或元数据 IP 地址")
+        raise ValueError(t("common.security.llm_url_forbidden_ip"))
 
     # Reject obfuscated numeric/octal/hex IP representations (e.g. 2852039166, 0x7f000001, 0251.0376.0251.0376)
     if not is_explicit_loopback and _OBFUSCATED_IP_HOST_RE.match(host):
@@ -348,23 +350,23 @@ def assert_safe_llm_base_url(raw_url: str, *, resolve_dns: bool = False) -> str:
         try:
             ipaddress.ip_address(host)
         except ValueError as exc:
-            raise ValueError("禁止使用非标准数字或进制混淆 IP 地址") from exc
+            raise ValueError(t("common.security.llm_url_obfuscated_ip")) from exc
 
     if resolve_dns and not is_explicit_loopback:
         target_port = port or (443 if scheme == "https" else 80)
         try:
             addr_infos = socket.getaddrinfo(host, target_port, type=socket.SOCK_STREAM)
         except OSError as exc:
-            raise ValueError(f"无法安全解析目标主机 DNS：{host}") from exc
+            raise ValueError(t("common.security.llm_url_dns_failed", host=host)) from exc
         if not addr_infos:
-            raise ValueError(f"目标主机未返回有效 DNS 地址：{host}")
+            raise ValueError(t("common.security.llm_url_dns_empty", host=host))
         for entry in addr_infos:
             sockaddr = entry[4]
             if not sockaddr:
                 continue
             resolved_ip = str(sockaddr[0])
             if _is_forbidden_ip_address(resolved_ip, allow_loopback=False):
-                raise ValueError("禁止访问解析至内网、回环或元数据 IP 的远程主机")
+                raise ValueError(t("common.security.llm_url_dns_forbidden_ip"))
 
     return cleaned.rstrip("/")
 
@@ -384,7 +386,7 @@ def require_authorized_path(raw_path: str, mode: Literal["open", "save"]) -> Pat
     with _AUTH_LOCK:
         allowed = _AUTHORIZED_OPEN_PATHS if mode == "open" else _AUTHORIZED_SAVE_PATHS
         if resolved not in allowed:
-            raise PermissionError("Path is not authorized by user file dialog")
+            raise PermissionError(t("common.security.path_unauthorized"))
     return resolved
 
 
@@ -406,13 +408,13 @@ _INLINE_DTD_SUBSET_RE = re.compile(rb"<!DOCTYPE[^>]*\[", re.IGNORECASE | re.DOTA
 def assert_safe_xml_bytes(xml_bytes: bytes) -> None:
     """Reject oversized XML payloads, ENTITY declarations, and inline DTD subsets (incl. UTF-16/UTF-32)."""
     if len(xml_bytes) > MAX_XML_BYTES:
-        raise ValueError("XML payload exceeds maximum allowed size")
+        raise ValueError(t("common.security.xml_too_large"))
     if xml_bytes.startswith((b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00")) or b"\x00" in xml_bytes[:64]:
         probe = xml_bytes.replace(b"\x00", b"")
     else:
         probe = xml_bytes
     if b"<!ENTITY" in probe.upper() or _INLINE_DTD_SUBSET_RE.search(probe):
-        raise ValueError("XML ENTITY and inline DTD subset declarations are forbidden")
+        raise ValueError(t("common.security.xml_entity_forbidden"))
 
 
 def parse_safe_xml(xml_bytes: bytes, *, strip_cdata: bool = False) -> etree._Element:
@@ -433,13 +435,13 @@ def parse_safe_xml(xml_bytes: bytes, *, strip_cdata: bool = False) -> etree._Ele
 def assert_safe_zip_entry_name(filename: str) -> None:
     """Prevent Zip Slip path traversal or absolute paths inside ZIP archives."""
     if not filename or "\x00" in filename:
-        raise ValueError("Invalid ZIP entry filename")
+        raise ValueError(t("common.security.zip_invalid_entry"))
     normalized = filename.replace("\\", "/")
     if normalized.startswith("/") or ":" in normalized:
-        raise ValueError(f"Absolute path forbidden in ZIP entry: {filename}")
+        raise ValueError(t("common.security.zip_absolute_path", filename=filename))
     parts = [p for p in normalized.split("/") if p]
     if any(p == ".." for p in parts):
-        raise ValueError(f"Path traversal forbidden in ZIP entry: {filename}")
+        raise ValueError(t("common.security.zip_path_traversal", filename=filename))
 
 
 def read_zip_entry_limited(zin: zipfile.ZipFile, info: zipfile.ZipInfo, max_bytes: int = MAX_ZIP_ENTRY_BYTES) -> bytes:
@@ -448,23 +450,23 @@ def read_zip_entry_limited(zin: zipfile.ZipFile, info: zipfile.ZipInfo, max_byte
     with zin.open(info, "r") as fp:
         data = fp.read(max_bytes + 1)
     if len(data) > max_bytes:
-        raise ValueError(f"ZIP entry exceeds uncompressed size limit: {info.filename}")
+        raise ValueError(t("common.security.zip_entry_too_large", filename=info.filename))
     return data
 
 
 def validate_zip_bytes_safe(zip_bytes: bytes) -> None:
     """Verify all entries inside a ZIP archive (.vpr / .vprx) against Zip Slip and ZIP bombs."""
     if len(zip_bytes) > MAX_UPLOAD_BYTES:
-        raise ValueError("ZIP archive exceeds maximum allowed size")
+        raise ValueError(t("common.security.zip_too_large"))
     total_uncompressed = 0
     try:
         zin = zipfile.ZipFile(io.BytesIO(zip_bytes), "r")
     except zipfile.BadZipFile as exc:
-        raise ValueError("ZIP 工程容器已损坏或格式无效") from exc
+        raise ValueError(t("common.security.zip_corrupted")) from exc
     with zin:
         infos = zin.infolist()
         if len(infos) > MAX_ZIP_ENTRIES:
-            raise ValueError("ZIP archive contains too many entries")
+            raise ValueError(t("common.security.zip_too_many_entries"))
         for info in infos:
             assert_safe_zip_entry_name(info.filename)
             if info.is_dir():
@@ -472,4 +474,4 @@ def validate_zip_bytes_safe(zip_bytes: bytes) -> None:
             chunk = read_zip_entry_limited(zin, info, MAX_ZIP_ENTRY_BYTES)
             total_uncompressed += len(chunk)
             if total_uncompressed > MAX_ZIP_TOTAL_BYTES:
-                raise ValueError("ZIP archive exceeds total uncompressed size limit")
+                raise ValueError(t("common.security.zip_total_too_large"))

@@ -1,4 +1,6 @@
 import type { ShortcutOverrides } from "./shortcuts";
+import type { UiLanguage } from "./i18n/types";
+import { getUiLanguage, t } from "./i18n";
 
 export type EngineType =
   | "v4"
@@ -101,18 +103,55 @@ export interface ExpressionCurvesResponse {
   applied_region?: AiRetakeRegion;
 }
 
+const KNOWN_LANG_CODES = new Set(["ja", "zh", "en", "yue", "ko"]);
+
+export function getLyricLanguageLabel(
+  lang: LyricLanguage | string,
+  uiLang?: UiLanguage
+): string {
+  const norm = normalizeLanguageCode(lang);
+  if (KNOWN_LANG_CODES.has(norm)) {
+    return t(`lang.${norm}`, undefined, uiLang ?? getUiLanguage());
+  }
+  return norm.toUpperCase();
+}
+
+export function getLangShortLabel(code: string, uiLang?: UiLanguage): string {
+  const norm = normalizeLanguageCode(code);
+  if (KNOWN_LANG_CODES.has(norm)) {
+    return t(`lang.short.${norm}`, undefined, uiLang ?? getUiLanguage());
+  }
+  return norm.toUpperCase();
+}
+
 export const LYRIC_LANGUAGE_LABELS: Record<LyricLanguage, string> = {
-  ja: "日语",
-  zh: "中文",
-  en: "英语",
+  get ja() {
+    return getLyricLanguageLabel("ja");
+  },
+  get zh() {
+    return getLyricLanguageLabel("zh");
+  },
+  get en() {
+    return getLyricLanguageLabel("en");
+  },
 };
 
 export const LANG_SHORT_LABELS: Record<string, string> = {
-  zh: "中",
-  ja: "日",
-  en: "英",
-  yue: "粤",
-  ko: "韩",
+  get zh() {
+    return getLangShortLabel("zh");
+  },
+  get ja() {
+    return getLangShortLabel("ja");
+  },
+  get en() {
+    return getLangShortLabel("en");
+  },
+  get yue() {
+    return getLangShortLabel("yue");
+  },
+  get ko() {
+    return getLangShortLabel("ko");
+  },
 };
 
 export function normalizeLanguageCode(code: string): string {
@@ -124,12 +163,11 @@ export function normalizeLanguageCode(code: string): string {
   return low || "ja";
 }
 
-export function formatLangShort(code: string): string {
-  const norm = normalizeLanguageCode(code);
-  return LANG_SHORT_LABELS[norm] ?? norm.toUpperCase();
+export function formatLangShort(code: string, uiLang?: UiLanguage): string {
+  return getLangShortLabel(code, uiLang);
 }
 
-export function formatLangBracket(languages?: string[]): string {
+export function formatLangBracket(languages?: string[], uiLang?: UiLanguage): string {
   const list = languages && languages.length > 0 ? languages : ["ja"];
   const seen = new Set<string>();
   const labels: string[] = [];
@@ -137,7 +175,7 @@ export function formatLangBracket(languages?: string[]): string {
     const norm = normalizeLanguageCode(raw);
     if (seen.has(norm)) continue;
     seen.add(norm);
-    labels.push(formatLangShort(norm));
+    labels.push(formatLangShort(norm, uiLang));
   }
   return `[${labels.join("/")}]`;
 }
@@ -422,6 +460,14 @@ export interface EngineMeta {
   primary?: boolean;
 }
 
+export function getEngineDisplayName(engine: EngineType, uiLang?: UiLanguage): string {
+  return t(`engine.name.${engine}`, undefined, uiLang ?? getUiLanguage());
+}
+
+export function getEngineRuleTip(engine: EngineType, uiLang?: UiLanguage): string {
+  return t(`engine.ruleTip.${engine}`, undefined, uiLang ?? getUiLanguage());
+}
+
 export const ENGINE_META: Record<EngineType, EngineMeta> = {
   v6: {
     id: "v6",
@@ -429,7 +475,9 @@ export const ENGINE_META: Record<EngineType, EngineMeta> = {
     name: "VOCALOID 6",
     ext: ".vpr",
     group: "vocal",
-    ruleTip: "延音 - · VOCALOID X-SAMPA 音素 · 缩前音促音",
+    get ruleTip() {
+      return getEngineRuleTip("v6");
+    },
     accent: "#38BDF8",
     accentSoft: "rgba(56, 189, 248, 0.14)",
     glow: "rgba(56, 189, 248, 0.42)",
@@ -441,7 +489,9 @@ export const ENGINE_META: Record<EngineType, EngineMeta> = {
     name: "Synthesizer V",
     ext: ".svp",
     group: "vocal",
-    ruleTip: "延音 - · SynthV AI 自动音素 · 原生促音",
+    get ruleTip() {
+      return getEngineRuleTip("synthv");
+    },
     accent: "#34D399",
     accentSoft: "rgba(52, 211, 153, 0.14)",
     glow: "rgba(52, 211, 153, 0.42)",
@@ -453,7 +503,9 @@ export const ENGINE_META: Record<EngineType, EngineMeta> = {
     name: "ACE Studio",
     ext: ".acep",
     group: "vocal",
-    ruleTip: "延音 - · ACE AI 自动音素 · 原生促音",
+    get ruleTip() {
+      return getEngineRuleTip("ace");
+    },
     accent: "#FB7185",
     accentSoft: "rgba(251, 113, 133, 0.14)",
     glow: "rgba(251, 113, 133, 0.42)",
@@ -464,7 +516,9 @@ export const ENGINE_META: Record<EngineType, EngineMeta> = {
     name: "DiffSinger",
     ext: ".ds",
     group: "vocal",
-    ruleTip: "延音 - · DiffSinger 多语 AI 音素 · 原生促音",
+    get ruleTip() {
+      return getEngineRuleTip("diffsinger");
+    },
     accent: "#F472B6",
     accentSoft: "rgba(244, 114, 182, 0.14)",
     glow: "rgba(244, 114, 182, 0.42)",
@@ -475,7 +529,9 @@ export const ENGINE_META: Record<EngineType, EngineMeta> = {
     name: "VoiSona",
     ext: ".tssln",
     group: "vocal",
-    ruleTip: "延音 ー · VoiSona AI 自动音素 · 原生促音",
+    get ruleTip() {
+      return getEngineRuleTip("voisona");
+    },
     accent: "#C084FC",
     accentSoft: "rgba(192, 132, 252, 0.14)",
     glow: "rgba(192, 132, 252, 0.42)",
@@ -486,7 +542,9 @@ export const ENGINE_META: Record<EngineType, EngineMeta> = {
     name: "OpenUtau",
     ext: ".ustx",
     group: "vocal",
-    ruleTip: "延音 + · OpenUtau 音素器 · 原生促音",
+    get ruleTip() {
+      return getEngineRuleTip("openutau");
+    },
     accent: "#60A5FA",
     accentSoft: "rgba(96, 165, 250, 0.14)",
     glow: "rgba(96, 165, 250, 0.42)",
@@ -497,7 +555,9 @@ export const ENGINE_META: Record<EngineType, EngineMeta> = {
     name: "CeVIO AI",
     ext: ".ccs",
     group: "vocal",
-    ruleTip: "延音 ー · CeVIO AI 自动音素 · 原生促音",
+    get ruleTip() {
+      return getEngineRuleTip("cevio");
+    },
     accent: "#A78BFA",
     accentSoft: "rgba(167, 139, 250, 0.14)",
     glow: "rgba(167, 139, 250, 0.42)",
@@ -509,7 +569,9 @@ export const ENGINE_META: Record<EngineType, EngineMeta> = {
     name: "VOCALOID 4",
     ext: ".vsqx",
     group: "vocal",
-    ruleTip: "延音 - · VOCALOID X-SAMPA 音素 · 缩前音促音",
+    get ruleTip() {
+      return getEngineRuleTip("v4");
+    },
     accent: "#2DD4BF",
     accentSoft: "rgba(45, 212, 191, 0.14)",
     glow: "rgba(45, 212, 191, 0.42)",
@@ -521,7 +583,9 @@ export const ENGINE_META: Record<EngineType, EngineMeta> = {
     name: "UTAU",
     ext: ".ust",
     group: "vocal",
-    ruleTip: "延音 - · UTAU 假名 / VCV 音素 · 缩前音促音",
+    get ruleTip() {
+      return getEngineRuleTip("utau");
+    },
     accent: "#818CF8",
     accentSoft: "rgba(129, 140, 248, 0.14)",
     glow: "rgba(129, 140, 248, 0.42)",
@@ -532,7 +596,9 @@ export const ENGINE_META: Record<EngineType, EngineMeta> = {
     name: "MusicXML",
     ext: ".musicxml",
     group: "score",
-    ruleTip: "延音 - · 标准 MusicXML 乐谱歌词",
+    get ruleTip() {
+      return getEngineRuleTip("musicxml");
+    },
     accent: "#94A3B8",
     accentSoft: "rgba(148, 163, 184, 0.14)",
     glow: "rgba(148, 163, 184, 0.42)",
@@ -543,7 +609,9 @@ export const ENGINE_META: Record<EngineType, EngineMeta> = {
     name: "MIDI",
     ext: ".mid",
     group: "score",
-    ruleTip: "延音 - · 标准 SMF MIDI 歌词事件",
+    get ruleTip() {
+      return getEngineRuleTip("midi");
+    },
     accent: "#FBBF24",
     accentSoft: "rgba(251, 191, 36, 0.14)",
     glow: "rgba(251, 191, 36, 0.42)",
@@ -644,6 +712,7 @@ export interface AiWindowPrefs {
 }
 
 export interface StudioSettings {
+  uiLanguage: UiLanguage;
   theme: ThemePresetId;
   accentMode: "engine" | "custom";
   customAccent: string;
@@ -673,6 +742,7 @@ export interface StudioSettings {
 }
 
 export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
+  uiLanguage: "zh",
   theme: "obsidian",
   accentMode: "engine",
   customAccent: "#2DD4BF",
@@ -717,10 +787,16 @@ export interface ThemePalette {
   previewSwatches: [string, string, string];
 }
 
+export function getThemeDisplayName(id: ThemePresetId, uiLang?: UiLanguage): string {
+  return t(`theme.${id}`, undefined, uiLang ?? getUiLanguage());
+}
+
 export const THEME_PALETTES: Record<ThemePresetId, ThemePalette> = {
   obsidian: {
     id: "obsidian",
-    name: "曜石炭黑",
+    get name() {
+      return getThemeDisplayName("obsidian");
+    },
     isLight: false,
     voidBg: "#09090b",
     canvasBg: "#0d0e11",
@@ -735,7 +811,9 @@ export const THEME_PALETTES: Record<ThemePresetId, ThemePalette> = {
   },
   midnight: {
     id: "midnight",
-    name: "午夜声学",
+    get name() {
+      return getThemeDisplayName("midnight");
+    },
     isLight: false,
     voidBg: "#070a10",
     canvasBg: "#0b1019",
@@ -750,7 +828,9 @@ export const THEME_PALETTES: Record<ThemePresetId, ThemePalette> = {
   },
   warm: {
     id: "warm",
-    name: "暖黑模拟",
+    get name() {
+      return getThemeDisplayName("warm");
+    },
     isLight: false,
     voidBg: "#0c0b0a",
     canvasBg: "#12100e",
@@ -765,7 +845,9 @@ export const THEME_PALETTES: Record<ThemePresetId, ThemePalette> = {
   },
   platinum: {
     id: "platinum",
-    name: "冷银工作室",
+    get name() {
+      return getThemeDisplayName("platinum");
+    },
     isLight: false,
     voidBg: "#15171c",
     canvasBg: "#1b1e25",
@@ -780,7 +862,9 @@ export const THEME_PALETTES: Record<ThemePresetId, ThemePalette> = {
   },
   daylight: {
     id: "daylight",
-    name: "日光陶白",
+    get name() {
+      return getThemeDisplayName("daylight");
+    },
     isLight: true,
     voidBg: "#eef0f4",
     canvasBg: "#f6f7fa",
@@ -795,7 +879,9 @@ export const THEME_PALETTES: Record<ThemePresetId, ThemePalette> = {
   },
   paper: {
     id: "paper",
-    name: "暖纸手稿",
+    get name() {
+      return getThemeDisplayName("paper");
+    },
     isLight: true,
     voidBg: "#efeae0",
     canvasBg: "#f7f4ec",
@@ -810,7 +896,9 @@ export const THEME_PALETTES: Record<ThemePresetId, ThemePalette> = {
   },
   mist: {
     id: "mist",
-    name: "清岚雾灰",
+    get name() {
+      return getThemeDisplayName("mist");
+    },
     isLight: true,
     voidBg: "#dde3ec",
     canvasBg: "#e8edf4",
@@ -825,7 +913,9 @@ export const THEME_PALETTES: Record<ThemePresetId, ThemePalette> = {
   },
   sakura: {
     id: "sakura",
-    name: "浅樱晴空",
+    get name() {
+      return getThemeDisplayName("sakura");
+    },
     isLight: true,
     voidBg: "#f4ecef",
     canvasBg: "#faf5f7",

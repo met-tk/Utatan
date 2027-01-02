@@ -20,6 +20,7 @@ from app.adapters.in_place_patcher import atomic_write_bytes
 from app.ai.schemas import INTERNAL_MCP_TOKEN, MCP_SESSION_TOKEN
 from app.core.runtime_paths import get_session_data_dir
 from app.core.security import INSTANCE_ID
+from app.i18n import lang_context, normalize_lang, t
 
 BRIDGE_FILENAME = "bridge.json"
 MAX_BRIDGE_FILE_BYTES = 16 * 1024  # 16 KiB
@@ -177,14 +178,14 @@ def _is_safe_regular_bridge_file(path: Path, *, check_owner: bool = True) -> boo
 def _validate_loopback_mcp_url(raw_url: str) -> str:
     parsed = urlparse(raw_url.strip())
     if parsed.scheme != "http":
-        raise ValueError("MCP 桥接仅允许本地 http:// 回环地址")
+        raise ValueError(t("ai_core.bridge.http_only"))
     if parsed.hostname not in ("127.0.0.1", "localhost"):
-        raise ValueError("MCP 桥接仅允许连接 127.0.0.1 或 localhost")
+        raise ValueError(t("ai_core.bridge.loopback_only"))
     if parsed.port is None or not (1 <= parsed.port <= 65535):
-        raise ValueError("MCP 桥接端口无效")
+        raise ValueError(t("ai_core.bridge.invalid_port"))
     path = parsed.path or "/api/ai/mcp"
     if not path.startswith("/api/ai/mcp"):
-        raise ValueError("MCP 桥接路径必须指向 /api/ai/mcp")
+        raise ValueError(t("ai_core.bridge.invalid_path"))
     return f"http://127.0.0.1:{parsed.port}{path}"
 
 
@@ -221,15 +222,15 @@ def write_bridge_discovery_file(
 ) -> Optional[Path]:
     """Atomically write bridge.json in user-private session dir with port and MCP bearer token."""
     if isinstance(port, bool):
-        raise ValueError("port 必须是有效整数")
+        raise ValueError(t("ai_core.bridge.port_must_be_int"))
     port_int = int(port)
     if not (1 <= port_int <= 65535):
-        raise ValueError(f"port 超出有效范围: {port_int}")
+        raise ValueError(t("ai_core.bridge.port_out_of_range", port=port_int))
     active_token = (token or MCP_SESSION_TOKEN).strip()
     if not active_token:
-        raise ValueError("MCP token 不能为空")
+        raise ValueError(t("ai_core.bridge.token_empty"))
     if secrets.compare_digest(active_token, INTERNAL_MCP_TOKEN):
-        raise ValueError("严禁将内部 MCP 令牌写入外部 bridge.json 发现文件")
+        raise ValueError(t("ai_core.bridge.internal_token_forbidden"))
 
     target = get_bridge_discovery_path(create_dir=True)
     if target is None:
@@ -380,6 +381,9 @@ def forward_jsonrpc_over_http(
     }
     if mcp_session_id:
         headers["Mcp-Session-Id"] = mcp_session_id
+    env_lang = normalize_lang(os.environ.get("UTATAN_LANG"))
+    if env_lang is not None:
+        headers["X-Utatan-Lang"] = env_lang
 
     # Bypass system HTTP proxies strictly for loopback communication
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -457,54 +461,70 @@ def run_stdio_bridge(source: Optional[str] = None) -> int:
 
     endpoint = _resolve_active_endpoint()
     mcp_session_id: Optional[str] = None
+    env_lang = os.environ.get("UTATAN_LANG", "").strip() or None
 
-    while True:
-        raw_msg = _read_next_stdio_message(stdin_buf)
-        if raw_msg is None:
-            break
+    with lang_context(env_lang):
+        while True:
+            raw_msg = _read_next_stdio_message(stdin_buf)
+            if raw_msg is None:
+                break
 
-        if endpoint is None:
-            endpoint = _resolve_active_endpoint()
+            if endpoint is None:
+                endpoint = _resolve_active_endpoint()
 
-        if endpoint is None:
-            has_id, req_id = _extract_request_id(raw_msg)
-            if has_id:
-                _write_stdout_json(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32001,
-                            "message": "未检测到运行中的 Utatan 实例，请先启动 Utatan 桌面工作台",
-                        },
-                    }
-                )
-            continue
-
-        url, token = endpoint
-        try:
-            status, body, mcp_session_id = forward_jsonrpc_over_http(
-                raw_msg,
-                url=url,
-                token=token,
-                mcp_session_id=mcp_session_id,
-                source=eff_source,
-            )
-        except (urllib.error.URLError, OSError, TimeoutError):
-            # Re-discover once in case Utatan restarted on a different loopback port
-            refreshed = _resolve_active_endpoint()
-            if refreshed is not None and refreshed != endpoint:
-                endpoint = refreshed
-                mcp_session_id = None
-                try:
-                    status, body, mcp_session_id = forward_jsonrpc_over_http(
-                        raw_msg,
-                        url=endpoint[0],
-                        token=endpoint[1],
-                        mcp_session_id=None,
-                        source=eff_source,
+            if endpoint is None:
+                has_id, req_id = _extract_request_id(raw_msg)
+                if has_id:
+                    _write_stdout_json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32001,
+                                "message": t("ai_core.bridge.no_instance"),
+                            },
+                        }
                     )
-                except Exception as exc2:
+                continue
+
+            url, token = endpoint
+            try:
+                status, body, mcp_session_id = forward_jsonrpc_over_http(
+                    raw_msg,
+                    url=url,
+                    token=token,
+                    mcp_session_id=mcp_session_id,
+                    source=eff_source,
+                )
+            except (urllib.error.URLError, OSError, TimeoutError):
+                # Re-discover once in case Utatan restarted on a different loopback port
+                refreshed = _resolve_active_endpoint()
+                if refreshed is not None and refreshed != endpoint:
+                    endpoint = refreshed
+                    mcp_session_id = None
+                    try:
+                        status, body, mcp_session_id = forward_jsonrpc_over_http(
+                            raw_msg,
+                            url=endpoint[0],
+                            token=endpoint[1],
+                            mcp_session_id=None,
+                            source=eff_source,
+                        )
+                    except Exception as exc2:
+                        has_id, req_id = _extract_request_id(raw_msg)
+                        if has_id:
+                            _write_stdout_json(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": {
+                                        "code": -32002,
+                                        "message": t("ai_core.bridge.connect_failed_detail", detail=exc2),
+                                    },
+                                }
+                            )
+                        continue
+                else:
                     has_id, req_id = _extract_request_id(raw_msg)
                     if has_id:
                         _write_stdout_json(
@@ -513,12 +533,23 @@ def run_stdio_bridge(source: Optional[str] = None) -> int:
                                 "id": req_id,
                                 "error": {
                                     "code": -32002,
-                                    "message": f"无法连接本地 Utatan MCP 服务: {exc2}",
+                                    "message": t("ai_core.bridge.connect_failed"),
                                 },
                             }
                         )
                     continue
-            else:
+
+            if status == 202 or not body.strip():
+                continue
+
+            if status >= 400:
+                try:
+                    parsed_err = json.loads(body.decode("utf-8"))
+                    if isinstance(parsed_err, dict) and parsed_err.get("jsonrpc") == "2.0":
+                        _write_stdout_json(parsed_err)
+                        continue
+                except Exception:
+                    pass
                 has_id, req_id = _extract_request_id(raw_msg)
                 if has_id:
                     _write_stdout_json(
@@ -526,45 +557,20 @@ def run_stdio_bridge(source: Optional[str] = None) -> int:
                             "jsonrpc": "2.0",
                             "id": req_id,
                             "error": {
-                                "code": -32002,
-                                "message": "无法连接本地 Utatan 实例，请确认 Utatan 正在运行",
+                                "code": -32003,
+                                "message": t("ai_core.bridge.http_error", status=status),
                             },
                         }
                     )
                 continue
 
-        if status == 202 or not body.strip():
-            continue
-
-        if status >= 400:
             try:
-                parsed_err = json.loads(body.decode("utf-8"))
-                if isinstance(parsed_err, dict) and parsed_err.get("jsonrpc") == "2.0":
-                    _write_stdout_json(parsed_err)
-                    continue
+                parsed_ok = json.loads(body.decode("utf-8"))
+                _write_stdout_json(parsed_ok)
             except Exception:
-                pass
-            has_id, req_id = _extract_request_id(raw_msg)
-            if has_id:
-                _write_stdout_json(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32003,
-                            "message": f"Utatan MCP 返回错误状态 HTTP {status}",
-                        },
-                    }
-                )
-            continue
-
-        try:
-            parsed_ok = json.loads(body.decode("utf-8"))
-            _write_stdout_json(parsed_ok)
-        except Exception:
-            text_out = body.decode("utf-8", errors="replace").strip()
-            if text_out:
-                _write_stdout_line_utf8(text_out)
+                text_out = body.decode("utf-8", errors="replace").strip()
+                if text_out:
+                    _write_stdout_line_utf8(text_out)
 
     return 0
 

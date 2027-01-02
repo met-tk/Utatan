@@ -1,13 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { isDesktopShell } from "../api";
+import { useI18n } from "../i18n";
 import { formatShortcutLabel, type ResolvedKeymap } from "../shortcuts";
 import {
   ALL_EXPORT_ENGINES,
   ENGINE_META,
-  LYRIC_LANGUAGE_LABELS,
   SCORE_ENGINES,
   VOCAL_ENGINES,
   formatLangShort,
+  getEngineRuleTip,
+  getLyricLanguageLabel,
   getSupportedLyricLanguages,
   type AuditionMode,
   type BuiltinSingerInfo,
@@ -132,28 +134,11 @@ interface MicroHeaderProps {
   onOpenSettings: () => void;
 }
 
-const GRID_LABEL: Record<number, string> = {
-  480: "1/4",
-  240: "1/8",
-  120: "1/16",
-  60: "1/32",
-  0: "自由",
-};
-
-const VOICE_LANG_TABS: Array<{ id: LyricLanguage; label: string; short: string }> = [
-  { id: "ja", label: "日语", short: "日" },
-  { id: "zh", label: "中文", short: "中" },
-  { id: "en", label: "英语", short: "英" },
-];
+const VOICE_LANG_IDS: readonly LyricLanguage[] = ["ja", "zh", "en"];
 
 type VoiceFilterId = "all" | LyricLanguage | "utau";
 
-const VOICE_FILTER_TABS: Array<{ id: Exclude<VoiceFilterId, "utau">; label: string }> = [
-  { id: "all", label: "全部" },
-  { id: "zh", label: "中" },
-  { id: "ja", label: "日" },
-  { id: "en", label: "英" },
-];
+const VOICE_FILTER_IDS: readonly Exclude<VoiceFilterId, "utau">[] = ["all", "zh", "ja", "en"];
 
 const KANA_OPTS: Array<{ v: KanaOutputMode; s: string }> = [
   { v: "hiragana", s: "あ" },
@@ -161,25 +146,20 @@ const KANA_OPTS: Array<{ v: KanaOutputMode; s: string }> = [
   { v: "romaji", s: "a" },
 ];
 
-const SOKUON_OPTS: Array<{ v: SokuonStrategy; s: string; tip: string }> = [
-  { v: "shorten_prev", s: "っ|", tip: "微缩前音尾长形成断奏（V4 推荐）" },
-  { v: "native", s: "っ", tip: "促音独立占用音符（CeVIO / SV 推荐）" },
-  { v: "phoneme_cl", s: "cl", tip: "显式写入 cl 音素" },
-  { v: "drop", s: "×", tip: "忽略促音不占拍" },
+const SOKUON_OPTS: Array<{ v: SokuonStrategy; s: string; tipKey: string }> = [
+  { v: "shorten_prev", s: "っ|", tipKey: "header.rules.sokuon.shortenPrevTip" },
+  { v: "native", s: "っ", tipKey: "header.rules.sokuon.nativeTip" },
+  { v: "phoneme_cl", s: "cl", tipKey: "header.rules.sokuon.phonemeClTip" },
+  { v: "drop", s: "×", tipKey: "header.rules.sokuon.dropTip" },
 ];
 
-const CHOON_OPTS: Array<{ v: ChoonStrategy; s: string; tip: string }> = [
-  { v: "slur", s: "ー→-", tip: "转为当前引擎连音符" },
-  { v: "expand_vowel", s: "ー→あ", tip: "展开为前音母音" },
-  { v: "keep", s: "ー", tip: "保持原样长音棒" },
+const CHOON_OPTS: Array<{ v: ChoonStrategy; s: string; tipKey: string }> = [
+  { v: "slur", s: "ー→-", tipKey: "header.rules.choon.slurTip" },
+  { v: "expand_vowel", s: "ー→あ", tipKey: "header.rules.choon.expandVowelTip" },
+  { v: "keep", s: "ー", tipKey: "header.rules.choon.keepTip" },
 ];
 
-const METRONOME_TIMBRES: Array<{ id: MetronomeTimbre; label: string; tip: string }> = [
-  { id: "woodblock", label: "木鱼", tip: "温润木质敲击共鸣（默认）" },
-  { id: "click", label: "清脆", tip: "短促高穿透电子点击" },
-  { id: "stick", label: "鼓棒", tip: "鼓棒敲击边击数拍" },
-  { id: "sine", label: "柔和", tip: "干净纯正弦滴答声" },
-];
+const METRONOME_TIMBRE_IDS: readonly MetronomeTimbre[] = ["woodblock", "click", "stick", "sine"];
 
 export const MicroHeader: React.FC<MicroHeaderProps> = ({
   projectName,
@@ -253,6 +233,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   onToggleAiChat,
   onOpenSettings,
 }) => {
+  const { lang: uiLang, t } = useI18n();
   const [exportOpen, setExportOpen] = useState(false);
   const [showMoreFormats, setShowMoreFormats] = useState(false);
   const [tracksOpen, setTracksOpen] = useState(false);
@@ -272,6 +253,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
   const effDiffsingerSpeaker: string | null =
     effectiveDiffsingerSpeaker !== undefined ? effectiveDiffsingerSpeaker : diffsingerSpeaker;
   const currentLang: LyricLanguage = effectiveLanguage ?? (rules.lyric_language || "ja");
+  const currentLangLabel = getLyricLanguageLabel(currentLang, uiLang);
 
   const exportRef = useRef<HTMLDivElement | null>(null);
   const tracksRef = useRef<HTMLDivElement | null>(null);
@@ -340,6 +322,19 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
     return getSupportedLyricLanguages(activeAiSinger?.languages ?? ["ja"]);
   }, [effectiveSupportedLanguages, effAuditionMode, activeDiffSinger, activeAiSinger]);
 
+  const gridText =
+    gridTicks === 480
+      ? "1/4"
+      : gridTicks === 240
+        ? "1/8"
+        : gridTicks === 120
+          ? "1/16"
+          : gridTicks === 60
+            ? "1/32"
+            : gridTicks === 0
+              ? t("header.grid.free")
+              : "1/8";
+
   const renderDiffSingerBankItem = (bank: InstalledDiffSingerBank) => {
     const isBankActive = effAuditionMode === "diffsinger" && effDiffsingerBankId === bank.id;
     const missingVocoder = bank.vocoder_ready === false;
@@ -349,12 +344,12 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
           className={`voice-item ${isBankActive ? "active" : ""}`}
           aria-label={
             missingVocoder
-              ? `${bank.name}（缺声码器，点击后可一键下载共享声码器）`
+              ? t("header.voice.missingVocoderAria", { name: bank.name })
               : bank.name
           }
           data-tip={
             missingVocoder
-              ? `「${bank.name}」缺少共享声码器，点击后可一键下载共享声码器`
+              ? t("header.voice.missingVocoderTip", { name: bank.name })
               : undefined
           }
           onClick={() => {
@@ -376,7 +371,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                   borderColor: "color-mix(in srgb, var(--danger) 38%, transparent)",
                 }}
               >
-                缺声码器
+                {t("header.voice.missingVocoderBadge")}
               </span>
             )}
             <LangBadgeGroup languages={bank.languages} compact />
@@ -402,7 +397,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
     );
   };
 
-  const langShort = formatLangShort(currentLang);
+  const langShort = formatLangShort(currentLang, uiLang);
   const activeVoiceLabel = useMemo(() => {
     if (effAuditionMode === "utau" && loadedUtau) {
       return `UTAU · ${loadedUtau.name}`;
@@ -417,13 +412,13 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
       if (firstForLang) {
         return `${langShort} · ${firstForLang.name}`;
       }
-      return `${langShort} · 待下载`;
+      return `${langShort} · ${t("header.voice.pendingDownload")}`;
     }
     const baseName = activeAiSinger
       ? activeAiSinger.character
       : builtinReady
-        ? "AI歌姬"
-        : "载入中";
+        ? t("header.voice.aiSingerFallback")
+        : t("header.voice.loading");
     return `${langShort} · ${baseName}`;
   }, [
     effAuditionMode,
@@ -434,6 +429,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
     installedDiffSingers,
     activeAiSinger,
     builtinReady,
+    t,
   ]);
 
   const filteredDiffSingers = useMemo(() => {
@@ -506,6 +502,11 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
       .catch(() => {});
   };
 
+  const backingOffsetFormatted =
+    backingOffsetMs >= 0
+      ? `+${Math.round(backingOffsetMs)}`
+      : String(Math.round(backingOffsetMs));
+
   return (
     <header
       className="micro-header pywebview-drag-region"
@@ -519,7 +520,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
       <div className="header-left pywebview-drag-region">
         <div
           className="brand-orb pywebview-drag-region"
-          data-tip="Utatan 跨引擎填词工作台（拖动标题栏空白处移动窗口，双击最大化）"
+          data-tip={t("header.brandTip")}
         >
           <IconLogo size={20} />
         </div>
@@ -527,8 +528,8 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
         <div className="glass-capsule">
           <button
             className={`icon-btn ${flashClass("import")}`}
-            aria-label="Import"
-            data-tip="导入旋律 MIDI / 歌姬工程"
+            aria-label={t("header.import.aria")}
+            data-tip={t("header.import.tip")}
             onClick={onImportClick}
           >
             {flash?.key === "import" && flash.ok ? <IconCheck /> : <IconImport />}
@@ -536,11 +537,14 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
           <button
             className={`icon-btn ${backingName ? "active" : ""}`}
-            aria-label="Import Backing Audio"
+            aria-label={t("header.backing.aria")}
             data-tip={
               backingName
-                ? `伴奏：${backingName}（偏移 ${backingOffsetMs >= 0 ? `+${Math.round(backingOffsetMs)}` : Math.round(backingOffsetMs)}ms，点击替换）`
-                : "导入伴奏音频（.wav / .mp3 / .ogg / .flac / .m4a）"
+                ? t("header.backing.loadedTip", {
+                    name: backingName,
+                    offset: backingOffsetFormatted,
+                  })
+                : t("header.backing.emptyTip")
             }
             onClick={onImportBackingClick}
           >
@@ -550,8 +554,8 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
           <div className="popover-anchor" ref={exportRef}>
             <button
               className={`icon-btn ${exportOpen ? "active" : ""} ${flashClass("export")}`}
-              aria-label="Export"
-              data-tip="导出至目标虚拟歌姬工程格式"
+              aria-label={t("header.export.aria")}
+              data-tip={t("header.export.tip")}
               onClick={() => setExportOpen((v) => !v)}
             >
               {flash?.key === "export" && flash.ok ? <IconCheck /> : <IconExport />}
@@ -559,11 +563,11 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
             {exportOpen && (
               <div className="glass-popover export-grid">
-                <div className="popover-caption">导出目标歌姬工程</div>
+                <div className="popover-caption">{t("header.export.caption")}</div>
                 <button
                   className="export-tile"
                   style={{ "--tile-color": "#14b8a6" } as React.CSSProperties}
-                  data-tip="Utatan 原生无损工程 (.utatan)"
+                  data-tip={t("header.export.utatanTip")}
                   onClick={() => {
                     setExportOpen(false);
                     setShowMoreFormats(false);
@@ -600,8 +604,8 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                   >
                     <span>
                       {showMoreFormats
-                        ? "收起扩展虚拟乐器格式"
-                        : `更多虚拟乐器格式（+${extendedFormats.length}）`}
+                        ? t("header.export.hideMore")
+                        : t("header.export.showMore", { count: extendedFormats.length })}
                     </span>
                   </button>
                 )}
@@ -632,9 +636,9 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
           <button
             className={`icon-btn ${flashClass("kroll")}`}
-            aria-label="Save Project"
-            data-tip="保存 Utatan 工程 (.utatan)"
-            data-kbd={keymap["project.save"] ? formatShortcutLabel(keymap["project.save"]) : undefined}
+            aria-label={t("header.save.aria")}
+            data-tip={t("header.save.tip")}
+            data-kbd={keymap["project.save"] ? formatShortcutLabel(keymap["project.save"], uiLang) : undefined}
             onClick={onSaveKroll}
           >
             {flash?.key === "kroll" && flash.ok ? <IconCheck /> : <IconSaveDisk />}
@@ -642,8 +646,8 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
           <button
             className={`icon-btn ${flashClass("copy")}`}
-            aria-label="Copy Lyrics"
-            data-tip="复制适配当前引擎的批量歌词"
+            aria-label={t("header.copyLyrics.aria")}
+            data-tip={t("header.copyLyrics.tip")}
             onClick={onCopyClipboard}
           >
             {flash?.key === "copy" && flash.ok ? <IconCheck /> : <IconClipboard />}
@@ -653,22 +657,27 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
           <button
             className="icon-btn"
-            aria-label="New Project"
-            data-tip="新建空白工程"
+            aria-label={t("header.newProject.aria")}
+            data-tip={t("header.newProject.tip")}
             onClick={onNewProject}
           >
             <IconNewFile />
           </button>
         </div>
 
-        <span className="project-crumb pywebview-drag-region">{projectName}</span>
+        <span className="project-crumb pywebview-drag-region">
+          {projectName || t("header.untitledProject")}
+        </span>
 
         {tracks.length > 1 && (
           <div className="popover-anchor" ref={tracksRef}>
             <button
               className={`track-switcher-pill ${tracksOpen ? "active" : ""}`}
-              aria-label="Switch Track"
-              data-tip={`多轨工程：当前第 ${activeTrackIndex + 1} / ${tracks.length} 轨，点击切换音轨`}
+              aria-label={t("header.tracks.switchAria")}
+              data-tip={t("header.tracks.switchTip", {
+                current: activeTrackIndex + 1,
+                total: tracks.length,
+              })}
               onClick={() => setTracksOpen((v) => !v)}
             >
               <span className="track-switcher-idx">
@@ -681,7 +690,9 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
             {tracksOpen && (
               <div className="glass-popover track-popover">
-                <div className="popover-caption">多轨切换（共 {tracks.length} 轨）</div>
+                <div className="popover-caption">
+                  {t("header.tracks.popoverCaption", { total: tracks.length })}
+                </div>
                 <div className="track-list">
                   {tracks.map((trk, idx) => {
                     const isAct = idx === activeTrackIndex;
@@ -717,19 +728,23 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
         <div className="glass-capsule">
           <button
             className={`icon-btn ${isPlaying ? "playing" : "play-primary"} ${isSynthesizing ? "synthesizing" : ""}`}
-            aria-label="Play"
+            aria-label={isPlaying ? t("header.play.stop") : t("header.play.start")}
             data-tip={
               isSynthesizing
-                ? "正在合成内置 AI 歌声..."
+                ? t("header.play.synthesizing")
                 : isPlaying
-                  ? "停止试听"
+                  ? t("header.play.stop")
                   : rangeEnabled
                     ? loopEnabled
-                      ? "循环试听当前选区"
-                      : "试听当前选区"
-                    : "从播放头开始播放"
+                      ? t("header.play.loopRange")
+                      : t("header.play.range")
+                    : t("header.play.fromPlayhead")
             }
-            data-kbd={keymap["transport.playPause"] ? formatShortcutLabel(keymap["transport.playPause"]) : undefined}
+            data-kbd={
+              keymap["transport.playPause"]
+                ? formatShortcutLabel(keymap["transport.playPause"], uiLang)
+                : undefined
+            }
             onClick={onTogglePlay}
           >
             {isPlaying ? <IconStop /> : <IconPlay />}
@@ -737,14 +752,16 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
           <button
             className={`icon-btn ${rangeEnabled ? "active" : ""}`}
-            aria-label="Playback Range"
+            aria-label={t("header.range.aria")}
             aria-pressed={rangeEnabled}
             data-tip={
-              rangeEnabled
-                ? "取消播放选区（当前仅播放标尺选定区间）"
-                : "激活播放选区（标尺 Ctrl+左键设起点 / Alt+左键设终点 / Shift+拖拽划区）"
+              rangeEnabled ? t("header.range.disableTip") : t("header.range.enableTip")
             }
-            data-kbd={keymap["transport.toggleRange"] ? formatShortcutLabel(keymap["transport.toggleRange"]) : undefined}
+            data-kbd={
+              keymap["transport.toggleRange"]
+                ? formatShortcutLabel(keymap["transport.toggleRange"], uiLang)
+                : undefined
+            }
             onClick={onToggleRange}
             style={
               rangeEnabled
@@ -782,16 +799,20 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
           <button
             className={`icon-btn ${rangeEnabled && loopEnabled ? (rules.target_engine === "midi" ? "loop-active-alt" : "loop-active") : ""}`}
-            aria-label="Loop Selection"
+            aria-label={t("header.loop.aria")}
             aria-pressed={rangeEnabled && loopEnabled}
             data-tip={
               rangeEnabled && loopEnabled
-                ? "选区循环已开启（点击关闭循环）"
+                ? t("header.loop.disableTip")
                 : rangeEnabled
-                  ? "开启选区循环播放"
-                  : "激活选区并循环播放当前选区"
+                  ? t("header.loop.enableTip")
+                  : t("header.loop.enableRangeTip")
             }
-            data-kbd={keymap["transport.toggleLoop"] ? formatShortcutLabel(keymap["transport.toggleLoop"]) : undefined}
+            data-kbd={
+              keymap["transport.toggleLoop"]
+                ? formatShortcutLabel(keymap["transport.toggleLoop"], uiLang)
+                : undefined
+            }
             onClick={onToggleLoop}
           >
             <IconLoop />
@@ -800,10 +821,14 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
           <div className="popover-anchor" ref={metroRef}>
             <button
               className={`icon-btn ${metronome ? "active" : ""} ${metroOpen ? "metro-menu-open" : ""}`}
-              aria-label="Metronome"
+              aria-label={t("header.metro.aria")}
               aria-pressed={metronome}
-              data-tip="节拍器开关（右键调整音量与音色）"
-              data-kbd={keymap["transport.toggleMetronome"] ? formatShortcutLabel(keymap["transport.toggleMetronome"]) : undefined}
+              data-tip={t("header.metro.tip")}
+              data-kbd={
+                keymap["transport.toggleMetronome"]
+                  ? formatShortcutLabel(keymap["transport.toggleMetronome"], uiLang)
+                  : undefined
+              }
               onClick={onToggleMetronome}
               onContextMenu={(e) => {
                 e.preventDefault();
@@ -818,32 +843,36 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
               <div
                 className="glass-popover metro-popover"
                 role="dialog"
-                aria-label="Metronome Settings"
+                aria-label={t("header.metro.settingsAria")}
                 onContextMenu={(e) => e.preventDefault()}
               >
                 <div className="metro-popover-head">
                   <span className="popover-caption" style={{ marginBottom: 0 }}>
-                    节拍器
+                    {t("header.metro.title")}
                   </span>
                   <div className="metro-head-acts">
                     <button
                       type="button"
                       className={`metro-accent-btn ${metronomeAccent ? "active" : ""}`}
                       aria-pressed={metronomeAccent}
-                      data-tip={metronomeAccent ? "强拍重音已开启（每小节首拍高音强调）" : "强拍重音已关闭（每拍等重）"}
+                      data-tip={
+                        metronomeAccent
+                          ? t("header.metro.accentOnTip")
+                          : t("header.metro.accentOffTip")
+                      }
                       onClick={() => {
                         onToggleMetronomeAccent();
                         onPreviewMetronome();
                       }}
                     >
-                      重拍
+                      {t("header.metro.accentLabel")}
                     </button>
                     <button
                       type="button"
                       className="icon-btn"
                       style={{ height: 22, minWidth: 22, padding: 0 }}
-                      aria-label="Preview Metronome"
-                      data-tip="试听当前音色与音量"
+                      aria-label={t("header.metro.previewAria")}
+                      data-tip={t("header.metro.previewTip")}
                       onClick={onPreviewMetronome}
                     >
                       <IconPlay size={11} />
@@ -855,35 +884,41 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                   <input
                     type="range"
                     className="metro-vol-slider"
-                    aria-label="Metronome Volume"
+                    aria-label={t("header.metro.volumeAria")}
                     min={0}
                     max={150}
                     step={5}
                     value={Math.round(metronomeVolume * 100)}
-                    data-tip={`节拍器音量 ${Math.round(metronomeVolume * 100)}%`}
+                    data-tip={t("header.metro.volumeTip", {
+                      pct: Math.round(metronomeVolume * 100),
+                    })}
                     onChange={(e) => onChangeMetronomeVolume(Number(e.target.value) / 100)}
                     onPointerUp={onPreviewMetronome}
                   />
                   <span className="metro-vol-val">{Math.round(metronomeVolume * 100)}%</span>
                 </div>
 
-                <div className="metro-timbre-grid" role="radiogroup" aria-label="Metronome Timbre">
-                  {METRONOME_TIMBRES.map((t) => {
-                    const isAct = metronomeTimbre === t.id;
+                <div
+                  className="metro-timbre-grid"
+                  role="radiogroup"
+                  aria-label={t("header.metro.timbreAria")}
+                >
+                  {METRONOME_TIMBRE_IDS.map((timbreId) => {
+                    const isAct = metronomeTimbre === timbreId;
                     return (
                       <button
-                        key={t.id}
+                        key={timbreId}
                         type="button"
                         role="radio"
                         aria-checked={isAct}
                         className={`metro-timbre-btn ${isAct ? "active" : ""}`}
-                        data-tip={t.tip}
+                        data-tip={t(`header.metro.timbre.${timbreId}Tip`)}
                         onClick={() => {
-                          onChangeMetronomeTimbre(t.id);
+                          onChangeMetronomeTimbre(timbreId);
                           onPreviewMetronome();
                         }}
                       >
-                        {t.label}
+                        {t(`header.metro.timbre.${timbreId}`)}
                       </button>
                     );
                   })}
@@ -899,13 +934,17 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
               className={`icon-btn voice-trigger-btn ${voiceOpen ? "active" : ""}`}
               aria-label={
                 activeMissingVocoder && activeDiffSinger
-                  ? `Audition Voice (${activeDiffSinger.name} missing vocoder)`
-                  : "Audition Voice"
+                  ? t("header.voice.triggerMissingVocoderAria", {
+                      name: activeDiffSinger.name,
+                    })
+                  : t("header.voice.triggerAria")
               }
               data-tip={
                 activeMissingVocoder && activeDiffSinger
-                  ? `当前歌姬「${activeDiffSinger.name}」缺声码器，点击列表项后可一键下载共享声码器`
-                  : `当前填词语言：${LYRIC_LANGUAGE_LABELS[currentLang]}，点击切换三语歌姬与声库中心`
+                  ? t("header.voice.triggerMissingVocoderTip", {
+                      name: activeDiffSinger.name,
+                    })
+                  : t("header.voice.triggerTip", { lang: currentLangLabel })
               }
               onClick={() => {
                 setVoiceOpen((v) => {
@@ -940,27 +979,34 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
               <div className="glass-popover voice-popover">
                 {/* Area A: Active Track Render Language Selector (Independent from Singer Browse Filter) */}
                 <div className="voice-render-lang-bar">
-                  <span className="voice-render-lang-label">演唱语言</span>
-                  <div className="voice-render-lang-seg" role="group" aria-label="Render Language">
-                    {VOICE_LANG_TABS.map((opt) => {
-                      const isActive = currentLang === opt.id;
-                      const isSupported = effSupportedLangs.includes(opt.id);
+                  <span className="voice-render-lang-label">
+                    {t("header.voice.renderLangLabel")}
+                  </span>
+                  <div
+                    className="voice-render-lang-seg"
+                    role="group"
+                    aria-label={t("header.voice.renderLangAria")}
+                  >
+                    {VOICE_LANG_IDS.map((langCode) => {
+                      const isActive = currentLang === langCode;
+                      const isSupported = effSupportedLangs.includes(langCode);
+                      const langName = getLyricLanguageLabel(langCode, uiLang);
                       return (
                         <button
-                          key={opt.id}
+                          key={langCode}
                           type="button"
-                          className={`voice-render-lang-btn lang-${opt.id} ${isActive ? "active" : ""} ${!isSupported ? "unsupported" : ""}`}
+                          className={`voice-render-lang-btn lang-${langCode} ${isActive ? "active" : ""} ${!isSupported ? "unsupported" : ""}`}
                           aria-pressed={isActive}
                           data-tip={
                             isSupported
                               ? isActive
-                                ? `当前轨演唱语言：${opt.label}`
-                                : `切换当前轨演唱语言为${opt.label}（保留兼容的多语歌姬）`
-                              : `当前歌姬不支持${opt.label}，点击将自动切换兼容歌姬或前往声库中心`
+                                ? t("header.voice.renderLangActiveTip", { lang: langName })
+                                : t("header.voice.renderLangSwitchTip", { lang: langName })
+                              : t("header.voice.renderLangUnsupportedTip", { lang: langName })
                           }
-                          onClick={() => onSelectLyricLanguage(opt.id)}
+                          onClick={() => onSelectLyricLanguage(langCode)}
                         >
-                          {opt.short}
+                          {formatLangShort(langCode, uiLang)}
                         </button>
                       );
                     })}
@@ -968,15 +1014,21 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                 </div>
 
                 {/* Area B: Pure Local Singer List Filter + Search + Singer Selection */}
-                <div className="voice-filter-row" role="tablist" aria-label="Filter Singers">
-                  {VOICE_FILTER_TABS.map((tab) => (
+                <div
+                  className="voice-filter-row"
+                  role="tablist"
+                  aria-label={t("header.voice.filterAria")}
+                >
+                  {VOICE_FILTER_IDS.map((tabId) => (
                     <button
-                      key={tab.id}
+                      key={tabId}
                       type="button"
-                      className={`voice-filter-btn ${voiceFilter === tab.id ? "active" : ""}`}
-                      onClick={() => setVoiceFilter(tab.id)}
+                      className={`voice-filter-btn ${voiceFilter === tabId ? "active" : ""}`}
+                      onClick={() => setVoiceFilter(tabId)}
                     >
-                      {tab.label}
+                      {tabId === "all"
+                        ? t("header.voice.filterAll")
+                        : formatLangShort(tabId, uiLang)}
                     </button>
                   ))}
                   {loadedUtau && (
@@ -994,7 +1046,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                   <input
                     type="text"
                     className="voice-search-input"
-                    placeholder="筛选歌姬..."
+                    placeholder={t("header.voice.searchPlaceholder")}
                     value={voiceSearch}
                     onChange={(e) => setVoiceSearch(e.target.value)}
                   />
@@ -1004,7 +1056,9 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                   {filteredDiffSingers.length > 0 && (
                     <>
                       <div className="popover-caption voice-group-cap">
-                        DiffSinger 多语歌姬（{filteredDiffSingers.length}）
+                        {t("header.voice.groupDiffSinger", {
+                          count: filteredDiffSingers.length,
+                        })}
                       </div>
                       {filteredDiffSingers.map((bank) => renderDiffSingerBankItem(bank))}
                     </>
@@ -1013,7 +1067,11 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                   {(voiceFilter === "all" || voiceFilter === "ja") && (
                     <>
                       <div className="popover-caption voice-group-cap">
-                        内置 VOICEVOX 歌姬（{builtinReady ? `${builtinSingers.length} 音色就绪` : "模型预热中..."}）
+                        {builtinReady
+                          ? t("header.voice.groupVoicevoxReady", {
+                              count: builtinSingers.length,
+                            })
+                          : t("header.voice.groupVoicevoxWarming")}
                       </div>
                       {filteredBuiltinSingers.map((sg) => {
                         const isActive = effAuditionMode === "ai" && sg.id === effAiSingerId;
@@ -1028,7 +1086,11 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                           >
                             <span className="voice-item-name">{sg.name}</span>
                             <span className="voice-item-badges">
-                              {sg.kind === "sing" && <span className="voice-item-tag">主唱</span>}
+                              {sg.kind === "sing" && (
+                                <span className="voice-item-tag">
+                                  {t("header.voice.leadTag")}
+                                </span>
+                              )}
                               <LangBadgeGroup languages={sg.languages ?? ["ja"]} compact />
                             </span>
                           </button>
@@ -1039,7 +1101,9 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
                   {showUtauInList && loadedUtau && (
                     <>
-                      <div className="popover-caption voice-group-cap">本地 UTAU 声库</div>
+                      <div className="popover-caption voice-group-cap">
+                        {t("header.voice.groupUtau")}
+                      </div>
                       <button
                         className={`voice-item ${effAuditionMode === "utau" ? "active" : ""}`}
                         onClick={() => {
@@ -1048,7 +1112,10 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                         }}
                       >
                         <span className="voice-item-name">
-                          {loadedUtau.name}（{loadedUtau.entry_count} 音素）
+                          {t("header.voice.utauItem", {
+                            name: loadedUtau.name,
+                            count: loadedUtau.entry_count,
+                          })}
                         </span>
                         <span className="voice-item-badges">
                           <LangBadgeGroup languages={["ja"]} compact />
@@ -1062,12 +1129,14 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                     !voiceSearch.trim() && (
                       <div className="voice-empty-guide">
                         <div className="voice-empty-title">
-                          尚未安装{voiceFilter === "zh" ? "中文" : "英语"} DiffSinger 歌姬
+                          {t("header.voice.emptyTitle", {
+                            lang: getLyricLanguageLabel(voiceFilter, uiLang),
+                          })}
                         </div>
                         <div className="voice-empty-desc">
                           {voiceFilter === "zh"
-                            ? "可前往声库中心按需勾选下载绮萱、Alemon、CHiAKi、苡柠、Ria 等中文开源歌姬。"
-                            : "可前往声库中心按需勾选下载 TIGER、Canary、Nishiren Gard、Pururu、Apollo 等英语开源歌姬。"}
+                            ? t("header.voice.emptyDescZh")
+                            : t("header.voice.emptyDescEn")}
                         </div>
                         <button
                           className="action-pill accent voice-guide-cta"
@@ -1077,7 +1146,11 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                           }}
                         >
                           <IconDownload size={12} />
-                          <span>打开声库中心（{voiceFilter === "zh" ? "中文" : "英语"}）</span>
+                          <span>
+                            {t("header.voice.openHubForLang", {
+                              lang: getLyricLanguageLabel(voiceFilter, uiLang),
+                            })}
+                          </span>
                         </button>
                       </div>
                     )}
@@ -1086,7 +1159,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                     filteredDiffSingers.length === 0 &&
                     filteredBuiltinSingers.length === 0 &&
                     !showUtauInList && (
-                      <div className="voice-empty-search">未找到匹配歌姬</div>
+                      <div className="voice-empty-search">{t("header.voice.emptySearch")}</div>
                     )}
                 </div>
 
@@ -1099,13 +1172,15 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                     }}
                   >
                     <IconDownload size={12} />
-                    <span>声库中心</span>
+                    <span>{t("header.voice.hubTitle")}</span>
                     <span className="voice-hub-entry-meta">
                       {hasActiveDownloads
-                        ? "下载中"
+                        ? t("header.voice.hubDownloading")
                         : installedDiffSingers.length > 0
-                          ? `已装 ${installedDiffSingers.length}`
-                          : "按需下载 / 导入"}
+                          ? t("header.voice.hubInstalledCount", {
+                              count: installedDiffSingers.length,
+                            })
+                          : t("header.voice.hubEmptyMeta")}
                     </span>
                   </button>
                 </div>
@@ -1118,7 +1193,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
           <div
             className="bpm-scrubber"
             aria-label="BPM"
-            data-tip="上下拖动或滚轮调整曲速"
+            data-tip={t("header.bpm.tip")}
             onMouseDown={handleBpmMouseDown}
             onWheel={(e) => {
               e.preventDefault();
@@ -1133,12 +1208,12 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
           <button
             className="icon-btn"
-            aria-label="Grid"
-            data-tip="切换音符吸附量化网格"
+            aria-label={t("header.grid.aria")}
+            data-tip={t("header.grid.tip")}
             onClick={onCycleGrid}
           >
             <IconMagnet size={13} />
-            <span>{GRID_LABEL[gridTicks] ?? "1/8"}</span>
+            <span>{gridText}</span>
           </button>
         </div>
       </div>
@@ -1152,10 +1227,13 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
             type="button"
             className={`engine-trigger-capsule ${engineOpen ? "open" : ""}`}
             style={{ "--pill-color": activeEngineMeta.accent } as React.CSSProperties}
-            aria-label="Target Engine"
+            aria-label={t("header.engine.aria")}
             aria-haspopup="listbox"
             aria-expanded={engineOpen}
-            data-tip={`目标引擎：${activeEngineMeta.name} (${activeEngineMeta.ext})，点击切换填词与发音规则`}
+            data-tip={t("header.engine.triggerTip", {
+              name: activeEngineMeta.name,
+              ext: activeEngineMeta.ext,
+            })}
             onClick={() => setEngineOpen((v) => !v)}
           >
             <span className="engine-dot" />
@@ -1164,9 +1242,15 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
           </button>
 
           {engineOpen && (
-            <div className="glass-popover engine-popover" role="listbox" aria-label="Target Engine">
+            <div
+              className="glass-popover engine-popover"
+              role="listbox"
+              aria-label={t("header.engine.aria")}
+            >
               <div className="engine-popover-scroll">
-                <div className="popover-caption engine-group-caption">虚拟歌姬引擎</div>
+                <div className="popover-caption engine-group-caption">
+                  {t("header.engine.vocalGroup")}
+                </div>
                 <div className="engine-list">
                   {VOCAL_ENGINES.map((eng) => {
                     const meta = ENGINE_META[eng];
@@ -1179,7 +1263,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                         aria-selected={isAct}
                         className={`engine-option ${isAct ? "active" : ""}`}
                         style={{ "--pill-color": meta.accent } as React.CSSProperties}
-                        data-tip={meta.ruleTip}
+                        data-tip={getEngineRuleTip(eng, uiLang)}
                         onClick={() => {
                           onEngineChange(eng);
                           setEngineOpen(false);
@@ -1199,7 +1283,9 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
                 <div className="engine-group-divider" />
 
-                <div className="popover-caption engine-group-caption">通用乐谱</div>
+                <div className="popover-caption engine-group-caption">
+                  {t("header.engine.scoreGroup")}
+                </div>
                 <div className="engine-list">
                   {SCORE_ENGINES.map((eng) => {
                     const meta = ENGINE_META[eng];
@@ -1212,7 +1298,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                         aria-selected={isAct}
                         className={`engine-option ${isAct ? "active" : ""}`}
                         style={{ "--pill-color": meta.accent } as React.CSSProperties}
-                        data-tip={meta.ruleTip}
+                        data-tip={getEngineRuleTip(eng, uiLang)}
                         onClick={() => {
                           onEngineChange(eng);
                           setEngineOpen(false);
@@ -1238,8 +1324,8 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
           <div className="popover-anchor" ref={rulesRef}>
             <button
               className={`icon-btn ${rulesOpen ? "active" : ""}`}
-              aria-label="Vocal Rules"
-              data-tip={`声乐与音素规则（当前：${LYRIC_LANGUAGE_LABELS[currentLang]}）`}
+              aria-label={t("header.rules.aria")}
+              data-tip={t("header.rules.tip", { lang: currentLangLabel })}
               onClick={() => setRulesOpen((v) => !v)}
             >
               <IconSliders />
@@ -1248,15 +1334,15 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
             {rulesOpen && (
               <div className="glass-popover rules-popover">
                 <div className="rules-group">
-                  <span className="rules-title">填词语言</span>
+                  <span className="rules-title">{t("header.rules.lyricLang")}</span>
                   <div className="rule-seg">
-                    {VOICE_LANG_TABS.map((opt) => (
+                    {VOICE_LANG_IDS.map((langCode) => (
                       <button
-                        key={opt.id}
-                        className={`rule-seg-btn ${currentLang === opt.id ? "active" : ""}`}
-                        onClick={() => onSelectLyricLanguage(opt.id)}
+                        key={langCode}
+                        className={`rule-seg-btn ${currentLang === langCode ? "active" : ""}`}
+                        onClick={() => onSelectLyricLanguage(langCode)}
                       >
-                        {opt.label}
+                        {getLyricLanguageLabel(langCode, uiLang)}
                       </button>
                     ))}
                   </div>
@@ -1265,7 +1351,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                 {currentLang === "ja" && (
                   <>
                     <div className="rules-group">
-                      <span className="rules-title">假名输出形式</span>
+                      <span className="rules-title">{t("header.rules.kanaMode")}</span>
                       <div className="rule-seg">
                         {KANA_OPTS.map((opt) => (
                           <button
@@ -1280,13 +1366,13 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                     </div>
 
                     <div className="rules-group">
-                      <span className="rules-title">促音「っ」处理策略</span>
+                      <span className="rules-title">{t("header.rules.sokuon")}</span>
                       <div className="rule-seg">
                         {SOKUON_OPTS.map((opt) => (
                           <button
                             key={opt.v}
                             className={`rule-seg-btn ${rules.sokuon_strategy === opt.v ? "active" : ""}`}
-                            data-tip={opt.tip}
+                            data-tip={t(opt.tipKey)}
                             onClick={() => onRulesChange({ ...rules, sokuon_strategy: opt.v })}
                           >
                             {opt.s}
@@ -1296,13 +1382,13 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                     </div>
 
                     <div className="rules-group">
-                      <span className="rules-title">长音棒「ー」策略</span>
+                      <span className="rules-title">{t("header.rules.choon")}</span>
                       <div className="rule-seg">
                         {CHOON_OPTS.map((opt) => (
                           <button
                             key={opt.v}
                             className={`rule-seg-btn ${rules.choon_strategy === opt.v ? "active" : ""}`}
-                            data-tip={opt.tip}
+                            data-tip={t(opt.tipKey)}
                             onClick={() => onRulesChange({ ...rules, choon_strategy: opt.v })}
                           >
                             {opt.s}
@@ -1315,19 +1401,19 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
                 {currentLang === "zh" && (
                   <div className="rules-group">
-                    <span className="rules-title">中文音符显示</span>
+                    <span className="rules-title">{t("header.rules.zhDisplay")}</span>
                     <div className="rule-seg">
                       <button
                         className={`rule-seg-btn ${rules.kana_mode !== "romaji" ? "active" : ""}`}
                         onClick={() => onRulesChange({ ...rules, kana_mode: "hiragana" })}
                       >
-                        汉字
+                        {t("header.rules.zhHanzi")}
                       </button>
                       <button
                         className={`rule-seg-btn ${rules.kana_mode === "romaji" ? "active" : ""}`}
                         onClick={() => onRulesChange({ ...rules, kana_mode: "romaji" })}
                       >
-                        拼音
+                        {t("header.rules.zhPinyin")}
                       </button>
                     </div>
                   </div>
@@ -1335,14 +1421,16 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
                 <div className="rules-group">
                   <span className="rules-title">
-                    {currentLang === "ja" ? "助词发声与音素显示" : "音素标注显示"}
+                    {currentLang === "ja"
+                      ? t("header.rules.particlesAndPhonemes")
+                      : t("header.rules.phonemesOnly")}
                   </span>
                   <div className="rules-row">
                     {currentLang === "ja" && (
                       <button
                         className={`rule-seg-btn ${particlesOn ? "active" : ""}`}
                         style={{ border: "1px solid var(--border-hairline)" }}
-                        data-tip="助词 は→わ / へ→え / を→お 自动变音"
+                        data-tip={t("header.rules.particlesTip")}
                         onClick={() => {
                           const next = !particlesOn;
                           onRulesChange({
@@ -1357,7 +1445,7 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
                     <button
                       className={`rule-seg-btn ${showPhonemes ? "active" : ""}`}
                       style={{ border: "1px solid var(--border-hairline)" }}
-                      data-tip="在音符下方显示音素标注"
+                      data-tip={t("header.rules.phonemesTip")}
                       onClick={onTogglePhonemes}
                     >
                       <IconPhoneme size={13} />
@@ -1370,8 +1458,8 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
           <button
             className="icon-btn"
-            aria-label="Settings"
-            data-tip="外观配色与声库试听设置"
+            aria-label={t("header.settings.aria")}
+            data-tip={t("header.settings.tip")}
             onClick={onOpenSettings}
           >
             <IconSettings />
@@ -1379,13 +1467,19 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
           <button
             className={`icon-btn ${aiChatOpen ? "active" : ""} ${aiBusy ? "ai-busy" : ""}`.trim()}
-            aria-label="AI Assistant"
+            aria-label={t("header.ai.aria")}
             data-tip={
               aiBusy
-                ? `Utatan AI 正在处理中：${aiBusyLabel || "运行中..."}`
-                : "打开 / 隐藏 AI 助手悬浮窗"
+                ? t("header.ai.busyTip", {
+                    label: aiBusyLabel || t("header.ai.busyDefault"),
+                  })
+                : t("header.ai.idleTip")
             }
-            data-kbd={keymap["view.toggleAiChat"] ? formatShortcutLabel(keymap["view.toggleAiChat"]) : undefined}
+            data-kbd={
+              keymap["view.toggleAiChat"]
+                ? formatShortcutLabel(keymap["view.toggleAiChat"], uiLang)
+                : undefined
+            }
             onClick={onToggleAiChat}
           >
             <IconAiStudio />
@@ -1393,9 +1487,13 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
           <button
             className={`icon-btn ${notepadOpen ? "active" : ""}`}
-            aria-label="Lyrics Notepad"
-            data-tip="打开 / 隐藏独立歌词本悬浮窗"
-            data-kbd={keymap["view.toggleNotepad"] ? formatShortcutLabel(keymap["view.toggleNotepad"]) : undefined}
+            aria-label={t("header.notepad.aria")}
+            data-tip={t("header.notepad.tip")}
+            data-kbd={
+              keymap["view.toggleNotepad"]
+                ? formatShortcutLabel(keymap["view.toggleNotepad"], uiLang)
+                : undefined
+            }
             onClick={onToggleNotepad}
           >
             <IconNotebook />
@@ -1403,9 +1501,13 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
 
           <button
             className={`icon-btn ${deckOpen ? "active" : ""}`}
-            aria-label="Slot Deck"
-            data-tip="展开 / 收起曲式结构与乐句槽位栏"
-            data-kbd={keymap["view.toggleDeck"] ? formatShortcutLabel(keymap["view.toggleDeck"]) : undefined}
+            aria-label={t("header.deck.aria")}
+            data-tip={t("header.deck.tip")}
+            data-kbd={
+              keymap["view.toggleDeck"]
+                ? formatShortcutLabel(keymap["view.toggleDeck"], uiLang)
+                : undefined
+            }
             onClick={onToggleDeck}
           >
             <IconSidebar />
@@ -1416,24 +1518,24 @@ export const MicroHeader: React.FC<MicroHeaderProps> = ({
           <div className="win-controls">
             <button
               className="win-btn"
-              aria-label="Minimize"
-              data-tip="最小化"
+              aria-label={t("header.win.minimize")}
+              data-tip={t("header.win.minimize")}
               onClick={() => void window.pywebview?.api?.minimize_window?.()}
             >
               <IconWinMin />
             </button>
             <button
               className="win-btn"
-              aria-label="Maximize"
-              data-tip="最大化 / 还原"
+              aria-label={t("header.win.maximize")}
+              data-tip={t("header.win.maximize")}
               onClick={handleToggleMaximize}
             >
               <IconWinMax />
             </button>
             <button
               className="win-btn close"
-              aria-label="Close"
-              data-tip="关闭"
+              aria-label={t("header.win.close")}
+              data-tip={t("header.win.close")}
               onClick={() => void window.pywebview?.api?.close_window?.()}
             >
               <IconWinClose />

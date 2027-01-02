@@ -81,6 +81,7 @@ from app.core.security import (
     sanitize_filename_stem,
 )
 from app.core.updater import update_manager
+from app.i18n import normalize_lang, set_runtime_lang, t
 from app.japanese.aligner import (
     align_lyrics_to_notes,
     align_slots_to_notes,
@@ -147,8 +148,12 @@ def _is_safe_dir(path: Path) -> bool:
     return stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode) and not _is_reparse_point(info)
 
 
+class _UnsupportedJsonConstantError(ValueError):
+    """Raised when incoming JSON contains NaN/Infinity/-Infinity constants."""
+
+
 def _reject_json_constant(value: str) -> Any:
-    raise ValueError(f"Unsupported JSON constant: {value}")
+    raise _UnsupportedJsonConstantError(f"Unsupported JSON constant: {value}")
 
 
 def _get_autosave_path() -> Optional[Path]:
@@ -459,10 +464,10 @@ def _validate_phrase_slots_budget(slots: list[PhraseSlot]) -> list[PhraseSlot]:
     for sl in slots:
         sl_len = len(sl.lyric_text or "")
         if sl_len > MAX_SLOT_TEXT_LEN:
-            raise ValueError(f"单乐句槽歌词长度不能超过 {MAX_SLOT_TEXT_LEN} 字符")
+            raise ValueError(t("common.lyrics.slot_too_long", limit=MAX_SLOT_TEXT_LEN))
         total_chars += sl_len
         if total_chars > MAX_LYRIC_TEXT_LEN:
-            raise ValueError(f"所有乐句槽累计歌词长度不能超过 {MAX_LYRIC_TEXT_LEN} 字符")
+            raise ValueError(t("common.lyrics.slots_total_too_long", limit=MAX_LYRIC_TEXT_LEN))
     return slots
 
 
@@ -597,7 +602,7 @@ async def _read_upload_limited(file: UploadFile, max_bytes: int = MAX_UPLOAD_BYT
             break
         total += len(chunk)
         if total > max_bytes:
-            raise HTTPException(status_code=413, detail="Uploaded file exceeds size limit")
+            raise HTTPException(status_code=413, detail=t("common.upload.exceeds_limit"))
         chunks.append(chunk)
     return b"".join(chunks)
 
@@ -624,10 +629,10 @@ def new_empty_project() -> KanaProject:
 @router.post("/project/import", response_model=KanaProject)
 async def import_uploaded_project(file: UploadFile = File(...)) -> KanaProject:
     if not file.filename:
-        raise HTTPException(status_code=400, detail="未提供工程文件名")
+        raise HTTPException(status_code=400, detail=t("formats.import.missing_filename"))
     content = await _read_upload_limited(file, MAX_UPLOAD_BYTES)
     if not content:
-        raise HTTPException(status_code=400, detail="工程文件为空")
+        raise HTTPException(status_code=400, detail=t("formats.import.empty_file"))
     try:
         return import_project_from_bytes(file.filename, content)
     except ValueError as exc:
@@ -637,7 +642,7 @@ async def import_uploaded_project(file: UploadFile = File(...)) -> KanaProject:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Project import failed")
-        raise HTTPException(status_code=500, detail="工程文件解析失败，请确认文件未损坏且格式受支持") from exc
+        raise HTTPException(status_code=500, detail=t("formats.import.parse_failed")) from exc
 
 
 @router.post("/project/open-path", response_model=KanaProject)
@@ -650,11 +655,14 @@ def open_local_project(req: OpenPathRequest) -> KanaProject:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     if target.suffix.lower() not in get_allowed_open_exts():
-        raise HTTPException(status_code=400, detail=f"暂不支持的工程格式：{target.suffix or '无扩展名'}")
+        raise HTTPException(
+            status_code=400,
+            detail=t("formats.import.unsupported_format", ext=target.suffix or t("formats.no_extension")),
+        )
     if not target.is_file():
-        raise HTTPException(status_code=404, detail="工程文件不存在")
+        raise HTTPException(status_code=404, detail=t("formats.import.file_not_found"))
     if target.stat().st_size > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="工程文件超过 50MB 安全体积上限")
+        raise HTTPException(status_code=413, detail=t("formats.import.file_too_large"))
 
     try:
         proj = import_project_from_bytes(target.name, target.read_bytes(), source_path=str(target))
@@ -665,7 +673,7 @@ def open_local_project(req: OpenPathRequest) -> KanaProject:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Local open failed")
-        raise HTTPException(status_code=500, detail="本地工程解析失败，请确认文件未损坏") from exc
+        raise HTTPException(status_code=500, detail=t("formats.import.local_parse_failed")) from exc
 
     # Hydrate project-bound notepad pages for external formats (.vsqx/.vpr/.ccs/.svp/.mid/etc.)
     if target.suffix.lower() not in NATIVE_PROJECT_EXTS:
@@ -755,7 +763,7 @@ def export_project(req: ExportRequest) -> Response:
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         if dest.suffix.lower() not in get_allowed_export_exts():
-            raise HTTPException(status_code=400, detail=f"不支持导出该扩展名：{dest.suffix}")
+            raise HTTPException(status_code=400, detail=t("formats.export.unsupported_ext", ext=dest.suffix))
 
     try:
         data, filename = export_project_to_bytes(
@@ -770,14 +778,14 @@ def export_project(req: ExportRequest) -> Response:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Export failed")
-        raise HTTPException(status_code=500, detail="工程导出失败，请尝试切换目标格式") from exc
+        raise HTTPException(status_code=500, detail=t("formats.export.failed")) from exc
 
     if dest is not None:
         try:
             atomic_write_bytes(dest, data)
         except Exception as exc:
             logger.exception("Atomic export write failed")
-            raise HTTPException(status_code=500, detail="保存导出文件失败，请检查目标目录写入权限") from exc
+            raise HTTPException(status_code=500, detail=t("formats.export.write_failed")) from exc
         if dest.suffix.lower() not in NATIVE_PROJECT_EXTS:
             active_np = req.project.editor_state.active_notepad_page_id if req.project.editor_state else None
             _save_companion_notepad(dest, req.project.notepad_pages, active_np)
@@ -799,9 +807,9 @@ def export_project(req: ExportRequest) -> Response:
 @router.post("/project/save-in-place")
 def save_in_place(req: InPlaceSaveRequest) -> dict[str, object]:
     if not req.project.source_path:
-        raise HTTPException(status_code=400, detail="当前工程没有关联的本地源文件，请先另存为或导出")
+        raise HTTPException(status_code=400, detail=t("formats.patch.no_source_path"))
     if not req.project.tracks or req.track_index < 0 or req.track_index >= len(req.project.tracks):
-        raise HTTPException(status_code=400, detail="音轨索引无效")
+        raise HTTPException(status_code=400, detail=t("formats.patch.invalid_track_index"))
 
     try:
         source_file = require_authorized_path(req.project.source_path, mode="save")
@@ -811,7 +819,7 @@ def save_in_place(req: InPlaceSaveRequest) -> dict[str, object]:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     if source_file.suffix.lower() not in IN_PLACE_PATCHABLE_EXTS:
-        raise HTTPException(status_code=400, detail="仅 .vsqx、.vpr、.ccs、.svp 格式支持原位无损回写")
+        raise HTTPException(status_code=400, detail=t("formats.patch.unsupported_format"))
 
     raw_pre = req.project.metadata.get("vsqx_pre_measure_ticks") if isinstance(req.project.metadata, dict) else 0
     try:
@@ -839,12 +847,12 @@ def save_in_place(req: InPlaceSaveRequest) -> dict[str, object]:
                 pre_measure_ticks=pre_measure_ticks,
             )
     except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="原工程文件不存在") from exc
+        raise HTTPException(status_code=404, detail=t("formats.patch.source_not_found")) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("In-place patch failed")
-        raise HTTPException(status_code=500, detail="原位无损回写失败") from exc
+        raise HTTPException(status_code=500, detail=t("formats.patch.failed")) from exc
 
     active_np = req.project.editor_state.active_notepad_page_id if req.project.editor_state else None
     _save_companion_notepad(source_file, req.project.notepad_pages, active_np)
@@ -869,7 +877,7 @@ def save_utatan_project(req: SaveUtatanRequest) -> Response:
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         if dest.suffix.lower() not in NATIVE_PROJECT_EXTS:
-            raise HTTPException(status_code=400, detail="原生工程文件仅支持 .utatan 或 .kroll 扩展名")
+            raise HTTPException(status_code=400, detail=t("formats.save.invalid_native_ext"))
 
     portable = req.project.model_copy(deep=True)
     portable.schema_version = "2.1"
@@ -877,14 +885,14 @@ def save_utatan_project(req: SaveUtatanRequest) -> Response:
     portable.can_in_place_patch = False
     payload = portable.model_dump_json(indent=2).encode("utf-8")
     if len(payload) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="工程数据超过安全体积上限")
+        raise HTTPException(status_code=413, detail=t("formats.save.payload_too_large"))
 
     if dest is not None:
         try:
             atomic_write_bytes(dest, payload)
         except Exception as exc:
             logger.exception("Failed to save .utatan project")
-            raise HTTPException(status_code=500, detail="保存 .utatan 工程失败") from exc
+            raise HTTPException(status_code=500, detail=t("formats.save.failed")) from exc
         return JSONResponse(content={"saved": True, "path": str(dest), "bytes": len(payload)})
 
     safe_stem = sanitize_filename_stem(req.project.name, fallback="Untitled")
@@ -950,7 +958,7 @@ def save_session_autosave(project: KanaProject) -> dict[str, object]:
     portable.can_in_place_patch = False
     payload = portable.model_dump_json().encode("utf-8")
     if len(payload) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="会话快照体积超出上限")
+        raise HTTPException(status_code=413, detail=t("common.autosave.too_large"))
     with _AUTOSAVE_LOCK:
         target = _get_autosave_path()
         if target is None:
@@ -1006,6 +1014,9 @@ def get_preferences() -> dict[str, Any]:
     data = load_saved_preferences_dict()
     if not data:
         return {"has_preferences": False, "preferences": {}}
+    saved_lang = normalize_lang(data.get("uiLanguage"))
+    if saved_lang is not None:
+        set_runtime_lang(saved_lang)
     return {"has_preferences": True, "preferences": data}
 
 
@@ -1019,20 +1030,22 @@ async def save_preferences(request: Request) -> dict[str, Any]:
             continue
         buf.extend(chunk)
         if len(buf) > preparse_limit:
-            raise HTTPException(status_code=400, detail="偏好设置体积超过 256 KiB 上限")
+            raise HTTPException(status_code=400, detail=t("common.prefs.too_large"))
     try:
         parsed_body = json.loads(buf.decode("utf-8"), parse_constant=_reject_json_constant)
     except UnicodeDecodeError as exc:
-        raise HTTPException(status_code=422, detail="偏好设置请求编码无效") from exc
+        raise HTTPException(status_code=422, detail=t("common.prefs.invalid_encoding")) from exc
+    except _UnsupportedJsonConstantError as exc:
+        raise HTTPException(status_code=400, detail=t("common.prefs.unsupported_constant")) from exc
     except ValueError as exc:
         msg = str(exc)
-        if "Invalid JSON constant" in msg:
-            raise HTTPException(status_code=400, detail="偏好设置包含不支持的数值常量") from exc
-        raise HTTPException(status_code=422, detail="偏好设置请求 JSON 格式无效") from exc
+        if "Unsupported JSON constant" in msg or "Invalid JSON constant" in msg:
+            raise HTTPException(status_code=400, detail=t("common.prefs.unsupported_constant")) from exc
+        raise HTTPException(status_code=422, detail=t("common.prefs.invalid_json")) from exc
     try:
         req = PreferencesSaveRequest.model_validate(parsed_body)
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail="偏好设置数据结构无效") from exc
+        raise HTTPException(status_code=422, detail=t("common.prefs.invalid_schema")) from exc
 
     try:
         raw = json.dumps(
@@ -1042,18 +1055,22 @@ async def save_preferences(request: Request) -> dict[str, Any]:
             allow_nan=False,
         ).encode("utf-8")
     except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="偏好设置包含不支持的数据格式") from exc
+        raise HTTPException(status_code=400, detail=t("common.prefs.unsupported_format")) from exc
     if len(raw) > MAX_PREFERENCES_BYTES:
-        raise HTTPException(status_code=400, detail="偏好设置体积超过 256 KiB 上限")
+        raise HTTPException(status_code=400, detail=t("common.prefs.too_large"))
     with _PREFERENCES_LOCK:
         target = _get_preferences_path(create_dir=True)
         if target is None:
-            raise HTTPException(status_code=400, detail="偏好设置存储路径不可用或不安全")
+            raise HTTPException(status_code=400, detail=t("common.prefs.path_unavailable"))
         try:
             atomic_write_bytes(target, raw)
         except OSError as exc:
             logger.warning("Could not write preferences file: %s", exc)
-            raise HTTPException(status_code=500, detail="保存偏好设置失败") from exc
+            raise HTTPException(status_code=500, detail=t("common.prefs.save_failed")) from exc
+    if "uiLanguage" in req.preferences:
+        norm_lang = normalize_lang(req.preferences.get("uiLanguage"))
+        if norm_lang is not None:
+            set_runtime_lang(norm_lang)
     if "renderDevice" in req.preferences or "renderCpuThreads" in req.preferences:
         changed = apply_preferences_compute_config(req.preferences)
         if changed:
@@ -1078,20 +1095,22 @@ async def save_project_companion_notepad(request: Request) -> dict[str, Any]:
             continue
         buf.extend(chunk)
         if len(buf) > preparse_limit:
-            raise HTTPException(status_code=400, detail="工程歌词本数据超过 512 KiB 上限")
+            raise HTTPException(status_code=400, detail=t("common.notepad.project_too_large"))
     try:
         parsed_body = json.loads(buf.decode("utf-8"), parse_constant=_reject_json_constant)
     except UnicodeDecodeError as exc:
-        raise HTTPException(status_code=422, detail="工程歌词本请求编码无效") from exc
+        raise HTTPException(status_code=422, detail=t("common.notepad.project_invalid_encoding")) from exc
+    except _UnsupportedJsonConstantError as exc:
+        raise HTTPException(status_code=400, detail=t("common.notepad.project_unsupported_constant")) from exc
     except ValueError as exc:
         msg = str(exc)
         if "Unsupported JSON constant" in msg or "Invalid JSON constant" in msg:
-            raise HTTPException(status_code=400, detail="工程歌词本数据包含不支持的数值常量") from exc
-        raise HTTPException(status_code=422, detail="工程歌词本请求 JSON 格式无效") from exc
+            raise HTTPException(status_code=400, detail=t("common.notepad.project_unsupported_constant")) from exc
+        raise HTTPException(status_code=422, detail=t("common.notepad.project_invalid_json")) from exc
     try:
         req = ProjectNotepadSaveRequest.model_validate(parsed_body)
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail="工程歌词本数据结构无效") from exc
+        raise HTTPException(status_code=422, detail=t("common.notepad.project_invalid_schema")) from exc
 
     try:
         target = require_authorized_path(req.source_path, mode="open")
@@ -1104,13 +1123,13 @@ async def save_project_companion_notepad(request: Request) -> dict[str, Any]:
         # Native .utatan/.kroll projects store notepad_pages directly inside the project file itself
         return {"saved": False, "reason": "native_project"}
     if target.suffix.lower() not in get_allowed_open_exts():
-        raise HTTPException(status_code=400, detail="不支持关联保存该工程类型的歌词本")
+        raise HTTPException(status_code=400, detail=t("common.notepad.project_unsupported_type"))
 
     ok = await anyio.to_thread.run_sync(
         _save_companion_notepad, target, req.pages, req.active_page_id
     )
     if not ok:
-        raise HTTPException(status_code=400, detail="工程歌词本存储不可用或单工程体积超出上限")
+        raise HTTPException(status_code=400, detail=t("common.notepad.project_save_failed"))
     return {"saved": True}
 
 
@@ -1125,6 +1144,7 @@ class NotepadSyncStateRequest(BaseModel):
     accent_glow: str = Field(default="rgba(45, 212, 191, 0.42)", max_length=64)
     is_light: bool = False
     show_tooltips: bool = True
+    ui_language: Optional[str] = Field(default=None, max_length=16)
     sticky_prefs: Optional[dict[str, Any]] = None
     load_epoch: int = Field(default=0, ge=0)
     revision: int = Field(default=0, ge=0)
@@ -1150,20 +1170,22 @@ async def save_notepad_live_state(request: Request) -> dict[str, Any]:
             continue
         buf.extend(chunk)
         if len(buf) > preparse_limit:
-            raise HTTPException(status_code=400, detail="歌词本同步数据超过 512 KiB 上限")
+            raise HTTPException(status_code=400, detail=t("common.notepad.sync_too_large"))
     try:
         parsed_body = json.loads(buf.decode("utf-8"), parse_constant=_reject_json_constant)
     except UnicodeDecodeError as exc:
-        raise HTTPException(status_code=422, detail="歌词本同步请求编码无效") from exc
+        raise HTTPException(status_code=422, detail=t("common.notepad.sync_invalid_encoding")) from exc
+    except _UnsupportedJsonConstantError as exc:
+        raise HTTPException(status_code=400, detail=t("common.notepad.sync_unsupported_constant")) from exc
     except ValueError as exc:
         msg = str(exc)
         if "Unsupported JSON constant" in msg or "Invalid JSON constant" in msg:
-            raise HTTPException(status_code=400, detail="歌词本同步数据包含不支持的数值常量") from exc
-        raise HTTPException(status_code=422, detail="歌词本同步请求 JSON 格式无效") from exc
+            raise HTTPException(status_code=400, detail=t("common.notepad.sync_unsupported_constant")) from exc
+        raise HTTPException(status_code=422, detail=t("common.notepad.sync_invalid_json")) from exc
     try:
         req = NotepadSyncStateRequest.model_validate(parsed_body)
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail="歌词本同步数据结构无效") from exc
+        raise HTTPException(status_code=422, detail=t("common.notepad.sync_invalid_schema")) from exc
 
     accent = req.accent.strip()
     if not _HEX_COLOR_RE.match(accent):
@@ -1197,12 +1219,15 @@ async def save_notepad_live_state(request: Request) -> dict[str, Any]:
         "load_epoch": int(req.load_epoch),
         "revision": int(req.revision),
     }
+    norm_ui_lang = normalize_lang(req.ui_language) if req.ui_language is not None else None
+    if norm_ui_lang is not None:
+        next_state["ui_language"] = norm_ui_lang
     try:
         encoded = json.dumps(next_state, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="歌词本同步数据包含不支持的格式") from exc
+        raise HTTPException(status_code=400, detail=t("common.notepad.sync_unsupported_format")) from exc
     if len(encoded) > MAX_NOTEPAD_SYNC_BYTES:
-        raise HTTPException(status_code=400, detail="歌词本同步数据超过 512 KiB 上限")
+        raise HTTPException(status_code=400, detail=t("common.notepad.sync_too_large"))
 
     with _NOTEPAD_STATE_LOCK:
         cur = _NOTEPAD_LIVE_STATE
@@ -1355,7 +1380,7 @@ def get_builtin_singer_status() -> dict[str, object]:
 async def get_builtin_singer_portrait(singer_id: int) -> Response:
     """Serve optional user-supplied local custom portrait for a built-in VOICEVOX singer."""
     if singer_id < 0 or singer_id > 999_999:
-        raise HTTPException(status_code=400, detail="内置歌姬标识无效")
+        raise HTTPException(status_code=400, detail=t("common.voicebank.builtin_invalid_id"))
 
     def _load_custom() -> Optional[tuple[bytes, str]]:
         for vv_dir in _get_builtin_voicevox_portrait_dirs():
@@ -1370,7 +1395,7 @@ async def get_builtin_singer_portrait(singer_id: int) -> Response:
 
     result = await anyio.to_thread.run_sync(_load_custom)
     if result is None:
-        raise HTTPException(status_code=404, detail="内置歌姬未配置自定义立绘")
+        raise HTTPException(status_code=404, detail=t("common.voicebank.builtin_no_portrait"))
     return _portrait_response(result[0], result[1])
 
 
@@ -1394,7 +1419,7 @@ async def render_builtin_singer_preview(req: BuiltinSingerRenderRequest) -> Resp
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail="Embedded AI singing synthesis unavailable") from exc
+        raise HTTPException(status_code=503, detail=t("common.voicebank.builtin_unavailable")) from exc
     return Response(content=wav_bytes, media_type="audio/wav")
 
 
@@ -1455,7 +1480,7 @@ async def import_local_diffsinger_voicebank(req: DiffSingerLocalImportRequest) -
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Local DiffSinger voicebank import failed")
-        raise HTTPException(status_code=500, detail="导入本地 DiffSinger 声库失败") from exc
+        raise HTTPException(status_code=500, detail=t("common.voicebank.diffsinger_import_failed")) from exc
 
     return {
         **state,
@@ -1500,7 +1525,7 @@ async def render_diffsinger_preview(req: DiffSingerRenderRequest) -> Response:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("DiffSinger render failed")
-        raise HTTPException(status_code=500, detail="DiffSinger 音频合成失败") from exc
+        raise HTTPException(status_code=500, detail=t("common.voicebank.diffsinger_render_failed")) from exc
 
     lead_in_sec = max(0.0, float(lead_in_sec))
     return Response(
@@ -1517,7 +1542,7 @@ async def predict_expression_curves(req: ExpressionCurvesRequest) -> dict[str, A
 
     if req.engine == "diffsinger":
         if not req.bank_id:
-            raise HTTPException(status_code=400, detail="DiffSinger 曲线预测需要指定有效的 bank_id")
+            raise HTTPException(status_code=400, detail=t("common.audio.curves_missing_bank_id"))
         try:
             clean_id = validate_bank_id(req.bank_id)
         except ValueError as exc:
@@ -1544,7 +1569,7 @@ async def predict_expression_curves(req: ExpressionCurvesRequest) -> dict[str, A
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except Exception as exc:
             logger.exception("DiffSinger expression curve prediction failed")
-            raise HTTPException(status_code=500, detail="DiffSinger 表现力曲线预测失败") from exc
+            raise HTTPException(status_code=500, detail=t("common.audio.diffsinger_curves_failed")) from exc
 
     try:
         return await anyio.to_thread.run_sync(
@@ -1560,19 +1585,19 @@ async def predict_expression_curves(req: ExpressionCurvesRequest) -> dict[str, A
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail="Embedded AI singing engine unavailable") from exc
+        raise HTTPException(status_code=503, detail=t("common.voicebank.builtin_engine_unavailable")) from exc
     except Exception as exc:
         logger.exception("Embedded singer expression curve prediction failed")
-        raise HTTPException(status_code=500, detail="内置歌姬表现力曲线预测失败") from exc
+        raise HTTPException(status_code=500, detail=t("common.audio.builtin_curves_failed")) from exc
 
 
 @router.post("/audio/ai-retake")
 async def trigger_ai_retake(req: AiRetakeRequest) -> dict[str, Any]:
     """Apply a regional AI retake seed to DiffSinger expression curves and return updated curves + region."""
     if req.end_tick <= req.start_tick:
-        raise HTTPException(status_code=400, detail="AI 重抽选区结束位置必须大于起始位置")
+        raise HTTPException(status_code=400, detail=t("common.audio.retake_invalid_range"))
     if not req.notes:
-        raise HTTPException(status_code=400, detail="音符列表为空，无法执行 AI 重抽")
+        raise HTTPException(status_code=400, detail=t("common.audio.retake_empty_notes"))
 
     try:
         clean_id = validate_bank_id(req.bank_id)
@@ -1637,7 +1662,7 @@ async def trigger_ai_retake(req: AiRetakeRequest) -> dict[str, Any]:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("DiffSinger AI retake failed")
-        raise HTTPException(status_code=500, detail="DiffSinger AI 重抽失败") from exc
+        raise HTTPException(status_code=500, detail=t("common.audio.retake_failed")) from exc
 
     return {
         **result,
@@ -1666,7 +1691,7 @@ async def get_diffsinger_portrait(
         clean_speaker,
     )
     if result is None:
-        raise HTTPException(status_code=404, detail="该声库暂无可用立绘")
+        raise HTTPException(status_code=404, detail=t("common.voicebank.no_portrait"))
     return _portrait_response(result[0], result[1])
 
 
@@ -1684,11 +1709,11 @@ async def uninstall_voicebank(bank_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except OSError as exc:
         logger.exception("Voicebank uninstall failed")
-        raise HTTPException(status_code=500, detail="卸载声库失败，请确认文件未被占用") from exc
+        raise HTTPException(status_code=500, detail=t("common.voicebank.uninstall_failed")) from exc
 
     diffsinger_engine.evict_bank(clean_id)
     if not removed:
-        raise HTTPException(status_code=404, detail=f"声库未安装: {clean_id}")
+        raise HTTPException(status_code=404, detail=t("common.voicebank.not_installed", bank_id=clean_id))
 
     state = await anyio.to_thread.run_sync(voicebank_manager.get_catalog_state)
     return {
@@ -1713,9 +1738,9 @@ def load_utau_bank(req: UtauLoadRequest) -> dict[str, object]:
         vb = load_utau_voicebank(vb_dir)
     except OSError as exc:
         logger.exception("UTAU voicebank scan failed")
-        raise HTTPException(status_code=500, detail="Failed to scan UTAU voicebank directory") from exc
+        raise HTTPException(status_code=500, detail=t("common.voicebank.utau_scan_failed")) from exc
     if vb.entry_count == 0:
-        raise HTTPException(status_code=400, detail="No valid oto.ini or WAV samples found in directory")
+        raise HTTPException(status_code=400, detail=t("common.voicebank.utau_no_samples"))
     vb_id = f"vb_{abs(hash(str(vb.root_dir))) % 10**9}"
     with _VOICEBANK_LOCK:
         if len(_LOADED_VOICEBANKS) >= 16 and vb_id not in _LOADED_VOICEBANKS:
@@ -1743,15 +1768,15 @@ def load_utau_bank(req: UtauLoadRequest) -> dict[str, object]:
 async def get_utau_portrait(voicebank_id: str) -> Response:
     """Serve validated standalone portrait or avatar for a loaded UTAU voicebank."""
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", voicebank_id or ""):
-        raise HTTPException(status_code=400, detail="UTAU 声库标识格式无效")
+        raise HTTPException(status_code=400, detail=t("common.voicebank.utau_invalid_id"))
     with _VOICEBANK_LOCK:
         vb = _LOADED_VOICEBANKS.get(voicebank_id)
     if vb is None or vb.portrait_path is None:
-        raise HTTPException(status_code=404, detail="该 UTAU 声库暂无可用立绘")
+        raise HTTPException(status_code=404, detail=t("common.voicebank.utau_no_portrait"))
 
     loaded = await anyio.to_thread.run_sync(read_safe_portrait_file, vb.portrait_path, vb.root_dir)
     if loaded is None:
-        raise HTTPException(status_code=404, detail="UTAU 声库立绘文件不可用或校验未通过")
+        raise HTTPException(status_code=404, detail=t("common.voicebank.utau_portrait_invalid"))
     return _portrait_response(loaded[0], loaded[1])
 
 
@@ -1760,7 +1785,7 @@ def render_utau_preview(req: UtauRenderRequest) -> Response:
     with _VOICEBANK_LOCK:
         vb = _LOADED_VOICEBANKS.get(req.voicebank_id)
     if vb is None:
-        raise HTTPException(status_code=404, detail="Voicebank not loaded")
+        raise HTTPException(status_code=404, detail=t("common.voicebank.utau_not_loaded"))
     try:
         wav_bytes = render_utau_audition_wav(
             vb=vb,
@@ -1770,7 +1795,7 @@ def render_utau_preview(req: UtauRenderRequest) -> Response:
         )
     except Exception as exc:
         logger.exception("UTAU render failed")
-        raise HTTPException(status_code=500, detail="UTAU audition render failed") from exc
+        raise HTTPException(status_code=500, detail=t("common.voicebank.utau_render_failed")) from exc
     return Response(content=wav_bytes, media_type="audio/wav")
 
 
@@ -1782,7 +1807,7 @@ def get_voicevox_singers(req: VoicevoxSingersRequest) -> dict[str, object]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Local VOICEVOX engine is not reachable") from exc
+        raise HTTPException(status_code=503, detail=t("common.voicebank.voicevox_unreachable")) from exc
     return {"singers": singers}
 
 
@@ -1800,7 +1825,7 @@ def render_voicevox_preview(req: VoicevoxRenderRequest) -> Response:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("VOICEVOX render failed")
-        raise HTTPException(status_code=503, detail="VOICEVOX singing synthesis failed") from exc
+        raise HTTPException(status_code=503, detail=t("common.voicebank.voicevox_render_failed")) from exc
     return Response(content=wav_bytes, media_type="audio/wav")
 
 

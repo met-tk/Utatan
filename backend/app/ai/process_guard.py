@@ -19,6 +19,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from app.core.runtime_paths import get_session_data_dir
 from app.core.security import is_reparse_or_symlink, reject_network_or_device_path
+from app.i18n import get_current_lang, t
 
 logger = logging.getLogger("utatan.ai.process_guard")
 
@@ -95,7 +96,7 @@ def build_safe_subprocess_argv(
     args_list = [str(a) for a in extra_args]
     for arg in args_list:
         if "\x00" in arg:
-            raise ValueError("子进程参数包含非法 NUL 字节")
+            raise ValueError(t("ai_core.proc.arg_nul"))
 
     path_obj = Path(clean_exe)
     if os.name == "nt" and path_obj.suffix.lower() in (".cmd", ".bat"):
@@ -104,10 +105,10 @@ def build_safe_subprocess_argv(
             return [*node_entry, *args_list]
         # Strict fallback: refuse any cmd.exe metacharacters in batch path or any argument
         if _CMD_META_RE.search(clean_exe):
-            raise ValueError("批处理路径包含不安全的 Shell 元字符，已拒绝执行")
+            raise ValueError(t("ai_core.proc.batch_path_unsafe"))
         for arg in args_list:
             if _CMD_META_RE.search(arg):
-                raise ValueError("批处理参数包含不安全的 Shell 元字符，已拒绝执行")
+                raise ValueError(t("ai_core.proc.batch_arg_unsafe"))
         return ["cmd.exe", "/d", "/c", clean_exe, *args_list]
 
     return [clean_exe, *args_list]
@@ -410,21 +411,21 @@ def get_ai_sandbox_dir() -> Path:
     sandbox = base / "ai_sandbox"
     if os.path.lexists(sandbox):
         if is_reparse_or_symlink(sandbox):
-            raise ValueError("AI 沙盒目录不安全（检测到符号链接或重解析点）")
+            raise ValueError(t("ai_core.proc.sandbox_symlink"))
         info = sandbox.lstat()
         if not stat.S_ISDIR(info.st_mode):
-            raise ValueError("AI 沙盒路径不是有效目录")
+            raise ValueError(t("ai_core.proc.sandbox_not_dir"))
         return sandbox
     sandbox.mkdir(parents=True, exist_ok=True)
     if is_reparse_or_symlink(sandbox):
-        raise ValueError("AI 沙盒目录不安全")
+        raise ValueError(t("ai_core.proc.sandbox_unsafe"))
     return sandbox
 
 
 def _probe_binary_version(exe_path: str, timeout: float = 3.0) -> tuple[bool, str, str]:
     """Run `<exe> --version` safely without creating a console window or risking cmd.exe injection."""
     if not exe_path:
-        return False, "", "未找到可执行文件"
+        return False, "", t("ai_core.proc.exe_not_found")
     try:
         cmd = build_safe_subprocess_argv(exe_path, ("--version",))
     except ValueError as exc:
@@ -432,7 +433,7 @@ def _probe_binary_version(exe_path: str, timeout: float = 3.0) -> tuple[bool, st
 
     path_obj = Path(exe_path.strip().strip('"').strip("'").strip())
     if not path_obj.is_file():
-        return False, "", "指定路径不存在"
+        return False, "", t("ai_core.proc.path_not_exist")
 
     kwargs: dict[str, Any] = {
         "stdout": subprocess.PIPE,
@@ -452,11 +453,11 @@ def _probe_binary_version(exe_path: str, timeout: float = 3.0) -> tuple[bool, st
         version = match.group(1) if match else (combined.splitlines()[0][:64] if combined else "")
         if proc.returncode == 0:
             return True, version, ""
-        return False, version, f"版本探测退出码 {proc.returncode}"
+        return False, version, t("ai_core.proc.probe_exit_code", code=proc.returncode)
     except subprocess.TimeoutExpired:
-        return False, "", "探测超时"
+        return False, "", t("ai_core.proc.probe_timeout")
     except OSError as exc:
-        return False, "", f"无法启动程序: {exc}"
+        return False, "", t("ai_core.proc.launch_failed", detail=exc)
 
 
 def _dedupe_existing_paths(candidates: Sequence[Optional[str | Path]]) -> list[str]:
@@ -504,7 +505,7 @@ def detect_local_harnesses(
         for k, v in (overrides or {}).items()
         if isinstance(k, str) and isinstance(v, str) and v.strip()
     }
-    cache_key = repr(sorted(norm_overrides.items()))
+    cache_key = repr((get_current_lang(), sorted(norm_overrides.items())))
     now = time.monotonic()
     with _DETECT_CACHE_LOCK:
         if (
@@ -585,7 +586,7 @@ def detect_local_harnesses(
                     "path": override_path,
                     "version": "",
                     "candidates": candidates,
-                    "error": "手工指定的 CLI 路径不存在",
+                    "error": t("ai_core.proc.override_not_exist"),
                 }
         chosen = candidates[0] if candidates else ""
         if not chosen:
@@ -596,7 +597,7 @@ def detect_local_harnesses(
                 "path": "",
                 "version": "",
                 "candidates": [],
-                "error": "未在本机探测到可执行文件",
+                "error": t("ai_core.proc.cli_not_detected"),
             }
         ok, version, err = _probe_binary_version(chosen)
         return {

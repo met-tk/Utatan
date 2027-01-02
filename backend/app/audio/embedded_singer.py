@@ -27,6 +27,7 @@ from app.audio.expression_curves import (
 )
 from app.core.models import NoteItem, TempoPoint, TrackParams
 from app.core.runtime_paths import get_voicevox_runtime_dir
+from app.i18n import t
 from app.japanese.analyzer import split_hiragana_to_morae
 from app.japanese.phonemes import (
     KANA_TO_ROMAJI,
@@ -234,12 +235,32 @@ class EmbeddedVoicevoxEngine:
         self._loaded: bool = False
         self._warmup_started: bool = False
         self._load_error: Optional[str] = None
+        self._load_error_key: Optional[str] = None
         self._wav_cache: OrderedDict[str, bytes] = OrderedDict()
+
+    def _get_localized_load_error(self) -> Optional[str]:
+        if self._load_error_key:
+            return t(self._load_error_key)
+        return self._load_error
+
+    @staticmethod
+    def _format_singer_name(singer: EmbeddedSingerInfo) -> str:
+        if singer.kind == "sing":
+            return t(
+                "audio.voicevox.singer_sing_name",
+                character=singer.character,
+                style=singer.style,
+            )
+        return t(
+            "audio.voicevox.singer_decode_name",
+            character=singer.character,
+            style=singer.style,
+        )
 
     def _find_runtime_assets(self) -> tuple[Path, Path, list[Path]]:
         root = self._runtime_root
         if not root.is_dir():
-            raise FileNotFoundError("Embedded VOICEVOX runtime directory missing")
+            raise FileNotFoundError(t("audio.voicevox.runtime_dir_missing"))
 
         dll_candidates = sorted(
             (
@@ -258,7 +279,7 @@ class EmbeddedVoicevoxEngine:
             except ValueError:
                 continue
         if dll_path is None:
-            raise FileNotFoundError("voicevox_onnxruntime.dll not found in embedded runtime")
+            raise FileNotFoundError(t("audio.voicevox.ort_dll_missing"))
 
         dic_dir: Optional[Path] = None
         for cand in sorted((root / "dict").glob("open_jtalk_dic_*")):
@@ -271,7 +292,7 @@ class EmbeddedVoicevoxEngine:
                 dic_dir = resolved
                 break
         if dic_dir is None:
-            raise FileNotFoundError("OpenJTalk dictionary not found in embedded runtime")
+            raise FileNotFoundError(t("audio.voicevox.openjtalk_dic_missing"))
 
         vvm_files: list[Path] = []
         models_dir = root / "models"
@@ -288,7 +309,7 @@ class EmbeddedVoicevoxEngine:
                 if cand.name.lower().startswith("s"):
                     vvm_files.append(resolved)
         if not vvm_files:
-            raise FileNotFoundError("No singing .vvm model (e.g. s0.vvm) found in embedded runtime")
+            raise FileNotFoundError(t("audio.voicevox.vvm_missing"))
 
         return dll_path, dic_dir, vvm_files
 
@@ -371,7 +392,11 @@ class EmbeddedVoicevoxEngine:
                                     id=int(st.id),
                                     character=str(sp.name),
                                     style=str(st.name),
-                                    name=f"{sp.name}（歌唱 · {st.name}）",
+                                    name=t(
+                                        "audio.voicevox.singer_sing_name",
+                                        character=str(sp.name),
+                                        style=str(st.name),
+                                    ),
                                     kind="sing",
                                     credit=f"VOICEVOX:{sp.name}",
                                 )
@@ -382,7 +407,11 @@ class EmbeddedVoicevoxEngine:
                                     id=int(st.id),
                                     character=str(sp.name),
                                     style=str(st.name),
-                                    name=f"{sp.name}（{st.name}）",
+                                    name=t(
+                                        "audio.voicevox.singer_decode_name",
+                                        character=str(sp.name),
+                                        style=str(st.name),
+                                    ),
                                     kind="frame_decode",
                                     credit=f"VOICEVOX:{sp.name}",
                                 )
@@ -390,7 +419,7 @@ class EmbeddedVoicevoxEngine:
 
                 combined = sing_entries + decode_entries
                 if not combined:
-                    raise RuntimeError("Loaded .vvm models contain zero singing styles")
+                    raise RuntimeError(t("audio.voicevox.vvm_no_singing_styles"))
 
                 self._ort = ort
                 self._ojt = ojt
@@ -405,6 +434,7 @@ class EmbeddedVoicevoxEngine:
                 self._teacher_style_id = sing_entries[0].id if sing_entries else combined[0].id
                 self._default_singer_id = combined[0].id
                 self._load_error = None
+                self._load_error_key = None
                 self._loaded = True
                 logger.info(
                     "Embedded VOICEVOX Core loaded (%d singing styles, teacher=%d, gpu=%s, mode=%s)",
@@ -415,7 +445,8 @@ class EmbeddedVoicevoxEngine:
                 )
                 return True
             except Exception as exc:
-                self._load_error = "Embedded AI singing runtime failed to initialize"
+                self._load_error_key = "audio.voicevox.init_failed"
+                self._load_error = t(self._load_error_key)
                 logger.warning("Embedded VOICEVOX Core unavailable: %s", exc)
                 return False
 
@@ -474,7 +505,7 @@ class EmbeddedVoicevoxEngine:
             "supported_devices": dict(self._supported_devices),
             "acceleration_mode": self._applied_mode or cfg["mode"],
             "cpu_threads": self._applied_cpu_threads if self._loaded else int(cfg["cpu_threads"]),
-            "error": self._load_error,
+            "error": self._get_localized_load_error(),
         }
 
     def warmup_async(self) -> None:
@@ -483,8 +514,8 @@ class EmbeddedVoicevoxEngine:
             if self._loaded or self._warmup_started:
                 return
             self._warmup_started = True
-        t = threading.Thread(target=self.ensure_loaded, name="utatan-voicevox-warmup", daemon=True)
-        t.start()
+        t_worker = threading.Thread(target=self.ensure_loaded, name="utatan-voicevox-warmup", daemon=True)
+        t_worker.start()
 
     def get_status(self, block_if_unloaded: bool = True) -> dict[str, Any]:
         if block_if_unloaded and not self._loaded and self._load_error is None:
@@ -496,13 +527,13 @@ class EmbeddedVoicevoxEngine:
             "frame_rate": VOICEVOX_FRAME_RATE,
             "is_gpu_mode": self._is_gpu_mode,
             "supported_devices": dict(self._supported_devices),
-            "error": self._load_error,
+            "error": self._get_localized_load_error(),
             "singers": [
                 {
                     "id": s.id,
                     "character": s.character,
                     "style": s.style,
-                    "name": s.name,
+                    "name": self._format_singer_name(s),
                     "kind": s.kind,
                     "credit": s.credit,
                     "languages": ["ja"],
@@ -525,7 +556,7 @@ class EmbeddedVoicevoxEngine:
             key=lambda x: (x.start_pos, x.key_number),
         )[:_MAX_NOTES]
         if not valid_notes:
-            raise ValueError("No active notes to synthesize")
+            raise ValueError(t("audio.voicevox.no_active_notes"))
 
         tpb = max(1, min(9600, int(ticks_per_beat or 480)))
 
@@ -630,7 +661,7 @@ class EmbeddedVoicevoxEngine:
             cursor_frame = start_frame + dur_frames
 
         if not cache_sig_items:
-            raise ValueError("No renderable notes inside active window")
+            raise ValueError(t("audio.voicevox.no_renderable_notes"))
 
         score_notes.append(Note(TAIL_OUT_FRAMES, ""))
         return {
@@ -804,7 +835,7 @@ class EmbeddedVoicevoxEngine:
     ) -> dict[str, Any]:
         """Predict VOICEVOX base & final expression curves via create_sing_frame_audio_query (no frame_synthesis)."""
         if not self.ensure_loaded():
-            raise RuntimeError(self._load_error or "Embedded AI singing engine is not available")
+            raise RuntimeError(self._get_localized_load_error() or t("audio.voicevox.engine_unavailable"))
 
         import numpy as np
 
@@ -835,7 +866,7 @@ class EmbeddedVoicevoxEngine:
                     )
             except Exception as exc:
                 logger.exception("Embedded VOICEVOX curve query failed")
-                raise RuntimeError("Embedded AI curve prediction failed") from exc
+                raise RuntimeError(t("audio.voicevox.curve_predict_failed")) from exc
 
         applied = self._apply_expression_to_query(query, params, timeline)
         frame_ticks = applied["frame_ticks"]
@@ -906,7 +937,7 @@ class EmbeddedVoicevoxEngine:
     ) -> bytes:
         """Synthesize Utatan notes directly into a 24kHz PCM16 WAV via in-process VOICEVOX Core."""
         if not self.ensure_loaded():
-            raise RuntimeError(self._load_error or "Embedded AI singing engine is not available")
+            raise RuntimeError(self._get_localized_load_error() or t("audio.voicevox.engine_unavailable"))
 
         timeline = self._build_score_and_timeline(notes, tempos, ticks_per_beat=ticks_per_beat)
         chosen_singer = (
@@ -966,7 +997,7 @@ class EmbeddedVoicevoxEngine:
                     wav_bytes = bytes(synth.frame_synthesis(query, chosen_singer))
             except Exception as exc:
                 logger.exception("Embedded VOICEVOX singing synthesis failed")
-                raise RuntimeError("Embedded AI singing synthesis failed") from exc
+                raise RuntimeError(t("audio.voicevox.synthesis_failed")) from exc
 
         # Apply post-synthesis physical glottal & expression DSP only when active
         dsp_curves = applied.get("dsp_curves") or {}

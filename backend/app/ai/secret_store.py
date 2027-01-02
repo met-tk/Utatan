@@ -16,6 +16,7 @@ from typing import Any, Optional
 
 from app.adapters.in_place_patcher import atomic_write_bytes
 from app.core.runtime_paths import get_session_data_dir
+from app.i18n import t
 
 logger = logging.getLogger("utatan.ai.secrets")
 
@@ -247,7 +248,7 @@ def encrypt_secret_dpapi(plaintext: str) -> str:
             ctypes.byref(out_blob),
         )
         if not ok:
-            raise OSError(f"DPAPI CryptProtectData 加密失败 (code={ctypes.get_last_error()})")
+            raise OSError(t("ai_core.secret.dpapi_encrypt_failed", code=ctypes.get_last_error()))
         try:
             encrypted = ctypes.string_at(out_blob.pbData, out_blob.cbData)
         finally:
@@ -265,11 +266,11 @@ def decrypt_secret_dpapi(b64_ciphertext: str) -> str:
         return ""
     if b64_ciphertext.startswith("posix:"):
         if os.name == "nt":
-            raise ValueError("Windows 环境下拒绝读取非 DPAPI 密钥格式")
+            raise ValueError(t("ai_core.secret.windows_reject_non_dpapi"))
         return base64.b64decode(b64_ciphertext[6:].encode("ascii")).decode("utf-8")
 
     if os.name != "nt":
-        raise OSError("当前操作系统不支持 Windows DPAPI 解密")
+        raise OSError(t("ai_core.secret.dpapi_unsupported_os"))
 
     raw = base64.b64decode(b64_ciphertext.encode("ascii"))
     crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
@@ -302,7 +303,7 @@ def decrypt_secret_dpapi(b64_ciphertext: str) -> str:
             ctypes.byref(out_blob),
         )
         if not ok:
-            raise OSError(f"DPAPI CryptUnprotectData 解密失败 (code={ctypes.get_last_error()})")
+            raise OSError(t("ai_core.secret.dpapi_decrypt_failed", code=ctypes.get_last_error()))
         try:
             decrypted = ctypes.string_at(out_blob.pbData, out_blob.cbData)
         finally:
@@ -351,14 +352,14 @@ def _read_store_unlocked(base_dir: Optional[Path] = None) -> dict[str, dict[str,
 def _write_store_unlocked(entries: dict[str, dict[str, Any]], base_dir: Optional[Path] = None) -> None:
     target = _resolve_secrets_path(create_dir=True, base_dir=base_dir)
     if target is None:
-        raise OSError("AI 密钥存储路径不可用或不安全")
+        raise OSError(t("ai_core.secret.store_path_unsafe"))
     payload = {
         "schema_version": "1",
         "entries": entries,
     }
     raw = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
     if len(raw) > _MAX_SECRETS_BYTES:
-        raise ValueError("AI 密钥存储体积超过上限")
+        raise ValueError(t("ai_core.secret.store_too_large"))
     atomic_write_bytes(target, raw)
     if os.name != "nt":
         try:
@@ -371,13 +372,13 @@ def save_secret(key_name: str, plaintext: str, *, base_dir: Optional[Path] = Non
     """Encrypt and persist a secret under key_name; returns non-sensitive status metadata."""
     clean_name = (key_name or "").strip()
     if not clean_name or len(clean_name) > 64:
-        raise ValueError("无效的密钥标识名")
+        raise ValueError(t("ai_core.secret.invalid_key_name"))
     clean_secret = (plaintext or "").strip()
     if not clean_secret:
         delete_secret(clean_name, base_dir=base_dir)
         return {"has_key": False, "masked": ""}
     if len(clean_secret) > 8192:
-        raise ValueError("密钥长度超出安全上限")
+        raise ValueError(t("ai_core.secret.secret_too_long"))
 
     ciphertext = encrypt_secret_dpapi(clean_secret)
     masked = mask_secret(clean_secret)

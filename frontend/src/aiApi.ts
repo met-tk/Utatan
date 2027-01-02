@@ -1,4 +1,5 @@
 import { authHeaders, getSessionToken } from "./api";
+import { getUiLanguage, t } from "./i18n";
 import type {
   AiConfigState,
   AiConfigUpdatePayload,
@@ -29,7 +30,7 @@ async function extractAiError(res: Response): Promise<string> {
     }
     return text.slice(0, 240);
   }
-  return `请求失败（HTTP ${res.status}）`;
+  return t("api.requestFailed", { status: res.status });
 }
 
 async function handleAiJson<T>(res: Response): Promise<T> {
@@ -403,10 +404,13 @@ export async function dispatchAiUiCommandApi(
 
 export async function buildAiWsUrl(): Promise<string> {
   const token = await getSessionToken();
+  const lang = getUiLanguage();
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const host = window.location.host;
-  const query = token ? `?token=${encodeURIComponent(token)}` : "";
-  return `${proto}//${host}/api/ai/ws${query}`;
+  const params = new URLSearchParams();
+  if (token) params.set("token", token);
+  params.set("lang", lang);
+  return `${proto}//${host}/api/ai/ws?${params.toString()}`;
 }
 
 /**

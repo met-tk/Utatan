@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { isDesktopShell } from "../api";
+import { useI18n, type TranslateParams } from "../i18n";
 import {
   formatLangShort,
   normalizeLanguageCode,
@@ -65,8 +66,8 @@ export function hasActiveVoicebankDownloads(state: VoicebankCatalogState | null)
   if (state.active_download && isDownloadActiveStatus(state.active_download.status)) return true;
   if (Array.isArray(state.queue) && state.queue.length > 0) return true;
   const tasks = normalizeDownloadMap(state);
-  for (const t of tasks.values()) {
-    if (isDownloadActiveStatus(t.status)) return true;
+  for (const task of tasks.values()) {
+    if (isDownloadActiveStatus(task.status)) return true;
   }
   return false;
 }
@@ -81,6 +82,7 @@ export const LangBadgeGroup: React.FC<{
   compact?: boolean;
   className?: string;
 }> = ({ languages, compact = false, className }) => {
+  const { lang: uiLang } = useI18n();
   const normalized = useMemo(() => {
     const raw = languages && languages.length > 0 ? languages : ["ja"];
     const seen = new Set<string>();
@@ -109,7 +111,7 @@ export const LangBadgeGroup: React.FC<{
                   : "lang-other";
         return (
           <span key={code} className={`lang-pill ${cls} ${compact ? "compact" : ""}`}>
-            {formatLangShort(code)}
+            {formatLangShort(code, uiLang)}
           </span>
         );
       })}
@@ -137,6 +139,7 @@ const IconArchiveZip: React.FC<{ size?: number }> = ({ size = 14 }) => (
 );
 
 export type HubLangFilter = "all" | LyricLanguage;
+type LocalHubFilter = HubLangFilter | "installed";
 
 interface VoicebankHubModalProps {
   initialLang?: HubLangFilter;
@@ -174,26 +177,26 @@ interface UnifiedBankCardItem {
   installedBank: InstalledDiffSingerBank | null;
 }
 
-const FILTER_TABS: Array<{ id: HubLangFilter; label: string }> = [
-  { id: "all", label: "全部" },
-  { id: "zh", label: "中文" },
-  { id: "en", label: "英语" },
-  { id: "ja", label: "日语" },
-];
+const FILTER_TAB_IDS: readonly LocalHubFilter[] = ["all", "zh", "en", "ja", "installed"];
 
-function downloadPhaseLabel(task: VoicebankDownloadTask): string {
+function downloadPhaseLabel(
+  task: VoicebankDownloadTask,
+  t: (key: string, params?: TranslateParams) => string
+): string {
   const s = (task.status || "").toLowerCase();
-  if (s === "queued") return "排队中";
-  if (s === "extracting") return "解压安装中";
-  if (s === "verifying") return "校验中";
+  if (s === "queued") return t("voicebank.phase.queued");
+  if (s === "extracting") return t("voicebank.phase.extracting");
+  if (s === "verifying") return t("voicebank.phase.verifying");
   if (s === "downloading") {
     if (typeof task.progress_percent === "number" && Number.isFinite(task.progress_percent)) {
-      return `下载中 ${Math.max(0, Math.min(100, Math.round(task.progress_percent)))}%`;
+      return t("voicebank.phase.downloadingPct", {
+        pct: Math.max(0, Math.min(100, Math.round(task.progress_percent))),
+      });
     }
-    return "下载中";
+    return t("voicebank.phase.downloading");
   }
-  if (s === "error") return "下载失败";
-  if (s === "cancelled") return "已取消";
+  if (s === "error") return t("voicebank.phase.error");
+  if (s === "cancelled") return t("voicebank.phase.cancelled");
   return "";
 }
 
@@ -215,7 +218,9 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
   onToggleMirrors,
   onClose,
 }) => {
-  const [filterLang, setFilterLang] = useState<HubLangFilter>(initialLang);
+  const { t } = useI18n();
+  const [filterLang, setFilterLang] = useState<LocalHubFilter>(initialLang);
+  const [searchQuery, setSearchQuery] = useState<string>("");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
@@ -237,6 +242,10 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
     }
     return map;
   }, [catalogState?.installed_banks]);
+
+  const localAuthorFallback = t("voicebank.local.author");
+  const localStyleFallback = t("voicebank.local.style");
+  const localLicenseFallback = t("voicebank.local.license");
 
   const allItems = useMemo<UnifiedBankCardItem[]>(() => {
     const list: UnifiedBankCardItem[] = [];
@@ -275,13 +284,13 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
       list.push({
         id: inst.id,
         name: inst.name || inst.id,
-        author: inst.author || "本地导入",
+        author: inst.author || localAuthorFallback,
         languages: langs,
         primary_language: inst.primary_language || langs[0] || "ja",
-        voice_style: inst.voice_style || "本地导入的 DiffSinger 声库",
+        voice_style: inst.voice_style || localStyleFallback,
         size_bytes: inst.size_bytes || 0,
         version: inst.version || "",
-        license_summary: inst.license_summary || "本地声库",
+        license_summary: inst.license_summary || localLicenseFallback,
         requires_vocoder: inst.requires_vocoder !== false,
         installed: true,
         is_local: true,
@@ -291,7 +300,14 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
     }
 
     return list;
-  }, [catalogState?.catalog, catalogState?.installed_banks, installedMap]);
+  }, [
+    catalogState?.catalog,
+    catalogState?.installed_banks,
+    installedMap,
+    localAuthorFallback,
+    localStyleFallback,
+    localLicenseFallback,
+  ]);
 
   // Drop already-installed or currently-downloading banks from checkbox selection automatically
   useEffect(() => {
@@ -313,19 +329,40 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
   }, [installedMap, downloadMap]);
 
   const langCounts = useMemo(() => {
-    const counts: Record<HubLangFilter, number> = { all: allItems.length, zh: 0, en: 0, ja: 0 };
+    const counts: Record<LocalHubFilter, number> = {
+      all: allItems.length,
+      zh: 0,
+      en: 0,
+      ja: 0,
+      installed: 0,
+    };
     for (const item of allItems) {
       if (bankSupportsLanguage(item.languages, "zh")) counts.zh++;
       if (bankSupportsLanguage(item.languages, "en")) counts.en++;
       if (bankSupportsLanguage(item.languages, "ja")) counts.ja++;
+      if (item.installed) counts.installed++;
     }
     return counts;
   }, [allItems]);
 
   const filteredItems = useMemo(() => {
-    if (filterLang === "all") return allItems;
-    return allItems.filter((item) => bankSupportsLanguage(item.languages, filterLang));
-  }, [allItems, filterLang]);
+    const q = searchQuery.trim().toLowerCase();
+    return allItems.filter((item) => {
+      if (filterLang === "installed") {
+        if (!item.installed) return false;
+      } else if (filterLang !== "all") {
+        if (!bankSupportsLanguage(item.languages, filterLang)) return false;
+      }
+      if (!q) return true;
+      return (
+        item.name.toLowerCase().includes(q) ||
+        item.id.toLowerCase().includes(q) ||
+        item.author.toLowerCase().includes(q) ||
+        item.voice_style.toLowerCase().includes(q) ||
+        item.license_summary.toLowerCase().includes(q)
+      );
+    });
+  }, [allItems, filterLang, searchQuery]);
 
   const selectableVisibleIds = useMemo(() => {
     return filteredItems
@@ -414,22 +451,24 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
         <div className="settings-header hub-header">
           <div className="hub-title-group">
             <IconVoiceWave size={15} className="hub-title-ico" />
-            <span className="hub-title">声库中心</span>
+            <span className="hub-title">{t("voicebank.title")}</span>
             <span className={`builtin-badge ${onnxReady ? "ready" : ""}`}>
               {onnxReady
-                ? `DiffSinger ONNX 就绪${providerTag ? ` · ${providerTag}` : ""}`
-                : "ONNX 引擎未就绪"}
+                ? providerTag
+                  ? t("voicebank.onnxReadyProvider", { provider: providerTag })
+                  : t("voicebank.onnxReady")
+                : t("voicebank.onnxNotReady")}
             </span>
           </div>
 
           <div className="hub-header-actions">
             <button
               className="icon-btn"
-              aria-label="Import Local Zip"
+              aria-label={t("voicebank.importZip.aria")}
               data-tip={
                 desktop && canPickZip
-                  ? "导入本地 DiffSinger 声库压缩包（.zip / .oudep）"
-                  : "请在桌面客户端中使用本地压缩包导入"
+                  ? t("voicebank.importZip.tip")
+                  : t("voicebank.importZip.desktopOnly")
               }
               disabled={!desktop || !canPickZip}
               onClick={onImportLocalZip}
@@ -439,11 +478,11 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
 
             <button
               className="icon-btn"
-              aria-label="Import Local Folder"
+              aria-label={t("voicebank.importDir.aria")}
               data-tip={
                 desktop && canPickDir
-                  ? "导入本地已解压的 DiffSinger 声库文件夹"
-                  : "请在桌面客户端中使用本地文件夹导入"
+                  ? t("voicebank.importDir.tip")
+                  : t("voicebank.importDir.desktopOnly")
               }
               disabled={!desktop || !canPickDir}
               onClick={onImportLocalDir}
@@ -453,8 +492,8 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
 
             <button
               className="icon-btn"
-              aria-label="Refresh Catalog"
-              data-tip="刷新远程官方声库目录"
+              aria-label={t("voicebank.refresh.aria")}
+              data-tip={t("voicebank.refresh.tip")}
               disabled={refreshing}
               onClick={onRefresh}
             >
@@ -465,8 +504,8 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
 
             <button
               className="icon-btn"
-              aria-label="Close Voicebank Hub"
-              data-tip="关闭声库中心"
+              aria-label={t("voicebank.close.aria")}
+              data-tip={t("voicebank.close.tip")}
               onClick={onClose}
             >
               <IconWinClose size={14} />
@@ -474,41 +513,59 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
           </div>
         </div>
 
-        {/* Language Filter Tabs + Shared Vocoder Status Strip */}
+        {/* Language Filter Tabs + Search + Shared Vocoder Status Strip */}
         <div className="hub-toolbar">
           <div className="hub-filter-row">
             <div className="hub-lang-tabs">
-              {FILTER_TABS.map((t) => (
+              {FILTER_TAB_IDS.map((tabId) => (
                 <button
-                  key={t.id}
-                  className={`hub-lang-tab ${filterLang === t.id ? "active" : ""}`}
-                  onClick={() => setFilterLang(t.id)}
+                  key={tabId}
+                  className={`hub-lang-tab ${filterLang === tabId ? "active" : ""}`}
+                  onClick={() => setFilterLang(tabId)}
                 >
-                  <span>{t.label}</span>
-                  <span className="hub-lang-count">{langCounts[t.id]}</span>
+                  <span>{t(`voicebank.filter.${tabId}`)}</span>
+                  <span className="hub-lang-count">{langCounts[tabId]}</span>
                 </button>
               ))}
             </div>
 
-            <span className="hub-installed-summary">
-              已安装 {catalogState?.installed_banks?.length ?? 0} 个多语声库
-            </span>
+            <div className="hub-filter-right">
+              <input
+                type="text"
+                className="hub-search-input"
+                aria-label={t("voicebank.searchAria")}
+                placeholder={t("voicebank.searchPlaceholder")}
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              <span className="hub-installed-summary">
+                {t("voicebank.installedSummary", {
+                  count: catalogState?.installed_banks?.length ?? 0,
+                })}
+              </span>
+            </div>
           </div>
+
+          {catalogState?.refresh_notice && (
+            <div className="settings-hint">{catalogState.refresh_notice}</div>
+          )}
 
           {/* Shared pc_nsf_hifigan Vocoder Bar */}
           <div className={`hub-vocoder-bar ${anyVocoderInstalled ? "ready" : ""}`}>
             <div className="hub-vocoder-info">
               <span className="hub-vocoder-name">
-                共享声码器 · {vocoder?.name || "pc_nsf_hifigan"}
+                {t("voicebank.vocoder.title", { name: vocoder?.name || "pc_nsf_hifigan" })}
               </span>
               <span className="hub-vocoder-sub">
                 {anyVocoderInstalled
-                  ? "已就绪，所有已下载 DiffSinger 歌姬共享复用"
+                  ? t("voicebank.vocoder.readyDesc")
                   : vocoderBusy
                     ? vocoderTask
-                      ? downloadPhaseLabel(vocoderTask)
-                      : "正在下载并安装共享声码器..."
-                    : `首次下载声库时自动随队安装（约 ${formatBytes(vocoder?.size_bytes || 52_600_000)}）`}
+                      ? downloadPhaseLabel(vocoderTask, t)
+                      : t("voicebank.vocoder.downloadingDesc")
+                    : t("voicebank.vocoder.autoDesc", {
+                        size: formatBytes(vocoder?.size_bytes || 52_600_000),
+                      })}
               </span>
             </div>
 
@@ -529,27 +586,27 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
                 </div>
                 <span className="hub-progress-pct">
                   {vocoderTask?.status === "queued"
-                    ? "排队"
+                    ? t("voicebank.phase.queuedShort")
                     : typeof vocoderPercent === "number"
                       ? `${Math.round(vocoderPercent)}%`
                       : "..."}
                 </span>
                 <button
                   className="track-mini-btn danger"
-                  aria-label="Cancel Vocoder Download"
-                  data-tip="取消声码器下载"
+                  aria-label={t("voicebank.vocoder.cancelTip")}
+                  data-tip={t("voicebank.vocoder.cancelTip")}
                   onClick={() => onCancelDownload(vocoder?.id ?? "pc_nsf_hifigan")}
                 >
                   <IconWinClose size={11} />
                 </button>
               </div>
             ) : anyVocoderInstalled ? (
-              <span className="builtin-badge ready">已就绪</span>
+              <span className="builtin-badge ready">{t("voicebank.vocoder.readyBadge")}</span>
             ) : (
               <button
                 className="icon-btn"
-                aria-label="Download Shared Vocoder"
-                data-tip="立即单独下载共享声码器 pc_nsf_hifigan"
+                aria-label={t("voicebank.vocoder.downloadTip")}
+                data-tip={t("voicebank.vocoder.downloadTip")}
                 onClick={() => onDownloadBanks([vocoder?.id || "pc_nsf_hifigan"])}
               >
                 <IconDownload size={13} />
@@ -561,13 +618,13 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
         {/* Voicebank Card Grid */}
         <div className="hub-body">
           {loading && allItems.length === 0 ? (
-            <div className="hub-empty">正在读取声库目录...</div>
+            <div className="hub-empty">{t("voicebank.loading")}</div>
           ) : filteredItems.length === 0 ? (
             <div className="hub-empty">
-              <span>当前语言筛选下暂无可用声库条目</span>
+              <span>{t("voicebank.empty")}</span>
               <button className="action-pill" onClick={onRefresh}>
                 <IconRefresh size={12} />
-                <span>刷新目录</span>
+                <span>{t("voicebank.refreshBtn")}</span>
               </button>
             </div>
           ) : (
@@ -595,7 +652,7 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
                     <div className="hub-card-head">
                       <div className="hub-card-title-row">
                         {!item.installed && !isBusy ? (
-                          <label className="hub-check-wrap" data-tip="勾选加入批量下载队列">
+                          <label className="hub-check-wrap" data-tip={t("voicebank.card.selectTip")}>
                             <input
                               type="checkbox"
                               className="hub-checkbox"
@@ -609,7 +666,11 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
                         ) : item.installed ? (
                           <span
                             className="hub-installed-dot"
-                            data-tip={item.is_local ? "本地导入声库（已就绪）" : "已下载安装"}
+                            data-tip={
+                              item.is_local
+                                ? t("voicebank.card.localReadyTip")
+                                : t("voicebank.card.installedTip")
+                            }
                           >
                             <IconCheck size={10} />
                           </span>
@@ -638,12 +699,19 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
                       )}
                       {item.author && <span className="hub-meta-chip">{item.author}</span>}
                       {item.license_summary && (
-                        <span className="hub-meta-chip license" data-tip={`协议 / 署名提示：${item.license_summary}`}>
+                        <span
+                          className="hub-meta-chip license"
+                          data-tip={t("voicebank.card.licenseTip", {
+                            license: item.license_summary,
+                          })}
+                        >
                           {item.license_summary}
                         </span>
                       )}
                       {item.installed && item.speakers.length > 1 && (
-                        <span className="hub-meta-chip">{item.speakers.length} 声线</span>
+                        <span className="hub-meta-chip">
+                          {t("voicebank.card.speakersCount", { count: item.speakers.length })}
+                        </span>
                       )}
                     </div>
 
@@ -652,7 +720,7 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
                       {isBusy && task ? (
                         <div className="hub-card-progress">
                           <div className="hub-progress-head">
-                            <span className="hub-progress-label">{downloadPhaseLabel(task)}</span>
+                            <span className="hub-progress-label">{downloadPhaseLabel(task, t)}</span>
                             <span className="hub-progress-bytes">
                               {task.total_bytes > 0
                                 ? `${formatBytes(task.received_bytes)} / ${formatBytes(task.total_bytes)}`
@@ -677,8 +745,8 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
                             </div>
                             <button
                               className="track-mini-btn danger"
-                              aria-label="Cancel Download"
-                              data-tip="取消下载"
+                              aria-label={t("voicebank.card.cancelDownload")}
+                              data-tip={t("voicebank.card.cancelDownload")}
                               onClick={() => onCancelDownload(item.id)}
                             >
                               <IconWinClose size={11} />
@@ -698,19 +766,23 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
                                 speakers: item.speakers,
                               };
                               const targetLang: LyricLanguage | undefined =
-                                filterLang !== "all" ? filterLang : undefined;
+                                filterLang !== "all" && filterLang !== "installed"
+                                  ? filterLang
+                                  : undefined;
                               onSelectBank(bank, targetLang);
                             }}
                           >
-                            {isCurrentActive ? "使用中" : "选用试听"}
+                            {isCurrentActive
+                              ? t("voicebank.card.inUse")
+                              : t("voicebank.card.useAudition")}
                           </button>
 
                           {isConfirmingDelete ? (
                             <div className="hub-delete-confirm">
                               <button
                                 className="track-mini-btn danger"
-                                aria-label="Confirm Uninstall"
-                                data-tip="确认卸载并删除本地声库文件"
+                                aria-label={t("voicebank.card.confirmUninstallTip")}
+                                data-tip={t("voicebank.card.confirmUninstallTip")}
                                 onClick={() => {
                                   setConfirmDeleteId(null);
                                   onUninstallBank(item.id);
@@ -720,8 +792,8 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
                               </button>
                               <button
                                 className="track-mini-btn"
-                                aria-label="Cancel Uninstall"
-                                data-tip="取消卸载"
+                                aria-label={t("voicebank.card.cancelUninstallTip")}
+                                data-tip={t("voicebank.card.cancelUninstallTip")}
                                 onClick={() => setConfirmDeleteId(null)}
                               >
                                 <IconWinClose size={11} />
@@ -730,8 +802,8 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
                           ) : (
                             <button
                               className="track-mini-btn danger"
-                              aria-label="Uninstall Voicebank"
-                              data-tip="卸载此声库"
+                              aria-label={t("voicebank.card.uninstallTip")}
+                              data-tip={t("voicebank.card.uninstallTip")}
                               onClick={() => setConfirmDeleteId(item.id)}
                             >
                               <IconTrash size={12} />
@@ -745,16 +817,20 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
                               {task.error}
                             </span>
                           ) : (
-                            <span className="hub-status-uninstalled">未安装</span>
+                            <span className="hub-status-uninstalled">
+                              {t("voicebank.card.uninstalled")}
+                            </span>
                           )}
                           <button
                             className="action-pill"
-                            aria-label={`Download ${item.name}`}
-                            data-tip={`下载 ${item.name}`}
+                            aria-label={t("voicebank.card.downloadTip", { name: item.name })}
+                            data-tip={t("voicebank.card.downloadTip", { name: item.name })}
                             onClick={() => onDownloadBanks([item.id])}
                           >
                             <IconDownload size={12} />
-                            <span>{isError ? "重试" : "下载"}</span>
+                            <span>
+                              {isError ? t("voicebank.card.retry") : t("voicebank.card.download")}
+                            </span>
                           </button>
                         </div>
                       )}
@@ -774,23 +850,30 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
               disabled={selectableVisibleIds.length === 0}
               onClick={handleToggleSelectAllVisible}
             >
-              {allVisibleSelected ? "取消全选" : "全选当前未装"}
+              {allVisibleSelected
+                ? t("voicebank.footer.deselectAll")
+                : t("voicebank.footer.selectAllVisible")}
             </button>
 
             <button
               className={`hub-mirror-toggle ${useMirrors ? "on" : ""}`}
-              data-tip="直连受阻时自动回退至 GitHub / HuggingFace 镜像源"
+              data-tip={t("voicebank.footer.mirrorTip")}
               onClick={() => onToggleMirrors(!useMirrors)}
             >
               <span className="hub-mirror-dot" />
-              <span>镜像回退</span>
+              <span>{t("voicebank.footer.mirrorLabel")}</span>
             </button>
 
             {selectedIds.size > 0 && (
               <span className="hub-select-stat">
-                已选 {selectedIds.size} 项 · {formatBytes(selectedBytes.banksBytes)}
+                {t("voicebank.footer.selectedStat", {
+                  count: selectedIds.size,
+                  size: formatBytes(selectedBytes.banksBytes),
+                })}
                 {selectedBytes.vocoderExtra > 0
-                  ? ` + 声码器 ${formatBytes(selectedBytes.vocoderExtra)}`
+                  ? t("voicebank.footer.vocoderExtra", {
+                      size: formatBytes(selectedBytes.vocoderExtra),
+                    })
                   : ""}
               </span>
             )}
@@ -802,7 +885,7 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
                 className="action-pill"
                 onClick={() => onCancelDownload(null)}
               >
-                取消全部
+                {t("voicebank.footer.cancelAll")}
               </button>
             )}
             <button
@@ -812,7 +895,9 @@ export const VoicebankHubModal: React.FC<VoicebankHubModalProps> = ({
             >
               <IconDownload size={13} />
               <span>
-                下载选中声库{selectedIds.size > 0 ? `（${selectedIds.size}）` : ""}
+                {selectedIds.size > 0
+                  ? t("voicebank.footer.downloadSelectedCount", { count: selectedIds.size })
+                  : t("voicebank.footer.downloadSelected")}
               </span>
             </button>
           </div>

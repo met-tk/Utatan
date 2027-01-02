@@ -119,6 +119,14 @@ import {
   type HubLangFilter,
 } from "./components/VoicebankHubModal";
 import {
+  loadInitialUiLanguage,
+  normalizeUiLanguage,
+  setUiLanguage,
+  t,
+  useI18n,
+  type UiLanguage,
+} from "./i18n";
+import {
   SHORTCUT_ACTIONS,
   eventToShortcutCombo,
   formatShortcutLabel,
@@ -129,7 +137,6 @@ import {
 import {
   DEFAULT_STUDIO_SETTINGS,
   ENGINE_META,
-  LYRIC_LANGUAGE_LABELS,
   SECTION_COLORS,
   THEME_PALETTES,
   TRACK_COLORS,
@@ -684,9 +691,15 @@ function normalizeStickyNotePrefs(raw: unknown): StickyNotePrefs | null {
 
 function normalizeStudioSettings(raw: unknown): StudioSettings {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return { ...DEFAULT_STUDIO_SETTINGS, shortcutOverrides: {} };
+    return {
+      ...DEFAULT_STUDIO_SETTINGS,
+      uiLanguage: loadInitialUiLanguage(),
+      shortcutOverrides: {},
+    };
   }
   const parsed = raw as Record<string, unknown>;
+  const uiLanguage: UiLanguage =
+    normalizeUiLanguage(parsed.uiLanguage) ?? loadInitialUiLanguage();
   const rawMode = typeof parsed.auditionMode === "string" ? parsed.auditionMode : "";
   // Smoothly migrate legacy synth modes ("hybrid" | "vocal" | "piano" | "voicevox") to "ai"
   const migratedMode: AuditionMode =
@@ -734,6 +747,7 @@ function normalizeStudioSettings(raw: unknown): StudioSettings {
   }
 
   return {
+    uiLanguage,
     theme,
     accentMode,
     customAccent,
@@ -831,7 +845,11 @@ function loadPersistedSettings(): StudioSettings {
     }
     return normalizeStudioSettings(parsedObj);
   } catch {
-    return { ...DEFAULT_STUDIO_SETTINGS, shortcutOverrides: {} };
+    return {
+      ...DEFAULT_STUDIO_SETTINGS,
+      uiLanguage: loadInitialUiLanguage(),
+      shortcutOverrides: {},
+    };
   }
 }
 
@@ -893,6 +911,7 @@ function makeCompanionNotepadKey(
 }
 
 export const App: React.FC = () => {
+  useI18n();
   const [project, setProject] = useState<KanaProject | null>(null);
   const [report, setReport] = useState<StructuredAlignmentReport | null>(null);
   const [activeSlotId, setActiveSlotId] = useState<string | null>(null);
@@ -1137,13 +1156,15 @@ export const App: React.FC = () => {
         prevDownloadsActiveRef.current = true;
         showToast(
           bankIds.length === 1 && bankIds[0] === "pc_nsf_hifigan"
-            ? "已开始下载共享声码器（约 50 MB）"
-            : `已加入下载队列（${bankIds.length} 项）`,
+            ? t("app.toast.vocoderDownloadStarted")
+            : t("app.toast.voicebankQueued", { count: bankIds.length }),
           "info"
         );
       } catch (err) {
         showToast(
-          `启动声库下载失败：${err instanceof Error ? err.message : "请检查网络或磁盘空间"}`,
+          t("app.toast.voicebankDownloadFailed", {
+            error: err instanceof Error ? err.message : t("app.err.checkNetworkOrDisk"),
+          }),
           "error"
         );
       }
@@ -1167,11 +1188,11 @@ export const App: React.FC = () => {
       if (isVocoderDownloading) {
         showToast(
           opts?.reason === "audition"
-            ? `「${bank.name}」的共享声码器正在下载中，当前试听已临时回退`
-            : `「${bank.name}」的共享声码器正在下载中，完成后即可发声`,
+            ? t("app.toast.vocoderDownloadingAudition", { name: bank.name })
+            : t("app.toast.vocoderDownloadingSelect", { name: bank.name }),
           "info",
           {
-            label: "查看进度",
+            label: t("app.action.viewProgress"),
             onClick: () => openVoicebankHub("all"),
           }
         );
@@ -1180,10 +1201,10 @@ export const App: React.FC = () => {
 
       const text =
         opts?.reason === "audition"
-          ? `「${bank.name}」缺少共享声码器（约 50 MB），当前试听已临时回退`
-          : `「${bank.name}」需要先下载共享声码器（约 50 MB）才能发声`;
+          ? t("app.toast.vocoderMissingAudition", { name: bank.name })
+          : t("app.toast.vocoderMissingSelect", { name: bank.name });
       showToast(text, "info", {
-        label: "立即下载声码器",
+        label: t("app.action.downloadVocoderNow"),
         onClick: () => void handleDownloadVoicebanks(["pc_nsf_hifigan"]),
       });
     },
@@ -1375,6 +1396,48 @@ export const App: React.FC = () => {
     root.style.setProperty("--accent-soft", engineMeta.accentSoft);
     root.style.setProperty("--accent-glow", engineMeta.glow);
   }, [engineMeta, themePalette]);
+
+  const lastSyncedUiLangRef = useRef<UiLanguage | null>(null);
+  const lastDesktopUiLangRef = useRef<UiLanguage | null>(null);
+
+  // Keep global i18n, HTML lang, desktop shell, and dynamic backend payloads synchronized with settings.uiLanguage
+  useEffect(() => {
+    const nextLang = settings.uiLanguage;
+    const prevLang = lastSyncedUiLangRef.current;
+    const changed = prevLang !== null && prevLang !== nextLang;
+    lastSyncedUiLangRef.current = nextLang;
+
+    setUiLanguage(nextLang);
+    if (isDesktopShell() && typeof window.pywebview?.api?.set_ui_language === "function") {
+      lastDesktopUiLangRef.current = nextLang;
+    }
+
+    if (changed) {
+      void getVoicebankCatalogApi()
+        .then((st) => setVoicebankCatalog(st))
+        .catch(() => {});
+      void getBuiltinSingerStatusApi()
+        .then((st) => setBuiltinStatus(st))
+        .catch(() => {});
+      void getUpdateStatusApi()
+        .then((st) => setUpdateState(st))
+        .catch(() => {});
+      void getAudioComputeStatusApi()
+        .then((st) => setAudioComputeStatus(st))
+        .catch(() => {});
+    }
+  }, [settings.uiLanguage]);
+
+  // Ensure desktop shell receives initial language once PyWebView bridge finishes attaching
+  useEffect(() => {
+    if (!desktopShellReady) return;
+    const nextLang = settings.uiLanguage;
+    if (lastDesktopUiLangRef.current === nextLang) return;
+    if (typeof window.pywebview?.api?.set_ui_language === "function") {
+      lastDesktopUiLangRef.current = nextLang;
+      void window.pywebview.api.set_ui_language(nextLang).catch(() => {});
+    }
+  }, [desktopShellReady, settings.uiLanguage]);
 
   const bumpTrackAlignSeq = useCallback((trackId: string): number => {
     const next = (bgAlignSeqMapRef.current.get(trackId) ?? 0) + 1;
@@ -1593,6 +1656,7 @@ export const App: React.FC = () => {
         accent_glow: hexToRgba(effNextAccent, nextPalette.isLight ? 0.28 : 0.42),
         is_light: nextPalette.isLight,
         show_tooltips: curSettings.showTooltips,
+        ui_language: curSettings.uiLanguage,
         sticky_prefs: curSettings.stickyNote ?? null,
         load_epoch: nextEpoch,
         revision: 1,
@@ -1607,6 +1671,7 @@ export const App: React.FC = () => {
         accent: effNextAccent,
         is_light: nextPalette.isLight,
         show_tooltips: curSettings.showTooltips,
+        ui_language: curSettings.uiLanguage,
         sticky_font_size: curSettings.stickyNote?.fontSize ?? 13,
       });
       notepadChannelRef.current?.postMessage({
@@ -1734,7 +1799,7 @@ export const App: React.FC = () => {
       const proj = await createNewProjectApi();
       await applyLoadedProject(proj, false, false);
       if (clearSaved) {
-        showToast("已新建空白工程", "info");
+        showToast(t("app.toast.newBlankProject"), "info");
       }
     } catch {
       // Backend still starting
@@ -1924,7 +1989,7 @@ export const App: React.FC = () => {
     setActiveSlotId(null);
     setReport(null);
     setTrackDockOpen(true);
-    showToast(`已新建轨道：${newTrack.name}`, "ok");
+    showToast(t("app.toast.trackCreated", { name: newTrack.name }), "ok");
   }, [project, bumpTrackAlignSeq, showToast]);
 
   const handleDuplicateTrack = useCallback(
@@ -1980,7 +2045,7 @@ export const App: React.FC = () => {
       } else {
         setReport(null);
       }
-      showToast(`已复制轨道：${cloned.name}`, "ok");
+      showToast(t("app.toast.trackDuplicated", { name: cloned.name }), "ok");
     },
     [project, bumpTrackAlignSeq, runSlotAlignment, showToast]
   );
@@ -2327,11 +2392,12 @@ export const App: React.FC = () => {
         notifyMissingVocoder(switchedBank, { force: true, reason: "select" });
       }
       if (missingLangNotice) {
+        const langLabel = t(`app.lyricLang.${lang}`);
         showToast(
-          `当前未安装支持${LYRIC_LANGUAGE_LABELS[lang]}的歌姬，已切换为${LYRIC_LANGUAGE_LABELS[lang]}填词`,
+          t("app.toast.noVoicebankForLang", { lang: langLabel }),
           "info",
           {
-            label: "前往声库中心",
+            label: t("app.action.openVoicebankHub"),
             onClick: () => openVoicebankHub(lang),
           }
         );
@@ -2421,7 +2487,7 @@ export const App: React.FC = () => {
         const saved = await getAutosaveApi();
         if (!cancelled && saved.has_autosave && saved.project) {
           await applyLoadedProject(saved.project, false, true);
-          showToast(`已恢复上次编辑会话：${saved.project.name}`, "info");
+          showToast(t("app.toast.sessionRestored", { name: saved.project.name }), "info");
           return;
         }
       } catch {
@@ -2462,7 +2528,7 @@ export const App: React.FC = () => {
             default_singer_id: 6000,
             lead_in_frames: 15,
             frame_rate: 93.75,
-            error: "内置 AI 歌声引擎暂不可用",
+            error: t("app.err.builtinEngineUnavailable"),
             singers: [],
           });
         }
@@ -2524,16 +2590,16 @@ export const App: React.FC = () => {
       );
       const vocoderNewlyInstalled = curVocoderInstalled && !prevVocoderInstalledRef.current;
       if (newlyInstalled.length > 0) {
-        const names = newlyInstalled.map((b) => b.name).join("、");
-        showToast(`声库安装完成：${names}，现可在顶栏歌姬列表中选用`, "ok");
+        const names = newlyInstalled.map((b) => b.name).join(t("app.listSeparator"));
+        showToast(t("app.toast.voicebankInstalled", { names }), "ok");
       } else if (vocoderNewlyInstalled) {
         missingVocoderToastRef.current = null;
-        showToast("共享声码器安装完成，DiffSinger 歌姬现可正常发声", "ok");
+        showToast(t("app.toast.vocoderInstalled"), "ok");
       } else {
         const tasks = normalizeDownloadMap(voicebankCatalog);
         const failed = Array.from(tasks.values()).find((t) => t.status === "error");
         if (failed?.error) {
-          showToast(`声库下载未完成：${failed.error}`, "error");
+          showToast(t("app.toast.voicebankDownloadIncomplete", { error: failed.error }), "error");
         }
       }
     }
@@ -2566,13 +2632,15 @@ export const App: React.FC = () => {
     missingBankNotifiedKeyRef.current = notifyKey;
 
     const catalogNameMap = new Map((voicebankCatalog.catalog ?? []).map((c) => [c.id, c.name]));
-    const displayNames = missing.map((id) => catalogNameMap.get(id) ?? id).join("、");
+    const displayNames = missing
+      .map((id) => catalogNameMap.get(id) ?? id)
+      .join(t("app.listSeparator"));
     const targetLang: HubLangFilter = normalizeLyricLanguage(project.rules?.lyric_language);
     showToast(
-      `当前工程引用的声库「${displayNames}」尚未下载，试听已安全回退`,
+      t("app.toast.missingProjectVoicebank", { names: displayNames }),
       "info",
       {
-        label: "前往声库中心",
+        label: t("app.action.openVoicebankHub"),
         onClick: () => openVoicebankHub(targetLang),
       }
     );
@@ -3374,7 +3442,7 @@ export const App: React.FC = () => {
 
       const voice = resolveTrackVoice(activeTrack);
       if (voice.kind !== "diffsinger") {
-        showToast("局部 AI 重抽表现力需要 DiffSinger 声库，请在顶栏切换 DiffSinger 歌姬", "info");
+        showToast(t("app.toast.retakeRequiresDiffSinger"), "info");
         return;
       }
 
@@ -3384,7 +3452,7 @@ export const App: React.FC = () => {
         (n) => !n.is_skipped && n.length > 0 && n.start_pos + n.length > safeStart && n.start_pos < safeEnd
       );
       if (!hasOverlappingNote) {
-        showToast("当前选区内没有可重抽的有效音符", "info");
+        showToast(t("app.toast.retakeNoNotes"), "info");
         return;
       }
 
@@ -3543,11 +3611,13 @@ export const App: React.FC = () => {
           });
           audioEngine.refreshTrackParams(targetTrackId, mergedLatestParams);
         }
-        showToast(`已重抽选区 AI 表现力（T${appliedRegion.take_index + 1}）`, "ok");
+        showToast(t("app.toast.retakeApplied", { take: appliedRegion.take_index + 1 }), "ok");
       } catch (err) {
         if (!ctrl.signal.aborted) {
           showToast(
-            `AI 重抽失败：${err instanceof Error ? err.message : "请确认 DiffSinger 声库状态"}`,
+            t("app.toast.retakeFailed", {
+              error: err instanceof Error ? err.message : t("app.err.checkDiffSingerStatus"),
+            }),
             "error"
           );
         }
@@ -3607,7 +3677,7 @@ export const App: React.FC = () => {
       void handleTriggerAiRetake(activeSlot.start_tick, activeSlot.end_tick, "pitch");
       return;
     }
-    showToast("请先选中音符或激活目标乐句槽，再触发 AI 重抽表现力", "info");
+    showToast(t("app.toast.retakeSelectFirst"), "info");
   }, [activeTrack, selectedNoteIds, activeSlot, handleTriggerAiRetake, showToast]);
 
   const handleSlotLanguageChange = useCallback(
@@ -3685,7 +3755,10 @@ export const App: React.FC = () => {
       void revertAiTransactionApi(entry.txId, "single")
         .catch(() => revertAiTransactionApi(entry.txId, "checkpoint"))
         .catch(() => {});
-      showToast(`已撤销 AI 步骤：${entry.title || "工程修改"}`, "info");
+      showToast(
+        t("app.toast.aiStepUndone", { title: entry.title || t("app.ai.defaultEditTitle") }),
+        "info"
+      );
       return;
     }
     if (!project || !activeTrack) return;
@@ -3748,7 +3821,10 @@ export const App: React.FC = () => {
       aiLocalRevertInFlightRef.current.add(entry.txId);
       window.setTimeout(() => aiLocalRevertInFlightRef.current.delete(entry.txId), 2500);
       void redoAiTransactionApi(entry.txId).catch(() => {});
-      showToast(`已重做 AI 步骤：${entry.title || "工程修改"}`, "info");
+      showToast(
+        t("app.toast.aiStepRedone", { title: entry.title || t("app.ai.defaultEditTitle") }),
+        "info"
+      );
       return;
     }
     if (!project || !activeTrack) return;
@@ -3924,11 +4000,12 @@ export const App: React.FC = () => {
       }
 
       if (missingLangNotice) {
+        const langLabel = t(`app.lyricLang.${lang}`);
         showToast(
-          `当前未安装支持${LYRIC_LANGUAGE_LABELS[lang]}的歌姬，已切换为${LYRIC_LANGUAGE_LABELS[lang]}填词`,
+          t("app.toast.noVoicebankForLang", { lang: langLabel }),
           "info",
           {
-            label: "前往声库中心",
+            label: t("app.action.openVoicebankHub"),
             onClick: () => openVoicebankHub(lang),
           }
         );
@@ -4116,13 +4193,15 @@ export const App: React.FC = () => {
       const st = await refreshVoicebankCatalogApi(settingsRef.current.useUpdateMirrors);
       setVoicebankCatalog(st);
       if (st.refreshed === false) {
-        showToast("已保留内置精选声库目录（远程目录暂未更新）", "info");
+        showToast(t("app.toast.catalogKeptBuiltin"), "info");
       } else {
-        showToast("已刷新官方声库目录", "ok");
+        showToast(t("app.toast.catalogRefreshed"), "ok");
       }
     } catch (err) {
       showToast(
-        `刷新声库目录失败：${err instanceof Error ? err.message : "网络不可用"}`,
+        t("app.toast.catalogRefreshFailed", {
+          error: err instanceof Error ? err.message : t("app.err.networkUnavailable"),
+        }),
         "error"
       );
     } finally {
@@ -4135,10 +4214,12 @@ export const App: React.FC = () => {
       try {
         const st = await cancelVoicebankDownloadApi(bankId ?? null);
         setVoicebankCatalog(st);
-        showToast("已取消声库下载", "info");
+        showToast(t("app.toast.downloadCancelled"), "info");
       } catch (err) {
         showToast(
-          `取消下载失败：${err instanceof Error ? err.message : "操作受阻"}`,
+          t("app.toast.downloadCancelFailed", {
+            error: err instanceof Error ? err.message : t("app.err.operationBlocked"),
+          }),
           "error"
         );
       }
@@ -4169,10 +4250,12 @@ export const App: React.FC = () => {
           }
           return prev;
         });
-        showToast("已卸载该声库", "ok");
+        showToast(t("app.toast.voicebankUninstalled"), "ok");
       } catch (err) {
         showToast(
-          `卸载声库失败：${err instanceof Error ? err.message : "文件被占用或无法删除"}`,
+          t("app.toast.voicebankUninstallFailed", {
+            error: err instanceof Error ? err.message : t("app.err.fileInUse"),
+          }),
           "error"
         );
       }
@@ -4194,13 +4277,15 @@ export const App: React.FC = () => {
         const importedBank = res.imported ?? res.bank ?? res.installed_bank ?? null;
         if (importedBank) {
           audioEngine.clearPreviewCache(`ds:${importedBank.id}:`);
-          showToast(`已导入本地声库：${importedBank.name}`, "ok");
+          showToast(t("app.toast.localBankImportedNamed", { name: importedBank.name }), "ok");
         } else {
-          showToast("已导入本地 DiffSinger 声库", "ok");
+          showToast(t("app.toast.localBankImported"), "ok");
         }
       } catch (err) {
         showToast(
-          `导入本地声库失败：${err instanceof Error ? err.message : "未找到有效的 dsconfig.yaml"}`,
+          t("app.toast.localBankImportFailed", {
+            error: err instanceof Error ? err.message : t("app.err.missingDsConfig"),
+          }),
           "error"
         );
       }
@@ -4216,7 +4301,9 @@ export const App: React.FC = () => {
       picked = await picker();
     } catch (err) {
       showToast(
-        `选择声库压缩包失败：${err instanceof Error ? err.message : "文件路径不合法或未通过安全校验"}`,
+        t("app.toast.pickArchiveFailed", {
+          error: err instanceof Error ? err.message : t("app.err.invalidFilePath"),
+        }),
         "error"
       );
       return;
@@ -4233,7 +4320,9 @@ export const App: React.FC = () => {
       picked = await picker();
     } catch (err) {
       showToast(
-        `选择声库文件夹失败：${err instanceof Error ? err.message : "目录路径不合法或未通过安全校验"}`,
+        t("app.toast.pickFolderFailed", {
+          error: err instanceof Error ? err.message : t("app.err.invalidFolderPath"),
+        }),
         "error"
       );
       return;
@@ -5087,11 +5176,13 @@ export const App: React.FC = () => {
                 ? "GPU (CUDA)"
                 : st.diffsinger.active_device === "gpu" || st.voicevox.is_gpu_mode
                   ? "GPU"
-                  : "CPU（已回退）";
-        showToast(`渲染引擎已切换：${label}`, "ok");
+                  : t("app.compute.cpuFallback");
+        showToast(t("app.toast.computeSwitched", { device: label }), "ok");
       } catch (err) {
         showToast(
-          `切换渲染设备失败：${err instanceof Error ? err.message : "请稍后重试"}`,
+          t("app.toast.computeSwitchFailed", {
+            error: err instanceof Error ? err.message : t("app.err.tryAgainLater"),
+          }),
           "error"
         );
       } finally {
@@ -5127,10 +5218,12 @@ export const App: React.FC = () => {
         setBackingMuted(false);
         audioEngine.setBackingMix(settings.backingVolume, false);
         setTrackDockOpen(true);
-        showToast(`已载入伴奏音频：${name}`, "ok");
+        showToast(t("app.toast.backingLoaded", { name }), "ok");
       } catch (err) {
         showToast(
-          `载入伴奏失败：${err instanceof Error ? err.message : "不支持的音频格式或解码失败"}`,
+          t("app.toast.backingLoadFailed", {
+            error: err instanceof Error ? err.message : t("app.err.unsupportedAudio"),
+          }),
           "error"
         );
       }
@@ -5146,7 +5239,7 @@ export const App: React.FC = () => {
     setBackingMuted(false);
     setUndoStack((prev) => prev.filter((item) => item.kind !== "backing_offset"));
     setRedoStack((prev) => prev.filter((item) => item.kind !== "backing_offset"));
-    showToast("已移除伴奏音轨", "info");
+    showToast(t("app.toast.backingRemoved"), "info");
   }, [showToast]);
 
   const handleChangeBackingOffsetMs = useCallback((nextMs: number) => {
@@ -5217,6 +5310,7 @@ export const App: React.FC = () => {
       accent_glow: engineMeta.glow,
       is_light: themePalette.isLight,
       show_tooltips: settings.showTooltips,
+      ui_language: settings.uiLanguage,
       sticky_prefs: settings.stickyNote ?? null,
       load_epoch: notepadLoadEpochRef.current,
       revision,
@@ -5228,6 +5322,7 @@ export const App: React.FC = () => {
       activeNotepadPageId,
       settings.theme,
       settings.showTooltips,
+      settings.uiLanguage,
       settings.stickyNote,
       engineMeta.accent,
       engineMeta.accentSoft,
@@ -5297,6 +5392,7 @@ export const App: React.FC = () => {
             accent: curState.accent,
             is_light: curState.is_light,
             show_tooltips: curState.show_tooltips,
+            ui_language: curState.ui_language,
             sticky_font_size: curState.sticky_prefs?.fontSize ?? 13,
           });
           if (projectRef.current && projectRef.current.project_id === curState.project_id) {
@@ -5397,6 +5493,7 @@ export const App: React.FC = () => {
       accent: engineMeta.accent,
       is_light: themePalette.isLight,
       show_tooltips: settings.showTooltips,
+      ui_language: settings.uiLanguage,
       sticky_font_size: settings.stickyNote?.fontSize ?? 13,
     });
     if (syncKey === notepadLastSyncKeyRef.current) return;
@@ -5426,6 +5523,7 @@ export const App: React.FC = () => {
     activeNotepadPageId,
     settings.theme,
     settings.showTooltips,
+    settings.uiLanguage,
     settings.stickyNote?.fontSize,
     engineMeta.accent,
     themePalette.isLight,
@@ -5554,7 +5652,7 @@ export const App: React.FC = () => {
       false
     );
     setFocusTickTrigger((prev) => ({ tick: newSec.start_tick, seq: (prev?.seq ?? 0) + 1 }));
-    showToast(`已新增曲式段落「${newSec.label}」`, "ok");
+    showToast(t("app.toast.sectionAdded", { label: newSec.label }), "ok");
   }, [activeTrack, mutateTrack, showToast]);
 
   const handleAddSlotInSection = useCallback(
@@ -5729,7 +5827,7 @@ export const App: React.FC = () => {
         },
         false
       );
-      showToast("已删除曲式段落（所属乐句已归入相邻段落）", "info");
+      showToast(t("app.toast.sectionDeleted"), "info");
     },
     [activeTrack, mutateTrack, showToast]
   );
@@ -5809,7 +5907,7 @@ export const App: React.FC = () => {
         },
         false
       );
-      showToast(`已新建曲式段落「${newSec.label}」`, "ok");
+      showToast(t("app.toast.sectionCreated", { label: newSec.label }), "ok");
     },
     [activeTrack, mutateTrack, showToast]
   );
@@ -5844,7 +5942,10 @@ export const App: React.FC = () => {
         },
         false
       );
-      showToast(`已拆分为段落「${sec.label}」与「${rightSec.label}」`, "ok");
+      showToast(
+        t("app.toast.sectionSplit", { left: sec.label, right: rightSec.label }),
+        "ok"
+      );
     },
     [activeTrack, mutateTrack, showToast]
   );
@@ -5887,7 +5988,10 @@ export const App: React.FC = () => {
         },
         false
       );
-      showToast(`已合并段落「${snapCurr.label}」与「${snapNxt.label}」`, "ok");
+      showToast(
+        t("app.toast.sectionMerged", { left: snapCurr.label, right: snapNxt.label }),
+        "ok"
+      );
     },
     [activeTrack, mutateTrack, showToast]
   );
@@ -6084,11 +6188,23 @@ export const App: React.FC = () => {
           const proj = await openProjectByPath(path);
           const isUtatan = path.toLowerCase().endsWith(".utatan") || path.toLowerCase().endsWith(".kroll");
           await applyLoadedProject(proj, true, isUtatan);
-          const trackInfo = proj.tracks.length > 1 ? `（共 ${proj.tracks.length} 条音轨）` : "";
-          showToast(`已导入工程：${proj.name}${trackInfo}`, "ok");
+          showToast(
+            proj.tracks.length > 1
+              ? t("app.toast.projectImportedMultiTrack", {
+                  name: proj.name,
+                  count: proj.tracks.length,
+                })
+              : t("app.toast.projectImported", { name: proj.name }),
+            "ok"
+          );
         } catch (err) {
           triggerFlash("import", false);
-          showToast(`导入失败：${err instanceof Error ? err.message : "无法解析该工程文件"}`, "error");
+          showToast(
+            t("app.toast.importFailed", {
+              error: err instanceof Error ? err.message : t("app.err.parseProjectFailed"),
+            }),
+            "error"
+          );
         }
       }
       return;
@@ -6102,11 +6218,23 @@ export const App: React.FC = () => {
         const proj = await importProjectFile(file);
         const isUtatan = file.name.toLowerCase().endsWith(".utatan") || file.name.toLowerCase().endsWith(".kroll");
         await applyLoadedProject(proj, true, isUtatan);
-        const trackInfo = proj.tracks.length > 1 ? `（共 ${proj.tracks.length} 条音轨）` : "";
-        showToast(`已导入工程：${proj.name}${trackInfo}`, "ok");
+        showToast(
+          proj.tracks.length > 1
+            ? t("app.toast.projectImportedMultiTrack", {
+                name: proj.name,
+                count: proj.tracks.length,
+              })
+            : t("app.toast.projectImported", { name: proj.name }),
+          "ok"
+        );
       } catch (err) {
         triggerFlash("import", false);
-        showToast(`导入失败：${err instanceof Error ? err.message : "无法解析该工程文件"}`, "error");
+        showToast(
+          t("app.toast.importFailed", {
+            error: err instanceof Error ? err.message : t("app.err.parseProjectFailed"),
+          }),
+          "error"
+        );
       }
     },
     [applyLoadedProject, showToast, triggerFlash]
@@ -6126,10 +6254,15 @@ export const App: React.FC = () => {
         const res = await exportProjectApi(buildProjectSnapshot(project), engine, outputPath);
         if (res.blob) triggerDownload(res.blob, res.filename);
         triggerFlash("export", true);
-        showToast(`已导出 ${meta.badge} 工程（${meta.ext}）`, "ok");
+        showToast(t("app.toast.exportedEngine", { badge: meta.badge, ext: meta.ext }), "ok");
       } catch (err) {
         triggerFlash("export", false);
-        showToast(`导出失败：${err instanceof Error ? err.message : "无法生成目标格式"}`, "error");
+        showToast(
+          t("app.toast.exportFailed", {
+            error: err instanceof Error ? err.message : t("app.err.generateTargetFailed"),
+          }),
+          "error"
+        );
       }
     },
     [buildProjectSnapshot, project, showToast, triggerFlash]
@@ -6153,10 +6286,16 @@ export const App: React.FC = () => {
         );
         if (res.blob) triggerDownload(res.blob, res.filename);
         triggerFlash("export", true);
-        showToast(`已导出 ${fmt.label}（${fmt.ext}）`, "ok");
+        showToast(t("app.toast.exportedPlugin", { label: fmt.label, ext: fmt.ext }), "ok");
       } catch (err) {
         triggerFlash("export", false);
-        showToast(`导出 ${fmt.label} 失败：${err instanceof Error ? err.message : "格式转换错误"}`, "error");
+        showToast(
+          t("app.toast.exportPluginFailed", {
+            label: fmt.label,
+            error: err instanceof Error ? err.message : t("app.err.formatConversionError"),
+          }),
+          "error"
+        );
       }
     },
     [buildProjectSnapshot, project, showToast, triggerFlash]
@@ -6200,11 +6339,16 @@ export const App: React.FC = () => {
         );
       }
       triggerFlash("kroll", true);
-      showToast("已保存 Utatan 原生工程（.utatan）", "ok");
+      showToast(t("app.toast.savedUtatan"), "ok");
       return true;
     } catch (err) {
       triggerFlash("kroll", false);
-      showToast(`保存工程失败：${err instanceof Error ? err.message : "写入失败"}`, "error");
+      showToast(
+        t("app.toast.saveFailed", {
+          error: err instanceof Error ? err.message : t("app.err.writeFailed"),
+        }),
+        "error"
+      );
       return false;
     }
   }, [buildProjectSnapshot, project, showToast, triggerFlash]);
@@ -6276,7 +6420,12 @@ export const App: React.FC = () => {
       triggerFlash("copy", true);
     } catch (err) {
       triggerFlash("copy", false);
-      showToast(`复制歌词失败：${err instanceof Error ? err.message : "剪贴板不可用"}`, "error");
+      showToast(
+        t("app.toast.copyLyricsFailed", {
+          error: err instanceof Error ? err.message : t("app.err.clipboardUnavailable"),
+        }),
+        "error"
+      );
     }
   }, [project, activeTrack, showToast, triggerFlash]);
 
@@ -6412,7 +6561,7 @@ export const App: React.FC = () => {
           qIds
         ),
       }));
-      showToast("已将选中音符量化对齐至当前网格", "info");
+      showToast(t("app.toast.notesQuantized"), "info");
     },
     [selectedNoteIds, gridTicks, mutateTrack, showToast]
   );
@@ -6430,7 +6579,7 @@ export const App: React.FC = () => {
           applyLegatoToSelectedNotes(t.notes, ids, MIN_NOTE_TICKS)
         ),
       }));
-      showToast("已对选中音符执行连音衔接", "info");
+      showToast(t("app.toast.notesLegato"), "info");
     },
     [activeTrack, selectedNoteIds, mutateTrack, showToast]
   );
@@ -6540,7 +6689,10 @@ export const App: React.FC = () => {
         slotId: res.createdSlotId,
         seq: (prev?.seq ?? 0) + 1,
       }));
-      showToast(res.reusedExisting ? "已定位到现有空白歌词块" : "已在选区新建歌词块", "ok");
+      showToast(
+        res.reusedExisting ? t("app.toast.slotLocatedExisting") : t("app.toast.slotCreatedInRange"),
+        "ok"
+      );
     },
     [activeTrack, report?.slot_reports, mutateTrack, showToast]
   );
@@ -6569,9 +6721,7 @@ export const App: React.FC = () => {
         seq: (prev?.seq ?? 0) + 1,
       }));
       showToast(
-        res.reusedExisting
-          ? "已定位并收紧现有歌词块范围"
-          : "已将所选音符重划为独立歌词块（已保留原歌词）",
+        res.reusedExisting ? t("app.toast.slotTightenedExisting") : t("app.toast.slotRegrouped"),
         "ok"
       );
     },
@@ -6594,7 +6744,7 @@ export const App: React.FC = () => {
         slots: res.slots,
       }));
       if (res.clearedCount > 0) {
-        showToast(`已清除 ${res.clearedCount} 个音符的歌词`, "info");
+        showToast(t("app.toast.notesLyricsCleared", { count: res.clearedCount }), "info");
       }
     },
     [activeTrack, report?.slot_reports, mutateTrack, showToast]
@@ -6609,7 +6759,7 @@ export const App: React.FC = () => {
         notes: res.notes,
         slots: res.slots,
       }));
-      showToast("已清空本句歌词", "info");
+      showToast(t("app.toast.slotLyricsCleared"), "info");
     },
     [activeTrack, mutateTrack, showToast]
   );
@@ -6668,10 +6818,12 @@ export const App: React.FC = () => {
       accent_glow: engineMeta.glow,
       is_light: themePalette.isLight,
       show_tooltips: settings.showTooltips,
+      ui_language: settings.uiLanguage,
     }),
     [
       settings.theme,
       settings.showTooltips,
+      settings.uiLanguage,
       engineMeta.accent,
       engineMeta.accentSoft,
       engineMeta.glow,
@@ -7155,7 +7307,7 @@ export const App: React.FC = () => {
         const reason =
           typeof data.reason === "string" && data.reason.trim()
             ? data.reason.trim()
-            : "AI 助手建议保存当前工程修改";
+            : t("app.toast.aiSuggestSave");
         const saveKind = String(data.save_kind ?? data.suggested_action ?? "utatan");
         const suggestedEngineRaw = String(data.suggested_engine ?? data.target_engine ?? "");
         const suggestedEngine =
@@ -7166,12 +7318,12 @@ export const App: React.FC = () => {
         if (saveKind === "export" && suggestedEngine) {
           const meta = ENGINE_META[suggestedEngine];
           showToast(reason, "info", {
-            label: `确认导出 ${meta.badge}`,
+            label: t("app.action.confirmExportEngine", { badge: meta.badge }),
             onClick: () => void handleExportEngine(suggestedEngine),
           });
         } else {
           showToast(reason, "info", {
-            label: "保存 .utatan",
+            label: t("app.action.saveUtatan"),
             onClick: () => void handleSaveKroll(),
           });
         }
@@ -7246,7 +7398,7 @@ export const App: React.FC = () => {
       const histEntry: HistoryEntry = {
         kind: "ai_transaction",
         txId,
-        title: txMsg.title || "AI 修改步骤",
+        title: txMsg.title || t("app.ai.defaultStepTitle"),
         beforeProject: cloneProject(beforeProj),
         afterProject: cloneProject(afterProj),
       };
@@ -7885,12 +8037,12 @@ export const App: React.FC = () => {
 
       <main className="spatial-stage">
         {/* Dedicated 42px Left Hardware Tool Rail (Clear Piano-to-Note Sightline Corridor) */}
-        <aside className="tool-rail" aria-label="Edit Tools">
+        <aside className="tool-rail" aria-label={t("app.rail.ariaLabel")}>
           <div className="tool-rail-group">
             <button
               className={`rail-btn ${tool === "select" ? "active" : ""}`}
-              aria-label="Select"
-              data-tip="选择 / 移动 / 框选音符（双击音符直改假名音素）"
+              aria-label={t("app.tool.select.aria")}
+              data-tip={t("app.tool.select.tip")}
               data-kbd={keymap["tool.select"] ? formatShortcutLabel(keymap["tool.select"]) : undefined}
               onClick={() => selectTool("select")}
             >
@@ -7898,8 +8050,8 @@ export const App: React.FC = () => {
             </button>
             <button
               className={`rail-btn ${tool === "split" ? "active" : ""}`}
-              aria-label="Split Note"
-              data-tip="切分音符（激光切割）"
+              aria-label={t("app.tool.split.aria")}
+              data-tip={t("app.tool.split.tip")}
               data-kbd={keymap["tool.split"] ? formatShortcutLabel(keymap["tool.split"]) : undefined}
               onClick={() => selectTool("split")}
             >
@@ -7907,8 +8059,8 @@ export const App: React.FC = () => {
             </button>
             <button
               className={`rail-btn ${tool === "merge" ? "active" : ""}`}
-              aria-label="Merge Notes"
-              data-tip="合并相邻音符"
+              aria-label={t("app.tool.merge.aria")}
+              data-tip={t("app.tool.merge.tip")}
               data-kbd={keymap["tool.merge"] ? formatShortcutLabel(keymap["tool.merge"]) : undefined}
               onClick={() => selectTool("merge")}
             >
@@ -7916,8 +8068,8 @@ export const App: React.FC = () => {
             </button>
             <button
               className={`rail-btn ${tool === "draw" ? "active" : ""}`}
-              aria-label="Draw Note"
-              data-tip="绘制新音符"
+              aria-label={t("app.tool.draw.aria")}
+              data-tip={t("app.tool.draw.tip")}
               data-kbd={keymap["tool.draw"] ? formatShortcutLabel(keymap["tool.draw"]) : undefined}
               onClick={() => selectTool("draw")}
             >
@@ -7925,8 +8077,8 @@ export const App: React.FC = () => {
             </button>
             <button
               className={`rail-btn ${tool === "slot_slice" ? "active" : ""}`}
-              aria-label="Slice Phrase Slot"
-              data-tip="切分乐句槽位边界"
+              aria-label={t("app.tool.slotSlice.aria")}
+              data-tip={t("app.tool.slotSlice.tip")}
               data-kbd={keymap["tool.slotSlice"] ? formatShortcutLabel(keymap["tool.slotSlice"]) : undefined}
               onClick={() => selectTool("slot_slice")}
             >
@@ -7937,8 +8089,8 @@ export const App: React.FC = () => {
 
             <button
               className={`rail-btn ${tool === "pitch_pen" ? "active" : ""}`}
-              aria-label="Pitch Pen"
-              data-tip="音高自由画笔（拖动笔绘 / Shift 直线 / Alt 擦除）"
+              aria-label={t("app.tool.pitchPen.aria")}
+              data-tip={t("app.tool.pitchPen.tip")}
               data-kbd={keymap["tool.pitchPen"] ? formatShortcutLabel(keymap["tool.pitchPen"]) : undefined}
               onClick={() => selectTool("pitch_pen")}
             >
@@ -7946,8 +8098,8 @@ export const App: React.FC = () => {
             </button>
             <button
               className={`rail-btn ${tool === "pitch_anchor" ? "active" : ""}`}
-              aria-label="Pitch Anchor"
-              data-tip="智能音高锚点（双击加点 / 框选缩放起伏）"
+              aria-label={t("app.tool.pitchAnchor.aria")}
+              data-tip={t("app.tool.pitchAnchor.tip")}
               data-kbd={keymap["tool.pitchAnchor"] ? formatShortcutLabel(keymap["tool.pitchAnchor"]) : undefined}
               onClick={() => selectTool("pitch_anchor")}
             >
@@ -7955,8 +8107,8 @@ export const App: React.FC = () => {
             </button>
             <button
               className={`rail-btn ${tool === "pitch_smooth" ? "active" : ""}`}
-              aria-label="Curve Smooth Brush"
-              data-tip="曲线平滑笔（柔化尖刺与过渡）"
+              aria-label={t("app.tool.pitchSmooth.aria")}
+              data-tip={t("app.tool.pitchSmooth.tip")}
               data-kbd={keymap["tool.pitchSmooth"] ? formatShortcutLabel(keymap["tool.pitchSmooth"]) : undefined}
               onClick={() => selectTool("pitch_smooth")}
             >
@@ -7964,8 +8116,8 @@ export const App: React.FC = () => {
             </button>
             <button
               className={`rail-btn ${tool === "pitch_eraser" ? "active" : ""}`}
-              aria-label="Curve Eraser"
-              data-tip="曲线橡皮擦（平滑还原 AI 基准线）"
+              aria-label={t("app.tool.pitchEraser.aria")}
+              data-tip={t("app.tool.pitchEraser.tip")}
               data-kbd={keymap["tool.pitchEraser"] ? formatShortcutLabel(keymap["tool.pitchEraser"]) : undefined}
               onClick={() => selectTool("pitch_eraser")}
             >
@@ -7976,8 +8128,8 @@ export const App: React.FC = () => {
 
             <button
               className={`rail-btn ${spotlight ? "active" : ""}`}
-              aria-label="Spotlight Focus"
-              data-tip="当前乐句聚光灯聚焦开关"
+              aria-label={t("app.view.spotlight.aria")}
+              data-tip={t("app.view.spotlight.tip")}
               data-kbd={keymap["view.toggleSpotlight"] ? formatShortcutLabel(keymap["view.toggleSpotlight"]) : undefined}
               onClick={() => setSpotlight((v) => !v)}
             >
@@ -7985,8 +8137,8 @@ export const App: React.FC = () => {
             </button>
             <button
               className={`rail-btn ${showPitchOverlay ? "active" : ""}`}
-              aria-label="Pitch Curve Overlay"
-              data-tip="显示 / 隐藏卷帘音高曲线叠层"
+              aria-label={t("app.view.pitchOverlay.aria")}
+              data-tip={t("app.view.pitchOverlay.tip")}
               data-kbd={keymap["view.togglePitchOverlay"] ? formatShortcutLabel(keymap["view.togglePitchOverlay"]) : undefined}
               onClick={() => setShowPitchOverlay((v) => !v)}
             >
@@ -7997,8 +8149,8 @@ export const App: React.FC = () => {
 
             <button
               className={`rail-btn track-dock-toggle ${trackDockOpen ? "active" : ""}`}
-              aria-label="Multi-Track Panel"
-              data-tip={`展开 / 收起多轨混音与轨道管理面板（共 ${project?.tracks.length ?? 1} 轨）`}
+              aria-label={t("app.view.trackDock.aria")}
+              data-tip={t("app.view.trackDock.tip", { count: project?.tracks.length ?? 1 })}
               data-kbd={keymap["view.toggleTrackDock"] ? formatShortcutLabel(keymap["view.toggleTrackDock"]) : undefined}
               onClick={() => setTrackDockOpen((v) => !v)}
             >
@@ -8015,7 +8167,11 @@ export const App: React.FC = () => {
                     key={trk.id}
                     className={`track-node ${project.active_track_index === idx ? "active" : ""}`}
                     style={{ "--trk-dot": trk.color || TRACK_COLORS[idx % TRACK_COLORS.length] } as React.CSSProperties}
-                    data-tip={`切换至音轨 ${idx + 1}（${trk.name} · ${trk.notes.length} 音符）`}
+                    data-tip={t("app.view.switchTrack.tip", {
+                      index: idx + 1,
+                      name: trk.name,
+                      count: trk.notes.length,
+                    })}
                     onClick={() => handleSelectTrack(idx)}
                   >
                     {idx + 1}
@@ -8028,8 +8184,8 @@ export const App: React.FC = () => {
           <div className="tool-rail-group">
             <button
               className={`rail-btn ${showVelocity ? "active" : ""}`}
-              aria-label="Expression Lanes"
-              data-tip="展开 / 收起底部多通道表现力曲线面板"
+              aria-label={t("app.view.expressionLanes.aria")}
+              data-tip={t("app.view.expressionLanes.tip")}
               data-kbd={keymap["view.toggleVelocity"] ? formatShortcutLabel(keymap["view.toggleVelocity"]) : undefined}
               onClick={() => setShowVelocity((v) => !v)}
             >
@@ -8413,7 +8569,7 @@ export const App: React.FC = () => {
             );
             setVoicebankHubOpen(false);
             if (bank.vocoder_ready !== false) {
-              showToast(`已切换当前歌姬：${bank.name}`, "ok");
+              showToast(t("app.toast.singerSwitched", { name: bank.name }), "ok");
             }
           }}
           onToggleMirrors={(next) => setSettings((prev) => ({ ...prev, useUpdateMirrors: next }))}
@@ -8428,7 +8584,8 @@ export const App: React.FC = () => {
             void downloadUpdateApi(settings.useUpdateMirrors)
               .then((st) => setUpdateState(st))
               .catch((err) => {
-                const msg = err instanceof Error ? err.message : "启动更新下载失败";
+                const msg =
+                  err instanceof Error ? err.message : t("app.err.updateDownloadStartFailed");
                 setUpdateState((prev) => (prev ? { ...prev, phase: "error", error: msg } : prev));
                 showToast(msg, "error");
               })
@@ -8458,16 +8615,16 @@ export const App: React.FC = () => {
             className="settings-modal confirm-dialog"
             role="dialog"
             aria-modal="true"
-            aria-label="Confirm New Blank Project"
+            aria-label={t("app.dialog.newProject.aria")}
             onMouseDown={(e) => e.stopPropagation()}
           >
             <div className="settings-header">
               <span className="settings-label" style={{ fontSize: 13 }}>
-                新建空白工程前是否保存当前工程？
+                {t("app.dialog.newProject.title")}
               </span>
               <button
                 className="icon-btn"
-                aria-label="Close Confirm Dialog"
+                aria-label={t("app.dialog.newProject.closeAria")}
                 disabled={newProjectSaving}
                 onClick={() => setNewProjectConfirmOpen(false)}
               >
@@ -8478,14 +8635,22 @@ export const App: React.FC = () => {
             <div className="settings-body">
               <div className="settings-hint" style={{ lineHeight: 1.6 }}>
                 {(() => {
-                  const totalN = project.tracks.reduce((sum, t) => sum + t.notes.length, 0);
-                  const noteInfo =
-                    totalN > 0
-                      ? `（${project.tracks.length} 轨，共 ${totalN} 个音符）`
-                      : project.tracks.length > 1
-                        ? `（${project.tracks.length} 轨）`
-                        : "";
-                  return `当前工程「${project.name || "Untitled"}」${noteInfo}。直接新建空白工程将清空当前工作区与自动恢复草稿，建议先保存。`;
+                  const totalN = project.tracks.reduce((sum, tItem) => sum + tItem.notes.length, 0);
+                  const projName = project.name || "Untitled";
+                  if (totalN > 0) {
+                    return t("app.dialog.newProject.descWithNotes", {
+                      name: projName,
+                      tracks: project.tracks.length,
+                      notes: totalN,
+                    });
+                  }
+                  if (project.tracks.length > 1) {
+                    return t("app.dialog.newProject.descWithTracks", {
+                      name: projName,
+                      tracks: project.tracks.length,
+                    });
+                  }
+                  return t("app.dialog.newProject.descPlain", { name: projName });
                 })()}
               </div>
 
@@ -8496,7 +8661,7 @@ export const App: React.FC = () => {
                   disabled={newProjectSaving}
                   onClick={() => void handleConfirmNewProject("discard")}
                 >
-                  不保存，直接新建
+                  {t("app.dialog.newProject.discard")}
                 </button>
 
                 <div className="confirm-dialog-right">
@@ -8506,7 +8671,7 @@ export const App: React.FC = () => {
                     disabled={newProjectSaving}
                     onClick={() => setNewProjectConfirmOpen(false)}
                   >
-                    取消
+                    {t("app.dialog.newProject.cancel")}
                   </button>
                   <button
                     type="button"
@@ -8514,7 +8679,9 @@ export const App: React.FC = () => {
                     disabled={newProjectSaving}
                     onClick={() => void handleConfirmNewProject("utatan")}
                   >
-                    {newProjectSaving ? "保存中..." : "保存并新建（.utatan）"}
+                    {newProjectSaving
+                      ? t("app.dialog.newProject.saving")
+                      : t("app.dialog.newProject.saveAndNew")}
                   </button>
                 </div>
               </div>
@@ -8541,7 +8708,7 @@ export const App: React.FC = () => {
           )}
           <button
             className="studio-toast-close"
-            aria-label="Close Toast"
+            aria-label={t("app.toast.closeAria")}
             onClick={() => setToast(null)}
           >
             <IconWinClose size={11} />

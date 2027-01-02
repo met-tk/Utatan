@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from "react";
 import type { BackingAudioMeta } from "../audio/synth";
+import { useI18n } from "../i18n";
 import {
-  LYRIC_LANGUAGE_LABELS,
   TRACK_COLORS,
   formatLangBracket,
   formatLangShort,
+  getLyricLanguageLabel,
   getSupportedLyricLanguages,
   type AuditionMode,
   type BuiltinSingerInfo,
@@ -131,6 +132,7 @@ export const TrackDock: React.FC<TrackDockProps> = ({
   onToggleTrackGhost,
   onToggleGhostsGlobal,
 }) => {
+  const { lang: uiLang, t } = useI18n();
   const [editingIdx, setEditingIdx] = useState<number | null>(null);
   const [draftName, setDraftName] = useState<string>("");
   const [offsetEditing, setOffsetEditing] = useState<boolean>(false);
@@ -142,7 +144,7 @@ export const TrackDock: React.FC<TrackDockProps> = ({
     }
   }, [backingOffsetMs, offsetEditing]);
 
-  const hasSolo = tracks.some((t) => t.solo);
+  const hasSolo = tracks.some((trk) => trk.solo);
   const beatStep = Math.max(60, Math.round(ticksPerBeat || 480));
   const gridStep = gridTicks > 0 ? gridTicks : 60;
   const gridShort = gridStepLabel(gridStep);
@@ -167,7 +169,7 @@ export const TrackDock: React.FC<TrackDockProps> = ({
   };
 
   return (
-    <aside className="track-dock" aria-label="Multi-Track Mixer">
+    <aside className="track-dock" aria-label={t("track.dockAria")}>
       <div className="track-dock-header">
         <span className="track-dock-count">
           {activeTrackIndex + 1}/{tracks.length}
@@ -176,8 +178,12 @@ export const TrackDock: React.FC<TrackDockProps> = ({
         <div className="track-dock-actions">
           <button
             className={`icon-btn ${backingMeta ? "active" : ""}`}
-            aria-label="Import Backing Audio"
-            data-tip={backingMeta ? `替换伴奏：${backingMeta.name}` : "导入伴奏音频"}
+            aria-label={t("track.backing.importAria")}
+            data-tip={
+              backingMeta
+                ? t("track.backing.replaceTip", { name: backingMeta.name })
+                : t("track.backing.importTip")
+            }
             onClick={onImportBackingClick}
           >
             <IconAudioTrack size={13} />
@@ -185,8 +191,12 @@ export const TrackDock: React.FC<TrackDockProps> = ({
 
           <button
             className={`icon-btn ${showGhostsGlobal ? "active" : ""}`}
-            aria-label="Toggle Ghost Notes"
-            data-tip={showGhostsGlobal ? "隐藏卷帘中的他轨参考音符" : "在卷帘中叠加显示他轨半透明参考音符"}
+            aria-label={t("track.ghost.globalAria")}
+            data-tip={
+              showGhostsGlobal
+                ? t("track.ghost.hideGlobalTip")
+                : t("track.ghost.showGlobalTip")
+            }
             onClick={onToggleGhostsGlobal}
           >
             {showGhostsGlobal ? <IconEye size={13} /> : <IconEyeOff size={13} />}
@@ -194,8 +204,8 @@ export const TrackDock: React.FC<TrackDockProps> = ({
 
           <button
             className="icon-btn"
-            aria-label="Add Vocal Track"
-            data-tip="新建人声轨道"
+            aria-label={t("track.add.aria")}
+            data-tip={t("track.add.tip")}
             onClick={onAddTrack}
           >
             <IconPlus size={13} />
@@ -208,7 +218,7 @@ export const TrackDock: React.FC<TrackDockProps> = ({
         {backingMeta ? (
           <div
             className={`track-card backing-card ${backingMuted ? "muted-state" : ""}`}
-            aria-label="Backing Track"
+            aria-label={t("track.backing.cardAria")}
           >
             <div className="track-color-bar backing-bar" />
             <div className="track-card-body">
@@ -216,7 +226,10 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                 <IconWaveform size={12} className="backing-wave-ico" />
                 <span
                   className="track-card-name"
-                  data-tip={`${backingMeta.name}（${formatDuration(backingMeta.durationSec)}，卷帘波形轨可直接拖动吸附，按住 Ctrl 自由放置）`}
+                  data-tip={t("track.backing.nameTip", {
+                    name: backingMeta.name,
+                    duration: formatDuration(backingMeta.durationSec),
+                  })}
                 >
                   {backingMeta.name}
                 </span>
@@ -228,8 +241,10 @@ export const TrackDock: React.FC<TrackDockProps> = ({
               <div className="track-card-controls">
                 <button
                   className={`ms-btn mute ${backingMuted ? "on" : ""}`}
-                  aria-label="Mute Backing"
-                  data-tip={backingMuted ? "取消伴奏静音" : "静音伴奏轨"}
+                  aria-label={t("track.backing.muteAria")}
+                  data-tip={
+                    backingMuted ? t("track.backing.unmuteTip") : t("track.backing.muteTip")
+                  }
                   onClick={onToggleBackingMute}
                 >
                   M
@@ -238,19 +253,21 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                 <input
                   type="range"
                   className="track-vol-slider backing-vol-slider"
-                  aria-label="Backing Volume"
+                  aria-label={t("track.backing.volumeAria")}
                   min={0}
                   max={1}
                   step={0.02}
                   value={backingVolume}
-                  data-tip={`伴奏音量 ${Math.round(backingVolume * 100)}%`}
+                  data-tip={t("track.backing.volumeTip", {
+                    pct: Math.round(backingVolume * 100),
+                  })}
                   onChange={(e) => onChangeBackingVolume(Number(e.target.value))}
                 />
 
                 <button
                   className="track-mini-btn"
-                  aria-label="Replace Backing Audio"
-                  data-tip="替换伴奏音频"
+                  aria-label={t("track.backing.replaceAria")}
+                  data-tip={t("track.backing.replaceBtnTip")}
                   onClick={onImportBackingClick}
                 >
                   <IconReplace size={11} />
@@ -258,8 +275,8 @@ export const TrackDock: React.FC<TrackDockProps> = ({
 
                 <button
                   className="track-mini-btn danger"
-                  aria-label="Remove Backing Audio"
-                  data-tip="移除伴奏轨"
+                  aria-label={t("track.backing.removeAria")}
+                  data-tip={t("track.backing.removeTip")}
                   onClick={onClearBacking}
                 >
                   <IconTrash size={11} />
@@ -268,20 +285,20 @@ export const TrackDock: React.FC<TrackDockProps> = ({
 
               <div
                 className="backing-align-row"
-                data-tip="毫秒级伴奏时间轴对齐（也可直接在卷帘顶部波形轨上左右拖动）"
+                data-tip={t("track.backing.alignRowTip")}
               >
                 <button
                   className="align-step-btn"
-                  aria-label="Shift Backing -100ms"
-                  data-tip="伴奏提前 100ms"
+                  aria-label={t("track.backing.shiftEarlierTip", { ms: 100 })}
+                  data-tip={t("track.backing.shiftEarlierTip", { ms: 100 })}
                   onClick={() => onChangeBackingOffsetMs(backingOffsetMs - 100)}
                 >
                   -100
                 </button>
                 <button
                   className="align-step-btn"
-                  aria-label="Shift Backing -10ms"
-                  data-tip="伴奏提前 10ms"
+                  aria-label={t("track.backing.shiftEarlierTip", { ms: 10 })}
+                  data-tip={t("track.backing.shiftEarlierTip", { ms: 10 })}
                   onClick={() => onChangeBackingOffsetMs(backingOffsetMs - 10)}
                 >
                   -10
@@ -291,8 +308,8 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                   type="text"
                   inputMode="numeric"
                   className={`backing-offset-pill ${offsetEditing ? "editing" : ""} ${Math.round(backingOffsetMs) !== 0 ? "nonzero" : ""}`}
-                  aria-label="Backing Offset Milliseconds"
-                  data-tip="单击输入毫秒偏移（方向键微调）/ 双击或右键归零 0ms（也可直接拖动卷帘波形轨）"
+                  aria-label={t("track.backing.offsetAria")}
+                  data-tip={t("track.backing.offsetTip")}
                   value={offsetEditing ? offsetDraft : formatOffsetMs(backingOffsetMs)}
                   onFocus={(e) => {
                     const raw = String(Math.round(backingOffsetMs));
@@ -344,16 +361,16 @@ export const TrackDock: React.FC<TrackDockProps> = ({
 
                 <button
                   className="align-step-btn"
-                  aria-label="Shift Backing +10ms"
-                  data-tip="伴奏延后 10ms"
+                  aria-label={t("track.backing.shiftLaterTip", { ms: 10 })}
+                  data-tip={t("track.backing.shiftLaterTip", { ms: 10 })}
                   onClick={() => onChangeBackingOffsetMs(backingOffsetMs + 10)}
                 >
                   +10
                 </button>
                 <button
                   className="align-step-btn"
-                  aria-label="Shift Backing +100ms"
-                  data-tip="伴奏延后 100ms"
+                  aria-label={t("track.backing.shiftLaterTip", { ms: 100 })}
+                  data-tip={t("track.backing.shiftLaterTip", { ms: 100 })}
                   onClick={() => onChangeBackingOffsetMs(backingOffsetMs + 100)}
                 >
                   +100
@@ -361,8 +378,8 @@ export const TrackDock: React.FC<TrackDockProps> = ({
 
                 <button
                   className="align-step-btn snap"
-                  aria-label="Align Backing to Playhead"
-                  data-tip="将伴奏起点对齐至当前播放头"
+                  aria-label={t("track.backing.snapAria")}
+                  data-tip={t("track.backing.snapTip")}
                   onClick={onAlignBackingToPlayhead}
                 >
                   <IconSnapPlayhead size={11} />
@@ -373,8 +390,8 @@ export const TrackDock: React.FC<TrackDockProps> = ({
         ) : (
           <button
             className="backing-empty-card"
-            aria-label="Import Backing Audio"
-            data-tip="点击导入伴奏 / 参考音频（支持 .wav / .mp3 / .ogg / .flac / .m4a，亦可直接拖入窗口）"
+            aria-label={t("track.backing.importAria")}
+            data-tip={t("track.backing.emptyCardTip")}
             onClick={onImportBackingClick}
           >
             <IconWaveform size={15} className="backing-wave-ico" />
@@ -402,8 +419,8 @@ export const TrackDock: React.FC<TrackDockProps> = ({
             >
               <button
                 className="track-color-bar"
-                aria-label="Cycle Track Color"
-                data-tip="点击切换音轨色标"
+                aria-label={t("track.color.aria")}
+                data-tip={t("track.color.tip")}
                 onClick={(e) => {
                   e.stopPropagation();
                   onCycleColor(idx);
@@ -430,7 +447,7 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                   ) : (
                     <span
                       className="track-card-name"
-                      data-tip="双击重命名音轨"
+                      data-tip={t("track.rename.tip")}
                       onDoubleClick={(e) => {
                         e.stopPropagation();
                         setDraftName(trk.name || `Vocal ${idx + 1}`);
@@ -440,7 +457,13 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                       {trk.name || `Vocal ${idx + 1}`}
                     </span>
                   )}
-                  <span className="track-card-notes" data-tip={`已填词 ${filledCount} / 共 ${trk.notes.length} 音符`}>
+                  <span
+                    className="track-card-notes"
+                    data-tip={t("track.notesCountTip", {
+                      filled: filledCount,
+                      total: trk.notes.length,
+                    })}
+                  >
                     {trk.notes.length}
                   </span>
                 </div>
@@ -448,16 +471,16 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                 <div className="track-card-controls" onClick={(e) => e.stopPropagation()}>
                   <button
                     className={`ms-btn mute ${trk.muted ? "on" : ""}`}
-                    aria-label="Mute Track"
-                    data-tip={trk.muted ? "取消静音" : "静音此轨"}
+                    aria-label={t("track.mute.aria")}
+                    data-tip={trk.muted ? t("track.mute.unmuteTip") : t("track.mute.muteTip")}
                     onClick={() => onToggleMute(idx)}
                   >
                     M
                   </button>
                   <button
                     className={`ms-btn solo ${trk.solo ? "on" : ""} ${dimmedBySolo ? "dimmed" : ""}`}
-                    aria-label="Solo Track"
-                    data-tip={trk.solo ? "取消独奏" : "独奏此轨"}
+                    aria-label={t("track.solo.aria")}
+                    data-tip={trk.solo ? t("track.solo.unsoloTip") : t("track.solo.soloTip")}
                     onClick={() => onToggleSolo(idx)}
                   >
                     S
@@ -466,20 +489,22 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                   <input
                     type="range"
                     className="track-vol-slider"
-                    aria-label="Track Volume"
+                    aria-label={t("track.volume.aria")}
                     min={0}
                     max={1.5}
                     step={0.05}
                     value={vol}
-                    data-tip={`轨音量 ${Math.round(vol * 100)}%`}
+                    data-tip={t("track.volume.tip", { pct: Math.round(vol * 100) })}
                     onChange={(e) => onChangeVolume(idx, Number(e.target.value))}
                   />
 
                   {!isActive && (
                     <button
                       className={`track-mini-btn ${ghostOn && showGhostsGlobal ? "on" : ""}`}
-                      aria-label="Toggle Track Ghost"
-                      data-tip={ghostOn ? "隐藏此轨幽灵音符" : "显示此轨幽灵音符"}
+                      aria-label={t("track.ghost.trackAria")}
+                      data-tip={
+                        ghostOn ? t("track.ghost.hideTrackTip") : t("track.ghost.showTrackTip")
+                      }
                       onClick={() => onToggleTrackGhost(idx)}
                     >
                       {ghostOn ? <IconEye size={11} /> : <IconEyeOff size={11} />}
@@ -488,8 +513,8 @@ export const TrackDock: React.FC<TrackDockProps> = ({
 
                   <button
                     className="track-mini-btn"
-                    aria-label="Duplicate Track"
-                    data-tip="复制轨道"
+                    aria-label={t("track.duplicate.aria")}
+                    data-tip={t("track.duplicate.tip")}
                     onClick={() => onDuplicateTrack(idx)}
                   >
                     <IconDuplicate size={11} />
@@ -497,8 +522,8 @@ export const TrackDock: React.FC<TrackDockProps> = ({
 
                   <button
                     className="track-mini-btn danger"
-                    aria-label="Delete Track"
-                    data-tip="删除轨道"
+                    aria-label={t("track.delete.aria")}
+                    data-tip={t("track.delete.tip")}
                     disabled={tracks.length <= 1}
                     onClick={() => onDeleteTrack(idx)}
                   >
@@ -511,8 +536,8 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                   <IconOffset size={11} className="track-align-ico" />
                   <button
                     className="align-step-btn"
-                    aria-label="Shift Track Left 1 Beat"
-                    data-tip={`整轨音符与槽位左移 1 拍（-${beatStep}t）`}
+                    aria-label={t("track.align.leftBeatAria")}
+                    data-tip={t("track.align.leftBeatTip", { ticks: beatStep })}
                     disabled={!hasNotes}
                     onClick={() => onShiftTrackTicks(idx, -beatStep)}
                   >
@@ -520,8 +545,8 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                   </button>
                   <button
                     className="align-step-btn"
-                    aria-label="Shift Track Left 1 Grid"
-                    data-tip={`整轨音符与槽位左移 1 格（-${gridStep}t）`}
+                    aria-label={t("track.align.leftGridAria")}
+                    data-tip={t("track.align.leftGridTip", { ticks: gridStep })}
                     disabled={!hasNotes}
                     onClick={() => onShiftTrackTicks(idx, -gridStep)}
                   >
@@ -529,8 +554,8 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                   </button>
                   <button
                     className="align-step-btn snap"
-                    aria-label="Align Track to Playhead"
-                    data-tip="将本轨首音符对齐至当前播放头"
+                    aria-label={t("track.align.snapAria")}
+                    data-tip={t("track.align.snapTip")}
                     disabled={!hasNotes}
                     onClick={() => onAlignTrackToPlayhead(idx)}
                   >
@@ -538,8 +563,8 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                   </button>
                   <button
                     className="align-step-btn"
-                    aria-label="Shift Track Right 1 Grid"
-                    data-tip={`整轨音符与槽位右移 1 格（+${gridStep}t）`}
+                    aria-label={t("track.align.rightGridAria")}
+                    data-tip={t("track.align.rightGridTip", { ticks: gridStep })}
                     disabled={!hasNotes}
                     onClick={() => onShiftTrackTicks(idx, gridStep)}
                   >
@@ -547,8 +572,8 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                   </button>
                   <button
                     className="align-step-btn"
-                    aria-label="Shift Track Right 1 Beat"
-                    data-tip={`整轨音符与槽位右移 1 拍（+${beatStep}t）`}
+                    aria-label={t("track.align.rightBeatAria")}
+                    data-tip={t("track.align.rightBeatTip", { ticks: beatStep })}
                     disabled={!hasNotes}
                     onClick={() => onShiftTrackTicks(idx, beatStep)}
                   >
@@ -565,8 +590,8 @@ export const TrackDock: React.FC<TrackDockProps> = ({
 
                   const globalLabel =
                     auditionMode === "diffsinger" && defaultDsBank
-                      ? `${defaultDsBank.name}${defaultDiffsingerSpeaker ? ` · ${defaultDiffsingerSpeaker}` : ""} ${formatLangBracket(defaultDsBank.languages)}`
-                      : `${defaultVvSinger?.character ?? "默认歌姬"} ${formatLangBracket(defaultVvSinger?.languages ?? ["ja"])}`;
+                      ? `${defaultDsBank.name}${defaultDiffsingerSpeaker ? ` · ${defaultDiffsingerSpeaker}` : ""} ${formatLangBracket(defaultDsBank.languages, uiLang)}`
+                      : `${defaultVvSinger?.character ?? t("track.singer.defaultFallback")} ${formatLangBracket(defaultVvSinger?.languages ?? ["ja"], uiLang)}`;
                   const globalLangs =
                     auditionMode === "diffsinger" && defaultDsBank
                       ? defaultDsBank.languages
@@ -611,7 +636,7 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                       <IconVoiceWave size={11} className="track-singer-ico" />
                       <select
                         className="track-singer-select"
-                        aria-label="Track AI Singer"
+                        aria-label={t("track.singer.aria")}
                         value={selectValue}
                         onChange={(e) => {
                           const raw = e.target.value;
@@ -650,16 +675,18 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                           }
                         }}
                       >
-                        <option value="">全局 · {globalLabel}</option>
+                        <option value="">
+                          {t("track.singer.globalOption", { label: globalLabel })}
+                        </option>
                         {missingBankId && (
                           <option value={`ds:${missingBankId}`}>
-                            未下载 · {missingBankId}
+                            {t("track.singer.missingOption", { id: missingBankId })}
                           </option>
                         )}
                         {installedDiffSingers.length > 0 && (
-                          <optgroup label="DiffSinger 多语歌姬">
+                          <optgroup label={t("track.singer.groupDiffSinger")}>
                             {installedDiffSingers.map((bank) => {
-                              const tag = formatLangBracket(bank.languages);
+                              const tag = formatLangBracket(bank.languages, uiLang);
                               if (bank.speakers.length > 1) {
                                 return bank.speakers.map((spk) => (
                                   <option
@@ -679,10 +706,10 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                           </optgroup>
                         )}
                         {builtinSingers.length > 0 && (
-                          <optgroup label="VOICEVOX 内置歌姬">
+                          <optgroup label={t("track.singer.groupVoicevox")}>
                             {builtinSingers.map((sg) => (
                               <option key={sg.id} value={`vv:${sg.id}`}>
-                                {sg.name} {formatLangBracket(sg.languages ?? ["ja"])}
+                                {sg.name} {formatLangBracket(sg.languages ?? ["ja"], uiLang)}
                               </option>
                             ))}
                           </optgroup>
@@ -691,28 +718,29 @@ export const TrackDock: React.FC<TrackDockProps> = ({
                       <div
                         className="track-lang-switch"
                         role="group"
-                        aria-label="Track Render Language"
+                        aria-label={t("track.lang.aria")}
                         onClick={(e) => e.stopPropagation()}
                       >
-                        {supportedLangs.map((lang) => {
-                          const isLangActive = lang === effectiveTrackLang;
+                        {supportedLangs.map((langCode) => {
+                          const isLangActive = langCode === effectiveTrackLang;
+                          const langName = getLyricLanguageLabel(langCode, uiLang);
                           return (
                             <button
-                              key={lang}
+                              key={langCode}
                               type="button"
-                              className={`track-lang-btn lang-${lang} ${isLangActive ? "active" : ""}`}
+                              className={`track-lang-btn lang-${langCode} ${isLangActive ? "active" : ""}`}
                               aria-pressed={isLangActive}
                               data-tip={
                                 isLangActive
-                                  ? `本轨演唱语言：${LYRIC_LANGUAGE_LABELS[lang]}`
-                                  : `切换本轨演唱语言为${LYRIC_LANGUAGE_LABELS[lang]}`
+                                  ? t("track.lang.activeTip", { lang: langName })
+                                  : t("track.lang.switchTip", { lang: langName })
                               }
                               onClick={(e) => {
                                 e.stopPropagation();
-                                onChangeTrackLanguage(idx, lang);
+                                onChangeTrackLanguage(idx, langCode);
                               }}
                             >
-                              {formatLangShort(lang)}
+                              {formatLangShort(langCode, uiLang)}
                             </button>
                           );
                         })}

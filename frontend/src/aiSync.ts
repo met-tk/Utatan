@@ -1,3 +1,4 @@
+import { normalizeUiLanguage, setUiLanguage, type UiLanguage } from "./i18n";
 import { THEME_PALETTES, type AiWindowPrefs, type ThemePresetId } from "./types";
 
 export const AI_WINDOW_SYNC_CHANNEL = "utatan_ai_window_sync_v1";
@@ -13,6 +14,7 @@ export interface AiThemeState {
   accent_glow: string;
   is_light: boolean;
   show_tooltips: boolean;
+  ui_language?: UiLanguage;
 }
 
 export interface AiWorkspaceContextHint {
@@ -56,7 +58,12 @@ export function applyAiThemeToDocument(state: {
   accent_soft: string;
   accent_glow: string;
   is_light: boolean;
+  ui_language?: UiLanguage | string;
 }): void {
+  const syncedLang = normalizeUiLanguage(state.ui_language);
+  if (syncedLang) {
+    setUiLanguage(syncedLang, { broadcast: false, persistStandalone: false });
+  }
   const hasOwnTheme =
     typeof state.theme === "string" &&
     Object.prototype.hasOwnProperty.call(THEME_PALETTES, state.theme);

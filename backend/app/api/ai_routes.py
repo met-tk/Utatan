@@ -15,9 +15,10 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.ai.schemas import DriverId, INTERNAL_MCP_TOKEN, MCP_SESSION_TOKEN, RevertMode, get_mcp_http_url
-from app.ai.session_manager import ai_session_manager
-from app.ai.workspace_store import ALLOWED_UI_COMMANDS, live_workspace
+from app.ai.session_manager import SessionBusyError, ai_session_manager
+from app.ai.workspace_store import ALLOWED_UI_COMMANDS, CheckpointRequiredError, live_workspace
 from app.core.security import SESSION_TOKEN
+from app.i18n import t as _t
 
 logger = logging.getLogger("utatan.ai.routes")
 
@@ -101,9 +102,9 @@ async def update_ai_config(request: Request) -> dict[str, Any]:
     try:
         body = await request.json()
     except Exception as exc:
-        raise HTTPException(status_code=422, detail="AI 配置请求 JSON 格式无效") from exc
+        raise HTTPException(status_code=422, detail=_t("ai_core.route.invalid_config_json")) from exc
     if not isinstance(body, dict):
-        raise HTTPException(status_code=422, detail="AI 配置请求体必须是对象")
+        raise HTTPException(status_code=422, detail=_t("ai_core.route.config_must_be_object"))
     try:
         return ai_session_manager.update_config(body)
     except (ValueError, TypeError) as exc:
@@ -148,7 +149,7 @@ def create_ai_session(req: Optional[CreateSessionRequest] = None) -> dict[str, A
 def get_ai_session(session_id: str) -> dict[str, Any]:
     detail = ai_session_manager.get_session(session_id)
     if detail is None:
-        raise HTTPException(status_code=404, detail="会话不存在")
+        raise HTTPException(status_code=404, detail=_t("ai_core.route.session_not_found"))
     return detail
 
 
@@ -156,7 +157,7 @@ def get_ai_session(session_id: str) -> dict[str, Any]:
 async def delete_ai_session(session_id: str) -> dict[str, bool]:
     deleted = await ai_session_manager.delete_session(session_id)
     if not deleted:
-        raise HTTPException(status_code=404, detail="会话不存在")
+        raise HTTPException(status_code=404, detail=_t("ai_core.route.session_not_found"))
     return {"deleted": True}
 
 
@@ -172,8 +173,10 @@ async def send_ai_message(session_id: str, req: SendMessageRequest) -> dict[str,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SessionBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=409 if "正在处理" in str(exc) else 400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @ai_router.post("/sessions/{session_id}/cancel")
@@ -264,9 +267,18 @@ def revert_ai_transaction(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except CheckpointRequiredError as exc:
+        return {
+            "ok": False,
+            "reverted": False,
+            "tx_id": tx_id,
+            "requires_checkpoint": True,
+            "error": str(exc),
+            "transactions": live_workspace.list_transactions(),
+        }
     except ValueError as exc:
         msg = str(exc)
-        if mode == "single" and ("checkpoint" in msg or "后续" in msg or "冲突" in msg):
+        if mode == "single" and "checkpoint" in msg.lower():
             return {
                 "ok": False,
                 "reverted": False,
@@ -298,13 +310,13 @@ async def dispatch_ui_command(request: Request) -> dict[str, Any]:
     try:
         body = await request.json()
     except Exception as exc:
-        raise HTTPException(status_code=422, detail="UI 指令 JSON 格式无效") from exc
+        raise HTTPException(status_code=422, detail=_t("ai_core.route.invalid_ui_cmd_json")) from exc
     if not isinstance(body, dict):
-        raise HTTPException(status_code=422, detail="UI 指令请求体必须是对象")
+        raise HTTPException(status_code=422, detail=_t("ai_core.route.ui_cmd_must_be_object"))
 
     command = str(body.get("command") or "").strip()
     if command not in ALLOWED_UI_COMMANDS:
-        raise HTTPException(status_code=400, detail=f"不支持的 UI 指令: {command}")
+        raise HTTPException(status_code=400, detail=_t("ai_core.route.unsupported_ui_cmd", command=command))
 
     if isinstance(body.get("payload"), dict):
         payload = dict(body["payload"])
@@ -417,13 +429,13 @@ async def mcp_streamable_http_post(request: Request) -> Response:
     if not _verify_mcp_bearer(request):
         return JSONResponse(
             status_code=401,
-            content={"detail": "Missing or invalid MCP bearer token"},
+            content={"detail": _t("ai_core.route.mcp_invalid_bearer")},
             headers={"WWW-Authenticate": "Bearer"},
         )
     try:
         from app.ai.mcp_server import handle_mcp_http_post
     except ImportError as exc:
-        raise HTTPException(status_code=503, detail="MCP 服务模块尚未就绪") from exc
+        raise HTTPException(status_code=503, detail=_t("ai_core.route.mcp_unavailable")) from exc
     return await handle_mcp_http_post(request)
 
 
@@ -432,13 +444,13 @@ async def mcp_streamable_http_get(request: Request) -> Response:
     if not _verify_mcp_bearer(request):
         return JSONResponse(
             status_code=401,
-            content={"detail": "Missing or invalid MCP bearer token"},
+            content={"detail": _t("ai_core.route.mcp_invalid_bearer")},
             headers={"WWW-Authenticate": "Bearer"},
         )
     try:
         from app.ai.mcp_server import handle_mcp_http_get
     except ImportError as exc:
-        raise HTTPException(status_code=503, detail="MCP 服务模块尚未就绪") from exc
+        raise HTTPException(status_code=503, detail=_t("ai_core.route.mcp_unavailable")) from exc
     return await handle_mcp_http_get(request)
 
 
@@ -447,11 +459,11 @@ async def mcp_streamable_http_delete(request: Request) -> Response:
     if not _verify_mcp_bearer(request):
         return JSONResponse(
             status_code=401,
-            content={"detail": "Missing or invalid MCP bearer token"},
+            content={"detail": _t("ai_core.route.mcp_invalid_bearer")},
             headers={"WWW-Authenticate": "Bearer"},
         )
     try:
         from app.ai.mcp_server import handle_mcp_http_delete
     except ImportError as exc:
-        raise HTTPException(status_code=503, detail="MCP 服务模块尚未就绪") from exc
+        raise HTTPException(status_code=503, detail=_t("ai_core.route.mcp_unavailable")) from exc
     return await handle_mcp_http_delete(request)

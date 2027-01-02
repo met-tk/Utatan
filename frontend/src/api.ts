@@ -1,3 +1,4 @@
+import { UI_LANGUAGE_META, getUiLanguage, t, type UiLanguage } from "./i18n";
 import type {
   AudioComputeStatus,
   BuiltinSingerStatus,
@@ -59,39 +60,43 @@ export interface NotepadSyncState {
   accent_glow: string;
   is_light: boolean;
   show_tooltips: boolean;
+  ui_language?: UiLanguage;
   sticky_prefs?: StickyNotePrefs | null;
   load_epoch: number;
   revision: number;
 }
 
+export interface PyWebViewApi {
+  get_session_token?: () => Promise<string>;
+  set_ui_language?: (lang: string) => Promise<boolean>;
+  minimize_window?: () => Promise<void>;
+  toggle_maximize?: () => Promise<boolean>;
+  close_window?: () => Promise<boolean | void>;
+  start_drag?: () => Promise<boolean>;
+  start_resize?: (edge: string) => Promise<boolean>;
+  is_maximized?: () => Promise<boolean>;
+  pick_open_file?: () => Promise<string | null>;
+  pick_save_file?: (defaultName: string, ext: string) => Promise<string | null>;
+  pick_voicebank_dir?: () => Promise<string | null>;
+  pick_diffsinger_archive?: () => Promise<string | null>;
+  open_notepad_window?: (opts?: NotepadWindowOpenOpts) => Promise<boolean>;
+  close_notepad_window?: () => Promise<boolean>;
+  toggle_notepad_window?: (opts?: NotepadWindowOpenOpts) => Promise<boolean>;
+  is_notepad_open?: () => Promise<boolean>;
+  open_ai_window?: (opts?: AiWindowOpenOpts) => Promise<boolean>;
+  close_ai_window?: () => Promise<boolean>;
+  toggle_ai_window?: (opts?: AiWindowOpenOpts) => Promise<boolean>;
+  is_ai_open?: () => Promise<boolean>;
+  set_on_top?: (enabled: boolean) => Promise<boolean>;
+  set_opacity?: (opacity: number) => Promise<boolean>;
+  set_collapsed?: (collapsed: boolean, expandedHeight?: number) => Promise<boolean>;
+  get_bounds?: () => Promise<NotepadWindowBounds | null>;
+}
+
 declare global {
   interface Window {
     pywebview?: {
-      api?: {
-        get_session_token?: () => Promise<string>;
-        minimize_window?: () => Promise<void>;
-        toggle_maximize?: () => Promise<boolean>;
-        close_window?: () => Promise<boolean | void>;
-        start_drag?: () => Promise<boolean>;
-        start_resize?: (edge: string) => Promise<boolean>;
-        is_maximized?: () => Promise<boolean>;
-        pick_open_file?: () => Promise<string | null>;
-        pick_save_file?: (defaultName: string, ext: string) => Promise<string | null>;
-        pick_voicebank_dir?: () => Promise<string | null>;
-        pick_diffsinger_archive?: () => Promise<string | null>;
-        open_notepad_window?: (opts?: NotepadWindowOpenOpts) => Promise<boolean>;
-        close_notepad_window?: () => Promise<boolean>;
-        toggle_notepad_window?: (opts?: NotepadWindowOpenOpts) => Promise<boolean>;
-        is_notepad_open?: () => Promise<boolean>;
-        open_ai_window?: (opts?: AiWindowOpenOpts) => Promise<boolean>;
-        close_ai_window?: () => Promise<boolean>;
-        toggle_ai_window?: (opts?: AiWindowOpenOpts) => Promise<boolean>;
-        is_ai_open?: () => Promise<boolean>;
-        set_on_top?: (enabled: boolean) => Promise<boolean>;
-        set_opacity?: (opacity: number) => Promise<boolean>;
-        set_collapsed?: (collapsed: boolean, expandedHeight?: number) => Promise<boolean>;
-        get_bounds?: () => Promise<NotepadWindowBounds | null>;
-      };
+      api?: PyWebViewApi;
     };
   }
 }
@@ -122,7 +127,10 @@ export async function getSessionToken(): Promise<string> {
 
 export async function authHeaders(extra?: Record<string, string>): Promise<Record<string, string>> {
   const token = await getSessionToken();
+  const lang = getUiLanguage();
   return {
+    "X-Utatan-Lang": lang,
+    "Accept-Language": UI_LANGUAGE_META[lang].htmlLang,
     ...(token ? { "X-Utatan-Token": token } : {}),
     ...(extra ?? {}),
   };
@@ -164,7 +172,7 @@ async function extractErrorMessage(res: Response): Promise<string> {
     }
     return text.slice(0, 220);
   }
-  return `请求失败（HTTP ${res.status}）`;
+  return t("api.requestFailed", { status: res.status });
 }
 
 async function handleJson<T>(res: Response): Promise<T> {

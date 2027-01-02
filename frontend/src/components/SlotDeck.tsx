@@ -1,8 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { t, useI18n } from "../i18n";
 import {
-  LYRIC_LANGUAGE_LABELS,
   SECTION_COLORS,
-  formatLangShort,
   type LyricLanguage,
   type MoraUnit,
   type NoteItem,
@@ -94,11 +93,14 @@ interface DeckSlotMenuState {
   slot: PhraseSlot;
 }
 
-const SLOT_LANG_CHOICES: Array<{ value: LyricLanguage | null; short: string; label: string }> = [
-  { value: null, short: "轨", label: "跟随轨道" },
-  { value: "zh", short: "中", label: "中文" },
-  { value: "ja", short: "日", label: "日语" },
-  { value: "en", short: "英", label: "英语" },
+const SLOT_LANG_CHOICES: ReadonlyArray<{
+  value: LyricLanguage | null;
+  key: "inherit" | LyricLanguage;
+}> = [
+  { value: null, key: "inherit" },
+  { value: "zh", key: "zh" },
+  { value: "ja", key: "ja" },
+  { value: "en", key: "en" },
 ];
 
 export const SlotDeck: React.FC<SlotDeckProps> = ({
@@ -138,6 +140,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
   onClickMora,
   onSelectReading,
 }) => {
+  useI18n();
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkText, setBulkText] = useState("");
   const [pillBubble, setPillBubble] = useState<PillBubbleState | null>(null);
@@ -653,7 +656,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <span
               className={`deck-counter-pill ${totalOverflow > 0 ? "overflow" : isExact ? "exact" : ""}`}
-              data-tip="已填音符 / 乐轨总音符"
+              data-tip={t("slot.header.counterTip")}
             >
               {totalAssigned}/{totalNotes}
               {totalOverflow > 0 ? ` +${totalOverflow}` : ""}
@@ -663,24 +666,24 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
           <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
             <button
               className="icon-btn"
-              aria-label="Auto Structure"
-              data-tip="按休止符自动重排段落与乐句槽位"
+              aria-label={t("slot.header.autoStructureAria")}
+              data-tip={t("slot.header.autoStructureTip")}
               onClick={onAutoDetectStructure}
             >
               <IconAutoStructure size={14} />
             </button>
             <button
               className="icon-btn"
-              aria-label="Add Section"
-              data-tip="新增曲式段落"
+              aria-label={t("slot.header.addSectionAria")}
+              data-tip={t("slot.header.addSectionTip")}
               onClick={onAddSection}
             >
               <IconPlus size={14} />
             </button>
             <button
               className={`icon-btn ${bulkOpen ? "active" : ""}`}
-              aria-label="Bulk Fill Slots"
-              data-tip="批量多行歌词一键按句灌入槽位"
+              aria-label={t("slot.header.bulkFillAria")}
+              data-tip={t("slot.header.bulkFillTip")}
               onClick={() => setBulkOpen((v) => !v)}
             >
               <IconBulkPour size={14} />
@@ -707,7 +710,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
       {bulkOpen && (
         <div className="bulk-pour-box">
           <div className="popover-caption" style={{ marginBottom: 0 }}>
-            每行对应一个预留乐句槽位（Ctrl+Enter 灌入）
+            {t("slot.bulk.caption")}
           </div>
           <textarea
             className="bulk-textarea"
@@ -727,8 +730,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
           <div className="bulk-actions">
             <button
               className="icon-btn active"
-              aria-label="Apply Bulk Fill"
-              data-tip="执行按行灌入"
+              aria-label={t("slot.bulk.applyAria")}
+              data-tip={t("slot.bulk.applyTip")}
               disabled={!bulkText.trim()}
               onClick={() => {
                 onBulkPour(bulkText);
@@ -799,7 +802,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                     sourceId: section.id,
                     sourceSectionId: section.id,
                     color: section.color,
-                    badge: "段",
+                    badge: t("slot.section.dragBadge"),
                     label: section.label,
                     subCount: secSlots.length,
                   });
@@ -824,8 +827,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                   <button
                     className="icon-btn"
                     style={{ height: 18, minWidth: 18, padding: 0 }}
-                    aria-label="Toggle Section"
-                    data-tip={isCollapsed ? "展开段落" : "折叠段落"}
+                    aria-label={t("slot.section.toggleAria")}
+                    data-tip={isCollapsed ? t("slot.section.expandTip") : t("slot.section.collapseTip")}
                     onClick={() => toggleCollapse(section.id)}
                   >
                     <IconChevron size={12} collapsed={isCollapsed} />
@@ -854,7 +857,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                   ) : (
                     <span
                       className="section-roman"
-                      data-tip="双击重命名段落 / 拖动重排段落"
+                      data-tip={t("slot.section.labelTip")}
                       onDoubleClick={() => {
                         setEditingSecId(section.id);
                         setEditingSecLabel(section.label);
@@ -866,7 +869,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                       {section.label}
                     </span>
                   )}
-                  <span className="section-count-pill" data-tip={`本段包含 ${secSlots.length} 个乐句槽位`}>
+                  <span className="section-count-pill" data-tip={t("slot.section.countTip", { count: secSlots.length })}>
                     {secSlots.length}
                   </span>
                 </div>
@@ -877,8 +880,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                       type="button"
                       className="icon-btn sec-hover-act"
                       style={{ height: 20, minWidth: 20 }}
-                      aria-label="Loop Section"
-                      data-tip="跳转至本段落播放"
+                      aria-label={t("slot.section.playAria")}
+                      data-tip={t("slot.section.playTip")}
                       onClick={(e) => {
                         e.stopPropagation();
                         onPlaySectionLoop(section);
@@ -892,9 +895,9 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                       type="button"
                       className="icon-btn sec-hover-act"
                       style={{ height: 20, minWidth: 20 }}
-                      aria-label="Merge With Next Section"
+                      aria-label={t("slot.section.mergeAria")}
                       disabled={!canMergeSec}
-                      data-tip="与下一段落合并"
+                      data-tip={t("slot.section.mergeTip")}
                       onClick={(e) => {
                         e.stopPropagation();
                         onMergeSectionWithNext(section.id);
@@ -908,9 +911,9 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                       type="button"
                       className="icon-btn danger sec-hover-act"
                       style={{ height: 20, minWidth: 20 }}
-                      aria-label="Delete Section"
+                      aria-label={t("slot.section.deleteAria")}
                       disabled={!canDeleteSec}
-                      data-tip="删除曲式段落（所属乐句归入相邻段落）"
+                      data-tip={t("slot.section.deleteTip")}
                       onClick={(e) => {
                         e.stopPropagation();
                         onDeleteSection(section.id);
@@ -923,8 +926,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                     type="button"
                     className="icon-btn"
                     style={{ height: 20, minWidth: 20 }}
-                    aria-label="Add Slot"
-                    data-tip="在本段追加空白乐句槽位"
+                    aria-label={t("slot.section.addSlotAria")}
+                    data-tip={t("slot.section.addSlotTip")}
                     onClick={() => onAddSlotInSection(section.id)}
                   >
                     <IconPlus size={12} />
@@ -940,7 +943,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                       data-section-header-drop={section.id}
                     >
                       <span className="section-receive-dot" />
-                      <span>移入段落「{section.label}」</span>
+                      <span>{t("slot.section.receiveBand", { label: section.label })}</span>
                     </div>
                   )}
 
@@ -949,7 +952,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                       className="section-empty-dropzone"
                       data-section-header-drop={section.id}
                       onClick={() => onAddSlotInSection(section.id)}
-                      data-tip="点击追加空白槽位，或将其他乐句槽位拖入此段落"
+                      data-tip={t("slot.section.emptyDropTip")}
                     >
                       <IconPlus size={11} />
                     </div>
@@ -976,10 +979,11 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                     const isLangOpen = langPopover?.slotId === sl.id;
                     const slotPlaceholder =
                       effectiveSlotLang === "zh"
-                        ? "汉字 / 拼音"
+                        ? t("slot.placeholder.zh")
                         : effectiveSlotLang === "en"
-                          ? "English"
-                          : "かな / 漢字";
+                          ? t("slot.placeholder.en")
+                          : t("slot.placeholder.ja");
+                    const effectiveSlotLangLabel = t(`slot.langChoice.${effectiveSlotLang}.label`);
 
                     return (
                       <div
@@ -1004,7 +1008,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                             sourceSectionId: section.id,
                             color: section.color,
                             badge: String(sl.index + 1).padStart(2, "0"),
-                            label: sl.lyric_text.trim() || "空白槽位",
+                            label: sl.lyric_text.trim() || t("slot.card.emptyLabel"),
                           });
                         }}
                         onContextMenu={(e) => {
@@ -1028,14 +1032,14 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                       >
                         {isDropOver && (
                           <span className={`slot-drop-badge ${isDropCopy ? "copy" : "swap"}`}>
-                            {isDropCopy ? "复制" : "交换"}
+                            {isDropCopy ? t("slot.card.dropCopy") : t("slot.card.dropSwap")}
                           </span>
                         )}
                       {/* Top Row: Drag Grip + Index + Language Badge + Rhythm Dot Matrix + Ratio + Quick Actions */}
                       <div className="slot-card-top">
                         <span
                           className="slot-grip"
-                          data-tip="拖动交换槽位歌词（按住 Shift 复制；拖到段落标题可跨段移动）"
+                          data-tip={t("slot.card.gripTip")}
                         >
                           <IconGrip size={12} />
                         </span>
@@ -1047,11 +1051,11 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                         <button
                           type="button"
                           className={`slot-lang-btn ${isLangOverride ? `override lang-${sl.lyric_language}` : "inherited"} ${isLangOpen ? "open" : ""}`}
-                          aria-label="Slot Render Language"
+                          aria-label={t("slot.card.langAria")}
                           data-tip={
                             isLangOverride
-                              ? `本句独立演唱语言：${LYRIC_LANGUAGE_LABELS[effectiveSlotLang]}（点击切换或恢复跟随轨道）`
-                              : `跟随轨道演唱语言：${LYRIC_LANGUAGE_LABELS[effectiveSlotLang]}（点击为本句单独指定语言）`
+                              ? t("slot.card.langOverrideTip", { lang: effectiveSlotLangLabel })
+                              : t("slot.card.langInheritTip", { lang: effectiveSlotLangLabel })
                           }
                           onMouseDown={(e) => e.stopPropagation()}
                           onClick={(e) => {
@@ -1072,7 +1076,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                             setLangPopover({ x: left, y: top, slotId: sl.id });
                           }}
                         >
-                          {formatLangShort(effectiveSlotLang)}
+                          {t(`slot.langChoice.${effectiveSlotLang}.short`)}
                         </button>
 
                         <div className="rhythm-dots">
@@ -1113,8 +1117,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                           <button
                             className="icon-btn"
                             style={{ height: 20, minWidth: 20, padding: 0 }}
-                            aria-label="Loop Phrase"
-                            data-tip="跳转至此句播放"
+                            aria-label={t("slot.card.playAria")}
+                            data-tip={t("slot.card.playTip")}
                             data-kbd="Alt+Space"
                             onClick={(e) => {
                               e.stopPropagation();
@@ -1128,8 +1132,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                           <button
                             className="icon-btn"
                             style={{ height: 20, minWidth: 20, padding: 0 }}
-                            aria-label="Clone Slot"
-                            data-tip="克隆此句槽位"
+                            aria-label={t("slot.card.cloneAria")}
+                            data-tip={t("slot.card.cloneTip")}
                             onClick={(e) => {
                               e.stopPropagation();
                               onDuplicateSlot(sl.id);
@@ -1142,8 +1146,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                             <button
                               className="icon-btn"
                               style={{ height: 20, minWidth: 20, padding: 0 }}
-                              aria-label="Merge Next Slot"
-                              data-tip="与下一乐句槽位合并"
+                              aria-label={t("slot.card.mergeAria")}
+                              data-tip={t("slot.card.mergeTip")}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onMergeSlotWithNext(sl.id);
@@ -1157,8 +1161,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                             <button
                               className="icon-btn"
                               style={{ height: 20, minWidth: 20, padding: 0 }}
-                              aria-label="Remove Slot"
-                              data-tip="删除此槽位"
+                              aria-label={t("slot.card.removeAria")}
+                              data-tip={t("slot.card.removeTip")}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onDeleteSlot(sl.id);
@@ -1291,8 +1295,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                                   .join(" ")}
                                 data-tip={
                                   hasCand
-                                    ? "点击切换多音字读音（悬浮高亮左侧音符）"
-                                    : "悬浮高亮左侧对应音符 / 点击选中试听"
+                                    ? t("slot.mora.candTip")
+                                    : t("slot.mora.normalTip")
                                 }
                                 onMouseEnter={() => onHoverMora(m.id)}
                                 onMouseLeave={() => onHoverMora(null)}
@@ -1335,21 +1339,24 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
           className="slot-lang-popover"
           style={{ left: langPopover.x, top: langPopover.y }}
           role="menu"
-          aria-label="Choose Slot Language"
+          aria-label={t("slot.langPopover.aria")}
           onMouseDown={(e) => e.stopPropagation()}
         >
           {SLOT_LANG_CHOICES.map((opt) => {
             const isSelected = (activePopoverSlot.lyric_language ?? null) === opt.value;
             const langCls = opt.value ? `lang-${opt.value}` : "";
+            const optShort = t(`slot.langChoice.${opt.key}.short`);
+            const optLabel = t(`slot.langChoice.${opt.key}.label`);
+            const trackLangLabel = t(`slot.langChoice.${lyricLanguage}.label`);
             return (
               <button
-                key={opt.short}
+                key={opt.key}
                 type="button"
                 className={`note-lang-btn ${langCls} ${isSelected ? "active" : ""}`}
                 data-tip={
                   opt.value === null
-                    ? `跟随轨道语言（${LYRIC_LANGUAGE_LABELS[lyricLanguage]}）`
-                    : `将本句设为${opt.label}`
+                    ? t("slot.langPopover.inheritTip", { lang: trackLangLabel })
+                    : t("slot.langPopover.setTip", { lang: optLabel })
                 }
                 onClick={(e) => {
                   e.stopPropagation();
@@ -1357,7 +1364,7 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                   setLangPopover(null);
                 }}
               >
-                {opt.short}
+                {optShort}
               </button>
             );
           })}
@@ -1400,8 +1407,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Loop Section"
-                data-tip="跳转至本段落播放"
+                aria-label={t("slot.section.playAria")}
+                data-tip={t("slot.section.playTip")}
                 onClick={() => {
                   onPlaySectionLoop(deckSectionMenu.section);
                   setDeckSectionMenu(null);
@@ -1413,8 +1420,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
             <button
               type="button"
               className="icon-btn"
-              aria-label="Rename Section"
-              data-tip="重命名曲式段落"
+              aria-label={t("slot.menu.renameSectionAria")}
+              data-tip={t("slot.menu.renameSectionTip")}
               onClick={() => {
                 setEditingSecId(deckSectionMenu.section.id);
                 setEditingSecLabel(deckSectionMenu.section.label);
@@ -1426,8 +1433,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
             <button
               type="button"
               className="icon-btn"
-              aria-label="Add Slot In Section"
-              data-tip="在本段追加空白乐句槽位"
+              aria-label={t("slot.section.addSlotAria")}
+              data-tip={t("slot.section.addSlotTip")}
               onClick={() => {
                 onAddSlotInSection(deckSectionMenu.section.id);
                 setDeckSectionMenu(null);
@@ -1445,9 +1452,9 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                   <button
                     type="button"
                     className="icon-btn"
-                    aria-label="Merge With Next Section"
+                    aria-label={t("slot.section.mergeAria")}
                     disabled={!canMerge}
-                    data-tip="与下一段落合并"
+                    data-tip={t("slot.section.mergeTip")}
                     onClick={() => {
                       onMergeSectionWithNext(deckSectionMenu.section.id);
                       setDeckSectionMenu(null);
@@ -1461,9 +1468,9 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
               <button
                 type="button"
                 className="icon-btn danger"
-                aria-label="Delete Section"
+                aria-label={t("slot.section.deleteAria")}
                 disabled={groupedSections.length <= 1}
-                data-tip="删除曲式段落（所属乐句归入相邻段落）"
+                data-tip={t("slot.section.deleteTip")}
                 onClick={() => {
                   onDeleteSection(deckSectionMenu.section.id);
                   setDeckSectionMenu(null);
@@ -1484,8 +1491,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
                     type="button"
                     className={`ctx-color-dot ${active ? "active" : ""}`}
                     style={{ backgroundColor: color }}
-                    aria-label={`Section Color ${color}`}
-                    data-tip="切换段落色标"
+                    aria-label={t("slot.menu.colorAria", { color })}
+                    data-tip={t("slot.menu.colorTip")}
                     onClick={() => {
                       onChangeSectionColor(deckSectionMenu.section.id, color);
                       setDeckSectionMenu(null);
@@ -1510,8 +1517,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
             <button
               type="button"
               className="icon-btn"
-              aria-label="Loop Slot"
-              data-tip="跳转至此句播放"
+              aria-label={t("slot.card.playAria")}
+              data-tip={t("slot.card.playTip")}
               onClick={() => {
                 onPlaySlotLoop(deckSlotMenu.slot);
                 setDeckSlotMenu(null);
@@ -1523,9 +1530,9 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Clear Slot Lyrics"
+                aria-label={t("slot.menu.clearSlotAria")}
                 disabled={!deckSlotMenu.slot.lyric_text.trim()}
-                data-tip="清空本句歌词"
+                data-tip={t("slot.menu.clearSlotTip")}
                 onClick={() => {
                   onClearSlotLyrics(deckSlotMenu.slot.id);
                   setDeckSlotMenu(null);
@@ -1537,8 +1544,8 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
             <button
               type="button"
               className="icon-btn"
-              aria-label="Duplicate Slot"
-              data-tip="克隆此句槽位"
+              aria-label={t("slot.card.cloneAria")}
+              data-tip={t("slot.card.cloneTip")}
               onClick={() => {
                 onDuplicateSlot(deckSlotMenu.slot.id);
                 setDeckSlotMenu(null);
@@ -1549,12 +1556,12 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
             <button
               type="button"
               className="icon-btn"
-              aria-label="Merge Slot"
+              aria-label={t("slot.card.mergeAria")}
               disabled={
                 orderedSlotIds.indexOf(deckSlotMenu.slot.id) < 0 ||
                 orderedSlotIds.indexOf(deckSlotMenu.slot.id) >= orderedSlotIds.length - 1
               }
-              data-tip="与下一槽位合并"
+              data-tip={t("slot.card.mergeTip")}
               onClick={() => {
                 onMergeSlotWithNext(deckSlotMenu.slot.id);
                 setDeckSlotMenu(null);
@@ -1565,9 +1572,9 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
             <button
               type="button"
               className="icon-btn danger"
-              aria-label="Delete Slot"
+              aria-label={t("slot.card.removeAria")}
               disabled={slots.length <= 1}
-              data-tip="删除乐句槽位"
+              data-tip={t("slot.card.removeTip")}
               onClick={() => {
                 onDeleteSlot(deckSlotMenu.slot.id);
                 setDeckSlotMenu(null);
@@ -1599,15 +1606,17 @@ export const SlotDeck: React.FC<SlotDeckProps> = ({
           )}
           {pointerDrag.kind === "slot" && pointerDrag.hoverSlotId && (
             <span className={`drag-ghost-action ${pointerDrag.shiftKey ? "copy" : "swap"}`}>
-              {pointerDrag.shiftKey ? "复制" : "交换"}
+              {pointerDrag.shiftKey ? t("slot.card.dropCopy") : t("slot.card.dropSwap")}
             </span>
           )}
           {pointerDrag.kind === "slot" && pointerDrag.hoverSectionId && (
-            <span className="drag-ghost-action move">移入该段</span>
+            <span className="drag-ghost-action move">{t("slot.ghost.moveToSection")}</span>
           )}
           {pointerDrag.kind === "section" && pointerDrag.hoverSectionId && (
             <span className="drag-ghost-action move">
-              {pointerDrag.hoverSectionEdge === "after" ? "置于下方" : "置于上方"}
+              {pointerDrag.hoverSectionEdge === "after"
+                ? t("slot.ghost.placeAfter")
+                : t("slot.ghost.placeBefore")}
             </span>
           )}
         </div>

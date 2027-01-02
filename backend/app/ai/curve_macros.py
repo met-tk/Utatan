@@ -21,6 +21,7 @@ from app.core.models import (
     PitchControlPoint,
     TrackParams,
 )
+from app.i18n import t as _t
 
 _MAX_TICK = 1_000_000_000
 _PITCH_OFFSET_MIN = -1200.0
@@ -67,7 +68,7 @@ def _validate_channel(channel: str) -> dict[str, float]:
     spec = CURVE_CHANNEL_SPECS.get(channel)
     if spec is None:
         valid = ", ".join(sorted(CURVE_CHANNEL_SPECS.keys()))
-        raise ValueError(f"不支持的曲线通道 '{channel}'，合法通道: {valid}")
+        raise ValueError(_t("ai_tools.curve.unsupported_channel", channel=channel, valid=valid))
     return spec
 
 
@@ -1378,22 +1379,22 @@ def draw_curve_keyframes(
     parsed: list[tuple[int, float]] = []
     for item in keyframes:
         if isinstance(item, dict):
-            t = item.get("tick")
+            t_val = item.get("tick")
             v = item.get("value")
         elif isinstance(item, (tuple, list)) and len(item) >= 2:
-            t, v = item[0], item[1]
+            t_val, v = item[0], item[1]
         else:
-            raise ValueError("关键帧格式必须是 {tick, value} 或 [tick, value]")
-        if isinstance(t, bool) or isinstance(v, bool) or t is None or v is None:
-            raise ValueError("关键帧 tick 与 value 必须为有效数值")
-        tf = float(t)
+            raise ValueError(_t("ai_tools.curve.invalid_keyframe_format"))
+        if isinstance(t_val, bool) or isinstance(v, bool) or t_val is None or v is None:
+            raise ValueError(_t("ai_tools.curve.invalid_keyframe_number"))
+        tf = float(t_val)
         vf = float(v)
         if not (math.isfinite(tf) and math.isfinite(vf)):
-            raise ValueError("关键帧包含非法非有限数值")
+            raise ValueError(_t("ai_tools.curve.non_finite_keyframe"))
         parsed.append((_clamp_tick(tf), _clamp(vf, lo, hi)))
 
     if not parsed:
-        raise ValueError("keyframes 不能为空")
+        raise ValueError(_t("ai_tools.curve.empty_keyframes"))
 
     # Sort and deduplicate by tick (keep last)
     by_t: dict[int, float] = {}
@@ -1467,7 +1468,7 @@ def smooth_curve_range(
     s_tick = _clamp_tick(start_tick)
     e_tick = _clamp_tick(end_tick)
     if e_tick <= s_tick:
-        raise ValueError("平滑区间的 end_tick 必须大于 start_tick")
+        raise ValueError(_t("ai_tools.curve.smooth_invalid_range"))
 
     alpha = _clamp(strength, 0.05, 1.0)
     win_ticks = max(10, min(960, int(window_ticks)))
@@ -1576,7 +1577,7 @@ def erase_curve_range(
     s_tick = _clamp_tick(start_tick)
     e_tick = _clamp_tick(end_tick)
     if e_tick < s_tick:
-        raise ValueError("擦除区间的 end_tick 不能小于 start_tick")
+        raise ValueError(_t("ai_tools.curve.erase_invalid_range"))
 
     removed_pitch = 0
     erased_channels: list[str] = []

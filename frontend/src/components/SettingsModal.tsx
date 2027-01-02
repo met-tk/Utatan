@@ -1,14 +1,17 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { isDesktopShell } from "../api";
+import { UI_LANGUAGE_LIST, useI18n } from "../i18n";
 import {
   SHORTCUT_ACTIONS,
   SHORTCUT_ACTION_MAP,
   SHORTCUT_CATEGORIES_ORDER,
-  SHORTCUT_CATEGORY_LABELS,
   SHORTCUT_PRESETS,
   eventToShortcutCombo,
   findShortcutConflicts,
   formatShortcutLabel,
+  getShortcutActionLabel,
+  getShortcutCategoryLabel,
+  getShortcutPresetName,
   resolveKeymap,
   type ShortcutActionId,
   type ShortcutOverrides,
@@ -17,6 +20,8 @@ import {
   SECTION_COLORS,
   THEME_PALETTES,
   formatLangBracket,
+  getLyricLanguageLabel,
+  getThemeDisplayName,
   type AudioComputeStatus,
   type BuiltinSingerStatus,
   type InstalledDiffSingerBank,
@@ -60,25 +65,17 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
-const LANG_OPTIONS: Array<{ id: LyricLanguage; label: string }> = [
-  { id: "ja", label: "日语" },
-  { id: "zh", label: "中文" },
-  { id: "en", label: "英语" },
-];
+const LYRIC_LANG_OPTIONS: readonly LyricLanguage[] = ["ja", "zh", "en"];
 
-const COMPUTE_MODE_OPTIONS: Array<{ id: RenderDeviceMode; label: string }> = [
-  { id: "auto", label: "自动优先 GPU" },
-  { id: "gpu", label: "仅 GPU" },
-  { id: "cpu", label: "仅 CPU" },
-];
+const COMPUTE_MODE_IDS: readonly RenderDeviceMode[] = ["auto", "gpu", "cpu"];
 
-function formatOrtProvider(provider: string): string {
+function formatOrtProvider(provider: string, notReadyLabel: string): string {
   if (provider === "DmlExecutionProvider") return "DirectML (GPU)";
   if (provider === "CUDAExecutionProvider") return "CUDA (GPU)";
   if (provider === "ROCMExecutionProvider") return "ROCm (GPU)";
   if (provider === "CoreMLExecutionProvider") return "CoreML (GPU)";
   if (provider === "CPUExecutionProvider") return "CPU";
-  return provider || "未就绪";
+  return provider || notReadyLabel;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -102,6 +99,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenReleasePage,
   onClose,
 }) => {
+  const { lang, setLang, t } = useI18n();
   const [tab, setTab] = useState<"appearance" | "audio" | "shortcuts" | "update">("appearance");
   const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null);
   const [shortcutFilter, setShortcutFilter] = useState<string>("");
@@ -143,6 +141,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [recordingId, settings]);
+
   const desktop = isDesktopShell();
   const selectedAiSinger =
     builtinStatus?.singers.find((s) => s.id === settings.aiSingerId) ??
@@ -150,6 +149,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     null;
   const checking = updateState?.phase === "checking";
   const updating = isUpdateBusy(updateState?.phase);
+  const activeUiLang = settings.uiLanguage ?? lang;
+
+  const filteredShortcutGroups = useMemo(() => {
+    const q = shortcutFilter.trim().toLowerCase();
+    return SHORTCUT_CATEGORIES_ORDER.map((cat) => {
+      const items = SHORTCUT_ACTIONS.filter((a) => {
+        if (a.category !== cat) return false;
+        if (!q) return true;
+        const localizedLabel = getShortcutActionLabel(a.id, lang).toLowerCase();
+        const rawCombo = (keymap[a.id] || "").toLowerCase();
+        const formattedCombo = formatShortcutLabel(keymap[a.id] || "", lang).toLowerCase();
+        return (
+          localizedLabel.includes(q) ||
+          rawCombo.includes(q) ||
+          formattedCombo.includes(q) ||
+          a.id.toLowerCase().includes(q)
+        );
+      });
+      return { cat, items };
+    }).filter((group) => group.items.length > 0);
+  }, [shortcutFilter, keymap, lang]);
 
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
@@ -163,7 +183,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 setTab("appearance");
               }}
             >
-              外观与配色
+              {t("settings.tab.appearance")}
             </button>
             <button
               className={`settings-tab ${tab === "audio" ? "active" : ""}`}
@@ -172,13 +192,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 setTab("audio");
               }}
             >
-              声库与试听
+              {t("settings.tab.audio")}
             </button>
             <button
               className={`settings-tab ${tab === "shortcuts" ? "active" : ""}`}
               onClick={() => setTab("shortcuts")}
             >
-              快捷键
+              {t("settings.tab.shortcuts")}
             </button>
             <button
               className={`settings-tab ${tab === "update" ? "active" : ""}`}
@@ -187,13 +207,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 setTab("update");
               }}
             >
-              应用更新
+              {t("settings.tab.update")}
             </button>
           </div>
           <button
             className="icon-btn"
-            aria-label="Close Settings"
-            data-tip="关闭设置"
+            aria-label={t("settings.close")}
+            data-tip={t("settings.close")}
             onClick={onClose}
           >
             <IconWinClose size={14} />
@@ -203,7 +223,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         {tab === "appearance" ? (
           <div className="settings-body">
             <div className="settings-section">
-              <div className="settings-label">整体配色主题（暗黑 / 亮色）</div>
+              <div className="settings-row-head">
+                <span className="settings-label">{t("settings.uiLanguage.label")}</span>
+                <div
+                  className="rule-seg settings-ui-lang-seg"
+                  role="group"
+                  aria-label={t("settings.uiLanguage.label")}
+                >
+                  {UI_LANGUAGE_LIST.map((item) => {
+                    const active = activeUiLang === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={`rule-seg-btn ${active ? "active" : ""}`}
+                        aria-pressed={active}
+                        onClick={() => {
+                          setLang(item.id);
+                          if (settings.uiLanguage !== item.id) {
+                            onChange({ ...settings, uiLanguage: item.id });
+                          }
+                        }}
+                      >
+                        {item.nativeLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="settings-hint">{t("settings.uiLanguage.hint")}</div>
+            </div>
+
+            <div className="settings-section">
+              <div className="settings-label">{t("settings.theme.label")}</div>
               <div className="theme-grid">
                 {(Object.keys(THEME_PALETTES) as ThemePresetId[]).map((tid) => {
                   const pal = THEME_PALETTES[tid];
@@ -219,7 +271,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <span key={i} className="theme-swatch" style={{ background: hex }} />
                         ))}
                       </div>
-                      <span className="theme-card-name">{pal.name}</span>
+                      <span className="theme-card-name">{getThemeDisplayName(tid, lang)}</span>
                     </button>
                   );
                 })}
@@ -228,19 +280,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div className="settings-section">
               <div className="settings-row-head">
-                <span className="settings-label">主题强调色</span>
-                <div className="rule-seg" style={{ flex: "0 0 auto", width: 170 }}>
+                <span className="settings-label">{t("settings.accent.label")}</span>
+                <div className="rule-seg settings-accent-seg">
                   <button
                     className={`rule-seg-btn ${settings.accentMode === "engine" ? "active" : ""}`}
                     onClick={() => onChange({ ...settings, accentMode: "engine" })}
                   >
-                    跟随歌姬
+                    {t("settings.accent.engine")}
                   </button>
                   <button
                     className={`rule-seg-btn ${settings.accentMode === "custom" ? "active" : ""}`}
                     onClick={() => onChange({ ...settings, accentMode: "custom" })}
                   >
-                    固定主色
+                    {t("settings.accent.custom")}
                   </button>
                 </div>
               </div>
@@ -249,6 +301,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {SECTION_COLORS.map((hex) => (
                     <button
                       key={hex}
+                      type="button"
+                      aria-label={t("settings.accent.swatchAria", { color: hex })}
                       className={`accent-dot-btn ${settings.customAccent === hex ? "active" : ""}`}
                       style={{ "--swatch": hex } as React.CSSProperties}
                       onClick={() => onChange({ ...settings, customAccent: hex })}
@@ -260,7 +314,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div className="settings-section">
               <div className="slider-row">
-                <span className="settings-label">卷帘网格明度</span>
+                <span className="settings-label">{t("settings.gridOpacity")}</span>
                 <input
                   type="range"
                   min={0.5}
@@ -273,7 +327,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               <div className="slider-row">
-                <span className="settings-label">聚光灯非聚焦亮度</span>
+                <span className="settings-label">{t("settings.spotlightDim")}</span>
                 <input
                   type="range"
                   min={0.18}
@@ -286,7 +340,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               <div className="slider-row">
-                <span className="settings-label">音符圆角弧度</span>
+                <span className="settings-label">{t("settings.noteRadius")}</span>
                 <input
                   type="range"
                   min={2}
@@ -299,8 +353,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               <div className="settings-row-head" style={{ marginTop: 4 }}>
-                <span className="settings-label">工具栏悬浮微提示</span>
+                <span className="settings-label">{t("settings.showTooltips")}</span>
                 <button
+                  type="button"
+                  aria-label={t("settings.showTooltips")}
+                  aria-pressed={settings.showTooltips}
                   className={`toggle-pill ${settings.showTooltips ? "on" : ""}`}
                   onClick={() => onChange({ ...settings, showTooltips: !settings.showTooltips })}
                 >
@@ -311,10 +368,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div className="settings-section">
               <div className="settings-row-head">
-                <span className="settings-label">编辑器右下角角色立绘</span>
+                <span className="settings-label">{t("settings.portrait.show")}</span>
                 <button
                   type="button"
-                  aria-label="Toggle Voice Portrait"
+                  aria-label={t("settings.portrait.toggleAria")}
                   aria-pressed={settings.showVoicePortrait}
                   className={`toggle-pill ${settings.showVoicePortrait ? "on" : ""}`}
                   onClick={() =>
@@ -329,7 +386,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 className="slider-row"
                 style={{ opacity: settings.showVoicePortrait ? 1 : 0.48 }}
               >
-                <span className="settings-label">立绘不透明度</span>
+                <span className="settings-label">{t("settings.portrait.opacity")}</span>
                 <input
                   type="range"
                   min={0.15}
@@ -351,7 +408,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div className="settings-body">
             <div className="settings-section">
               <div className="settings-row-head">
-                <span className="settings-label">当前填词与试听语言</span>
+                <span className="settings-label">{t("settings.audio.lyricLangLabel")}</span>
                 <button
                   className="action-pill accent"
                   onClick={() => {
@@ -361,38 +418,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 >
                   <IconDownload size={13} />
                   <span>
-                    声库中心
                     {hasActiveDownloads
-                      ? "（下载中）"
+                      ? t("settings.audio.hubDownloading")
                       : installedDiffSingers.length > 0
-                        ? `（已装 ${installedDiffSingers.length}）`
-                        : ""}
+                        ? t("settings.audio.hubInstalled", { count: installedDiffSingers.length })
+                        : t("settings.audio.hubBtn")}
                   </span>
                 </button>
               </div>
               <div className="audition-lang-grid">
-                {LANG_OPTIONS.map((opt) => (
+                {LYRIC_LANG_OPTIONS.map((langCode) => (
                   <button
-                    key={opt.id}
-                    className={`mode-chip ${lyricLanguage === opt.id ? "active" : ""}`}
-                    onClick={() => onSelectLyricLanguage(opt.id)}
+                    key={langCode}
+                    className={`mode-chip ${lyricLanguage === langCode ? "active" : ""}`}
+                    onClick={() => onSelectLyricLanguage(langCode)}
                   >
-                    {opt.label}
+                    {getLyricLanguageLabel(langCode, lang)}
                   </button>
                 ))}
               </div>
-              <div className="settings-hint">
-                当前填词与演唱语言可独立于多语歌姬随时切换，并支持在轨道、乐句槽与音符上单独指定。
-              </div>
+              <div className="settings-hint">{t("settings.audio.lyricLangHint")}</div>
             </div>
 
             <div className="settings-section">
               <div className="settings-row-head">
-                <span className="settings-label">DiffSinger 多语 AI 歌姬（中文 / 英语 / 日语）</span>
+                <span className="settings-label">{t("settings.audio.diffsingerTitle")}</span>
                 <span className={`builtin-badge ${installedDiffSingers.length > 0 ? "ready" : ""}`}>
                   {installedDiffSingers.length > 0
-                    ? `已安装 ${installedDiffSingers.length} 款`
-                    : "未安装"}
+                    ? t("settings.audio.installedCount", { count: installedDiffSingers.length })
+                    : t("settings.audio.notInstalled")}
                 </span>
               </div>
 
@@ -411,7 +465,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           {bank.speakers.length > 1 && (
                             <select
                               className="settings-select settings-ds-spk"
-                              aria-label={`${bank.name} Speaker`}
+                              aria-label={t("settings.audio.speakerAria", { name: bank.name })}
                               value={
                                 active
                                   ? settings.diffsingerSpeaker || bank.speakers[0]
@@ -435,7 +489,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               )
                             }
                           >
-                            {active ? "使用中" : "选用"}
+                            {active ? t("settings.audio.inUse") : t("settings.audio.select")}
                           </button>
                         </div>
                       </div>
@@ -443,24 +497,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   })}
                 </div>
               ) : (
-                <div className="settings-hint">
-                  尚未安装 DiffSinger 声库；可在「声库中心」按需勾选下载绮萱、Alemon、CHiAKi、TIGER 等中/英/日开源歌姬，或导入本地 OpenUtau DiffSinger 声库。
-                </div>
+                <div className="settings-hint">{t("settings.audio.diffsingerEmpty")}</div>
               )}
             </div>
 
             <div className="settings-section">
               <div className="settings-row-head">
                 <div className="settings-label-with-badge">
-                  <span className="settings-label">内置 VOICEVOX 日语歌声引擎（离线免外接）</span>
+                  <span className="settings-label">{t("settings.audio.voicevoxTitle")}</span>
                   <LangBadgeGroup languages={selectedAiSinger?.languages ?? ["ja"]} compact />
                 </div>
                 <span className={`builtin-badge ${builtinStatus?.ready ? "ready" : ""}`}>
                   {builtinStatus?.ready
-                    ? `已就绪 · ${builtinStatus.singers.length} 音色`
+                    ? t("settings.audio.voicevoxReady", { count: builtinStatus.singers.length })
                     : builtinStatus?.error
-                      ? "未检测到模型"
-                      : "模型加载中"}
+                      ? t("settings.audio.voicevoxMissing")
+                      : t("settings.audio.voicevoxLoading")}
                 </span>
               </div>
 
@@ -469,7 +521,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="settings-singer-select-row">
                     <select
                       className="settings-select"
-                      aria-label="Builtin AI Singer"
+                      aria-label={t("settings.audio.builtinSingerAria")}
                       value={settings.aiSingerId}
                       onChange={(e) =>
                         onChange({
@@ -481,7 +533,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     >
                       {builtinStatus.singers.map((s) => (
                         <option key={s.id} value={s.id}>
-                          {s.name} {formatLangBracket(s.languages ?? ["ja"])}
+                          {s.name} {formatLangBracket(s.languages ?? ["ja"], lang)}
                         </option>
                       ))}
                     </select>
@@ -490,43 +542,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         className="action-pill"
                         onClick={() => onChange({ ...settings, auditionMode: "ai" })}
                       >
-                        选用
+                        {t("settings.audio.select")}
                       </button>
                     )}
                   </div>
                   <div className="settings-hint">
-                    已集成 VOICEVOX Core 与 s0.vvm 离线歌唱模型，无需安装外部软件；公开发布所生成音频请按条款署名：{selectedAiSinger?.credit ?? "VOICEVOX"}。
+                    {t("settings.audio.voicevoxCredit", {
+                      credit: selectedAiSinger?.credit ?? "VOICEVOX",
+                    })}
                   </div>
                 </>
               ) : (
                 <div className="settings-hint">
                   {builtinStatus?.error
-                    ? `内置模型不可用（${builtinStatus.error}），试听将自动静默保底。`
-                    : "正在后台预热离线 ONNX 歌声模型，稍候即可使用真实 AI 日语歌姬试听。"}
+                    ? t("settings.audio.voicevoxError", { error: builtinStatus.error })
+                    : t("settings.audio.voicevoxWarming")}
                 </div>
               )}
             </div>
 
             <div className="settings-section">
               <div className="settings-row-head">
-                <span className="settings-label">UTAU / OpenUtau 第三方声库（oto.ini）</span>
-                <div style={{ display: "flex", gap: 6 }}>
+                <span className="settings-label">{t("settings.audio.utauTitle")}</span>
+                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
                   {loadedUtau && (
                     <button
                       className={`action-pill ${settings.auditionMode === "utau" ? "accent" : ""}`}
                       onClick={() => onChange({ ...settings, auditionMode: "utau" })}
                     >
-                      {settings.auditionMode === "utau" ? "使用中" : "选用"}
+                      {settings.auditionMode === "utau"
+                        ? t("settings.audio.inUse")
+                        : t("settings.audio.select")}
                     </button>
                   )}
                   <button
                     className="action-pill"
                     disabled={!desktop}
                     onClick={onPickUtauFolder}
-                    data-tip={desktop ? "选择本地 UTAU 日语声库目录" : "请在桌面客户端中使用本地声库目录选择"}
+                    data-tip={
+                      desktop
+                        ? t("settings.audio.pickUtauTip")
+                        : t("settings.audio.pickUtauDesktopOnly")
+                    }
                   >
                     <IconFolder size={13} />
-                    <span>导入声库目录</span>
+                    <span>{t("settings.audio.importFolder")}</span>
                   </button>
                 </div>
               </div>
@@ -534,8 +594,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <IconVoiceWave size={13} />
                 <span style={{ flex: 1 }}>
                   {loadedUtau
-                    ? `已加载：${loadedUtau.name}（${loadedUtau.entry_count} 条音素采样）`
-                    : "支持任意日语 CV / VCV 开源声库（如重音テト、波音リツ等）"}
+                    ? t("settings.audio.utauLoaded", {
+                        name: loadedUtau.name,
+                        count: loadedUtau.entry_count,
+                      })
+                    : t("settings.audio.utauEmpty")}
                 </span>
                 {loadedUtau && <LangBadgeGroup languages={["ja"]} compact />}
               </div>
@@ -549,19 +612,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               const maxThreads = Math.max(1, audioComputeStatus?.max_cpu_threads ?? 16);
               const effectiveThreads = audioComputeStatus?.effective_cpu_threads ?? 4;
               const badgeText = computeSwitching
-                ? "切换中..."
+                ? t("settings.compute.switching")
                 : anyGpuActive
                   ? dsInfo?.active_provider === "CUDAExecutionProvider"
                     ? "GPU · CUDA"
                     : "GPU · DirectML"
                   : audioComputeStatus
                     ? "CPU"
-                    : "检测中...";
+                    : t("settings.compute.detecting");
               const dsLabel = dsInfo
                 ? dsInfo.onnx_ready
-                  ? formatOrtProvider(dsInfo.active_provider)
-                  : "未就绪"
-                : "待检测";
+                  ? formatOrtProvider(dsInfo.active_provider, t("settings.compute.notReady"))
+                  : t("settings.compute.notReady")
+                : t("settings.compute.pendingDetect");
               const vvLabel = vvInfo
                 ? vvInfo.ready
                   ? vvInfo.is_gpu_mode
@@ -569,8 +632,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       ? "CUDA (GPU)"
                       : "DirectML (GPU)"
                     : "CPU"
-                  : "待预热"
-                : "待检测";
+                  : t("settings.compute.warming")
+                : t("settings.compute.pendingDetect");
               const commitThreads = (val: number) => {
                 const clamped = Math.max(0, Math.min(maxThreads, Math.round(val)));
                 if (clamped === settings.renderCpuThreads) return;
@@ -583,42 +646,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               return (
                 <div className="settings-section">
                   <div className="settings-row-head">
-                    <span className="settings-label">声音渲染加速（GPU / CPU）</span>
+                    <span className="settings-label">{t("settings.compute.title")}</span>
                     <span className={`builtin-badge ${anyGpuActive && !computeSwitching ? "ready" : ""}`}>
                       {badgeText}
                     </span>
                   </div>
 
                   <div className="audition-lang-grid">
-                    {COMPUTE_MODE_OPTIONS.map((opt) => {
-                      const active = settings.renderDevice === opt.id;
+                    {COMPUTE_MODE_IDS.map((modeId) => {
+                      const active = settings.renderDevice === modeId;
                       const gpuUnavailable =
-                        opt.id === "gpu" && audioComputeStatus !== null && !anyGpuAvailable;
+                        modeId === "gpu" && audioComputeStatus !== null && !anyGpuAvailable;
+                      const tip = gpuUnavailable
+                        ? t("settings.compute.gpuUnavailableTip")
+                        : modeId === "auto"
+                          ? t("settings.compute.autoTip")
+                          : modeId === "gpu"
+                            ? t("settings.compute.gpuTip")
+                            : t("settings.compute.cpuTip");
                       return (
                         <button
-                          key={opt.id}
+                          key={modeId}
                           type="button"
                           disabled={computeSwitching || gpuUnavailable}
                           className={`mode-chip ${active ? "active" : ""}`}
-                          data-tip={
-                            gpuUnavailable
-                              ? "当前环境未检测到可用 DirectML/CUDA 加速后端"
-                              : opt.id === "auto"
-                                ? "优先使用 GPU（DirectML），不可用时自动回退 CPU"
-                                : opt.id === "gpu"
-                                  ? "强制优先 GPU 推理（不支持的算子自动回退 CPU）"
-                                  : "强制全部使用 CPU 线程推理"
-                          }
+                          data-tip={tip}
                           onClick={() => {
-                            if (opt.id === settings.renderDevice) return;
+                            if (modeId === settings.renderDevice) return;
                             if (onUpdateRenderCompute) {
-                              onUpdateRenderCompute(opt.id, settings.renderCpuThreads);
+                              onUpdateRenderCompute(modeId, settings.renderCpuThreads);
                             } else {
-                              onChange({ ...settings, renderDevice: opt.id });
+                              onChange({ ...settings, renderDevice: modeId });
                             }
                           }}
                         >
-                          {opt.label}
+                          {t(`settings.compute.mode.${modeId}`)}
                         </button>
                       );
                     })}
@@ -632,7 +694,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
 
                   <div className="slider-row" style={{ marginTop: 2 }}>
-                    <span className="settings-label">CPU 线程数</span>
+                    <span className="settings-label">{t("settings.compute.cpuThreads")}</span>
                     <input
                       type="range"
                       min={0}
@@ -658,14 +720,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       }}
                       onBlur={(e) => commitThreads(Number((e.currentTarget as HTMLInputElement).value))}
                     />
-                    <span className="slider-val" style={{ minWidth: 74, textAlign: "right" }}>
-                      {threadDraft === 0 ? `自动 (${effectiveThreads})` : `${threadDraft} 线程`}
+                    <span className="slider-val" style={{ minWidth: 80, textAlign: "right" }}>
+                      {threadDraft === 0
+                        ? t("settings.compute.threadsAuto", { count: effectiveThreads })
+                        : t("settings.compute.threadsCount", { count: threadDraft })}
                     </span>
                   </div>
 
-                  <div className="settings-hint">
-                    DirectML 支持 NVIDIA / AMD / Intel DX12 显卡加速，显卡不可用时自动回退 CPU，切换后下一次渲染即时生效。
-                  </div>
+                  <div className="settings-hint">{t("settings.compute.hint")}</div>
                 </div>
               );
             })()}
@@ -677,13 +739,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 className="shortcut-search-input"
                 type="text"
                 value={shortcutFilter}
-                placeholder="筛选操作名称或按键..."
+                placeholder={t("settings.shortcuts.searchPlaceholder")}
                 onChange={(e) => setShortcutFilter(e.target.value)}
               />
 
               <select
                 className="settings-select shortcut-preset-select"
-                aria-label="Shortcut Preset"
+                aria-label={t("settings.shortcuts.presetAria")}
                 value=""
                 onChange={(e) => {
                   const preset = SHORTCUT_PRESETS.find((p) => p.id === e.target.value);
@@ -693,11 +755,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 }}
               >
                 <option value="" disabled>
-                  切换快捷键预设...
+                  {t("settings.shortcuts.presetPlaceholder")}
                 </option>
                 {SHORTCUT_PRESETS.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.name}
+                    {getShortcutPresetName(p.id, lang)}
                   </option>
                 ))}
               </select>
@@ -710,31 +772,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 }}
               >
                 <IconRefresh size={12} />
-                <span>恢复默认</span>
+                <span>{t("settings.shortcuts.resetAll")}</span>
               </button>
             </div>
 
-            <div className="settings-hint">
-              点击任意按键胶囊直接按下目标单键或组合键即可绑定（按 Esc 取消；支持在日语/中文输入法开启状态下使用）。
-            </div>
+            <div className="settings-hint">{t("settings.shortcuts.hint")}</div>
 
             <div className="shortcut-groups">
-              {SHORTCUT_CATEGORIES_ORDER.map((cat) => {
-                const q = shortcutFilter.trim().toLowerCase();
-                const items = SHORTCUT_ACTIONS.filter((a) => {
-                  if (a.category !== cat) return false;
-                  if (!q) return true;
-                  return (
-                    a.label.toLowerCase().includes(q) ||
-                    (keymap[a.id] || "").toLowerCase().includes(q) ||
-                    formatShortcutLabel(keymap[a.id] || "").toLowerCase().includes(q)
-                  );
-                });
-                if (items.length === 0) return null;
-
-                return (
+              {filteredShortcutGroups.length === 0 ? (
+                <div className="settings-hint" style={{ textAlign: "center", padding: "18px 0" }}>
+                  {t("settings.shortcuts.emptyFilter")}
+                </div>
+              ) : (
+                filteredShortcutGroups.map(({ cat, items }) => (
                   <div key={cat} className="shortcut-group">
-                    <div className="shortcut-group-title">{SHORTCUT_CATEGORY_LABELS[cat]}</div>
+                    <div className="shortcut-group-title">{getShortcutCategoryLabel(cat, lang)}</div>
                     <div className="shortcut-list">
                       {items.map((act) => {
                         const combo = keymap[act.id];
@@ -743,16 +795,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         const conflictPeers = conflicts[act.id] ?? [];
                         const hasConflict = conflictPeers.length > 0;
                         const conflictTip = hasConflict
-                          ? `与「${conflictPeers.map((cid) => SHORTCUT_ACTION_MAP[cid].label).join("、")}」按键冲突`
+                          ? t("settings.shortcuts.conflictTip", {
+                              peers: conflictPeers
+                                .map((cid) => getShortcutActionLabel(cid, lang))
+                                .join(t("settings.shortcuts.conflictJoin")),
+                            })
                           : undefined;
 
                         return (
                           <div key={act.id} className={`shortcut-row ${hasConflict ? "conflict" : ""}`}>
                             <div className="shortcut-row-info">
-                              <span className="shortcut-row-label">{act.label}</span>
+                              <span className="shortcut-row-label">
+                                {getShortcutActionLabel(act.id, lang)}
+                              </span>
                               {hasConflict && (
                                 <span className="shortcut-conflict-tag" data-tip={conflictTip}>
-                                  冲突
+                                  {t("settings.shortcuts.conflictTag")}
                                 </span>
                               )}
                             </div>
@@ -762,13 +820,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 className={`shortcut-key-pill ${isRec ? "recording" : ""} ${!combo ? "unbound" : ""} ${isCustom ? "custom" : ""}`}
                                 onClick={() => setRecordingId(isRec ? null : act.id)}
                               >
-                                {isRec ? "请按下按键..." : formatShortcutLabel(combo)}
+                                {isRec
+                                  ? t("settings.shortcuts.recording")
+                                  : formatShortcutLabel(combo, lang)}
                               </button>
 
                               <button
                                 className="track-mini-btn"
-                                aria-label="Clear Shortcut"
-                                data-tip="清空此快捷键"
+                                aria-label={t("settings.shortcuts.clearTip")}
+                                data-tip={t("settings.shortcuts.clearTip")}
                                 disabled={!combo}
                                 onClick={() => {
                                   if (isRec) setRecordingId(null);
@@ -780,8 +840,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                               <button
                                 className="track-mini-btn"
-                                aria-label="Reset Shortcut"
-                                data-tip={`恢复默认（${formatShortcutLabel(act.defaultKey)}）`}
+                                aria-label={t("settings.shortcuts.resetSingleAria")}
+                                data-tip={t("settings.shortcuts.resetSingleTip", {
+                                  key: formatShortcutLabel(act.defaultKey, lang),
+                                })}
                                 disabled={!isCustom}
                                 onClick={() => {
                                   if (isRec) setRecordingId(null);
@@ -796,8 +858,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       })}
                     </div>
                   </div>
-                );
-              })}
+                ))
+              )}
             </div>
           </div>
         ) : (
@@ -806,24 +868,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="settings-row-head">
                 <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                   <span className="settings-label">
-                    当前版本 v{updateState?.current_version ?? "1.0.10"}
-                    {updateState ? ` · ${modeLabel(updateState.mode)}` : ""}
+                    {t("settings.update.currentVersion", {
+                      version: updateState?.current_version ?? "1.0.10",
+                    })}
+                    {updateState ? ` · ${modeLabel(updateState.mode, lang)}` : ""}
                   </span>
                   <span className="settings-hint">
                     {checking
-                      ? "正在向 GitHub Releases 检查更新..."
+                      ? t("settings.update.checking")
                       : updateState?.update
-                        ? `发现正式新版 v${updateState.update.version}`
+                        ? t("settings.update.available", { version: updateState.update.version })
                         : updateState?.phase === "up-to-date"
-                          ? "当前已是最新版本"
-                          : `更新源：${updateState?.repository ?? "met-tk/Utatan"}`}
+                          ? t("settings.update.upToDate")
+                          : t("settings.update.source", {
+                              repo: updateState?.repository ?? "met-tk/Utatan",
+                            })}
                   </span>
                 </div>
 
-                <div style={{ display: "flex", gap: 6 }}>
+                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
                   {updateState?.update && (
                     <button className="action-pill accent" onClick={onOpenUpdateDialog}>
-                      查看新版
+                      {t("settings.update.viewRelease")}
                     </button>
                   )}
                   <button
@@ -832,7 +898,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onClick={onCheckUpdates}
                   >
                     <IconRefresh size={13} className={checking ? "spinning" : ""} />
-                    <span>检查更新</span>
+                    <span>{t("settings.update.checkNow")}</span>
                   </button>
                 </div>
               </div>
@@ -843,8 +909,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div className="settings-section">
               <div className="settings-row-head">
-                <span className="settings-label">自动检查更新</span>
+                <span className="settings-label">{t("settings.update.autoCheckLabel")}</span>
                 <button
+                  type="button"
+                  aria-label={t("settings.update.autoCheckLabel")}
+                  aria-pressed={settings.autoCheckUpdates}
                   className={`toggle-pill ${settings.autoCheckUpdates ? "on" : ""}`}
                   onClick={() =>
                     onChange({ ...settings, autoCheckUpdates: !settings.autoCheckUpdates })
@@ -853,15 +922,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <span className="toggle-knob" />
                 </button>
               </div>
-              <div className="settings-hint">
-                启动时及运行期间每 6 小时静默检查一次 GitHub Releases 正式版本。
-              </div>
+              <div className="settings-hint">{t("settings.update.autoCheckHint")}</div>
             </div>
 
             <div className="settings-section">
               <div className="settings-row-head">
-                <span className="settings-label">直连受阻时启用多源镜像交叉校验</span>
+                <span className="settings-label">{t("settings.update.mirrorLabel")}</span>
                 <button
+                  type="button"
+                  aria-label={t("settings.update.mirrorLabel")}
+                  aria-pressed={settings.useUpdateMirrors}
                   className={`toggle-pill ${settings.useUpdateMirrors ? "on" : ""}`}
                   onClick={() =>
                     onChange({ ...settings, useUpdateMirrors: !settings.useUpdateMirrors })
@@ -870,21 +940,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <span className="toggle-knob" />
                 </button>
               </div>
-              <div className="settings-hint">
-                默认仅直连 GitHub 官方源；开启后直连失败时才回退至镜像池，强制要求至少 2 个独立域名交叉一致且仅放行公网地址，并严格校验 SHA-256 与安装包版本签名。
-              </div>
+              <div className="settings-hint">{t("settings.update.mirrorHint")}</div>
             </div>
 
             <div className="settings-section">
               <div className="settings-row-head">
-                <span className="settings-label">GitHub 发布页与校验清单</span>
+                <span className="settings-label">{t("settings.update.releasesLabel")}</span>
                 <button className="action-pill" onClick={onOpenReleasePage}>
                   <IconExternalLaunch size={13} />
-                  <span>打开 Releases</span>
+                  <span>{t("settings.update.openReleases")}</span>
                 </button>
               </div>
               <div className="settings-hint">
-                仓库：{updateState?.repository ?? "met-tk/Utatan"}（支持安装版 setup-win-x64.exe 与便携版 portable-win-x64.zip 双通道更新）
+                {t("settings.update.repoHint", {
+                  repo: updateState?.repository ?? "met-tk/Utatan",
+                })}
               </div>
             </div>
           </div>

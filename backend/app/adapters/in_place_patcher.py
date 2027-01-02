@@ -23,6 +23,7 @@ from app.core.security import (
     parse_safe_xml,
     read_zip_entry_limited,
 )
+from app.i18n import t
 from app.japanese.phonemes import resolve_vocaloid_phoneme
 
 SVP_BLICKS_PER_TICK = 1_470_000  # 705,600,000 blicks per beat / 480 ticks per beat
@@ -121,7 +122,7 @@ def ensure_vsqx_japanese_phonemes(
     Preserves all <cc>, <pStyle>, <nStyle>, <mixer>, <masterTrack>, and <wavPart> nodes intact.
     """
     if track_index < 0:
-        raise ValueError("track_index must be non-negative")
+        raise ValueError(t("formats.patch.negative_track_index"))
 
     root = parse_safe_xml(_normalize_xml_bytes_utf8(xml_bytes), strip_cdata=False)
     root_name = _local_name(root.tag)
@@ -137,14 +138,14 @@ def ensure_vsqx_japanese_phonemes(
     vs_tracks = _find_children(root, "vsTrack")
     if not vs_tracks or track_index >= len(vs_tracks):
         if strict:
-            raise ValueError(f"VSQX track index {track_index} not found")
+            raise ValueError(t("formats.patch.vsqx_track_not_found", track_index=track_index))
         return xml_bytes
 
     target_track = vs_tracks[track_index]
     parts = _find_children(target_track, part_tag)
     if not parts:
         if strict:
-            raise ValueError(f"VSQX track {track_index} has no musical parts")
+            raise ValueError(t("formats.patch.vsqx_no_parts", track_index=track_index))
         return xml_bytes
 
     # Ensure Japanese bank select (bs=0) on singer definitions when Chinese default (4)
@@ -162,7 +163,7 @@ def ensure_vsqx_japanese_phonemes(
             xml_notes.append((part, note_el, p_idx, n_idx, part_pos))
 
     if strict and not xml_notes:
-        raise ValueError("Target VSQX track contains no notes to patch")
+        raise ValueError(t("formats.patch.vsqx_no_notes"))
 
     sorted_notes = sorted(notes, key=lambda n: (n.start_pos, n.key_number))
 
@@ -233,7 +234,7 @@ def ensure_vpr_japanese_phonemes(
     Defends against ZIP bombs / Zip Slip and preserves all embedded audio, controllers, and AI data.
     """
     if track_index < 0:
-        raise ValueError("track_index must be non-negative")
+        raise ValueError(t("formats.patch.negative_track_index"))
 
     src_buf = io.BytesIO(vpr_bytes)
     out_buf = io.BytesIO()
@@ -241,7 +242,7 @@ def ensure_vpr_japanese_phonemes(
     with zipfile.ZipFile(src_buf, "r") as zin:
         infos = zin.infolist()
         if len(infos) > MAX_ZIP_ENTRIES:
-            raise ValueError("VPR archive contains too many entries")
+            raise ValueError(t("formats.vpr.too_many_entries"))
         seq_info = None
         for info in infos:
             assert_safe_zip_entry_name(info.filename)
@@ -250,7 +251,7 @@ def ensure_vpr_japanese_phonemes(
 
         if seq_info is None:
             if strict:
-                raise ValueError("VPR archive missing sequence.json")
+                raise ValueError(t("formats.vpr.missing_sequence"))
             return vpr_bytes
 
         seq_raw = read_zip_entry_limited(zin, seq_info, MAX_ZIP_ENTRY_BYTES)
@@ -259,7 +260,7 @@ def ensure_vpr_japanese_phonemes(
         vocal_tracks = [t for t in tracks if t.get("type", 0) != 1]
         if not vocal_tracks or track_index >= len(vocal_tracks):
             if strict:
-                raise ValueError(f"VPR vocal track index {track_index} not found")
+                raise ValueError(t("formats.patch.vpr_track_not_found", track_index=track_index))
             return vpr_bytes
 
         target_track = vocal_tracks[track_index]
@@ -271,7 +272,7 @@ def ensure_vpr_japanese_phonemes(
                 vpr_notes.append((n_obj, p_idx, n_idx, part_pos))
 
         if strict and not vpr_notes:
-            raise ValueError("Target VPR track contains no notes to patch")
+            raise ValueError(t("formats.patch.vpr_no_notes"))
 
         sorted_notes = sorted(notes, key=lambda n: (n.start_pos, n.key_number))
         matched: list[tuple[dict, int, NoteItem]] = []
@@ -318,7 +319,7 @@ def ensure_vpr_japanese_phonemes(
                     payload = read_zip_entry_limited(zin, item, MAX_ZIP_ENTRY_BYTES)
                 total_copied += len(payload)
                 if total_copied > MAX_ZIP_TOTAL_BYTES:
-                    raise ValueError("VPR archive exceeds uncompressed size budget")
+                    raise ValueError(t("formats.vpr.uncompressed_too_large"))
                 zout.writestr(item, payload)
 
     return out_buf.getvalue()
@@ -336,7 +337,7 @@ def patch_ccs_bytes(
     Preserves all Talk tracks, <Parameter> pitch/volume/tone curves, cast settings, and groups.
     """
     if track_index < 0:
-        raise ValueError("track_index must be non-negative")
+        raise ValueError(t("formats.patch.negative_track_index"))
 
     root = parse_safe_xml(ccs_bytes, strip_cdata=False)
 
@@ -346,19 +347,19 @@ def patch_ccs_bytes(
     ]
     if not song_units or track_index >= len(song_units):
         if strict:
-            raise ValueError(f"CeVIO Song unit index {track_index} not found")
+            raise ValueError(t("formats.patch.ccs_unit_not_found", track_index=track_index))
         return ccs_bytes
 
     unit = song_units[track_index]
     score_nodes = unit.xpath(".//*[local-name()='Song']/*[local-name()='Score']")
     if not score_nodes:
         if strict:
-            raise ValueError(f"CeVIO Song unit {track_index} missing <Score>")
+            raise ValueError(t("formats.patch.ccs_missing_score", track_index=track_index))
         return ccs_bytes
     score_el = score_nodes[0]
     ccs_notes = [c for c in score_el if isinstance(c.tag, str) and _local_name(c.tag) == "Note"]
     if strict and not ccs_notes:
-        raise ValueError("Target CeVIO Song unit contains no notes to patch")
+        raise ValueError(t("formats.patch.ccs_no_notes"))
 
     sorted_notes = sorted(notes, key=lambda n: (n.start_pos, n.key_number))
     count = min(len(ccs_notes), len(sorted_notes))
@@ -410,7 +411,7 @@ def patch_svp_bytes(
     Preserves trailing NUL byte, AI Vocal Modes, Retakes, parameters, renderConfig, and groups.
     """
     if track_index < 0:
-        raise ValueError("track_index must be non-negative")
+        raise ValueError(t("formats.patch.negative_track_index"))
 
     has_trailing_nul = svp_bytes.endswith(b"\x00")
     data = json.loads(svp_bytes.rstrip(b"\x00").decode("utf-8"))
@@ -418,7 +419,7 @@ def patch_svp_bytes(
     tracks = data.get("tracks", [])
     if not tracks or track_index >= len(tracks):
         if strict:
-            raise ValueError(f"SVP track index {track_index} not found")
+            raise ValueError(t("formats.patch.svp_track_not_found", track_index=track_index))
         return svp_bytes
 
     track = tracks[track_index]
@@ -438,7 +439,7 @@ def patch_svp_bytes(
                 svp_note_refs.append((n_obj, blick_offset))
 
     if strict and not svp_note_refs:
-        raise ValueError("Target SVP track contains no notes to patch")
+        raise ValueError(t("formats.patch.svp_no_notes"))
 
     svp_note_refs.sort(key=lambda pair: (int(pair[0].get("onset", 0)) + pair[1], int(pair[0].get("pitch", 60))))
     sorted_notes = sorted(notes, key=lambda n: (n.start_pos, n.key_number))
@@ -473,14 +474,14 @@ def apply_in_place_patch_tracks(
     Creates at most one pristine original .bak backup and writes atomically.
     """
     if not source_path.is_file():
-        raise FileNotFoundError(f"Source project file not found: {source_path}")
+        raise FileNotFoundError(t("formats.patch.source_file_not_found", path=str(source_path)))
 
     ext = source_path.suffix.lower()
     if ext not in (".vsqx", ".vpr", ".ccs", ".svp"):
-        raise ValueError(f"In-place patching is supported for .vsqx, .vpr, .ccs, .svp (got {ext})")
+        raise ValueError(t("formats.patch.unsupported_ext", ext=ext))
 
     if source_path.stat().st_size > MAX_UPLOAD_BYTES:
-        raise ValueError("Source project file exceeds maximum allowed size")
+        raise ValueError(t("formats.patch.source_too_large"))
 
     raw_bytes = source_path.read_bytes()
     patched = raw_bytes
@@ -517,7 +518,7 @@ def apply_in_place_patch_tracks(
             continue
 
     if matched_tracks == 0:
-        raise ValueError("原工程文件中未匹配到可回写的音轨，请确认源文件未被外部修改结构")
+        raise ValueError(t("formats.patch.no_matching_tracks"))
 
     backup_path: Optional[Path] = None
     if create_backup:
@@ -544,14 +545,14 @@ def apply_in_place_patch(
     3. Replaces target atomically.
     """
     if not source_path.is_file():
-        raise FileNotFoundError(f"Source project file not found: {source_path}")
+        raise FileNotFoundError(t("formats.patch.source_file_not_found", path=str(source_path)))
 
     ext = source_path.suffix.lower()
     if ext not in (".vsqx", ".vpr", ".ccs", ".svp"):
-        raise ValueError(f"In-place patching is supported for .vsqx, .vpr, .ccs, .svp (got {ext})")
+        raise ValueError(t("formats.patch.unsupported_ext", ext=ext))
 
     if source_path.stat().st_size > MAX_UPLOAD_BYTES:
-        raise ValueError("Source project file exceeds maximum allowed size")
+        raise ValueError(t("formats.patch.source_too_large"))
 
     raw_bytes = source_path.read_bytes()
 

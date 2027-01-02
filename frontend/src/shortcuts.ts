@@ -9,6 +9,8 @@
  * and tooltip badges all update automatically.
  */
 
+import { t, type UiLanguage } from "./i18n";
+
 export type ShortcutCategory = "note" | "tool" | "curve" | "transport" | "project" | "view";
 
 export type ShortcutActionId =
@@ -58,7 +60,8 @@ export type ShortcutActionId =
 export interface ShortcutActionDef {
   id: ShortcutActionId;
   category: ShortcutCategory;
-  label: string;
+  labelKey: string;
+  readonly label: string;
   defaultKey: string;
   allowInTextInput?: boolean;
 }
@@ -66,13 +69,37 @@ export interface ShortcutActionDef {
 export type ShortcutOverrides = Partial<Record<ShortcutActionId, string>>;
 export type ResolvedKeymap = Record<ShortcutActionId, string>;
 
+export function getShortcutCategoryLabel(cat: ShortcutCategory, lang?: UiLanguage): string {
+  return t(`shortcut.cat.${cat}`, undefined, lang);
+}
+
+export function getShortcutActionLabel(id: ShortcutActionId, lang?: UiLanguage): string {
+  return t(`shortcut.action.${id}`, undefined, lang);
+}
+
+export function getShortcutPresetName(id: string, lang?: UiLanguage): string {
+  return t(`shortcut.preset.${id}`, undefined, lang);
+}
+
 export const SHORTCUT_CATEGORY_LABELS: Record<ShortcutCategory, string> = {
-  note: "音符编辑",
-  tool: "编辑工具",
-  curve: "曲线与表现力",
-  transport: "播放与走带",
-  project: "工程与撤销",
-  view: "工作区视图",
+  get note() {
+    return getShortcutCategoryLabel("note");
+  },
+  get tool() {
+    return getShortcutCategoryLabel("tool");
+  },
+  get curve() {
+    return getShortcutCategoryLabel("curve");
+  },
+  get transport() {
+    return getShortcutCategoryLabel("transport");
+  },
+  get project() {
+    return getShortcutCategoryLabel("project");
+  },
+  get view() {
+    return getShortcutCategoryLabel("view");
+  },
 };
 
 export const SHORTCUT_CATEGORIES_ORDER: readonly ShortcutCategory[] = [
@@ -84,60 +111,79 @@ export const SHORTCUT_CATEGORIES_ORDER: readonly ShortcutCategory[] = [
   "view",
 ];
 
+function defineShortcutAction(
+  id: ShortcutActionId,
+  category: ShortcutCategory,
+  defaultKey: string,
+  allowInTextInput?: boolean
+): ShortcutActionDef {
+  const labelKey = `shortcut.action.${id}`;
+  return {
+    id,
+    category,
+    labelKey,
+    get label() {
+      return t(labelKey);
+    },
+    defaultKey,
+    ...(allowInTextInput ? { allowInTextInput } : {}),
+  };
+}
+
 export const SHORTCUT_ACTIONS: readonly ShortcutActionDef[] = [
   // Note Editing
-  { id: "note.delete", category: "note", label: "删除选中音符", defaultKey: "Delete" },
-  { id: "note.transposeUp", category: "note", label: "升高半音", defaultKey: "ArrowUp" },
-  { id: "note.transposeDown", category: "note", label: "降低半音", defaultKey: "ArrowDown" },
-  { id: "note.octaveUp", category: "note", label: "升高八度", defaultKey: "Shift+ArrowUp" },
-  { id: "note.octaveDown", category: "note", label: "降低八度", defaultKey: "Shift+ArrowDown" },
-  { id: "note.nudgeLeft", category: "note", label: "左移一格", defaultKey: "ArrowLeft" },
-  { id: "note.nudgeRight", category: "note", label: "右移一格", defaultKey: "ArrowRight" },
-  { id: "note.lengthen", category: "note", label: "延长音符时值（+1 格）", defaultKey: "Alt+ArrowRight" },
-  { id: "note.shorten", category: "note", label: "缩短音符时值（-1 格）", defaultKey: "Alt+ArrowLeft" },
-  { id: "note.quantize", category: "note", label: "量化对齐至当前网格", defaultKey: "Q" },
-  { id: "note.splitHalf", category: "note", label: "对半切分选中音符", defaultKey: "X" },
-  { id: "note.mergeSelected", category: "note", label: "合并选中的相邻音符", defaultKey: "J" },
-  { id: "note.toggleLock", category: "note", label: "锁定 / 解锁选中音符", defaultKey: "L" },
-  { id: "note.copy", category: "note", label: "复制选中音符", defaultKey: "Ctrl+C" },
-  { id: "note.paste", category: "note", label: "在播放头粘贴音符", defaultKey: "Ctrl+V" },
-  { id: "note.duplicate", category: "note", label: "向后连贴复制音符", defaultKey: "Ctrl+D" },
-  { id: "note.selectAll", category: "note", label: "全选当前乐句 / 整轨", defaultKey: "Ctrl+A" },
+  defineShortcutAction("note.delete", "note", "Delete"),
+  defineShortcutAction("note.transposeUp", "note", "ArrowUp"),
+  defineShortcutAction("note.transposeDown", "note", "ArrowDown"),
+  defineShortcutAction("note.octaveUp", "note", "Shift+ArrowUp"),
+  defineShortcutAction("note.octaveDown", "note", "Shift+ArrowDown"),
+  defineShortcutAction("note.nudgeLeft", "note", "ArrowLeft"),
+  defineShortcutAction("note.nudgeRight", "note", "ArrowRight"),
+  defineShortcutAction("note.lengthen", "note", "Alt+ArrowRight"),
+  defineShortcutAction("note.shorten", "note", "Alt+ArrowLeft"),
+  defineShortcutAction("note.quantize", "note", "Q"),
+  defineShortcutAction("note.splitHalf", "note", "X"),
+  defineShortcutAction("note.mergeSelected", "note", "J"),
+  defineShortcutAction("note.toggleLock", "note", "L"),
+  defineShortcutAction("note.copy", "note", "Ctrl+C"),
+  defineShortcutAction("note.paste", "note", "Ctrl+V"),
+  defineShortcutAction("note.duplicate", "note", "Ctrl+D"),
+  defineShortcutAction("note.selectAll", "note", "Ctrl+A"),
 
   // Edit Tools
-  { id: "tool.select", category: "tool", label: "选择 / 移动工具", defaultKey: "1" },
-  { id: "tool.split", category: "tool", label: "音符切分工具", defaultKey: "2" },
-  { id: "tool.merge", category: "tool", label: "音符合并工具", defaultKey: "3" },
-  { id: "tool.draw", category: "tool", label: "音符绘制工具", defaultKey: "4" },
-  { id: "tool.slotSlice", category: "tool", label: "乐句槽位切分工具", defaultKey: "5" },
-  { id: "tool.pitchPen", category: "tool", label: "音高画笔工具", defaultKey: "6" },
-  { id: "tool.pitchAnchor", category: "tool", label: "智能音高锚点工具", defaultKey: "7" },
-  { id: "tool.pitchSmooth", category: "tool", label: "曲线平滑笔工具", defaultKey: "8" },
-  { id: "tool.pitchEraser", category: "tool", label: "曲线橡皮擦工具", defaultKey: "9" },
+  defineShortcutAction("tool.select", "tool", "1"),
+  defineShortcutAction("tool.split", "tool", "2"),
+  defineShortcutAction("tool.merge", "tool", "3"),
+  defineShortcutAction("tool.draw", "tool", "4"),
+  defineShortcutAction("tool.slotSlice", "tool", "5"),
+  defineShortcutAction("tool.pitchPen", "tool", "6"),
+  defineShortcutAction("tool.pitchAnchor", "tool", "7"),
+  defineShortcutAction("tool.pitchSmooth", "tool", "8"),
+  defineShortcutAction("tool.pitchEraser", "tool", "9"),
 
   // Expression & Curves
-  { id: "curve.aiRetake", category: "curve", label: "选区 AI 重抽表现力", defaultKey: "Shift+R" },
+  defineShortcutAction("curve.aiRetake", "curve", "Shift+R"),
 
   // Transport
-  { id: "transport.playPause", category: "transport", label: "播放 / 暂停", defaultKey: "Space" },
-  { id: "transport.toggleLoop", category: "transport", label: "循环播放开关", defaultKey: "R" },
-  { id: "transport.toggleRange", category: "transport", label: "区间限制开关", defaultKey: "P" },
-  { id: "transport.toggleMetronome", category: "transport", label: "节拍器开关", defaultKey: "K" },
+  defineShortcutAction("transport.playPause", "transport", "Space"),
+  defineShortcutAction("transport.toggleLoop", "transport", "R"),
+  defineShortcutAction("transport.toggleRange", "transport", "P"),
+  defineShortcutAction("transport.toggleMetronome", "transport", "K"),
 
   // Project & History
-  { id: "project.save", category: "project", label: "保存 Utatan 工程 (.utatan)", defaultKey: "Ctrl+S", allowInTextInput: true },
-  { id: "project.undo", category: "project", label: "撤销", defaultKey: "Ctrl+Z" },
-  { id: "project.redo", category: "project", label: "重做", defaultKey: "Ctrl+Shift+Z" },
+  defineShortcutAction("project.save", "project", "Ctrl+S", true),
+  defineShortcutAction("project.undo", "project", "Ctrl+Z"),
+  defineShortcutAction("project.redo", "project", "Ctrl+Shift+Z"),
 
   // Workspace Views
-  { id: "view.toggleTrackDock", category: "view", label: "展开 / 收起多轨轨道台", defaultKey: "T" },
-  { id: "view.toggleDeck", category: "view", label: "展开 / 收起乐句槽位栏", defaultKey: "B" },
-  { id: "view.toggleNotepad", category: "view", label: "展开 / 收起歌词本 / 笔记本", defaultKey: "N" },
-  { id: "view.toggleAiChat", category: "view", label: "打开 / 隐藏 AI 助手悬浮窗", defaultKey: "Alt+A" },
-  { id: "view.toggleVelocity", category: "view", label: "展开 / 收起表现力曲线面板", defaultKey: "V" },
-  { id: "view.togglePitchOverlay", category: "view", label: "显示 / 隐藏音高曲线叠层", defaultKey: "G" },
-  { id: "view.toggleSpotlight", category: "view", label: "当前乐句聚光灯开关", defaultKey: "F" },
-  { id: "view.togglePhonemes", category: "view", label: "显示 / 隐藏音素标注", defaultKey: "H" },
+  defineShortcutAction("view.toggleTrackDock", "view", "T"),
+  defineShortcutAction("view.toggleDeck", "view", "B"),
+  defineShortcutAction("view.toggleNotepad", "view", "N"),
+  defineShortcutAction("view.toggleAiChat", "view", "Alt+A"),
+  defineShortcutAction("view.toggleVelocity", "view", "V"),
+  defineShortcutAction("view.togglePitchOverlay", "view", "G"),
+  defineShortcutAction("view.toggleSpotlight", "view", "F"),
+  defineShortcutAction("view.togglePhonemes", "view", "H"),
 ];
 
 export const SHORTCUT_ACTION_MAP: Record<ShortcutActionId, ShortcutActionDef> = Object.fromEntries(
@@ -146,19 +192,26 @@ export const SHORTCUT_ACTION_MAP: Record<ShortcutActionId, ShortcutActionDef> = 
 
 export interface ShortcutPreset {
   id: string;
-  name: string;
+  nameKey: string;
+  readonly name: string;
   overrides: ShortcutOverrides;
 }
 
 export const SHORTCUT_PRESETS: readonly ShortcutPreset[] = [
   {
     id: "utatan",
-    name: "Utatan 默认",
+    nameKey: "shortcut.preset.utatan",
+    get name() {
+      return getShortcutPresetName("utatan");
+    },
     overrides: {},
   },
   {
     id: "daw_studio",
-    name: "DAW 常用（Cubase / SynthV 风格）",
+    nameKey: "shortcut.preset.daw_studio",
+    get name() {
+      return getShortcutPresetName("daw_studio");
+    },
     overrides: {
       "tool.select": "1",
       "tool.draw": "2",
@@ -298,8 +351,8 @@ const DISPLAY_TOKEN: Record<string, string> = {
 };
 
 /** Format canonical combo string into compact human-readable studio badge text. */
-export function formatShortcutLabel(combo: string): string {
-  if (!combo) return "未绑定";
+export function formatShortcutLabel(combo: string, lang?: UiLanguage): string {
+  if (!combo) return t("shortcut.unbound", undefined, lang);
   return combo
     .split("+")
     .map((p) => DISPLAY_TOKEN[p] ?? p)

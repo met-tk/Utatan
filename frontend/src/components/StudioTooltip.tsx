@@ -189,11 +189,19 @@ export const StudioTooltip: React.FC<{ enabled: boolean }> = ({ enabled }) => {
       style={{
         left: pos.left,
         top: pos.top,
+        maxWidth: `min(360px, calc(100vw - ${VIEWPORT_PAD * 2}px))`,
+        whiteSpace: "normal",
+        overflowWrap: "break-word",
+        lineHeight: 1.38,
         visibility: pos.ready ? "visible" : "hidden",
       }}
     >
       <span>{tip.text}</span>
-      {tip.kbd && <kbd className="studio-tooltip-kbd">{tip.kbd}</kbd>}
+      {tip.kbd && (
+        <kbd className="studio-tooltip-kbd" style={{ flexShrink: 0 }}>
+          {tip.kbd}
+        </kbd>
+      )}
     </div>
   );
 };

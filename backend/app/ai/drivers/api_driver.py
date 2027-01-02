@@ -14,8 +14,14 @@ from typing import Any, Callable, Optional
 import anyio
 import httpx
 
-from app.ai.drivers.base import BaseAiDriver, DriverConfig, DriverTurnContext, UTATAN_SYSTEM_PROMPT
+from app.ai.drivers.base import (
+    BaseAiDriver,
+    DriverConfig,
+    DriverTurnContext,
+    get_utatan_system_prompt,
+)
 from app.core.security import assert_safe_llm_base_url
+from app.i18n import t as _t
 
 logger = logging.getLogger("utatan.ai.api_driver")
 
@@ -45,7 +51,7 @@ def _truncate_json_result(payload: Any, max_chars: int = MAX_TOOL_RESULT_CHARS) 
         text = str(payload)
     if len(text) <= max_chars:
         return text
-    return text[: max_chars - 64] + '... [结果过长已截断]"}'
+    return text[: max_chars - 64] + f'... {_t("ai_core.api.result_truncated_marker")}"}}'
 
 
 def _safe_parse_json_args(raw: Any) -> dict[str, Any]:
@@ -123,16 +129,20 @@ def _format_http_error(status_code: int, body_text: str, *, api_key: str = "") -
     redacted = redact_api_key(body_text or "", api_key)
     snippet = redacted.strip().replace("\r", " ").replace("\n", " ")[:300]
     if 300 <= status_code < 400:
-        return f"安全策略禁止 LLM API 端点重定向 (HTTP {status_code})：请填写最终直连地址。"
+        return _t("ai_core.api.http_redirect_blocked", status_code=status_code)
     if status_code == 401:
-        return f"API 认证失败 (401)：请检查 API Key 是否正确或已过期。{snippet}"
+        return _t("ai_core.api.http_401", snippet=snippet).rstrip()
     if status_code == 403:
-        return f"API 拒绝访问 (403)：当前密钥无权访问该模型或接口。{snippet}"
+        return _t("ai_core.api.http_403", snippet=snippet).rstrip()
     if status_code == 404:
-        return f"API 地址或模型不存在 (404)：请检查 Base URL 与模型名称。{snippet}"
+        return _t("ai_core.api.http_404", snippet=snippet).rstrip()
     if status_code == 429:
-        return f"API 请求触发限流或配额不足 (429)：请稍后重试。{snippet}"
-    return f"API 请求失败 (HTTP {status_code})：{snippet or '无详细返回'}"
+        return _t("ai_core.api.http_429", snippet=snippet).rstrip()
+    return _t(
+        "ai_core.api.http_error",
+        status_code=status_code,
+        snippet=snippet or _t("ai_core.api.no_detail"),
+    )
 
 
 async def _aiter_lines_cancellable(
@@ -145,7 +155,7 @@ async def _aiter_lines_cancellable(
     try:
         while True:
             if cancel_event.is_set():
-                raise asyncio.CancelledError("AI 对话已被用户中断")
+                raise asyncio.CancelledError(_t("ai_core.api.cancelled"))
             next_task = asyncio.create_task(aiter.__anext__())
             done, _ = await asyncio.wait(
                 {next_task, cancel_task},
@@ -157,7 +167,7 @@ async def _aiter_lines_cancellable(
                     await next_task
                 except (asyncio.CancelledError, StopAsyncIteration):
                     pass
-                raise asyncio.CancelledError("AI 对话已被用户中断")
+                raise asyncio.CancelledError(_t("ai_core.api.cancelled"))
             try:
                 line = next_task.result()
             except StopAsyncIteration:
@@ -376,7 +386,7 @@ class ApiDriver(BaseAiDriver):
                     {
                         "id": configured_model,
                         "name": configured_model,
-                        "description": "当前已配置模型",
+                        "description": _t("ai_core.models.configured_desc"),
                         "is_default": True,
                     }
                 ]
@@ -393,7 +403,7 @@ class ApiDriver(BaseAiDriver):
             }
 
         if not (cfg.api_base_url or "").strip():
-            return _fallback("config", "尚未配置 API Base URL")
+            return _fallback("config", _t("ai_core.api.missing_base_url"))
 
         try:
             safe_base_url = await anyio.to_thread.run_sync(
@@ -458,7 +468,7 @@ class ApiDriver(BaseAiDriver):
                     if content_len:
                         try:
                             if int(content_len.strip()) > _MAX_MODELS_RESPONSE_BYTES:
-                                raise RuntimeError("模型列表响应体积超过安全上限 (4 MiB)")
+                                raise RuntimeError(_t("ai_core.api.models_response_too_large"))
                         except ValueError:
                             pass
 
@@ -469,12 +479,12 @@ class ApiDriver(BaseAiDriver):
                             continue
                         total_bytes += len(chunk)
                         if total_bytes > _MAX_MODELS_RESPONSE_BYTES:
-                            raise RuntimeError("模型列表响应体积超过安全上限 (4 MiB)")
+                            raise RuntimeError(_t("ai_core.api.models_response_too_large"))
                         body_buf.extend(chunk)
                     payload = json.loads(body_buf.decode("utf-8", errors="replace"))
         except Exception as exc:
             logger.debug("API list_models failed (%s): %s", cfg.api_protocol, redact_api_key(str(exc), cfg.api_key))
-            return _fallback("fallback", str(exc) or "拉取远程模型列表失败")
+            return _fallback("fallback", str(exc) or _t("ai_core.api.models_fetch_failed"))
 
         models = self._parse_models_payload(cfg.api_protocol, payload, configured_model)
         if self._http_client_factory is None:
@@ -500,9 +510,9 @@ class ApiDriver(BaseAiDriver):
         )
         model = (cfg.api_model or "").strip()
         if not model:
-            raise ValueError("请先在设置中配置有效的模型名称")
+            raise ValueError(_t("ai_core.api.missing_model"))
         if ctx.execute_tool is None:
-            raise RuntimeError("工具执行器未初始化")
+            raise RuntimeError(_t("ai_core.api.tool_executor_uninitialized"))
 
         protocol = cfg.api_protocol
         try:
@@ -512,14 +522,16 @@ class ApiDriver(BaseAiDriver):
                 return await self._run_gemini(ctx, safe_base_url, model)
             return await self._run_openai_compat(ctx, safe_base_url, model)
         except httpx.HTTPError as exc:
-            raise RuntimeError(f"API 网络请求异常：{redact_api_key(str(exc), cfg.api_key)}") from exc
+            raise RuntimeError(
+                _t("ai_core.api.network_error", detail=redact_api_key(str(exc), cfg.api_key))
+            ) from exc
 
     def _compose_system_prompt(self, ctx: DriverTurnContext) -> str:
-        parts = [UTATAN_SYSTEM_PROMPT]
+        parts = [get_utatan_system_prompt(ctx.lang)]
         if ctx.config.read_only_mode:
-            parts.append("【当前处于只读保护模式】：仅允许调用只读查询类工具，禁止修改工程音符、歌词或曲线。")
+            parts.append(_t("ai_core.prompt.readonly_notice", lang=ctx.lang))
         if ctx.context_summary:
-            parts.append(f"【当前活跃工程上下文】\n{ctx.context_summary}")
+            parts.append(f"{_t('ai_core.prompt.context_header', lang=ctx.lang)}\n{ctx.context_summary}")
         return "\n\n".join(parts)
 
     async def _run_openai_compat(
@@ -554,7 +566,7 @@ class ApiDriver(BaseAiDriver):
         async with self._build_client() as client:
             for round_idx in range(MAX_TOOL_ROUNDS):
                 if ctx.cancel_event.is_set():
-                    raise asyncio.CancelledError("AI 对话已被用户中断")
+                    raise asyncio.CancelledError(_t("ai_core.api.cancelled"))
 
                 body: dict[str, Any] = {
                     "model": model,
@@ -672,7 +684,7 @@ class ApiDriver(BaseAiDriver):
 
                 for idx, tc in enumerate(ordered_calls):
                     if ctx.cancel_event.is_set():
-                        raise asyncio.CancelledError("AI 对话已被用户中断")
+                        raise asyncio.CancelledError(_t("ai_core.api.cancelled"))
                     call_id = tc["id"] or f"call_{round_idx}_{idx}"
                     args = _safe_parse_json_args(tc["arguments"])
                     result = await ctx.execute_tool(tc["name"], args)
@@ -682,7 +694,7 @@ class ApiDriver(BaseAiDriver):
                         "content": _truncate_json_result(result),
                     })
 
-        return "".join(accumulated_reply) + "\n（已达到最大工具调用轮次上限 16 轮，已自动停止。）"
+        return "".join(accumulated_reply) + "\n" + _t("ai_core.api.max_tool_rounds", max_rounds=MAX_TOOL_ROUNDS)
 
     async def _run_anthropic(
         self,
@@ -721,7 +733,7 @@ class ApiDriver(BaseAiDriver):
         async with self._build_client() as client:
             for round_idx in range(MAX_TOOL_ROUNDS):
                 if ctx.cancel_event.is_set():
-                    raise asyncio.CancelledError("AI 对话已被用户中断")
+                    raise asyncio.CancelledError(_t("ai_core.api.cancelled"))
 
                 body: dict[str, Any] = {
                     "model": model,
@@ -803,7 +815,10 @@ class ApiDriver(BaseAiDriver):
                             err_obj = event_data.get("error") or {}
                             err_raw = str(err_obj.get("message") or event_data)
                             raise RuntimeError(
-                                f"Anthropic 流式错误：{redact_api_key(err_raw, cfg.api_key)}"
+                                _t(
+                                    "ai_core.api.anthropic_stream_error",
+                                    detail=redact_api_key(err_raw, cfg.api_key),
+                                )
                             )
 
                 ordered_blocks = [blocks[i] for i in sorted(blocks.keys())]
@@ -827,7 +842,7 @@ class ApiDriver(BaseAiDriver):
                 tool_results: list[dict[str, Any]] = []
                 for tu in tool_uses:
                     if ctx.cancel_event.is_set():
-                        raise asyncio.CancelledError("AI 对话已被用户中断")
+                        raise asyncio.CancelledError(_t("ai_core.api.cancelled"))
                     args = _safe_parse_json_args(tu["input_json"])
                     result = await ctx.execute_tool(tu["name"], args)
                     tool_results.append({
@@ -837,7 +852,7 @@ class ApiDriver(BaseAiDriver):
                     })
                 messages.append({"role": "user", "content": tool_results})
 
-        return "".join(accumulated_reply) + "\n（已达到最大工具调用轮次上限 16 轮，已自动停止。）"
+        return "".join(accumulated_reply) + "\n" + _t("ai_core.api.max_tool_rounds", max_rounds=MAX_TOOL_ROUNDS)
 
     async def _run_gemini(
         self,
@@ -848,7 +863,7 @@ class ApiDriver(BaseAiDriver):
         cfg = ctx.config
         clean_model = model[7:] if model.startswith("models/") else model
         if not _SAFE_GEMINI_MODEL_RE.fullmatch(clean_model):
-            raise ValueError("Gemini 模型名称包含非法字符或路径片段")
+            raise ValueError(_t("ai_core.api.invalid_gemini_model"))
         if base_url.endswith("/v1beta") or base_url.endswith("/v1"):
             endpoint = f"{base_url}/models/{clean_model}:streamGenerateContent?alt=sse"
         else:
@@ -878,7 +893,7 @@ class ApiDriver(BaseAiDriver):
         async with self._build_client() as client:
             for _round_idx in range(MAX_TOOL_ROUNDS):
                 if ctx.cancel_event.is_set():
-                    raise asyncio.CancelledError("AI 对话已被用户中断")
+                    raise asyncio.CancelledError(_t("ai_core.api.cancelled"))
 
                 body: dict[str, Any] = {
                     "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -951,7 +966,7 @@ class ApiDriver(BaseAiDriver):
                 response_parts: list[dict[str, Any]] = []
                 for fc in function_calls:
                     if ctx.cancel_event.is_set():
-                        raise asyncio.CancelledError("AI 对话已被用户中断")
+                        raise asyncio.CancelledError(_t("ai_core.api.cancelled"))
                     result = await ctx.execute_tool(fc["name"], fc["args"])
                     resp_obj = result if isinstance(result, dict) else {"result": result}
                     response_parts.append({
@@ -962,4 +977,4 @@ class ApiDriver(BaseAiDriver):
                     })
                 contents.append({"role": "user", "parts": response_parts})
 
-        return "".join(accumulated_reply) + "\n（已达到最大工具调用轮次上限 16 轮，已自动停止。）"
+        return "".join(accumulated_reply) + "\n" + _t("ai_core.api.max_tool_rounds", max_rounds=MAX_TOOL_ROUNDS)

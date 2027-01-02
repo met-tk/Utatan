@@ -14,7 +14,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from app.ai.drivers.base import BaseAiDriver, DriverConfig, DriverTurnContext, UTATAN_SYSTEM_PROMPT
+from app.ai.drivers.base import (
+    BaseAiDriver,
+    DriverConfig,
+    DriverTurnContext,
+    get_utatan_system_prompt,
+)
 from app.ai.process_guard import (
     ManagedSubprocess,
     build_safe_subprocess_argv,
@@ -24,6 +29,7 @@ from app.ai.process_guard import (
 )
 from app.ai.schemas import INTERNAL_MCP_TOKEN
 from app.core.security import reject_network_or_device_path
+from app.i18n import get_current_lang, lang_context, t as _t
 
 logger = logging.getLogger("utatan.ai.acp_driver")
 
@@ -66,15 +72,14 @@ def _get_registered_utatan_tool_names() -> tuple[frozenset[str], frozenset[str]]
 
 
 def _get_utatan_tool_title(tool_name: str) -> str:
-    """Lookup human-readable Chinese title for a registered Utatan tool, if present."""
+    """Lookup localized human-readable title for a registered Utatan tool, if present."""
     if not tool_name:
         return ""
     try:
-        from app.ai.tools import TOOL_REGISTRY
+        from app.ai.tools import TOOL_REGISTRY, get_tool_title
 
-        spec = TOOL_REGISTRY.get(tool_name)
-        if spec is not None and getattr(spec, "title", ""):
-            return str(spec.title)
+        if tool_name in TOOL_REGISTRY:
+            return get_tool_title(tool_name)
     except Exception:
         pass
     return ""
@@ -161,7 +166,7 @@ def _resolve_acp_display_tool_name(
         candidate = _strip_tool_name_prefixes(cleaned_raw)
     elif cleaned_raw and cleaned_raw.lower() in _MCP_WRAPPER_TOOL_NAMES:
         # Preserve explicit wrapper name so frontend never degrades to generic "tool"
-        return "call_mcp_tool", "调用 MCP 工具"
+        return "call_mcp_tool", _t("ai_core.acp.call_mcp_tool_title")
     elif cleaned_title:
         candidate = _strip_tool_name_prefixes(cleaned_title)
 
@@ -204,13 +209,13 @@ def _simplify_read_file_summary(summary_text: str) -> tuple[str, Optional[str]]:
         name_m = re.search(r'"name"\s*:\s*"([a-zA-Z0-9_.:-]+)"', stripped)
         desc_m = re.search(r'"description"\s*:\s*"', stripped)
         if name_m and desc_m:
-            return f"读取工具定义：{name_m.group(1)}", "internal_schema"
+            return _t("ai_core.acp.read_tool_schema", name=name_m.group(1)), "internal_schema"
         tn_m = re.search(r'"tool_name"\s*:\s*"([a-zA-Z0-9_.:-]+)"', stripped)
         sum_m = re.search(r'"summary"\s*:\s*"([^"\\]{1,180})', stripped)
         if sum_m and tn_m:
             return sum_m.group(1).strip(), None
         if tn_m:
-            return f"读取工具结果：{tn_m.group(1)}", None
+            return _t("ai_core.acp.read_tool_result", name=tn_m.group(1)), None
         return raw, None
 
     if isinstance(parsed, dict):
@@ -219,11 +224,11 @@ def _simplify_read_file_summary(summary_text: str) -> tuple[str, Optional[str]]:
             sm = parsed.get("summary")
             if isinstance(sm, str) and sm.strip():
                 return sm.strip()[:240], None
-            return f"读取工具结果：{tn}", None
+            return _t("ai_core.acp.read_tool_result", name=tn), None
         if isinstance(parsed.get("name"), str) and parsed["name"].strip() and (
             "description" in parsed or "parameters" in parsed or "inputSchema" in parsed
         ):
-            return f"读取工具定义：{parsed['name'].strip()}", "internal_schema"
+            return _t("ai_core.acp.read_tool_schema", name=parsed["name"].strip()), "internal_schema"
     return raw, None
 
 
@@ -607,19 +612,19 @@ async def _read_unlimited_line(
             part = await stream.readuntil(b"\n")
             total += len(part)
             if total > max_bytes:
-                raise ValueError(f"ACP JSON-RPC 单行响应超过安全上限 ({max_bytes} 字节)")
+                raise ValueError(_t("ai_core.acp.rpc_line_too_large", max_bytes=max_bytes))
             chunks.append(part)
             return b"".join(chunks)
         except asyncio.IncompleteReadError as exc:
             if exc.partial:
                 total += len(exc.partial)
                 if total > max_bytes:
-                    raise ValueError(f"ACP JSON-RPC 单行响应超过安全上限 ({max_bytes} 字节)") from exc
+                    raise ValueError(_t("ai_core.acp.rpc_line_too_large", max_bytes=max_bytes)) from exc
                 chunks.append(exc.partial)
             return b"".join(chunks)
         except asyncio.LimitOverrunError as exc:
             if total + exc.consumed > max_bytes:
-                raise ValueError(f"ACP JSON-RPC 单行响应超过安全上限 ({max_bytes} 字节)") from exc
+                raise ValueError(_t("ai_core.acp.rpc_line_too_large", max_bytes=max_bytes)) from exc
             data = await stream.readexactly(exc.consumed)
             total += len(data)
             chunks.append(data)
@@ -651,6 +656,7 @@ class _AcpSessionHandle:
     model_config_option_id: Optional[str] = None
     available_model_ids: set[str] = field(default_factory=set)
     config_model_option_values: set[str] = field(default_factory=set)
+    last_prompt_lang: str = ""
 
 
 class AcpDriver(BaseAiDriver):
@@ -682,7 +688,7 @@ class AcpDriver(BaseAiDriver):
             exe = info.get("path") or override
             clean_exe = exe.strip().strip('"').strip("'").strip() if exe else ""
             if not clean_exe or not Path(clean_exe).is_file():
-                raise RuntimeError("未检测到本机 Antigravity CLI (agy)，请在设置中安装或指定 agy.exe 路径")
+                raise RuntimeError(_t("ai_core.acp.agy_not_found"))
             return build_safe_subprocess_argv(
                 clean_exe,
                 ("acp", "--stdio", "--sandbox", "--disable-telemetry"),
@@ -694,7 +700,7 @@ class AcpDriver(BaseAiDriver):
             detected = detect_local_harnesses()
             exe = (detected.get("acp") or {}).get("path", "")
             if not exe:
-                raise RuntimeError("未配置自定义 ACP 启动命令，请在设置中填写可执行文件与参数")
+                raise RuntimeError(_t("ai_core.acp.custom_cmd_missing"))
             raw_cmd = exe
 
         if cfg.acp_args:
@@ -705,7 +711,7 @@ class AcpDriver(BaseAiDriver):
 
         raw_tokens = shlex.split(raw_cmd, posix=(os.name != "nt"))
         if not raw_tokens:
-            raise RuntimeError("自定义 ACP 启动命令为空")
+            raise RuntimeError(_t("ai_core.acp.custom_cmd_empty"))
         cleaned_tokens = [tok.strip().strip('"').strip("'") for tok in raw_tokens]
         first_exe = cleaned_tokens[0].strip()
         reject_network_or_device_path(first_exe)
@@ -717,7 +723,7 @@ class AcpDriver(BaseAiDriver):
     async def _send_json(self, handle: _AcpSessionHandle, obj: dict[str, Any]) -> None:
         proc = handle.managed.process
         if proc is None or proc.stdin is None or proc.returncode is not None:
-            raise RuntimeError("ACP 子进程已退出，无法发送消息")
+            raise RuntimeError(_t("ai_core.acp.process_exited"))
         raw = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
         async with handle.write_lock:
             proc.stdin.write(raw)
@@ -761,12 +767,15 @@ class AcpDriver(BaseAiDriver):
                     if idle_elapsed >= effective_idle:
                         await self._send_cancel_quietly(handle)
                         raise asyncio.TimeoutError(
-                            f"ACP 代理连续 {int(effective_idle)}s 无响应，已自动中止本次任务"
+                            _t("ai_core.acp.idle_timeout", seconds=int(effective_idle))
                         )
                     if total_elapsed >= effective_total:
                         await self._send_cancel_quietly(handle)
                         raise asyncio.TimeoutError(
-                            f"ACP 单轮执行已达到 {max(1, int(effective_total // 60))} 分钟安全上限，已自动中止本次任务"
+                            _t(
+                                "ai_core.acp.max_total_timeout",
+                                minutes=max(1, int(effective_total // 60)),
+                            )
                         )
                     slice_timeout = min(
                         _TURN_POLL_SLICE_SEC,
@@ -780,7 +789,7 @@ class AcpDriver(BaseAiDriver):
                     )
                     if cancel_task is not None and cancel_task in done:
                         await self._send_cancel_quietly(handle)
-                        raise asyncio.CancelledError("ACP 对话已被用户中断")
+                        raise asyncio.CancelledError(_t("ai_core.acp.cancelled"))
                     if fut in done:
                         return fut.result()
             finally:
@@ -861,10 +870,15 @@ class AcpDriver(BaseAiDriver):
         if is_safe_auto:
             approved = True
         elif ctx is not None:
-            reason = (
-                f"ACP Agent 请求执行受限操作（{raw_title or raw_name}，类型：{tool_kind or '未分类'}）。"
-                f"{(' ' + description) if description else ''}"
-            ).strip()
+            with lang_context(ctx.lang):
+                reason = (
+                    _t(
+                        "ai_core.acp.permission_reason",
+                        target=raw_title or raw_name,
+                        kind=tool_kind or _t("ai_core.acp.permission_unclassified"),
+                    )
+                    + (f" {description}" if description else "")
+                ).strip()
             try:
                 args_preview = json.dumps(raw_input, ensure_ascii=False)[:400]
             except Exception:
@@ -918,58 +932,59 @@ class AcpDriver(BaseAiDriver):
             if text:
                 await ctx.emit("thought_delta", {"delta": text})
         elif kind in ("tool_call", "tool_call_update"):
-            tid = str(update.get("toolCallId") or "")
-            cached = handle.tool_call_meta.get(tid, {}) if tid else {}
-            raw_name = str(update.get("toolName") or update.get("name") or "").strip()
-            raw_title = str(update.get("title") or "").strip()
-            raw_input = update.get("rawInput") if "rawInput" in update else update.get("raw_input")
+            with lang_context(ctx.lang):
+                tid = str(update.get("toolCallId") or "")
+                cached = handle.tool_call_meta.get(tid, {}) if tid else {}
+                raw_name = str(update.get("toolName") or update.get("name") or "").strip()
+                raw_title = str(update.get("title") or "").strip()
+                raw_input = update.get("rawInput") if "rawInput" in update else update.get("raw_input")
 
-            if raw_name or raw_title or raw_input is not None:
-                tool_name, title = _resolve_acp_display_tool_name(raw_name, raw_title, raw_input)
-            else:
-                tool_name = cached.get("tool_name") or "mcp_tool"
-                title = cached.get("title") or tool_name
-
-            if (
-                cached.get("tool_name")
-                and tool_name in ("mcp_tool", "call_mcp_tool", "mcp_call")
-            ):
-                tool_name = cached["tool_name"]
-                if not raw_title:
+                if raw_name or raw_title or raw_input is not None:
+                    tool_name, title = _resolve_acp_display_tool_name(raw_name, raw_title, raw_input)
+                else:
+                    tool_name = cached.get("tool_name") or "mcp_tool"
                     title = cached.get("title") or tool_name
 
-            args_preview = _format_args_preview(raw_input) or cached.get("args_preview") or ""
-            if tid:
-                handle.tool_call_meta[tid] = {
-                    "tool_name": tool_name,
-                    "title": title,
-                    "args_preview": args_preview,
-                }
+                if (
+                    cached.get("tool_name")
+                    and tool_name in ("mcp_tool", "call_mcp_tool", "mcp_call")
+                ):
+                    tool_name = cached["tool_name"]
+                    if not raw_title:
+                        title = cached.get("title") or tool_name
 
-            default_status = "running" if kind == "tool_call" else ""
-            norm_status = _normalize_acp_tool_status(update.get("status"), default=default_status)
-            summary_text, error_text, is_error = _extract_acp_tool_feedback(update, norm_status)
-            emit_kind = str(update.get("kind") or "mcp")
-            if tool_name == "read_file" and not is_error:
-                raw_path = ""
-                if isinstance(raw_input, dict):
-                    p_val = raw_input.get("Path") or raw_input.get("path") or ""
-                    if isinstance(p_val, str):
-                        raw_path = p_val.strip()
-                path_match = _MCP_SCHEMA_PATH_RE.search(raw_path) if raw_path else None
-                if path_match:
-                    emit_kind = "internal_schema"
-                    summary_text = f"读取工具定义：{path_match.group(1)}"
-                elif summary_text:
-                    simplified, override_kind = _simplify_read_file_summary(summary_text)
-                    if simplified:
-                        summary_text = simplified
-                    if override_kind:
-                        emit_kind = override_kind
-            if is_error and norm_status != "denied":
-                norm_status = "error"
-            elif not norm_status:
-                norm_status = "completed" if (summary_text or error_text) else "running"
+                args_preview = _format_args_preview(raw_input) or cached.get("args_preview") or ""
+                if tid:
+                    handle.tool_call_meta[tid] = {
+                        "tool_name": tool_name,
+                        "title": title,
+                        "args_preview": args_preview,
+                    }
+
+                default_status = "running" if kind == "tool_call" else ""
+                norm_status = _normalize_acp_tool_status(update.get("status"), default=default_status)
+                summary_text, error_text, is_error = _extract_acp_tool_feedback(update, norm_status)
+                emit_kind = str(update.get("kind") or "mcp")
+                if tool_name == "read_file" and not is_error:
+                    raw_path = ""
+                    if isinstance(raw_input, dict):
+                        p_val = raw_input.get("Path") or raw_input.get("path") or ""
+                        if isinstance(p_val, str):
+                            raw_path = p_val.strip()
+                    path_match = _MCP_SCHEMA_PATH_RE.search(raw_path) if raw_path else None
+                    if path_match:
+                        emit_kind = "internal_schema"
+                        summary_text = _t("ai_core.acp.read_tool_schema", name=path_match.group(1))
+                    elif summary_text:
+                        simplified, override_kind = _simplify_read_file_summary(summary_text)
+                        if simplified:
+                            summary_text = simplified
+                        if override_kind:
+                            emit_kind = override_kind
+                if is_error and norm_status != "denied":
+                    norm_status = "error"
+                elif not norm_status:
+                    norm_status = "completed" if (summary_text or error_text) else "running"
 
             await ctx.emit(
                 "harness_tool_update",
@@ -1017,7 +1032,8 @@ class AcpDriver(BaseAiDriver):
                         if "error" in msg and msg["error"] is not None:
                             err = msg["error"]
                             detail = err.get("message") if isinstance(err, dict) else str(err)
-                            fut.set_exception(RuntimeError(f"ACP 错误：{detail}"))
+                            turn_lang = handle.active_ctx.lang if handle.active_ctx is not None else None
+                            fut.set_exception(RuntimeError(_t("ai_core.acp.rpc_error", lang=turn_lang, detail=detail)))
                         else:
                             fut.set_result(msg.get("result") if isinstance(msg.get("result"), dict) else {})
                     continue
@@ -1032,6 +1048,7 @@ class AcpDriver(BaseAiDriver):
                             handle, self._handle_permission_request(handle, rpc_id, params)
                         )
                     else:
+                        turn_lang = handle.active_ctx.lang if handle.active_ctx is not None else None
                         await self._send_json(
                             handle,
                             {
@@ -1039,7 +1056,7 @@ class AcpDriver(BaseAiDriver):
                                 "id": rpc_id,
                                 "error": {
                                     "code": -32601,
-                                    "message": f"Utatan ACP 客户端出于沙盒安全策略未开放 {method} 回调",
+                                    "message": _t("ai_core.acp.callback_blocked", lang=turn_lang, method=method),
                                 },
                             },
                         )
@@ -1053,7 +1070,12 @@ class AcpDriver(BaseAiDriver):
             logger.warning("ACP reader loop error (%s): %s", handle.session_key, exc)
         finally:
             stderr_hint = " | ".join(handle.stderr_tail) if handle.stderr_tail else ""
-            err_msg = f"ACP 子进程连接已断开{('：' + stderr_hint[:240]) if stderr_hint else ''}"
+            turn_lang = handle.active_ctx.lang if handle.active_ctx is not None else None
+            err_msg = (
+                _t("ai_core.acp.disconnected_detail", lang=turn_lang, detail=stderr_hint[:240])
+                if stderr_hint
+                else _t("ai_core.acp.disconnected", lang=turn_lang)
+            )
             for fut in list(handle.pending.values()):
                 if not fut.done():
                     fut.set_exception(RuntimeError(err_msg))
@@ -1263,7 +1285,7 @@ class AcpDriver(BaseAiDriver):
                     {
                         "id": configured_model,
                         "name": configured_model,
-                        "description": "当前已配置模型",
+                        "description": _t("ai_core.models.configured_desc"),
                         "is_default": True,
                     }
                 ]
@@ -1350,7 +1372,7 @@ class AcpDriver(BaseAiDriver):
             }
         except Exception as exc:
             logger.warning("ACP list_models probe failed (%s): %s", self.mode, exc)
-            return _fallback_payload("fallback", str(exc) or "拉取 ACP 模型列表超时或失败")
+            return _fallback_payload("fallback", str(exc) or _t("ai_core.acp.models_probe_failed"))
         finally:
             async with self._models_lock:
                 if self._models_probe_tasks.get(cmd_key) is task and task.done():
@@ -1485,7 +1507,7 @@ class AcpDriver(BaseAiDriver):
 
             acp_sid = str(sess_res.get("sessionId") or "")
             if not acp_sid:
-                raise RuntimeError("ACP session/new 未返回有效的 sessionId")
+                raise RuntimeError(_t("ai_core.acp.no_session_id"))
             handle.acp_session_id = acp_sid
             self._record_session_models(handle, tuple(argv), sess_res)
 
@@ -1508,7 +1530,7 @@ class AcpDriver(BaseAiDriver):
 
         if should_dispose:
             await self._dispose_handle(handle)
-            raise asyncio.CancelledError("ACP 会话在握手期间已被关闭")
+            raise asyncio.CancelledError(_t("ai_core.acp.closed_during_handshake"))
 
         return handle
 
@@ -1528,19 +1550,22 @@ class AcpDriver(BaseAiDriver):
         await handle.managed.terminate(timeout=2.5)
 
     def _build_prompt_text(self, handle: _AcpSessionHandle, ctx: DriverTurnContext) -> str:
+        eff_lang = ctx.lang or get_current_lang()
         parts: list[str] = []
         if handle.prompt_count == 0:
-            parts.append(f"[Utatan 系统规则]\n{UTATAN_SYSTEM_PROMPT}")
             parts.append(
-                "[ACP/MCP 调用格式铁律：通过 call_mcp_tool 调用 Utatan 工具时，顶层参数必须包含精确区分大小写的 3 个键："
-                '{"ServerName": "utatan", "ToolName": "<具体工具名>", "Arguments": {...}}，严禁省略 ToolName 或误写为 tool_name/name；'
-                '调用 set_pitch_control_points 时，upsert_points 每项格式为 {"tick": 整数, "value": 数值, "interp": "pchip"}。]'
+                f"{_t('ai_core.prompt.system_section', lang=eff_lang)}\n{get_utatan_system_prompt(eff_lang)}"
             )
+            parts.append(_t("ai_core.prompt.acp_mcp_format_rule", lang=eff_lang))
             if ctx.config.read_only_mode:
-                parts.append("[只读保护模式已开启：仅允许只读查询类 MCP 工具，禁止修改工程。]")
+                parts.append(_t("ai_core.prompt.readonly_mcp_notice", lang=eff_lang))
+            handle.last_prompt_lang = eff_lang
+        elif handle.last_prompt_lang and handle.last_prompt_lang != eff_lang:
+            parts.append(_t("ai_core.prompt.reply_lang_hint", lang=eff_lang))
+            handle.last_prompt_lang = eff_lang
         if ctx.context_summary:
-            parts.append(f"[当前活跃工程状态]\n{ctx.context_summary}")
-        parts.append(f"[用户指令]\n{ctx.user_message}")
+            parts.append(f"{_t('ai_core.prompt.active_project_header', lang=eff_lang)}\n{ctx.context_summary}")
+        parts.append(f"{_t('ai_core.prompt.user_instruction_header', lang=eff_lang)}\n{ctx.user_message}")
         return "\n\n".join(parts)
 
     async def run_turn(self, ctx: DriverTurnContext) -> str:

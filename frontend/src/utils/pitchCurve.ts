@@ -1,3 +1,4 @@
+import { t, type UiLanguage } from "../i18n";
 import type {
   AiRetakeRegion,
   CurveChannelKey,
@@ -16,197 +17,236 @@ export interface CurveChannelMeta {
   max: number;
   range: [number, number];
   defaultVal: number;
-  shortLabel: string;
-  name: string;
+  shortLabelKey: string;
+  nameKey: string;
+  descriptionKey: string;
+  readonly shortLabel: string;
+  readonly name: string;
+  readonly description: string;
   enName: string;
   color: string;
   unit: string;
+  unitLabelKey: string | null;
+  readonly unitLabel: string;
   bipolar: boolean;
 }
 
+export function getCurveChannelName(key: ExpressionLaneKey, lang?: UiLanguage): string {
+  return t(`curve.ch.${key}.name`, undefined, lang);
+}
+
+export function getCurveChannelShortLabel(key: ExpressionLaneKey, lang?: UiLanguage): string {
+  return t(`curve.ch.${key}.short`, undefined, lang);
+}
+
+export function getCurveChannelDescription(key: ExpressionLaneKey, lang?: UiLanguage): string {
+  return t(`curve.ch.${key}.desc`, undefined, lang);
+}
+
+export function getCurveChannelUnitLabel(key: ExpressionLaneKey, lang?: UiLanguage): string {
+  const meta = CURVE_CHANNEL_META[key];
+  if (!meta) return "";
+  return meta.unitLabelKey ? t(meta.unitLabelKey, undefined, lang) : meta.unit;
+}
+
+function defineChannelMeta(spec: {
+  key: ExpressionLaneKey;
+  min: number;
+  max: number;
+  defaultVal: number;
+  enName: string;
+  color: string;
+  unit: string;
+  unitLabelKey: string | null;
+  bipolar: boolean;
+}): CurveChannelMeta {
+  const shortLabelKey = `curve.ch.${spec.key}.short`;
+  const nameKey = `curve.ch.${spec.key}.name`;
+  const descriptionKey = `curve.ch.${spec.key}.desc`;
+  return {
+    key: spec.key,
+    min: spec.min,
+    max: spec.max,
+    range: [spec.min, spec.max],
+    defaultVal: spec.defaultVal,
+    shortLabelKey,
+    nameKey,
+    descriptionKey,
+    get shortLabel() {
+      return t(shortLabelKey);
+    },
+    get name() {
+      return t(nameKey);
+    },
+    get description() {
+      return t(descriptionKey);
+    },
+    enName: spec.enName,
+    color: spec.color,
+    unit: spec.unit,
+    unitLabelKey: spec.unitLabelKey,
+    get unitLabel() {
+      return spec.unitLabelKey ? t(spec.unitLabelKey) : spec.unit;
+    },
+    bipolar: spec.bipolar,
+  };
+}
+
 export const CURVE_CHANNEL_META: Record<ExpressionLaneKey, CurveChannelMeta> = {
-  pitch_dev: {
+  pitch_dev: defineChannelMeta({
     key: "pitch_dev",
     min: -1200,
     max: 1200,
-    range: [-1200, 1200],
     defaultVal: 0,
-    shortLabel: "音",
-    name: "音高偏移",
     enName: "Pitch Deviation",
     color: "#FB923C",
     unit: "c",
+    unitLabelKey: "curve.unit.cents",
     bipolar: true,
-  },
-  pitch_abs: {
+  }),
+  pitch_abs: defineChannelMeta({
     key: "pitch_abs",
     min: 2400,
     max: 10800,
-    range: [2400, 10800],
     defaultVal: 6000,
-    shortLabel: "绝",
-    name: "绝对音高",
     enName: "Absolute Pitch",
     color: "#E879F9",
     unit: "c",
+    unitLabelKey: "curve.unit.cents",
     bipolar: false,
-  },
-  vibrato_depth: {
+  }),
+  vibrato_depth: defineChannelMeta({
     key: "vibrato_depth",
     min: 0,
     max: 300,
-    range: [0, 300],
     defaultVal: 0,
-    shortLabel: "颤",
-    name: "颤音深度",
     enName: "Vibrato Depth",
     color: "#C084FC",
     unit: "c",
+    unitLabelKey: "curve.unit.cents",
     bipolar: false,
-  },
-  vibrato_rate: {
+  }),
+  vibrato_rate: defineChannelMeta({
     key: "vibrato_rate",
     min: 2,
     max: 12,
-    range: [2, 12],
     defaultVal: 5.5,
-    shortLabel: "频",
-    name: "颤音频率",
     enName: "Vibrato Rate",
     color: "#A78BFA",
     unit: "Hz",
+    unitLabelKey: "curve.unit.hz",
     bipolar: false,
-  },
-  expr: {
+  }),
+  expr: defineChannelMeta({
     key: "expr",
     min: 0,
     max: 2,
-    range: [0, 2],
     defaultVal: 1.0,
-    shortLabel: "表",
-    name: "AI表现力",
     enName: "Expressiveness",
     color: "#34D399",
     unit: "x",
+    unitLabelKey: "curve.unit.ratio",
     bipolar: true,
-  },
-  dynamics: {
+  }),
+  dynamics: defineChannelMeta({
     key: "dynamics",
     min: -24,
     max: 12,
-    range: [-24, 12],
     defaultVal: 0,
-    shortLabel: "强",
-    name: "动态强弱",
     enName: "Dynamics",
     color: "#F59E0B",
     unit: "dB",
+    unitLabelKey: "curve.unit.db",
     bipolar: true,
-  },
-  tension: {
+  }),
+  tension: defineChannelMeta({
     key: "tension",
     min: -1,
     max: 1,
-    range: [-1, 1],
     defaultVal: 0,
-    shortLabel: "张",
-    name: "声带张力",
     enName: "Tension",
     color: "#FB7185",
     unit: "%",
+    unitLabelKey: "curve.unit.percent",
     bipolar: true,
-  },
-  breathiness: {
+  }),
+  breathiness: defineChannelMeta({
     key: "breathiness",
     min: -1,
     max: 1,
-    range: [-1, 1],
     defaultVal: 0,
-    shortLabel: "气",
-    name: "气声度",
     enName: "Breathiness",
     color: "#60A5FA",
     unit: "%",
+    unitLabelKey: "curve.unit.percent",
     bipolar: true,
-  },
-  voicing: {
+  }),
+  voicing: defineChannelMeta({
     key: "voicing",
     min: 0,
     max: 1,
-    range: [0, 1],
     defaultVal: 1,
-    shortLabel: "浊",
-    name: "清浊/耳语",
     enName: "Voicing",
     color: "#22D3EE",
     unit: "%",
+    unitLabelKey: "curve.unit.percent",
     bipolar: false,
-  },
-  gender: {
+  }),
+  gender: defineChannelMeta({
     key: "gender",
     min: -1,
     max: 1,
-    range: [-1, 1],
     defaultVal: 0,
-    shortLabel: "明",
-    name: "声线明暗",
     enName: "Gender",
     color: "#F472B6",
     unit: "%",
+    unitLabelKey: "curve.unit.percent",
     bipolar: true,
-  },
-  velocity: {
+  }),
+  velocity: defineChannelMeta({
     key: "velocity",
     min: 0.25,
     max: 3.0,
-    range: [0.25, 3.0],
     defaultVal: 1.0,
-    shortLabel: "咬",
-    name: "咬字速度",
     enName: "Velocity",
     color: "#FBBF24",
     unit: "x",
+    unitLabelKey: "curve.unit.ratio",
     bipolar: true,
-  },
-  growl: {
+  }),
+  growl: defineChannelMeta({
     key: "growl",
     min: 0,
     max: 1,
-    range: [0, 1],
     defaultVal: 0,
-    shortLabel: "怒",
-    name: "嘶吼怒音",
     enName: "Growl",
     color: "#F97316",
     unit: "%",
+    unitLabelKey: "curve.unit.percent",
     bipolar: false,
-  },
-  timbre_morph: {
+  }),
+  timbre_morph: defineChannelMeta({
     key: "timbre_morph",
     min: 0,
     max: 1,
-    range: [0, 1],
     defaultVal: 0,
-    shortLabel: "融",
-    name: "音色融合",
     enName: "Timbre Morph",
     color: "#818CF8",
     unit: "%",
+    unitLabelKey: "curve.unit.percent",
     bipolar: false,
-  },
-  note_velocity: {
+  }),
+  note_velocity: defineChannelMeta({
     key: "note_velocity",
     min: 1,
     max: 127,
-    range: [1, 127],
     defaultVal: 88,
-    shortLabel: "力",
-    name: "音符力度",
     enName: "Note Velocity",
     color: "#94A3B8",
     unit: "",
+    unitLabelKey: null,
     bipolar: false,
-  },
+  }),
 };
 
 export const ALL_CURVE_CHANNELS: CurveChannelKey[] = [

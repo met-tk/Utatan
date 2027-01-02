@@ -23,6 +23,8 @@ from app.audio.compute_config import apply_preferences_compute_config
 from app.audio.embedded_singer import embedded_singer
 from app.core.runtime_paths import ensure_owned_user_data_dir, get_frontend_dist, get_version, is_frozen
 from app.core.security import SESSION_TOKEN
+from app.i18n import normalize_lang, set_runtime_lang, t
+from app.i18n.middleware import I18nMiddleware
 
 FRONTEND_DIST = get_frontend_dist()
 IS_DEV_MODE = os.environ.get("UTATAN_DEV", "").strip() in ("1", "true", "yes")
@@ -66,7 +68,11 @@ def _remove_bridge_discovery_safe() -> None:
 async def _lifespan(_app: FastAPI):
     if is_frozen():
         ensure_owned_user_data_dir()
-    apply_preferences_compute_config(load_saved_preferences_dict())
+    saved_prefs = load_saved_preferences_dict()
+    saved_lang = normalize_lang(saved_prefs.get("uiLanguage"))
+    if saved_lang is not None:
+        set_runtime_lang(saved_lang)
+    apply_preferences_compute_config(saved_prefs)
     if os.environ.get("UTATAN_SKIP_SINGER_WARMUP", "").strip() != "1":
         embedded_singer.warmup_async()
     _write_bridge_discovery_safe()
@@ -99,7 +105,7 @@ def create_app() -> FastAPI:
             allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
             allow_credentials=False,
             allow_methods=["GET", "POST", "PUT", "DELETE"],
-            allow_headers=["Content-Type", "X-Utatan-Token", "Authorization"],
+            allow_headers=["Content-Type", "X-Utatan-Token", "X-Utatan-Lang", "Authorization"],
             expose_headers=["X-Utatan-Lead-In-Sec", "X-Utatan-Filename"],
         )
 
@@ -110,11 +116,11 @@ def create_app() -> FastAPI:
             # Reject cross-origin requests from untrusted origins (blocks simple-CORS multipart DoS)
             origin = request.headers.get("origin")
             if origin and not _is_allowed_origin(origin):
-                return JSONResponse(status_code=403, content={"detail": "Forbidden origin"})
+                return JSONResponse(status_code=403, content={"detail": t("common.auth.forbidden_origin")})
 
             sec_fetch_site = request.headers.get("sec-fetch-site", "").lower()
             if sec_fetch_site and sec_fetch_site not in ("same-origin", "same-site", "none"):
-                return JSONResponse(status_code=403, content={"detail": "Cross-site request blocked"})
+                return JSONResponse(status_code=403, content={"detail": t("common.auth.cross_site_blocked")})
 
             if path == "/api/ai/mcp":
                 auth = request.headers.get("authorization", "")
@@ -124,18 +130,21 @@ def create_app() -> FastAPI:
                 if not (is_internal or is_external):
                     return JSONResponse(
                         status_code=401,
-                        content={"detail": "Missing or invalid MCP bearer token"},
+                        content={"detail": t("common.auth.invalid_mcp_token")},
                         headers={"WWW-Authenticate": "Bearer"},
                     )
             elif path != "/api/ai/ws":
                 provided = request.headers.get("x-utatan-token", "")
                 if not provided or not secrets.compare_digest(provided, SESSION_TOKEN):
-                    return JSONResponse(status_code=403, content={"detail": "Missing or invalid session token"})
+                    return JSONResponse(status_code=403, content={"detail": t("common.auth.invalid_session_token")})
 
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         return response
+
+    # Mount outermost so HTTP security responses, routes, exception handlers, and WebSockets share lang_context
+    app.add_middleware(I18nMiddleware)
 
     app.include_router(router)
     app.include_router(ai_router)

@@ -13,7 +13,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from app.ai.drivers.base import BaseAiDriver, DriverConfig, DriverTurnContext, UTATAN_SYSTEM_PROMPT
+from app.ai.drivers.base import (
+    BaseAiDriver,
+    DriverConfig,
+    DriverTurnContext,
+    get_utatan_system_prompt,
+)
 from app.ai.process_guard import (
     ManagedSubprocess,
     build_safe_subprocess_argv,
@@ -23,6 +28,7 @@ from app.ai.process_guard import (
 )
 from app.ai.schemas import INTERNAL_MCP_TOKEN
 from app.core.security import reject_network_or_device_path
+from app.i18n import get_current_lang, lang_context, t as _t
 
 logger = logging.getLogger("utatan.ai.codex_driver")
 
@@ -43,11 +49,10 @@ def _get_utatan_tool_title(tool_name: str) -> str:
     if not tool_name:
         return ""
     try:
-        from app.ai.tools import TOOL_REGISTRY
+        from app.ai.tools import TOOL_REGISTRY, get_tool_title
 
-        spec = TOOL_REGISTRY.get(tool_name)
-        if spec is not None and getattr(spec, "title", ""):
-            return str(spec.title)
+        if tool_name in TOOL_REGISTRY:
+            return get_tool_title(tool_name)
     except Exception:
         pass
     return ""
@@ -348,19 +353,19 @@ async def _read_unlimited_line(
             part = await stream.readuntil(b"\n")
             total += len(part)
             if total > max_bytes:
-                raise ValueError(f"Codex JSON-RPC 单行响应超过安全上限 ({max_bytes} 字节)")
+                raise ValueError(_t("ai_core.codex.rpc_line_too_large", max_bytes=max_bytes))
             chunks.append(part)
             return b"".join(chunks)
         except asyncio.IncompleteReadError as exc:
             if exc.partial:
                 total += len(exc.partial)
                 if total > max_bytes:
-                    raise ValueError(f"Codex JSON-RPC 单行响应超过安全上限 ({max_bytes} 字节)") from exc
+                    raise ValueError(_t("ai_core.codex.rpc_line_too_large", max_bytes=max_bytes)) from exc
                 chunks.append(exc.partial)
             return b"".join(chunks)
         except asyncio.LimitOverrunError as exc:
             if total + exc.consumed > max_bytes:
-                raise ValueError(f"Codex JSON-RPC 单行响应超过安全上限 ({max_bytes} 字节)") from exc
+                raise ValueError(_t("ai_core.codex.rpc_line_too_large", max_bytes=max_bytes)) from exc
             data = await stream.readexactly(exc.consumed)
             total += len(data)
             chunks.append(data)
@@ -421,6 +426,7 @@ class _CodexSessionHandle:
     last_activity_at: float = field(default_factory=time.monotonic)
     current_model: str = ""
     default_model: str = ""
+    thread_lang: str = ""
 
 
 class CodexDriver(BaseAiDriver):
@@ -446,7 +452,7 @@ class CodexDriver(BaseAiDriver):
         exe = info.get("path") or override
         clean_exe = exe.strip().strip('"').strip("'").strip() if exe else ""
         if not clean_exe or not Path(clean_exe).is_file():
-            raise RuntimeError("未检测到本机 Codex CLI (codex.exe)，请在设置中安装或指定路径")
+            raise RuntimeError(_t("ai_core.codex.not_found"))
         reject_network_or_device_path(clean_exe)
         return clean_exe
 
@@ -485,7 +491,7 @@ class CodexDriver(BaseAiDriver):
     async def _send_json(self, handle: _CodexSessionHandle, obj: dict[str, Any]) -> None:
         proc = handle.managed.process
         if proc is None or proc.stdin is None or proc.returncode is not None:
-            raise RuntimeError("Codex App-Server 子进程已退出，无法发送消息")
+            raise RuntimeError(_t("ai_core.codex.process_exited"))
         raw = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
         async with handle.write_lock:
             proc.stdin.write(raw)
@@ -522,6 +528,7 @@ class CodexDriver(BaseAiDriver):
     ) -> None:
         """Strictly gate all Codex server approval callbacks against host command/file access."""
         ctx = handle.active_ctx
+        eff_lang = ctx.lang if ctx is not None else None
 
         async def _ask(tool_name: str, reason: str, preview: Any) -> bool:
             if ctx is None:
@@ -537,7 +544,11 @@ class CodexDriver(BaseAiDriver):
 
         if method == "item/commandExecution/requestApproval":
             cmd_str = str(params.get("command") or "")
-            reason = f"Codex 请求在沙盒中执行系统命令：{cmd_str or '(未知命令)'}"
+            reason = _t(
+                "ai_core.codex.approval_sandbox_cmd",
+                lang=eff_lang,
+                cmd=cmd_str or _t("ai_core.codex.unknown_cmd", lang=eff_lang),
+            )
             approved = await _ask("codex.commandExecution", reason, {"command": cmd_str, "cwd": params.get("cwd")})
             decision = "accept" if approved else "decline"
             await self._send_json(handle, {"jsonrpc": "2.0", "id": rpc_id, "result": {"decision": decision}})
@@ -546,36 +557,40 @@ class CodexDriver(BaseAiDriver):
         if method == "execCommandApproval":
             cmd_list = params.get("command") or []
             cmd_str = " ".join(str(x) for x in cmd_list) if isinstance(cmd_list, list) else str(cmd_list)
-            reason = f"Codex 请求执行系统命令：{cmd_str or '(未知命令)'}"
+            reason = _t(
+                "ai_core.codex.approval_exec_cmd",
+                lang=eff_lang,
+                cmd=cmd_str or _t("ai_core.codex.unknown_cmd", lang=eff_lang),
+            )
             approved = await _ask("codex.execCommand", reason, {"command": cmd_str, "cwd": params.get("cwd")})
             result = (
                 {"decision": "approved"}
                 if approved
-                else {"decision": {"denied": {"rejection": "用户拒绝在 Utatan 沙盒外执行系统命令"}}}
+                else {"decision": {"denied": {"rejection": _t("ai_core.codex.reject_exec_cmd", lang=eff_lang)}}}
             )
             await self._send_json(handle, {"jsonrpc": "2.0", "id": rpc_id, "result": result})
             return
 
         if method == "item/fileChange/requestApproval":
-            reason = str(params.get("reason") or "Codex 请求直接修改磁盘文件")
+            reason = str(params.get("reason") or _t("ai_core.codex.approval_file_change", lang=eff_lang))
             approved = await _ask("codex.fileChange", reason, params)
             decision = "accept" if approved else "decline"
             await self._send_json(handle, {"jsonrpc": "2.0", "id": rpc_id, "result": {"decision": decision}})
             return
 
         if method == "applyPatchApproval":
-            reason = str(params.get("reason") or "Codex 请求直接应用磁盘文件补丁")
+            reason = str(params.get("reason") or _t("ai_core.codex.approval_apply_patch", lang=eff_lang))
             approved = await _ask("codex.applyPatch", reason, {"files": list((params.get("fileChanges") or {}).keys())})
             result = (
                 {"decision": "approved"}
                 if approved
-                else {"decision": {"denied": {"rejection": "用户拒绝直接修改磁盘文件"}}}
+                else {"decision": {"denied": {"rejection": _t("ai_core.codex.reject_file_change", lang=eff_lang)}}}
             )
             await self._send_json(handle, {"jsonrpc": "2.0", "id": rpc_id, "result": result})
             return
 
         if method == "item/permissions/requestApproval":
-            reason = str(params.get("reason") or "Codex 请求提升文件系统或网络权限")
+            reason = str(params.get("reason") or _t("ai_core.codex.approval_permissions", lang=eff_lang))
             approved = await _ask("codex.permissions", reason, params.get("permissions") or {})
             granted = (params.get("permissions") or {}) if approved else {}
             await self._send_json(
@@ -587,7 +602,14 @@ class CodexDriver(BaseAiDriver):
         if method == "mcpServer/elicitation/request":
             server_name = str(params.get("serverName") or "").strip()
             mode = str(params.get("mode") or "").strip().lower()
-            message = str(params.get("message") or f"MCP 服务 {server_name or 'unknown'} 请求确认")
+            message = str(
+                params.get("message")
+                or _t(
+                    "ai_core.codex.approval_mcp_elicitation",
+                    lang=eff_lang,
+                    server=server_name or "unknown",
+                )
+            )
 
             known_tools, mutating_tools = _get_registered_utatan_tool_names()
             utatan_tool = _extract_elicitation_utatan_tool(
@@ -640,7 +662,10 @@ class CodexDriver(BaseAiDriver):
             {
                 "jsonrpc": "2.0",
                 "id": rpc_id,
-                "error": {"code": -32601, "message": f"Utatan Codex 客户端拒绝未授权的回调请求: {method}"},
+                "error": {
+                    "code": -32601,
+                    "message": _t("ai_core.codex.callback_blocked", lang=eff_lang, method=method),
+                },
             },
         )
 
@@ -683,28 +708,59 @@ class CodexDriver(BaseAiDriver):
             return
 
         if method == "item/started":
-            item = params.get("item") if isinstance(params.get("item"), dict) else {}
-            itype = item.get("type")
-            if itype == "mcpToolCall":
-                cid = str(item.get("id") or "")
-                srv = str(item.get("server") or "").strip()
-                raw_tool = str(item.get("tool") or "").strip()
-                if cid and srv and raw_tool:
-                    handle.active_mcp_calls[cid] = (srv, raw_tool)
-                tool_name = _clean_codex_tool_name(raw_tool, srv)
-                title = _get_utatan_tool_title(tool_name) or (
-                    f"{srv}:{tool_name}" if srv and srv != "utatan" else tool_name
-                )
-                args_preview = _format_codex_args_preview(
-                    item.get("arguments") if "arguments" in item else item.get("input")
-                )
-                if cid:
-                    handle.tool_call_meta[cid] = {
-                        "tool_name": tool_name,
-                        "title": title,
-                        "args_preview": args_preview,
-                    }
-                if ctx is not None:
+            with lang_context(ctx.lang if ctx is not None else None):
+                item = params.get("item") if isinstance(params.get("item"), dict) else {}
+                itype = item.get("type")
+                if itype == "mcpToolCall":
+                    cid = str(item.get("id") or "")
+                    srv = str(item.get("server") or "").strip()
+                    raw_tool = str(item.get("tool") or "").strip()
+                    if cid and srv and raw_tool:
+                        handle.active_mcp_calls[cid] = (srv, raw_tool)
+                    tool_name = _clean_codex_tool_name(raw_tool, srv)
+                    title = _get_utatan_tool_title(tool_name) or (
+                        f"{srv}:{tool_name}" if srv and srv != "utatan" else tool_name
+                    )
+                    args_preview = _format_codex_args_preview(
+                        item.get("arguments") if "arguments" in item else item.get("input")
+                    )
+                    if cid:
+                        handle.tool_call_meta[cid] = {
+                            "tool_name": tool_name,
+                            "title": title,
+                            "args_preview": args_preview,
+                        }
+                    if ctx is not None:
+                        await ctx.emit(
+                            "harness_tool_update",
+                            {
+                                "tool_call_id": cid,
+                                "tool_name": tool_name,
+                                "title": title,
+                                "status": _normalize_codex_tool_status(item.get("status"), default="running"),
+                                "kind": "mcp",
+                                "summary": "",
+                                "error": None,
+                                "args_preview": args_preview,
+                            },
+                        )
+                elif itype == "dynamicToolCall" and ctx is not None:
+                    cid = str(item.get("id") or "")
+                    ns = str(item.get("namespace") or "").strip()
+                    raw_tool = str(item.get("tool") or "").strip()
+                    tool_name = _clean_codex_tool_name(raw_tool, ns)
+                    title = _get_utatan_tool_title(tool_name) or (
+                        f"{ns}:{tool_name}" if ns else tool_name
+                    )
+                    args_preview = _format_codex_args_preview(
+                        item.get("arguments") if "arguments" in item else item.get("input")
+                    )
+                    if cid:
+                        handle.tool_call_meta[cid] = {
+                            "tool_name": tool_name,
+                            "title": title,
+                            "args_preview": args_preview,
+                        }
                     await ctx.emit(
                         "harness_tool_update",
                         {
@@ -712,85 +768,93 @@ class CodexDriver(BaseAiDriver):
                             "tool_name": tool_name,
                             "title": title,
                             "status": _normalize_codex_tool_status(item.get("status"), default="running"),
-                            "kind": "mcp",
+                            "kind": "tool",
                             "summary": "",
                             "error": None,
                             "args_preview": args_preview,
                         },
                     )
-            elif itype == "dynamicToolCall" and ctx is not None:
-                cid = str(item.get("id") or "")
-                ns = str(item.get("namespace") or "").strip()
-                raw_tool = str(item.get("tool") or "").strip()
-                tool_name = _clean_codex_tool_name(raw_tool, ns)
-                title = _get_utatan_tool_title(tool_name) or (
-                    f"{ns}:{tool_name}" if ns else tool_name
-                )
-                args_preview = _format_codex_args_preview(
-                    item.get("arguments") if "arguments" in item else item.get("input")
-                )
-                if cid:
-                    handle.tool_call_meta[cid] = {
-                        "tool_name": tool_name,
-                        "title": title,
-                        "args_preview": args_preview,
-                    }
-                await ctx.emit(
-                    "harness_tool_update",
-                    {
-                        "tool_call_id": cid,
-                        "tool_name": tool_name,
-                        "title": title,
-                        "status": _normalize_codex_tool_status(item.get("status"), default="running"),
-                        "kind": "tool",
-                        "summary": "",
-                        "error": None,
-                        "args_preview": args_preview,
-                    },
-                )
             return
 
         if method == "item/completed":
-            item = params.get("item") if isinstance(params.get("item"), dict) else {}
-            itype = item.get("type")
-            if itype == "agentMessage":
-                txt = str(item.get("text") or "")
-                if txt:
-                    handle.completed_agent_texts.append(txt)
-            elif itype == "mcpToolCall":
-                cid = str(item.get("id") or "")
-                if cid:
-                    handle.active_mcp_calls.pop(cid, None)
-                cached = handle.tool_call_meta.get(cid, {}) if cid else {}
-                srv = str(item.get("server") or "").strip()
-                raw_tool = str(item.get("tool") or "").strip()
-                tool_name = (
-                    _clean_codex_tool_name(raw_tool, srv)
-                    if raw_tool
-                    else (cached.get("tool_name") or "mcp_tool")
-                )
-                title = cached.get("title") or _get_utatan_tool_title(tool_name) or (
-                    f"{srv}:{tool_name}" if srv and srv != "utatan" else tool_name
-                )
-                args_preview = (
-                    _format_codex_args_preview(
-                        item.get("arguments") if "arguments" in item else item.get("input")
+            with lang_context(ctx.lang if ctx is not None else None):
+                item = params.get("item") if isinstance(params.get("item"), dict) else {}
+                itype = item.get("type")
+                if itype == "agentMessage":
+                    txt = str(item.get("text") or "")
+                    if txt:
+                        handle.completed_agent_texts.append(txt)
+                elif itype == "mcpToolCall":
+                    cid = str(item.get("id") or "")
+                    if cid:
+                        handle.active_mcp_calls.pop(cid, None)
+                    cached = handle.tool_call_meta.get(cid, {}) if cid else {}
+                    srv = str(item.get("server") or "").strip()
+                    raw_tool = str(item.get("tool") or "").strip()
+                    tool_name = (
+                        _clean_codex_tool_name(raw_tool, srv)
+                        if raw_tool
+                        else (cached.get("tool_name") or "mcp_tool")
                     )
-                    or cached.get("args_preview")
-                    or ""
-                )
-                norm_status = _normalize_codex_tool_status(item.get("status"), default="completed")
-                summary_text, err_msg, is_error = _extract_codex_tool_feedback(item, norm_status)
-                if is_error and norm_status != "denied":
-                    norm_status = "error"
-                if err_msg:
-                    logger.warning(
-                        "Codex mcpToolCall %s:%s failed: %s",
-                        srv or "mcp",
-                        tool_name,
-                        err_msg,
+                    title = cached.get("title") or _get_utatan_tool_title(tool_name) or (
+                        f"{srv}:{tool_name}" if srv and srv != "utatan" else tool_name
                     )
-                if ctx is not None:
+                    args_preview = (
+                        _format_codex_args_preview(
+                            item.get("arguments") if "arguments" in item else item.get("input")
+                        )
+                        or cached.get("args_preview")
+                        or ""
+                    )
+                    norm_status = _normalize_codex_tool_status(item.get("status"), default="completed")
+                    summary_text, err_msg, is_error = _extract_codex_tool_feedback(item, norm_status)
+                    if is_error and norm_status != "denied":
+                        norm_status = "error"
+                    if err_msg:
+                        logger.warning(
+                            "Codex mcpToolCall %s:%s failed: %s",
+                            srv or "mcp",
+                            tool_name,
+                            err_msg,
+                        )
+                    if ctx is not None:
+                        await ctx.emit(
+                            "harness_tool_update",
+                            {
+                                "tool_call_id": cid,
+                                "tool_name": tool_name,
+                                "title": title,
+                                "status": norm_status,
+                                "kind": "mcp",
+                                "summary": summary_text,
+                                "error": err_msg,
+                                "args_preview": args_preview,
+                            },
+                        )
+                elif itype in ("dynamicToolCall", "functionCallOutput") and ctx is not None:
+                    cid = str(item.get("id") or "")
+                    cached = handle.tool_call_meta.get(cid, {}) if cid else {}
+                    ns = str(item.get("namespace") or "").strip()
+                    raw_tool = str(item.get("tool") or item.get("name") or "").strip()
+                    tool_name = (
+                        _clean_codex_tool_name(raw_tool, ns)
+                        if raw_tool
+                        else (cached.get("tool_name") or "tool")
+                    )
+                    title = cached.get("title") or _get_utatan_tool_title(tool_name) or (
+                        f"{ns}:{tool_name}" if ns else tool_name
+                    )
+                    args_preview = (
+                        _format_codex_args_preview(
+                            item.get("arguments") if "arguments" in item else item.get("input")
+                        )
+                        or cached.get("args_preview")
+                        or ""
+                    )
+                    norm_status = _normalize_codex_tool_status(item.get("status"), default="completed")
+                    summary_text, err_msg, is_error = _extract_codex_tool_feedback(item, norm_status)
+                    if is_error and norm_status != "denied":
+                        norm_status = "error"
                     await ctx.emit(
                         "harness_tool_update",
                         {
@@ -798,49 +862,12 @@ class CodexDriver(BaseAiDriver):
                             "tool_name": tool_name,
                             "title": title,
                             "status": norm_status,
-                            "kind": "mcp",
+                            "kind": "tool",
                             "summary": summary_text,
                             "error": err_msg,
                             "args_preview": args_preview,
                         },
                     )
-            elif itype in ("dynamicToolCall", "functionCallOutput") and ctx is not None:
-                cid = str(item.get("id") or "")
-                cached = handle.tool_call_meta.get(cid, {}) if cid else {}
-                ns = str(item.get("namespace") or "").strip()
-                raw_tool = str(item.get("tool") or item.get("name") or "").strip()
-                tool_name = (
-                    _clean_codex_tool_name(raw_tool, ns)
-                    if raw_tool
-                    else (cached.get("tool_name") or "tool")
-                )
-                title = cached.get("title") or _get_utatan_tool_title(tool_name) or (
-                    f"{ns}:{tool_name}" if ns else tool_name
-                )
-                args_preview = (
-                    _format_codex_args_preview(
-                        item.get("arguments") if "arguments" in item else item.get("input")
-                    )
-                    or cached.get("args_preview")
-                    or ""
-                )
-                norm_status = _normalize_codex_tool_status(item.get("status"), default="completed")
-                summary_text, err_msg, is_error = _extract_codex_tool_feedback(item, norm_status)
-                if is_error and norm_status != "denied":
-                    norm_status = "error"
-                await ctx.emit(
-                    "harness_tool_update",
-                    {
-                        "tool_call_id": cid,
-                        "tool_name": tool_name,
-                        "title": title,
-                        "status": norm_status,
-                        "kind": "tool",
-                        "summary": summary_text,
-                        "error": err_msg,
-                        "args_preview": args_preview,
-                    },
-                )
             return
 
         if method == "item/mcpToolCall/progress" and ctx is not None:
@@ -852,7 +879,9 @@ class CodexDriver(BaseAiDriver):
                 {
                     "tool_call_id": cid,
                     "tool_name": cached.get("tool_name") or "mcp_tool",
-                    "title": cached.get("title") or cached.get("tool_name") or "MCP 工具调用",
+                    "title": cached.get("title")
+                    or cached.get("tool_name")
+                    or _t("ai_core.codex.mcp_tool_call_title", lang=ctx.lang),
                     "status": "running",
                     "kind": "mcp",
                     "summary": progress_msg[:240],
@@ -872,11 +901,18 @@ class CodexDriver(BaseAiDriver):
         if method == "error":
             will_retry = bool(params.get("willRetry"))
             err_obj = params.get("error")
-            err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj or "Codex 执行异常")
+            eff_lang = ctx.lang if ctx is not None else None
+            err_msg = (
+                err_obj.get("message")
+                if isinstance(err_obj, dict)
+                else str(err_obj or _t("ai_core.codex.exec_error_default", lang=eff_lang))
+            )
             if not will_retry:
                 fut = handle.turn_done_future
                 if fut is not None and not fut.done():
-                    fut.set_exception(RuntimeError(f"Codex 错误：{err_msg}"))
+                    fut.set_exception(
+                        RuntimeError(_t("ai_core.codex.error", lang=eff_lang, detail=err_msg))
+                    )
 
     def _spawn_tracked_task(self, handle: _CodexSessionHandle, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -910,7 +946,8 @@ class CodexDriver(BaseAiDriver):
                         if "error" in msg and msg["error"] is not None:
                             err = msg["error"]
                             detail = err.get("message") if isinstance(err, dict) else str(err)
-                            fut.set_exception(RuntimeError(f"Codex RPC 错误：{detail}"))
+                            turn_lang = handle.active_ctx.lang if handle.active_ctx is not None else None
+                            fut.set_exception(RuntimeError(_t("ai_core.codex.rpc_error", lang=turn_lang, detail=detail)))
                         else:
                             fut.set_result(msg.get("result") if isinstance(msg.get("result"), dict) else {})
                     continue
@@ -932,7 +969,12 @@ class CodexDriver(BaseAiDriver):
             logger.warning("Codex reader loop error (%s): %s", handle.session_key, exc)
         finally:
             stderr_hint = " | ".join(handle.stderr_tail) if handle.stderr_tail else ""
-            err_msg = f"Codex App-Server 进程已断开{('：' + stderr_hint[:240]) if stderr_hint else ''}"
+            turn_lang = handle.active_ctx.lang if handle.active_ctx is not None else None
+            err_msg = (
+                _t("ai_core.codex.disconnected_detail", lang=turn_lang, detail=stderr_hint[:240])
+                if stderr_hint
+                else _t("ai_core.codex.disconnected", lang=turn_lang)
+            )
             for fut in list(handle.pending.values()):
                 if not fut.done():
                     fut.set_exception(RuntimeError(err_msg))
@@ -1005,16 +1047,19 @@ class CodexDriver(BaseAiDriver):
                     if isinstance(servers, list):
                         utatan_srv = next((s for s in servers if isinstance(s, dict) and s.get("name") == "utatan"), None)
                         if utatan_srv is None:
-                            raise RuntimeError("Codex 未加载 utatan HTTP MCP 配置")
+                            raise RuntimeError(_t("ai_core.codex.http_mcp_missing"))
                         if utatan_srv.get("toolsError"):
-                            raise RuntimeError(f"Codex HTTP MCP 加载失败: {utatan_srv.get('toolsError')}")
+                            raise RuntimeError(
+                                _t("ai_core.codex.http_mcp_load_failed", detail=utatan_srv.get("toolsError"))
+                            )
                 except Exception as exc:
                     logger.warning("Codex HTTP MCP probe failed (%s), switching to stdio bridge", exc)
                     raise
 
-            dev_instructions = UTATAN_SYSTEM_PROMPT
+            eff_lang = ctx.lang or get_current_lang()
+            dev_instructions = get_utatan_system_prompt(eff_lang)
             if ctx.config.read_only_mode:
-                dev_instructions += "\n【只读保护模式已开启】：仅允许调用只读查询类 MCP 工具，禁止修改工程。"
+                dev_instructions += "\n" + _t("ai_core.prompt.codex_readonly_notice", lang=eff_lang)
 
             thread_params: dict[str, Any] = {
                 "cwd": str(sandbox_dir),
@@ -1031,15 +1076,18 @@ class CodexDriver(BaseAiDriver):
             thread_obj = thread_res.get("thread") if isinstance(thread_res, dict) else {}
             thread_id = str(thread_obj.get("id") or "") if isinstance(thread_obj, dict) else ""
             if not thread_id:
-                raise RuntimeError("Codex thread/start 未返回有效 thread.id")
+                raise RuntimeError(_t("ai_core.codex.no_thread_id"))
             handle.thread_id = thread_id
+            handle.thread_lang = eff_lang
 
             try:
                 await asyncio.wait_for(handle.mcp_ready_event.wait(), timeout=8.0)
             except asyncio.TimeoutError:
                 logger.debug("Timed out waiting for Codex utatan mcpServer/startupStatus/updated")
             if handle.mcp_startup_error:
-                raise RuntimeError(f"Codex 线程内 utatan MCP 启动失败: {handle.mcp_startup_error}")
+                raise RuntimeError(
+                    _t("ai_core.codex.mcp_startup_failed", detail=handle.mcp_startup_error)
+                )
 
             handle.initialized = True
             return handle
@@ -1139,7 +1187,7 @@ class CodexDriver(BaseAiDriver):
                     {
                         "id": configured_model,
                         "name": configured_model,
-                        "description": "当前已配置模型",
+                        "description": _t("ai_core.models.configured_desc"),
                         "is_default": True,
                     }
                 ]
@@ -1239,7 +1287,7 @@ class CodexDriver(BaseAiDriver):
             }
         except Exception as exc:
             logger.warning("Codex list_models probe failed: %s", exc)
-            return _fallback_payload(str(exc) or "拉取 Codex 模型列表超时或失败")
+            return _fallback_payload(str(exc) or _t("ai_core.codex.models_probe_failed"))
         finally:
             async with self._models_lock:
                 if self._models_probe_tasks.get(exe) is task and task.done():
@@ -1291,7 +1339,7 @@ class CodexDriver(BaseAiDriver):
 
         if should_dispose:
             await self._dispose_handle(handle)
-            raise asyncio.CancelledError("Codex 会话在握手期间已被关闭")
+            raise asyncio.CancelledError(_t("ai_core.codex.closed_during_handshake"))
 
         return handle
 
@@ -1320,9 +1368,15 @@ class CodexDriver(BaseAiDriver):
         handle.tool_call_meta.clear()
         handle.turn_done_future = loop.create_future()
 
+        eff_lang = ctx.lang or get_current_lang()
         prompt_parts: list[str] = []
+        if handle.thread_lang and handle.thread_lang != eff_lang:
+            prompt_parts.append(_t("ai_core.prompt.reply_lang_hint", lang=eff_lang))
+            handle.thread_lang = eff_lang
         if ctx.context_summary:
-            prompt_parts.append(f"[当前活跃工程状态]\n{ctx.context_summary}")
+            prompt_parts.append(
+                f"{_t('ai_core.prompt.active_project_header', lang=eff_lang)}\n{ctx.context_summary}"
+            )
         prompt_parts.append(ctx.user_message)
         full_input = "\n\n".join(prompt_parts)
 
@@ -1363,12 +1417,15 @@ class CodexDriver(BaseAiDriver):
                     if idle_elapsed >= _TURN_IDLE_TIMEOUT_SEC:
                         await self.cancel_session(ctx.session_id)
                         raise asyncio.TimeoutError(
-                            f"Codex 连续 {int(_TURN_IDLE_TIMEOUT_SEC)}s 无响应，已自动中止本次任务"
+                            _t("ai_core.codex.idle_timeout", seconds=int(_TURN_IDLE_TIMEOUT_SEC))
                         )
                     if total_elapsed >= _TURN_MAX_TOTAL_TIMEOUT_SEC:
                         await self.cancel_session(ctx.session_id)
                         raise asyncio.TimeoutError(
-                            f"Codex 单轮执行已达到 {max(1, int(_TURN_MAX_TOTAL_TIMEOUT_SEC // 60))} 分钟安全上限，已自动中止本次任务"
+                            _t(
+                                "ai_core.codex.max_total_timeout",
+                                minutes=max(1, int(_TURN_MAX_TOTAL_TIMEOUT_SEC // 60)),
+                            )
                         )
                     slice_timeout = min(
                         _TURN_POLL_SLICE_SEC,
@@ -1382,7 +1439,7 @@ class CodexDriver(BaseAiDriver):
                     )
                     if cancel_task in done:
                         await self.cancel_session(ctx.session_id)
-                        raise asyncio.CancelledError("Codex 对话已被用户中断")
+                        raise asyncio.CancelledError(_t("ai_core.codex.cancelled"))
                     if handle.turn_done_future in done:
                         turn_result = handle.turn_done_future.result()
                         break
@@ -1396,11 +1453,15 @@ class CodexDriver(BaseAiDriver):
 
             status = str(turn_result.get("status") or "") if isinstance(turn_result, dict) else ""
             if status == "interrupted":
-                raise asyncio.CancelledError("Codex 轮次已中断")
+                raise asyncio.CancelledError(_t("ai_core.codex.turn_interrupted"))
             if status == "failed":
                 err_obj = turn_result.get("error") if isinstance(turn_result, dict) else None
-                msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj or "执行失败")
-                raise RuntimeError(f"Codex 轮次失败：{msg}")
+                msg = (
+                    err_obj.get("message")
+                    if isinstance(err_obj, dict)
+                    else str(err_obj or _t("ai_core.codex.turn_failed_default"))
+                )
+                raise RuntimeError(_t("ai_core.codex.turn_failed", detail=msg))
 
             text = "".join(handle.turn_text_chunks)
             if not text and handle.completed_agent_texts:

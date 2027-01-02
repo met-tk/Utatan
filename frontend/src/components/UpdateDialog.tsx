@@ -1,4 +1,5 @@
 import React from "react";
+import { t, useI18n, type UiLanguage } from "../i18n";
 import type { UpdatePhase, UpdateState } from "../types";
 import { IconDownload, IconExternalLaunch, IconRefresh, IconWinClose } from "./Icons";
 
@@ -27,13 +28,13 @@ export function formatBytes(bytes: number): string {
     : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function modeLabel(mode: UpdateState["mode"]): string {
-  if (mode === "installed") return "安装版";
-  if (mode === "portable") return "便携版";
-  return "开发版";
+export function modeLabel(mode: UpdateState["mode"], lang?: UiLanguage): string {
+  if (mode === "installed") return t("update.mode.installed", undefined, lang);
+  if (mode === "portable") return t("update.mode.portable", undefined, lang);
+  return t("update.mode.dev", undefined, lang);
 }
 
-function sanitizeReleaseNotes(notes: string, version: string): string[] {
+function sanitizeReleaseNotes(notes: string, fallbackLine: string): string[] {
   const lines = notes
     .split(/\r?\n/)
     .map((line) =>
@@ -43,7 +44,7 @@ function sanitizeReleaseNotes(notes: string, version: string): string[] {
         .trim()
     )
     .filter(Boolean);
-  return lines.length > 0 ? lines : [`GitHub 已发布 Utatan v${version} 正式版本。`];
+  return lines.length > 0 ? lines : [fallbackLine];
 }
 
 export const UpdateDialog: React.FC<UpdateDialogProps> = ({
@@ -54,6 +55,7 @@ export const UpdateDialog: React.FC<UpdateDialogProps> = ({
   onIgnore,
   onClose,
 }) => {
+  const { lang, t: tr } = useI18n();
   const info = state.update;
   if (!info) return null;
 
@@ -65,14 +67,16 @@ export const UpdateDialog: React.FC<UpdateDialogProps> = ({
 
   const progressText =
     state.phase === "downloading"
-      ? `正在下载更新包${state.percent !== null ? ` ${state.percent}%` : ""} · ${formatBytes(state.received_bytes)}${state.total_bytes > 0 ? ` / ${formatBytes(state.total_bytes)}` : ""}`
+      ? `${tr("update.progress.downloadingLabel")}${state.percent !== null ? ` ${state.percent}%` : ""} · ${formatBytes(state.received_bytes)}${state.total_bytes > 0 ? ` / ${formatBytes(state.total_bytes)}` : ""}`
       : state.phase === "verifying"
-        ? "正在校验 SHA-256 完整性与签名身份..."
+        ? tr("update.progress.verifying")
         : state.phase === "extracting"
-          ? "正在安全解压便携版更新包..."
+          ? tr("update.progress.extracting")
           : state.phase === "installing"
-            ? "校验通过，正在应用更新并准备重启..."
+            ? tr("update.progress.installing")
             : "";
+
+  const fallbackNote = tr("update.notesFallback", { version: info.version });
 
   return (
     <div
@@ -88,21 +92,22 @@ export const UpdateDialog: React.FC<UpdateDialogProps> = ({
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="settings-header">
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
             {applying ? (
               <IconRefresh size={15} className="spinning" />
             ) : (
               <IconDownload size={15} />
             )}
             <span className="settings-label" style={{ fontSize: 13 }}>
-              发现新版本 v{state.current_version} → v{info.version}
+              {tr("update.title", { current: state.current_version, next: info.version })}
             </span>
-            <span className="builtin-badge ready">{modeLabel(state.mode)}</span>
+            <span className="builtin-badge ready">{modeLabel(state.mode, lang)}</span>
           </div>
 
           <button
             className="icon-btn"
-            aria-label="Close Update Dialog"
+            aria-label={tr("update.close")}
+            data-tip={tr("update.close")}
             disabled={busy}
             onClick={onClose}
           >
@@ -112,11 +117,14 @@ export const UpdateDialog: React.FC<UpdateDialogProps> = ({
 
         <div className="settings-body">
           <div className="settings-hint">
-            更新包：{info.asset_name}（{formatBytes(info.size)}）· 自动执行 SHA-256 完整性校验
+            {tr("update.packageMeta", {
+              name: info.asset_name,
+              size: formatBytes(info.size),
+            })}
           </div>
 
           <div className="update-notes-box">
-            {sanitizeReleaseNotes(info.notes, info.version).map((line, i) => (
+            {sanitizeReleaseNotes(info.notes, fallbackNote).map((line, i) => (
               <p key={i} className="update-note-line">
                 {line}
               </p>
@@ -148,17 +156,17 @@ export const UpdateDialog: React.FC<UpdateDialogProps> = ({
               onClick={onOpenRelease}
             >
               <IconExternalLaunch size={13} />
-              <span>前往发布页</span>
+              <span>{tr("update.openRelease")}</span>
             </button>
 
-            <div style={{ display: "flex", gap: 6 }}>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
               {busy ? (
                 <button
                   className="action-pill"
                   disabled={applying}
                   onClick={onCancel}
                 >
-                  取消下载
+                  {tr("update.cancelDownload")}
                 </button>
               ) : (
                 <>
@@ -166,12 +174,12 @@ export const UpdateDialog: React.FC<UpdateDialogProps> = ({
                     className="action-pill"
                     onClick={() => onIgnore(info.version)}
                   >
-                    忽略此版本
+                    {tr("update.ignoreVersion")}
                   </button>
                   {state.can_auto_update && (
                     <button className="action-pill accent" onClick={onStart}>
                       <IconDownload size={13} />
-                      <span>立即下载并更新</span>
+                      <span>{tr("update.downloadAndInstall")}</span>
                     </button>
                   )}
                 </>

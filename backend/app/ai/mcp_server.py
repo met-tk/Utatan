@@ -24,6 +24,7 @@ from app.ai.schemas import (
 from app.ai.tools import TOOL_REGISTRY, execute_tool, get_mcp_tools_schema
 from app.ai.workspace_store import live_workspace
 from app.core.runtime_paths import get_version
+from app.i18n import lang_context, t
 
 logger = logging.getLogger("utatan.ai.mcp")
 
@@ -37,40 +38,39 @@ _INTERNAL_SOURCES: frozenset[str] = frozenset({"api", "antigravity", "codex", "a
 _SESSIONS_LOCK = threading.Lock()
 _ACTIVE_MCP_SESSIONS: dict[str, float] = {}
 
-_SERVER_INSTRUCTIONS = (
-    "Utatan 虚拟歌姬多引擎填词与 AI 调音工作台 MCP 服务。"
-    "填词前可先调用 get_project_summary、get_structure 与 analyze_lyrics_mora 核对拍数，"
-    "再使用 fill_slot_lyrics 或 batch_fill_lyrics 对齐；调音优先使用 apply_vocal_gesture、"
-    "set_pitch_control_points、edit_expression_curve 与 set_phoneme_timing。"
-    "严禁绕过接口直接写盘，保存请调用 request_user_save。"
-)
+def _get_server_instructions() -> str:
+    return t("ai_core.mcp.instructions")
 
-_READONLY_RESOURCES: tuple[dict[str, str], ...] = (
-    {
-        "uri": "utatan://project/summary",
-        "name": "当前工程摘要",
-        "description": "当前 Utatan 工程概览、BPM、拍号、规则与音轨摘要（只读）",
-        "mimeType": "application/json",
-    },
-    {
-        "uri": "utatan://project/tracks",
-        "name": "工程音轨列表",
-        "description": "当前工程全部音轨的声库绑定、混音状态与音符统计（只读）",
-        "mimeType": "application/json",
-    },
-    {
-        "uri": "utatan://project/structure",
-        "name": "曲式段落与乐句槽位",
-        "description": "当前激活音轨的曲式段落与乐句槽位结构（只读）",
-        "mimeType": "application/json",
-    },
-    {
-        "uri": "utatan://voicebanks/available",
-        "name": "本机可用歌姬声库",
-        "description": "本机内置 VOICEVOX 与已安装 DiffSinger 声库及算力信息（只读）",
-        "mimeType": "application/json",
-    },
-)
+
+def _get_readonly_resources() -> list[dict[str, str]]:
+    return [
+        {
+            "uri": "utatan://project/summary",
+            "name": t("ai_core.mcp.res.summary.name"),
+            "description": t("ai_core.mcp.res.summary.desc"),
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "utatan://project/tracks",
+            "name": t("ai_core.mcp.res.tracks.name"),
+            "description": t("ai_core.mcp.res.tracks.desc"),
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "utatan://project/structure",
+            "name": t("ai_core.mcp.res.structure.name"),
+            "description": t("ai_core.mcp.res.structure.desc"),
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "utatan://voicebanks/available",
+            "name": t("ai_core.mcp.res.voicebanks.name"),
+            "description": t("ai_core.mcp.res.voicebanks.desc"),
+            "mimeType": "application/json",
+        },
+    ]
+
+
 _RESOURCE_URI_TO_TOOL: dict[str, str] = {
     "utatan://project/summary": "get_project_summary",
     "utatan://project/tracks": "list_tracks",
@@ -80,7 +80,7 @@ _RESOURCE_URI_TO_TOOL: dict[str, str] = {
 
 
 def _reject_json_constant(val: str) -> Any:
-    raise ValueError(f"不支持的 JSON 数值常量: {val}")
+    raise ValueError(t("ai_core.mcp.unsupported_json_constant", val=val))
 
 
 def _is_loopback_origin(origin: str) -> bool:
@@ -136,13 +136,13 @@ def _authenticate_mcp_request(request: Request) -> tuple[TransactionSource, bool
     """
     origin = request.headers.get("origin")
     if origin and not _is_loopback_origin(origin):
-        raise HTTPException(status_code=403, detail="禁止来自非本机 Origin 的 MCP 请求")
+        raise HTTPException(status_code=403, detail=t("ai_core.mcp.origin_forbidden"))
 
     token_kind = classify_mcp_bearer_token(request.headers.get("authorization"))
     if token_kind is None:
         raise HTTPException(
             status_code=401,
-            detail="MCP 鉴权失败：缺少或无效的 Bearer Token",
+            detail=t("ai_core.mcp.auth_failed"),
             headers={"WWW-Authenticate": "Bearer"},
         )
 
@@ -157,7 +157,7 @@ def _authenticate_mcp_request(request: Request) -> tuple[TransactionSource, bool
 
     # External token: strictly enforce external_mcp_enabled and force source="external_mcp"
     if not live_workspace.is_external_mcp_enabled():
-        raise HTTPException(status_code=403, detail="外部 MCP 桥接当前已关闭")
+        raise HTTPException(status_code=403, detail=t("ai_core.mcp.external_disabled"))
     return "external_mcp", False
 
 
@@ -199,7 +199,7 @@ async def _dispatch_single_jsonrpc(
 ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     """Process one JSON-RPC 2.0 object. Returns (response_dict_or_None, new_mcp_session_id)."""
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
-        return _jsonrpc_error(None, -32600, "无效的 JSON-RPC 2.0 请求对象"), None
+        return _jsonrpc_error(None, -32600, t("ai_core.mcp.invalid_jsonrpc")), None
 
     method = msg.get("method")
     req_id = msg.get("id")
@@ -209,7 +209,7 @@ async def _dispatch_single_jsonrpc(
     if not isinstance(method, str) or not method:
         if is_notification:
             return None, None
-        return _jsonrpc_error(req_id, -32600, "缺少合法的 method 字段"), None
+        return _jsonrpc_error(req_id, -32600, t("ai_core.mcp.missing_method")), None
 
     if method == "notifications/initialized" or method.startswith("notifications/"):
         return None, None
@@ -233,7 +233,7 @@ async def _dispatch_single_jsonrpc(
                 "name": "utatan-mcp",
                 "version": get_version(),
             },
-            "instructions": _SERVER_INSTRUCTIONS,
+            "instructions": _get_server_instructions(),
         }
         return _jsonrpc_result(req_id, result), new_sid
 
@@ -244,14 +244,15 @@ async def _dispatch_single_jsonrpc(
         tool_name = params.get("name")
         raw_args = params.get("arguments")
         if not isinstance(tool_name, str) or not tool_name:
-            return _jsonrpc_error(req_id, -32602, "tools/call 缺少工具名称 name"), None
+            return _jsonrpc_error(req_id, -32602, t("ai_core.mcp.missing_tool_name")), None
         if tool_name not in TOOL_REGISTRY:
-            return _jsonrpc_error(req_id, -32602, f"未知工具: {tool_name}"), None
+            return _jsonrpc_error(req_id, -32602, t("ai_core.mcp.unknown_tool", tool_name=tool_name)), None
         if raw_args is not None and not isinstance(raw_args, dict):
-            return _jsonrpc_error(req_id, -32602, "tools/call 的 arguments 必须是 JSON 对象"), None
+            return _jsonrpc_error(req_id, -32602, t("ai_core.mcp.args_must_be_object")), None
 
         # Only trusted internal harness calls may bind to an active internal turn transaction.
         # External MCP calls are always isolated as source="external_mcp" with empty session/turn IDs.
+        turn_lang: Optional[str] = None
         if is_internal and source != "external_mcp":
             eff_sid = session_id
             eff_tid = turn_id
@@ -262,6 +263,8 @@ async def _dispatch_single_jsonrpc(
                     active = live_workspace.get_active_turn_context()
                 if active is not None and active[2] in _INTERNAL_SOURCES:
                     eff_sid, eff_tid, eff_src = active
+            if eff_sid and eff_tid:
+                turn_lang = live_workspace.get_active_turn_lang(eff_sid, eff_tid)
         else:
             eff_sid = ""
             eff_tid = ""
@@ -272,7 +275,11 @@ async def _dispatch_single_jsonrpc(
             turn_id=eff_tid,
             source=eff_src,
         )
-        outcome = await execute_tool(tool_name, raw_args or {}, ctx)
+        if turn_lang:
+            with lang_context(turn_lang):
+                outcome = await execute_tool(tool_name, raw_args or {}, ctx)
+        else:
+            outcome = await execute_tool(tool_name, raw_args or {}, ctx)
         text_payload = json.dumps(outcome, ensure_ascii=False)
         call_result = {
             "content": [{"type": "text", "text": text_payload}],
@@ -281,7 +288,7 @@ async def _dispatch_single_jsonrpc(
         return _jsonrpc_result(req_id, call_result), None
 
     if method == "resources/list":
-        return _jsonrpc_result(req_id, {"resources": list(_READONLY_RESOURCES)}), None
+        return _jsonrpc_result(req_id, {"resources": _get_readonly_resources()}), None
 
     if method == "resources/read":
         uri = params.get("uri")
@@ -290,7 +297,7 @@ async def _dispatch_single_jsonrpc(
                 _jsonrpc_error(
                     req_id,
                     -32602,
-                    "拒绝访问未授权或不存在的资源 URI（仅允许 utatan:// 只读工程资源）",
+                    t("ai_core.mcp.unauthorized_resource"),
                 ),
                 None,
             )
@@ -321,7 +328,7 @@ async def _dispatch_single_jsonrpc(
 
     if is_notification:
         return None, None
-    return _jsonrpc_error(req_id, -32601, f"不支持的 MCP 方法: {method}"), None
+    return _jsonrpc_error(req_id, -32601, t("ai_core.mcp.unsupported_method", method=method)), None
 
 
 async def handle_mcp_jsonrpc_message(
@@ -335,7 +342,7 @@ async def handle_mcp_jsonrpc_message(
     """Handle either a single JSON-RPC 2.0 request or a JSON-RPC batch array."""
     if isinstance(payload, list):
         if not payload:
-            return _jsonrpc_error(None, -32600, "JSON-RPC 批处理数组不能为空"), None
+            return _jsonrpc_error(None, -32600, t("ai_core.mcp.empty_batch")), None
         responses: list[dict[str, Any]] = []
         created_sid: Optional[str] = None
         for item in payload[:64]:
@@ -371,14 +378,14 @@ async def handle_mcp_http_post(request: Request) -> Response:
             continue
         buf.extend(chunk)
         if len(buf) > MAX_MCP_REQUEST_BYTES:
-            raise HTTPException(status_code=413, detail="MCP 请求体超过 2 MiB 上限")
+            raise HTTPException(status_code=413, detail=t("ai_core.mcp.body_too_large"))
 
     try:
         parsed = json.loads(buf.decode("utf-8"), parse_constant=_reject_json_constant)
     except Exception:
         return JSONResponse(
             status_code=400,
-            content=_jsonrpc_error(None, -32700, "MCP 请求 JSON 解析失败"),
+            content=_jsonrpc_error(None, -32700, t("ai_core.mcp.json_parse_failed")),
         )
 
     # Ignore X-Utatan-Session-Id / X-Utatan-Turn-Id completely for external MCP tokens
